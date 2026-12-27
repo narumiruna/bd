@@ -23,6 +23,45 @@ bd
 
 After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello world"`) to send the first message automatically. The interactive chat stays open for follow-up messages.
 
+## Work with multiple agents
+
+You can run up to nine agents in one `bd` terminal. They share the project, login, model, settings and skill catalog. **Only Main can edit files or run Bash.** Teammates can read files and exchange messages. They can see changes to the same files, but they do not inherit each other's conversations.
+
+After signing in, you can ask Main directly: `Start three agents named agent1, agent2 and agent3. Ask each to send you a greeting and show me their replies.` Main can start all three without switching your tab.
+
+To open a teammate manually:
+
+1. Enter `/agent add Bob`. This opens Bob's tab. It does not send a model request.
+2. Enter `@Main Read the parser and ask Bob to check edge cases. Compare his reply with your findings.` You can keep typing in Bob's tab while Main works. Main can ask Bob directly, and Bob can reply without you forwarding either message.
+3. Click a tab, press **Alt+1** for Main or **Alt+2** for Bob, or enter `/agent switch Main`. The underline marks the selected tab. `●` means working, `○` idle or stopped, and `!` an error. Switching preserves each draft, cursor, input history and scroll position. Background replies do not change the selection.
+4. Enter `/agent list` to check IDs, names, permissions and status. To remove Bob, switch to Bob, finish or stop his work, resolve drafts and enter `/agent close`. Main stays open. The tab row disappears when only Main remains.
+
+Use unique names of up to 24 display columns and 64 UTF-8 bytes. Letters, digits, `-` and `_` are allowed. Names are case-insensitive; `all` is reserved.
+
+**Addressing.** Plain text goes to the selected agent. At the start of a prompt, `@Bob message` goes only to Bob and `@all message` goes to every agent, including the selected one. For example, `@all Review README.md for outdated commands` starts independent requests. Addressed text does not run slash commands, expand skills or attach shell output. In the recipient’s tab, retrieved drafts and ↑ history recall keep addressed messages as **Text only**, even after you resume a saved conversation. A leading `@all` in that text does not send to other agents. Press ↓ to return to your draft after recall. Only a matching name or `@all` selects a recipient. Other `@` references keep the usual file completion and go to the current tab if sent. Use a path such as `./Bob` to refer to a file instead.
+
+**Tools for agents.** Main has all five tools from the first request. Teammates can list agents and send messages. Each agent’s prompt lists only its available tools in `<tools>`, followed by `<rules>` and, when applicable, `<skills>`.
+
+| Tool | Available to | Behavior |
+| --- | --- | --- |
+| `agent_list()` | All agents | Return a JSON array with `agent_id`, `name`, `role`, `status` and `you` for each agent. The caller has `you: true`. An agent with a background summary in progress counts as `working`. |
+| `agent_spawn(name, message)` | Main | Open a read-only teammate in the background and send its first message. Example result: `{"agent_id":2,"name":"Bob","message_id":1,"status":"queued"}`. |
+| `agent_send(to, message)` | All agents | Send the same message to one or more agents. To reply, use the incoming `sender_id`, not the message `id`. |
+| `agent_cancel(to)` | Main | Stop current work but keep the tabs, conversations and drafts. Idle agents are unchanged. A new message can start work again. |
+| `agent_close(to)` | Main | Close teammates with no active work, open menus or drafts. Cancel active work first. If the selected tab closes, focus returns to Main. |
+
+Tools use numeric agent IDs, not names. Set `to` to an array of one to eight distinct IDs, such as `[2]` or `[2, 4]`. If any ID is unknown, repeated or belongs to the caller, the entire call fails. Sending to a stopped agent or closing a busy agent also fails for the whole group.
+
+Main is always `1`. IDs belong to the current `bd` run, not to a saved session or a tab position. They survive `/new` and `/reload`. Reopening a name after closing it gives the new agent a new ID. After restarting `bd`, call `agent_list()` again.
+
+Each message must contain non-whitespace text and fit in 8,192 UTF-8 bytes. A queue confirmation means the message reached the inbox. It does not mean the recipient finished the work. Look for `↗ Bob` when sending and `↙ Main` when receiving. A normal final answer stays in its own tab. Agents use `agent_send` for both requests and replies.
+
+An idle recipient starts work on delivery, even while you read `/help`. If you are choosing a conversation in `/resume`, incoming messages wait for you to leave the picker. A busy recipient gets messages in order after outstanding tools finish, before the next model request. Messages do not skip tools or grant user authorization. Only the message and its source are forwarded, not the sender's full history. Messages can still contain file contents and are sent to the provider and saved in plaintext journals. These tabs are not a sandbox.
+
+**Stopping and cost.** After closing menus, **Esc** stops only the selected agent. Unlike `agent_cancel`, it prevents peers from waking that agent until you send it another prompt. Neither `/new` nor `/resume` lifts this stop. Ctrl+C clears the input. Agents do not poll the model for messages. Concurrent requests and automatic replies can incur separate charges. Between explicit user prompts, the team can send up to 32 message deliveries (one per recipient, including the first message for a new agent) and start up to 64 foreground model requests, including retries. The request that starts the first teammate counts. Closing the last teammate does not reset the limits. A new user prompt resets them. A turn that stays solo has no team request limit.
+
+Each agent has its own journal. `/new` and `/resume` affect only the selected conversation. The resume picker excludes conversations already open in another tab. Restarting restores one journal at a time, not the team or pending work. Wait for all agents to finish before changing shared settings, using the external editor or quitting. Close teammates before changing the login.
+
 ## Agent Skills
 
 `bd` reads the same directory-based `SKILL.md` files as Pi from `.agents/skills/`. No Pi installation is required. For example, start `bd` in this checkout and choose **Trust (this run only)**. After signing in:
@@ -74,6 +113,8 @@ Discovery and expansion do not run scripts. Skills can still influence the model
 
 `bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. On exit, `bd` restores the previous terminal screen.
 
+The welcome screen shows `/login` to sign in and `/` to browse commands. After sign-in, it shows `@` to insert a file path instead of `/login`. It also shows `/resume` when `bd` finds a previous conversation to list. Opening file or command suggestions hides these shortcuts. The permission notice stays in the center.
+
 The Blood theme uses a red `◆ bd` label for replies. Your messages appear on the right with a red bar on each line. In a transcript at least 60 columns wide, a message uses up to 72% of the available width. In smaller windows, it can use the full width. Resizing rewraps the conversation without changing the saved text.
 
 Replies start at the left edge. A short line follows each heading when space permits. Inline code has a shaded background. Fenced code uses the full row, including blank lines. Type `/` to see commands. The highlight covers the selected command and its description. In `/settings`, current values line up in a separate column.
@@ -103,6 +144,7 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 
 | Key | Behavior |
 | --- | --- |
+| Alt+1–9 | Switch agent tabs, in creation order. |
 | Enter | Send text or a skill. While busy, steer the current task: let the current request or tool group finish, skip undispatched calls and send the correction before the next group. |
 | Shift+Enter or Ctrl+J | Insert a line break. Soft wraps are for display only. |
 | Alt+Enter or Ctrl+Q | Queue a follow-up while busy. Follow-ups start in order after the preceding task finishes. |
@@ -195,7 +237,7 @@ In `/settings`, select **LaTeX** → **On** or **Off**, or **Mermaid** → **Str
 
 `bd` previews assistant text, math and diagrams as they arrive, then formats the completed reply as Markdown. You can keep typing, scroll back, or press End to follow live output. Before a retry, `bd` clears the failed preview. If you stop a reply or the last attempt fails, any partial text stays on screen marked **Interrupted response**. Partial text is never saved or sent back to the model. Tools run only after the entire response passes validation.
 
-In terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), such as Rex, you can check `bd` from another tab. `bd` automatically sends OSC 7501 when its status changes. It stays `working` across retries, tools, steering and queued follow-ups. Waiting for sign-in input is `blocked` with `kind=auth`. Completion reports `done`, failure that stops the task reports `error`, and cancellation returns to `idle`. A manual `/compact` reports its own result unless you start other work. Background auto compaction does not replace the task status. Reports contain only `app=bd`, the state and, when blocked, the kind. They never include prompts, commands or credentials. Terminals without support should ignore them.
+In terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), such as Rex, you can check `bd` from another tab. `bd` automatically sends OSC 7501 when its status changes. It stays `working` while any agent is running, including retries, tools, steering and queued follow-ups. When the team is idle, the selected tab determines the status. Waiting for sign-in input is `blocked` with `kind=auth`. Completion reports `done`, failure that stops the task reports `error`, and cancellation returns to `idle`. A manual `/compact` reports its own result unless you start other work. Background auto compaction does not replace the task status. Reports contain only `app=bd`, the state and, when blocked, the kind. They never include prompts, commands or credentials. Terminals without support should ignore them.
 
 The progress row above the input (the header in compact windows or when scrolling) counts whole seconds from the start of the current turn, including model requests, tools, waits and steering. A queued follow-up starts a new clock. Completion, cancellation and errors clear it. A moving pulse indicates activity, not a completion percentage. It shrinks to a spinner when space is limited. Set `BD_REDUCED_MOTION=1` to use a static marker without hiding elapsed time. On narrow screens the phase takes priority over the timer.
 
@@ -334,4 +376,4 @@ Choose **Off** to stop writing. Other running instances keep their current setti
 
 To operate a disposable bd session step by step, see [Debug the bd terminal from Pi](development.md#debug-the-bd-terminal-from-pi).
 
-After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live OpenAI access.
+After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, the four project tools, concurrent agents, starting, cancelling and closing teammates from model requests, single- and multi-recipient messages, stale agent IDs, read-only enforcement, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live OpenAI access.

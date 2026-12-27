@@ -3,7 +3,8 @@ namespace tui
 @derive(Eq)
 pub enum Key {
     Text(str), Paste(str), Backspace, Delete, RepeatDelete, Enter, ShiftEnter, AltEnter, Escape, Up, Down, Left, Right,
-    Home, End, PageUp, PageDown, WheelUp, WheelDown, Tab, Clear, ToggleTools, Interrupt, CtrlD, CtrlQ, Eof,
+    Home, End, PageUp, PageDown, WheelUp, WheelDown, Click { col: u64, row: u64 }, AltDigit(u64),
+    Tab, Clear, ToggleTools, Interrupt, CtrlD, CtrlQ, Eof,
     TakeQueue, External, Undo, WordLeft, WordRight, RepeatWordLeft, RepeatWordRight,
     DeleteWord, KillEnd, KillStart, Shortcut(str)
 }
@@ -29,10 +30,20 @@ pub fn Keyboard.incomplete(k: Keyboard) -> bool {
 }
 
 priv fn sequence(code: str) -> Option<Key> {
-    // SGR mouse presses end in M; ignore releases, clicks and pointer coordinates.
-    if code.ends_with("M") {
-        if code.starts_with("\x1b[<64;") { return .Some(.WheelUp) }
-        if code.starts_with("\x1b[<65;") { return .Some(.WheelDown) }
+    // SGR sends button;column;row. Keep the terminal's 1-based coordinates.
+    if code.starts_with("\x1b[<") {
+        if !code.ends_with("M") { return .None }
+        let fields = code[3..code.len()-1].clone().split(";")
+        if fields.len() != 3 { return .None }
+        let col = std.num.parse_u64(fields[1]) ?? return .None
+        let row = std.num.parse_u64(fields[2]) ?? return .None
+        if col == 0 || row == 0 { return .None }
+        return match fields[0] {
+            "0" => .Some(.Click { col, row })
+            "64" => .Some(.WheelUp)
+            "65" => .Some(.WheelDown)
+            _ => .None
+        }
     }
     match code {
         "\x1b[A" | "\x1bOA" => .Some(.Up)
@@ -52,6 +63,11 @@ priv fn sequence(code: str) -> Option<Key> {
 priv fn word_arrow(left: bool, event: str) -> Option<Key> {
     if event == "2" { return if left { .Some(.RepeatWordLeft) } else { .Some(.RepeatWordRight) } }
     if left { .Some(.WordLeft) } else { .Some(.WordRight) }
+}
+
+priv fn alt_key(b: u8) -> Option<Key> {
+    if b >= '1' && b <= '9' { return .Some(.AltDigit((b - '0').to_u64())) }
+    alt_letter(b)
 }
 
 // Kitty encodes modifiers as 1 + flags, optionally followed by an event type.
@@ -118,9 +134,8 @@ priv fn extended_key(code: str) -> Option<Key> {
     if mod_key == 2 && n == 13 { return .Some(.AltEnter) }
     if mod_key == 2 && n == 57352 { return .Some(.TakeQueue) }
     if mod_key == 4 && n == 45 { return .Some(.Undo) }
-    if n < 97 || n > 122 { return .None }
-    if mod_key == 4 { return ctrl_letter(n.to_u8()) }
-    if mod_key == 2 { return alt_letter(n.to_u8()) }
+    if mod_key == 2 && n < 128 { return alt_key(n.to_u8()) }
+    if mod_key == 4 && n >= 97 && n <= 122 { return ctrl_letter(n.to_u8()) }
     .None
 }
 
@@ -140,8 +155,8 @@ priv fn Keyboard.consume_escape(mut k: Keyboard, b: u8, mut keys: Vec<Key>) -> b
             keys.push(.Escape)
             return false
         }
-        // A prefixed letter is one Alt chord, never Esc followed by text.
-        if alt_letter(b) is .Some(key) { keys.push(move key) }
+        // A prefixed letter or digit is one Alt chord, never Esc followed by text.
+        if alt_key(b) is .Some(key) { keys.push(move key) }
         return b < 128
     }
     // Consume unsupported sequences through their final byte, not as editable text.

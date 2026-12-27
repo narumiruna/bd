@@ -2,6 +2,8 @@ namespace ai
 
 pub enum ParameterType {
     Boolean
+    StringArray
+    PositiveIntegerArray
     StringObjects(Vec<str>)
     OptionalPositiveInteger
     StringEnum(Vec<str>)
@@ -58,13 +60,17 @@ priv struct Scalar {
 }
 
 @derive(std.Json)
-priv struct StringObject {
+priv struct ArrayItem {
     @std.Json(rename: "type")
-    kind: str = "object"
-    properties: Map<str, Scalar> = Map.new()
-    required: Vec<str>
-    @std.Json(rename: "additionalProperties")
-    additional_properties: bool = false
+    kind: str = "string"
+    @std.Json(omit_empty)
+    minimum: Option<u64> = .None
+    @std.Json(omit_empty)
+    properties: Option<Map<str, Scalar>> = .None
+    @std.Json(omit_empty)
+    required: Option<Vec<str>> = .None
+    @std.Json(rename: "additionalProperties", omit_empty)
+    additional_properties: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -74,7 +80,7 @@ priv struct Property {
     @std.Json(rename: "anyOf", omit_empty)
     alternatives: Vec<Scalar> = []
     @std.Json(omit_empty)
-    items: Option<StringObject> = .None
+    items: Option<ArrayItem> = .None
     @std.Json(rename: "enum", omit_empty)
     choices: Option<Vec<str>> = .None
 }
@@ -88,9 +94,16 @@ priv fn function(tool: Tool) -> Function {
                 kind: ""
                 alternatives: [Scalar { kind: "integer", minimum: .Some(1) }, Scalar { kind: "null" }]
             }
+            .Some(.StringArray) => Property { kind: "array", items: .Some(ArrayItem {}) }
+            .Some(.PositiveIntegerArray) => Property {
+                kind: "array", items: .Some(ArrayItem { kind: "integer", minimum: .Some(1) })
+            }
             .Some(.StringObjects(keys)) => {
-                let items = StringObject { required: keys.clone() }
-                for key in keys { items.properties.insert(key.clone(), Scalar {}) }
+                let fields: Map<str, Scalar> = Map.new()
+                for key in keys { fields.insert(key.clone(), Scalar {}) }
+                let items = ArrayItem {
+                    kind: "object", properties: .Some(move fields), required: .Some(move keys), additional_properties: .Some(false)
+                }
                 Property { kind: "array", items: .Some(move items) }
             }
             .Some(.Boolean) => Property { kind: "boolean" }
@@ -105,10 +118,23 @@ priv fn function(tool: Tool) -> Function {
     }
 }
 
-priv fn string_objects(value: std.json.Cursor, keys: Vec<str>) -> str fails { std.json.Bad, Error } {
+priv fn positive_integers(value: std.json.Cursor) -> str fails { std.json.Bad, Error } {
     let raw = std.text.from_utf8_slice(value.raw()?) ?? fail .InvalidResponse
     let array = std.json.Cursor.new(raw)
     while array.next_elem()? is .Some(item) {
+        if item.as_u64()? == 0 { fail .InvalidResponse }
+    }
+    raw
+}
+
+priv fn string_array(value: std.json.Cursor, fields: Option<Vec<str>>) -> str fails { std.json.Bad, Error } {
+    let raw = std.text.from_utf8_slice(value.raw()?) ?? fail .InvalidResponse
+    let array = std.json.Cursor.new(raw)
+    while array.next_elem()? is .Some(item) {
+        let .Some(keys) = fields else {
+            if item.kind()? != .Str { fail .InvalidResponse }
+            continue
+        }
         let seen: Vec<str> = []
         let object = item
         while object.next_field()? is .Some(field) {
@@ -122,7 +148,7 @@ priv fn string_objects(value: std.json.Cursor, keys: Vec<str>) -> str fails { st
 }
 
 /// Validate arguments separately so the caller can report an error for this call ID.
-/// Boolean arguments must be JSON booleans and return as "true" or "false".
+/// Boolean arguments return as "true" or "false"; arrays return as JSON text.
 pub fn validate_call(tools: [Tool], call: Call) -> Map<str, str> fails { Error } {
     for tool in tools {
         if tool.name != call.name { continue }
@@ -133,7 +159,9 @@ pub fn validate_call(tools: [Tool], call: Call) -> Map<str, str> fails { Error }
             if !tool.parameters.contains(key) || args.contains(key) { fail .InvalidResponse }
             let value = match tool.types.lookup(key) {
                 .None => field.value.as_str() ?? fail .InvalidResponse
-                .Some(.StringObjects(keys)) => string_objects(field.value, keys) ?? fail .InvalidResponse
+                .Some(.StringArray) => string_array(field.value, .None) ?? fail .InvalidResponse
+                .Some(.PositiveIntegerArray) => positive_integers(field.value) ?? fail .InvalidResponse
+                .Some(.StringObjects(keys)) => string_array(field.value, .Some(move keys)) ?? fail .InvalidResponse
                 .Some(.OptionalPositiveInteger) => {
                     if (field.value.kind() ?? fail .InvalidResponse) == .Null { "" }
                     else {

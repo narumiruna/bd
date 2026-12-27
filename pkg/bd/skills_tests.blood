@@ -28,9 +28,9 @@ test "reload shows one two-line receipt per restart with the current preferences
                 let mode = if approval is .Yolo { "YOLO" } else { "Auto" }
                 let state = if debug { "on" } else { "off" }
                 expected.push("✓ Reloaded · Conversation kept\r\n  Settings + skills · $mode · Debug $state")
-                assert app.transcript.render_scrollable(42, 8) == expected
-                assert app.transcript.render_scrollable(110, 18) == expected
-                assert app.lifecycle is .Running && app.session.history.len() == 1 && app.sent.is_empty()
+                assert app.chat.transcript.render_scrollable(42, 8) == expected
+                assert app.chat.transcript.render_scrollable(110, 18) == expected
+                assert app.lifecycle is .Running && app.chat.session.history.len() == 1 && app.chat.sent.is_empty()
             }
         }
     }
@@ -49,11 +49,11 @@ test "reload waits for skill review and skipping does not grant access" {
         submit(mut app, "/reload", false)
         let cwd = app.cwd.clone()
         rebuild(mut app, mut pins, move cwd, true)
-        assert app.lifecycle is .ReviewingSkills && app.screen is .TrustSkills
-        assert frame(mut app, 110, 24).contains("Trust project skills?") && !app.transcript.contains("✓ Reloaded")
+        assert app.lifecycle is .ReviewingSkills && app.chat.screen is .TrustSkills
+        assert frame(mut app, 110, 24).contains("Trust project skills?") && !app.chat.transcript.contains("✓ Reloaded")
         chat_key(mut app, pins, .Escape)
-        assert app.lifecycle is .Running && app.transcript.contains("✓ Reloaded · Conversation kept")
-        assert app.transcript.render_scrollable(110, 24).split("✓ Reloaded").len() == 2
+        assert app.lifecycle is .Running && app.chat.transcript.contains("✓ Reloaded · Conversation kept")
+        assert app.chat.transcript.render_scrollable(110, 24).split("✓ Reloaded").len() == 2
         assert key_label(app, .Enter) == "Ctrl+R"
         assert !app.skills.prompt().contains("private-guide") && !std.sys.Fs.exists("${app.dir}/trust.json")?
     }
@@ -70,31 +70,31 @@ test "reload rebuilds even with identical settings and no saved conversation" {
         submit(mut app, "in memory", false)
         submit(mut app, "queued", true)
         submit(mut app, "/reload", false)
-        assert app.session.queued() == 1 && app.session.busy()
+        assert app.chat.session.queued() == 1 && app.chat.session.busy()
         on_key(mut app, .Escape)
-        let count = app.session.history.len()
-        let events = app.journal.unsaved.len()
+        let count = app.chat.session.history.len()
+        let events = app.chat.journal.unsaved.len()
         assert events > 0
-        app.journal.failed = true
+        app.chat.journal.failed = true
         on_key(mut app, .Text("draft"))
         on_key(mut app, .Left)
         for _ in 0..2 {
-            let epoch = app.compact.epoch
-            app.compact.failures = 2
+            let epoch = app.chat.compact.epoch
+            app.chat.compact.failures = 2
             on_key(mut app, .Up)
-            assert app.history_offset == 1
+            assert app.chat.history_offset == 1
             on_key(mut app, .Clear)
             on_key(mut app, .Text("/reload"))
             on_key(mut app, .Enter)
             let cwd = app.cwd.clone()
             rebuild(mut app, mut pins, move cwd, true)
-            assert app.compact.epoch > epoch && app.compact.failures == 0
-            assert app.session.history.len() == count && app.session.history[1] is .Message(m) && m.content == "in memory"
-            assert app.editor.text == "draft" && app.journal.failed && app.journal.unsaved.len() == events
-            assert app.drafts.len() == 1 && app.drafts[0].text == "queued" && app.drafts[0].follow
+            assert app.chat.compact.epoch > epoch && app.chat.compact.failures == 0
+            assert app.chat.session.history.len() == count && app.chat.session.history[1] is .Message(m) && m.content == "in memory"
+            assert app.chat.editor.text == "draft" && app.chat.journal.failed && app.chat.journal.unsaved.len() == events
+            assert app.chat.drafts.len() == 1 && app.chat.drafts[0].text == "queued" && app.chat.drafts[0].follow
         }
         on_key(mut app, .Text("!"))
-        assert app.editor.text == "draf!t"
+        assert app.chat.editor.text == "draf!t"
     }
 }
 
@@ -111,48 +111,48 @@ test "reload replaces the skill catalog and invalidates an outstanding handoff; 
         let long = std.text.repeat("user request ", 100)
         submit(mut app, long, false)
         schedule(mut app)
-        let _ = app.job.take()
+        let _ = app.chat.job.take()
         receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
         schedule(mut app)
         submit(mut app, "/compact", false)
-        let .Some(old) = app.compact.queued.take() else { assert false; return }
-        app.compact.measured = 100000
-        app.compact.measured_at = app.session.history.len()
+        let .Some(old) = app.chat.compact.queued.take() else { assert false; return }
+        app.chat.compact.measured = 100000
+        app.chat.compact.measured_at = app.chat.session.history.len()
         std.sys.write_text(guide, "---\nname: updated\ndescription: Fresh summary\n---\nnew body\n")?
         write_private(path, "{}")?
         submit(mut app, "/reload", false)
-        assert app.lifecycle is .Running && app.compact.active.is_some() && app.compact.measured == 100000
-        assert !app.transcript.contains("✓ Reloaded")
+        assert app.lifecycle is .Running && app.chat.compact.active.is_some() && app.chat.compact.measured == 100000
+        assert !app.chat.transcript.contains("✓ Reloaded")
         assert app.skills.prompt().contains("Check a package") && !app.skills.prompt().contains("Fresh summary")
         write_private(path, std.json.encode(app.settings))?
         submit(mut app, "/reload", false)
         assert app.lifecycle is .Reload { .. }
         let cwd = app.cwd.clone()
         rebuild(mut app, mut pins, move cwd, true)
-        assert app.lifecycle is .Running && app.compact.active.is_none() && app.compact.measured == 0 && input_tokens(app) < 10000
-        assert app.session.history.len() == 3 && app.sent == [long.clone()]
-        assert app.session.history[0] is .Message(m) && m.content == app.skills.prompt() && m.content.contains("Fresh summary")
+        assert app.lifecycle is .Running && app.chat.compact.active.is_none() && app.chat.compact.measured == 0 && input_tokens(app) < 10000
+        assert app.chat.session.history.len() == 3 && app.chat.sent == [long.clone()]
+        assert app.chat.session.history[0] is .Message(m) && m.content == app.skills.prompt() && m.content.contains("Fresh summary")
         submit(mut app, "/reload", false)
         let same = app.cwd.clone()
         rebuild(mut app, mut pins, move same, true)
         submit(mut app, "/compact", false)
-        let .Some(next) = app.compact.queued.take() else { assert false; return }
+        let .Some(next) = app.chat.compact.queued.take() else { assert false; return }
         finish_compaction(mut app, handoff_result(old.ticket))
-        assert app.session.generation() == 0 && app.compact.active == .Some(next.ticket.clone())
+        assert app.chat.session.generation() == 0 && app.chat.compact.active == .Some(next.ticket.clone())
         finish_compaction(mut app, handoff_result(next.ticket))
         submit(mut app, "/reload", false)
         let again = app.cwd.clone()
         rebuild(mut app, mut pins, move again, true)
-        let input = app.session.context()
-        assert app.session.generation() == 1 && input.len() == 2
+        let input = app.chat.session.context()
+        assert app.chat.session.generation() == 1 && input.len() == 2
         assert input[0] is .Message(m) && m.role == .Developer && m.content.split("<available_skills>").len() == 2
         on_key(mut app, .Text("/skill:"))
-        assert app.suggestions.labels == ["/skill:check-workspace", "/skill:updated"]
+        assert app.chat.suggestions.labels == ["/skill:check-workspace", "/skill:updated"]
         on_key(mut app, .Clear)
         std.sys.Fs.remove(guide)?
         refresh_skills(mut app, mut pins, false, true)
         assert !app.skills.prompt().contains("Fresh summary") && app.skills.items.len() == 1
-        assert app.session.generation() == 1 && app.sent == [long.clone()]
+        assert app.chat.session.generation() == 1 && app.chat.sent == [long.clone()]
     }
 }
 
@@ -169,25 +169,25 @@ test "a new or replaced project root requires fresh consent even after startup t
         std.sys.Fs.make_dir_all("$root/task")?
         std.sys.write_text(file, "---\ndescription: Initial project\n---\nBody")?
         refresh_skills(mut app, mut pins, false, true)
-        assert app.screen is .TrustSkills && !app.skills.prompt().contains("Initial project")
+        assert app.chat.screen is .TrustSkills && !app.skills.prompt().contains("Initial project")
         let notice = frame(mut app, 100, 24)
         assert notice.contains("Trust project skills?") && notice.replace("\r\n", "").contains(root)
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
-        assert frame(mut app, 100, 24).contains("No sandbox.")
+        assert frame(mut app, 100, 24).contains("without a sandbox.")
         assert app.skills.prompt().contains("Initial project")
         std.sys.Fs.make_dir_all("$root/second")?
         std.sys.write_text("$root/second/SKILL.md", "---\ndescription: Added skill\n---\nBody")?
         refresh_skills(mut app, mut pins, false, true)
-        assert app.screen is .Chat && app.skills.prompt().contains("Added skill")
+        assert app.chat.screen is .Chat && app.skills.prompt().contains("Added skill")
         std.sys.Fs.rename(root, "$root-old")?
         std.sys.Fs.make_dir_all("$root/task")?
         std.sys.write_text(file, "---\ndescription: Replacement\n---\nBody")?
         refresh_skills(mut app, mut pins, false, true)
-        assert app.screen is .TrustSkills
+        assert app.chat.screen is .TrustSkills
         chat_key(mut app, pins, .Escape)
         assert !app.skills.prompt().contains("Replacement") && !app.skills.prompt().contains("Initial project")
-        assert app.skills.items.len() == 2 && app.session.history.len() == 1
+        assert app.skills.items.len() == 2 && app.chat.session.history.len() == 1
     }
 }
 
@@ -209,7 +209,7 @@ test "a short terminal pages through project sources before trust is actionable"
         assert !frame(mut app, 22, 4).contains("Trust (")
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
-        assert app.screen is .TrustSkills && !app.skills.prompt().contains("Trusted")
+        assert app.chat.screen is .TrustSkills && !app.skills.prompt().contains("Trusted")
         let small = frame(mut app, 40, 6)
         assert small.contains("Next sources") && !small.contains("Trust (")
         let cols = app.cwd.len() + 30
@@ -221,14 +221,14 @@ test "a short terminal pages through project sources before trust is actionable"
         let larger = frame(mut app, cols, 7)
         assert larger.contains("Trust (this run only)") && larger.contains("→ Skip for now")
         chat_key(mut app, pins, .Enter)
-        assert app.screen is .Chat && !app.skills.prompt().contains("Trusted")
+        assert app.chat.screen is .Chat && !app.skills.prompt().contains("Trusted")
         refresh_skills(mut app, mut pins, false, true)
         let _ = frame(mut app, cols, 6)
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
-        assert app.screen is .TrustSkills && !app.skills.prompt().contains("Trusted")
+        assert app.chat.screen is .TrustSkills && !app.skills.prompt().contains("Trusted")
         let last = frame(mut app, cols, 6)
         assert last.contains("$repo/.agents/skills") && last.contains("Trust (this run only)")
         chat_key(mut app, pins, .PageDown)
@@ -237,7 +237,7 @@ test "a short terminal pages through project sources before trust is actionable"
         assert app.menu.index == 0
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
-        assert app.screen is .Chat && app.skills.prompt().contains("Trusted")
+        assert app.chat.screen is .Chat && app.skills.prompt().contains("Trusted")
     }
 }
 
@@ -271,9 +271,9 @@ test "a startup skill notice preserves the debug failure and Bash disclosures" {
         let small = frame(mut app, 80, 3)
         assert small.contains(LOG_WARNING) && small.contains("No sandbox.") && small.contains("outside the project")
         let wide = frame(mut app, 100, 24)
-        assert wide.contains(LOG_WARNING) && wide.contains("No sandbox.") && wide.contains("Invalid, unsafe or oversized skill")
+        assert wide.contains(LOG_WARNING) && wide.contains("without a sandbox.") && wide.contains("Invalid, unsafe or oversized skill")
         submit(mut app, "/unknown", false)
-        assert !app.startup_notices && frame(mut app, 100, 24).contains("Commands:")
+        assert !app.chat.startup_notices && frame(mut app, 100, 24).contains("Commands:")
     }
 }
 
@@ -305,10 +305,10 @@ test "a fresh session includes the current skill catalog in the context meter" {
             std.sys.write_text("$dir/SKILL.md", "---\ndescription: $description\n---\nBody")?
         }
         refresh_skills(mut app, mut pins, false, true)
-        let percent = app.compact.percent
+        let percent = app.chat.compact.percent
         assert percent > 0
         submit(mut app, "/new", false)
-        assert app.compact.percent == percent && app.session.history.len() == 1
+        assert app.chat.compact.percent == percent && app.chat.session.history.len() == 1
     }
 }
 
@@ -323,10 +323,10 @@ test "the picker uses the typed command even when the first expanded message spa
         refresh_skills(mut app, mut pins, false, true)
         assert app.skills.items.len() == 2
         submit(mut app, "/skill:check test", false)
-        assert app.session.history.len() == 2
+        assert app.chat.session.history.len() == 2
         save_session(mut app)
-        assert !app.journal.failed && app.journal.file.is_some()
-        let file = "${app.dir}/sessions/${app.journal.name}"
+        assert !app.chat.journal.failed && app.chat.journal.file.is_some()
+        let file = "${app.dir}/sessions/${app.chat.journal.name}"
         assert chat_title(file, std.sys.Fs.lstat(file)?)? == "/skill:check test"
     }
 }

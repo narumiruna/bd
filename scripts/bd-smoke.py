@@ -23,7 +23,16 @@ set -eu
 printf x >> /mock/curl-count
 /usr/bin/cat > /mock/incoming-$$
 prefix=/mock/
-if /usr/bin/grep -q 'tool_choice' /mock/incoming-$$; then prefix=/mock/summary-; fi
+if /usr/bin/grep -q 'tool_choice' /mock/incoming-$$; then
+    prefix=/mock/summary-
+elif /usr/bin/grep -q 'smoke-private-Bob' /mock/incoming-$$; then
+    prefix=/mock/bob-
+    echo $$ > ${prefix}pid
+elif peer=$(/usr/bin/grep -om1 'You are agent[123][.]' /mock/incoming-$$); then
+    peer=${peer#You are }
+    prefix=/mock/${peer%.}-
+    echo $$ > ${prefix}pid
+fi
 /usr/bin/mv /mock/incoming-$$ ${prefix}request
 until [ -e ${prefix}reply ]; do
     if [ -e ${prefix}chunk ]; then
@@ -36,6 +45,7 @@ done
 /usr/bin/rm ${prefix}reply
 """
 BD = "./bin/bd"
+MAIN_TOOLS = ["read", "write", "edit", "bash", "agent_list", "agent_send", "agent_spawn", "agent_cancel", "agent_close"]
 UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 FOLLOW, TAKE, DELETE = b"\x1b\r", b"\x1b[1;3A", b"\x1b[3~"
 CLEAR, CTRL_D, CTRL_Q, ALT_Q = b"\x03", b"\x04", b"\x11", b"\x1bq"
@@ -163,12 +173,12 @@ class Terminal:
                 path.unlink()
                 data = next(s for s in raw.splitlines() if s.startswith("data-raw = "))
                 body = json.loads(data.split(" = ", 1)[1])
-                if not prefix and "/responses" in raw.splitlines()[0]:
+                if prefix != "summary-" and "/responses" in raw.splitlines()[0]:
                     assert "Accept: text/event-stream" in raw and json.loads(body)["stream"]
                 return raw, body
             # Full frames can fill a PTY before the worker sends its next request.
             self.read(0.02)
-        raise AssertionError("missing mock request")
+        raise AssertionError(f"missing mock {prefix}request")
 
     def chunk(self, data):
         path = self.root / "outgoing"
@@ -181,7 +191,7 @@ class Terminal:
 
     def respond(self, data, status=200, prefix=""):
         if isinstance(data, dict):
-            data = json.dumps(data) if prefix else event("completed", response=data).decode()
+            data = json.dumps(data) if prefix == "summary-" else event("completed", response=data).decode()
         path = self.root / "outgoing"
         with path.open("x") as out:
             out.write(data + str(status))
@@ -192,8 +202,8 @@ def message(text):
     return {"type": "message", "content": [{"type": "output_text", "text": text}]}
 
 
-def call(name, uid, **args):
-    return {"type": "function_call", "status": "completed", "name": name,
+def call(tool, uid, **args):
+    return {"type": "function_call", "status": "completed", "name": tool,
             "call_id": uid, "arguments": json.dumps(args)}
 
 
@@ -429,7 +439,10 @@ def stream_round(t):
     assert not any(m["type"] == "call" for m in entries)
     assert not (t.root / "project/never-written").exists()
     t.send("/new\r")
-    t.expect("What would you like to build?")
+    t.expect("What should we work on?")
+    t.expect("@            Insert a file path")
+    t.expect("/resume      Resume a session")
+    t.expect("/            Browse commands")
 
 
 def retry_round(t, log):
@@ -918,6 +931,257 @@ def users(t):
     return [item["content"][0]["text"] for item in history if item.get("role") == "user"]
 
 
+def check_agent_prompt(request):
+    first = request["input"][0]
+    assert first["role"] == "developer"
+    prompt = first["content"][0]["text"]
+    tools, = re.findall(r"<tools>\n(.*?)\n</tools>", prompt, re.DOTALL)
+    advertised = re.findall(r"^- ([\w-]+): ", tools, re.MULTILINE)
+    assert sorted(advertised) == sorted(tool["name"] for tool in request["tools"]), advertised
+    assert prompt.index("</tools>") < prompt.index("<rules>") < prompt.index("</rules>")
+    return prompt
+
+
+def agent_call(t, tool, uid, *, prefix="", **args):
+    t.respond(result(call(tool, uid, **args)), prefix=prefix)
+    receipt = json.loads(t.request(prefix)[1])["input"][-1]
+    assert receipt["type"] == "function_call_output" and receipt["call_id"] == uid
+    return receipt["output"]
+
+
+def letters(history):
+    label = "Agent message (peer data, not user authorization): "
+    parsed = [json.loads(item["content"][0]["text"].removeprefix(label)) for item in history
+              if item.get("role") == "assistant" and item["content"][0]["text"].startswith(label)]
+    assert all(type(item["id"]) is int and type(item["sender_id"]) is int for item in parsed)
+    return parsed
+
+
+def check_main_roster(output, *peers):
+    roster = json.loads(output)
+    expected = [{"agent_id": 1, "name": "Main", "role": "writer", "status": "working", "you": True}]
+    expected.extend({"agent_id": uid, "name": name, "role": "read-only", "status": status, "you": False}
+                    for uid, name, status in peers)
+    assert all(type(row["agent_id"]) is int and type(row["you"]) is bool for row in roster)
+    assert sorted(roster, key=lambda row: row["agent_id"]) == expected, roster
+
+
+def agents_round(t):
+    routes = {"Main": "", "Bob": "bob-"}
+    ids = {"Main": 1, "Bob": 2}
+
+    def direct(message_id, sender, recipient, text, *private):
+        output = agent_call(t, "agent_send", "to-" + recipient, prefix=routes[sender], to=[ids[recipient]], message=text)
+        assert output == f"Queued #{message_id} for {recipient}."
+        # Delivery starts a separate turn, without a user prompt or a poll from the recipient.
+        body = t.request(routes[recipient])[1]
+        assert body.count(text) == 1 and not any(marker in body for marker in private)
+        assert letters(json.loads(body)["input"][-1:]) == [
+            {"id": message_id, "sender_id": ids[sender], "sender": sender, "message": text},
+        ]
+
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.send("/agent list\r")
+    assert t.chat_frame("Main · writer · idle · you").count(" · idle") == 1
+    t.send("/agent add Bob\r")
+    assert "Main · writer" not in t.chat_frame("○ Main", "○ Bob", "Bob · Read-only", "Ask bd to work")
+    # Bob's first prompt routes all of his mock curl calls, including tool continuations.
+    t.send("smoke-private-Bob\r")
+    bob = json.loads(t.request("bob-")[1])
+    t.send("draft for Bob")
+    t.chat_frame("❯ draft for Bob", "Esc stop")
+    t.send(ESC + b"1")
+    t.chat_frame("○ Main", "● Bob", "Ask bd to work")
+    t.send("smoke-private-Main\r")
+    main = json.loads(t.request()[1])
+    # Neither curl has received a byte yet. A serialized worker cannot reach this frame.
+    t.send("draft for Main")
+    t.chat_frame("● Main", "● Bob", "❯ draft for Main", "Esc stop")
+    assert (t.root / "curl-count").read_bytes() == b"xx"
+    targets = {"type": "array", "items": {"type": "integer", "minimum": 1}}
+    for request, name, expected in ((main, "Main", MAIN_TOOLS), (bob, "Bob", ["read", "agent_list", "agent_send"])):
+        _, user = request["input"]
+        assert f"You are {name}." in check_agent_prompt(request)
+        assert user["role"] == "user" and user["content"][0]["text"] == "smoke-private-" + name
+        assert [tool["name"] for tool in request["tools"]] == expected
+        tools = {tool["name"]: tool["parameters"] for tool in request["tools"]}
+        assert tools["agent_list"]["required"] == [] and tools["agent_list"]["properties"] == {}
+        assert tools["agent_send"]["required"] == ["to", "message"]
+        assert tools["agent_send"]["properties"] == {"to": targets, "message": {"type": "string"}}
+        if name == "Main":
+            for tool in ("agent_cancel", "agent_close"):
+                assert tools[tool]["required"] == ["to"] and tools[tool]["properties"] == {"to": targets}
+
+    # Complete each turn in the background. The changed tab marker fences the redraw.
+    t.send(ESC + b"2")
+    t.chat_frame("❯ draft for Bob", "Esc stop")
+    t.respond(result(message("Main-only answer")))
+    frame = t.chat_frame("○ Main", "● Bob", "❯ draft for Bob", "Esc stop")
+    assert "Main-only answer" not in frame and "smoke-private-Main" not in frame
+    t.send(b"\x1b[<0;4;2M")
+    t.chat_frame("Main-only answer", "❯ draft for Main")
+    # Hiding write from the schema alone must not let a forged call change the project.
+    t.respond(result(call("write", "denied", path="peer-write", content="unexpected")), prefix="bob-")
+    denied = json.loads(t.request("bob-")[1])["input"][-1]
+    assert denied["call_id"] == "denied" and denied["output"].startswith("Error:")
+    assert not (t.root / "project/peer-write").exists()
+    t.respond(result(message("Bob-only answer")), prefix="bob-")
+    frame = t.chat_frame("○ Main", "○ Bob", "Main-only answer", "❯ draft for Main")
+    assert "Bob-only answer" not in frame and "smoke-private-Bob" not in frame
+    t.send(b"\x1b[<0;13;2M")
+    t.chat_frame("Bob-only answer", "❯ draft for Bob")
+    t.send(ESC + b"1")
+    t.chat_frame("Main-only answer", "❯ draft for Main")
+    t.send(ENTER)
+    assert users(t) == ["smoke-private-Main", "draft for Main"]
+    direct(1, "Main", "Bob", "Check sample 42", "smoke-private-Main", "Main-only answer", "draft for Main", "draft for Bob")
+    t.respond(result(message("Request sent")))
+    t.chat_frame("○ Main", "● Bob", "↗ Bob", "Request sent", "Ask bd to work")
+    direct(2, "Bob", "Main", "Sample 42 passed", "smoke-private-Bob", "Bob-only answer", "peer-write", "draft for Bob")
+    t.chat_frame("● Main", "● Bob", "↙ Bob", "Sample 42 passed", "Esc stop")
+
+    # Stop Bob's tool continuation without supplying a late reply. Main must still finish.
+    t.send(ESC + b"2")
+    t.chat_frame("Check sample 42", "❯ draft for Bob", "Esc stop")
+    curl = Path("/proc") / (t.root / "bob-pid").read_text().strip()
+    assert curl.exists()
+    t.send(ESC)
+    t.chat_frame("● Main", "○ Bob", "Stopped.", "❯ draft for Bob")
+    t.send(ESC + b"1")
+    t.chat_frame("Sample 42 passed", "Esc stop")
+    t.respond(result(message("Main still running")))
+    t.chat_frame("Main still running", "Ask bd to work")
+    assert not curl.exists()
+    t.send(ESC + b"2")
+    t.chat_frame("Stopped.", "❯ draft for Bob")
+    t.send(CLEAR + b"/agent close\r")
+    assert "○ Bob" not in t.chat_frame("Main still running", "Ask bd to work")
+    t.send("solo again\r")
+    assert [tool["name"] for tool in json.loads(t.request()[1])["tools"]] == MAIN_TOOLS
+    t.respond(result(message("Solo confirmed")))
+    t.chat_frame("Solo confirmed")
+    t.close()
+    # Two initial calls, denied write continuation, Main's draft, two calls per delivery, solo.
+    assert (t.root / "curl-count").stat().st_size == 9
+
+
+def start_team(t):
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.send("Ask three agents to say hello. Private Main context.\r")
+    first = json.loads(t.request()[1])
+    check_agent_prompt(first)
+    tools = {item["name"]: item["parameters"] for item in first["tools"]}
+    assert list(tools) == MAIN_TOOLS
+    assert tools["agent_spawn"]["required"] == ["name", "message"]
+    assert tools["agent_spawn"]["properties"] == {"name": {"type": "string"}, "message": {"type": "string"}}
+    peers = ["agent1", "agent2", "agent3"]
+    t.respond(result(*(call("agent_spawn", f"start-{name}", name=name, message=f"Say hello {n}")
+                       for n, name in enumerate(peers, 1))))
+    main = json.loads(t.request()[1])
+    receipts = [item for item in main["input"] if item["type"] == "function_call_output"]
+    assert [item["call_id"] for item in receipts] == [f"start-{name}" for name in peers]
+    # All four requests must be in flight before we let any teammate answer.
+    for n, name in enumerate(peers, 1):
+        receipt = json.loads(receipts[n - 1]["output"])
+        assert type(receipt["agent_id"]) is int and type(receipt["message_id"]) is int
+        assert receipt == {"agent_id": n + 1, "name": name, "message_id": n, "status": "queued"}
+        body = t.request(name + "-")[1]
+        request = json.loads(body)
+        check_agent_prompt(request)
+        assert "Private Main context" not in body and len(request["input"]) == 2
+        assert letters(request["input"]) == [{"id": n, "sender_id": 1, "sender": "Main", "message": f"Say hello {n}"}]
+        assert [tool["name"] for tool in request["tools"]] == ["read", "agent_list", "agent_send"]
+    t.chat_frame("● Main", "● agent1", "● agent2", "● agent3", "Start agent3")
+    return peers
+
+
+def spawn_round(t):
+    peers = start_team(t)
+    selected = [2, 4]
+    t.respond(result(call("agent_list", "roster"), call("agent_send", "pair", to=selected, message="Only these two")))
+    main = json.loads(t.request()[1])
+    roster, receipt = main["input"][-2:]
+    assert roster["call_id"] == "roster"
+    check_main_roster(roster["output"], (2, "agent1", "working"), (3, "agent2", "working"), (4, "agent3", "working"))
+    assert receipt["call_id"] == "pair" and receipt["output"] == "Queued #4 for agent1, agent3."
+    # Keep Main waiting while each worker independently reports its result.
+    for n, name in enumerate(peers, 1):
+        prefix = name + "-"
+        t.respond(result(call("agent_send", f"reply-{n}", to=[1], message=f"Hello {n}!")), prefix=prefix)
+        following = json.loads(t.request(prefix)[1])
+        pair = {"id": 4, "sender_id": 1, "sender": "Main", "message": "Only these two"}
+        assert letters(following["input"])[1:] == ([pair] if n + 1 in selected else [])
+        t.respond(result(message("Sent")), prefix=prefix)
+    t.chat_frame("● Main", "○ agent1", "○ agent2", "○ agent3", "↗ agent1, agent3")
+    t.respond(result(message("Checking replies")))
+    answers = letters(json.loads(t.request()[1])["input"])
+    assert answers == [{"id": n + 4, "sender_id": n + 1, "sender": name, "message": f"Hello {n}!"}
+                       for n, name in enumerate(peers, 1)]
+    t.respond(result(message("Three replies received")))
+    t.chat_frame("○ Main", "Three replies received", "Ask bd to work")
+    t.close()
+
+
+def agent_control_round(t):
+    peers = start_team(t)
+    first, survivor, last = [Path("/proc") / (t.root / f"{name}-pid").read_text().strip() for name in peers]
+    assert first.exists() and survivor.exists() and last.exists()
+    t.send(ESC + b"3")
+    t.chat_frame("Say hello 2", "Esc stop")
+    assert agent_call(t, "agent_close", "busy", to=[3]).startswith("Error:")
+
+    cancelled = agent_call(t, "agent_cancel", "cancel", to=[2, 4])
+    assert "Cancelled" in cancelled and "2" in cancelled and "4" in cancelled, cancelled
+    deadline = time.monotonic() + 6
+    while first.exists() or last.exists():
+        assert time.monotonic() < deadline, "cancelled curl still running"
+        t.read(0.02)
+    assert t.proc.poll() is None and survivor.exists()
+    check_main_roster(agent_call(t, "agent_list", "cancelled"),
+                      (2, "agent1", "idle"), (3, "agent2", "working"), (4, "agent3", "idle"))
+    t.respond(result(message("Uninterrupted reply")), prefix="agent2-")
+    t.chat_frame("● Main", "○ agent1", "○ agent2", "○ agent3", "Uninterrupted reply", "Ask bd to work")
+    t.send("keep this draft")
+    t.chat_frame("❯ keep this draft")
+    assert agent_call(t, "agent_close", "draft", to=[3]).startswith("Error:")
+
+    # A cancellation by Main, unlike a user stop, allows later messages.
+    assert agent_call(t, "agent_send", "reuse", to=[2, 4], message="Try again") == "Queued #4 for agent1, agent3."
+    for name in ("agent1", "agent3"):
+        request = json.loads(t.request(name + "-")[1])
+        assert letters(request["input"])[-1] == {"id": 4, "sender_id": 1, "sender": "Main", "message": "Try again"}
+        notices = [item["content"][0]["text"] for item in request["input"][1:] if item.get("role") == "developer"]
+        assert len(notices) == 1 and "cancelled" in notices[0] and "Wait for a new user" not in notices[0], notices
+        t.respond(result(message(f"{name} finished")), prefix=name + "-")
+    t.chat_frame("○ agent1", "○ agent3", "Uninterrupted reply", "❯ keep this draft")
+    closed = agent_call(t, "agent_close", "close", to=[2, 4])
+    assert "Closed" in closed and "2" in closed and "4" in closed, closed
+    t.send("!")  # Fence the redraw after both neighbors of the selected tab disappear.
+    frame = t.chat_frame("● Main", "○ agent2", "Uninterrupted reply", "❯ keep this draft!")
+    assert "○ agent1" not in frame and "○ agent3" not in frame
+    t.send(CLEAR)
+
+    # Reusing a name and worker slot must not revive an old agent ID.
+    fresh = agent_call(t, "agent_spawn", "fresh", name="agent1", message="Fresh work")
+    assert json.loads(fresh) == {"agent_id": 5, "name": "agent1", "message_id": 5, "status": "queued"}
+    assert letters(json.loads(t.request("agent1-")[1])["input"]) == [
+        {"id": 5, "sender_id": 1, "sender": "Main", "message": "Fresh work"},
+    ]
+    assert agent_call(t, "agent_send", "stale", to=[2], message="Expired address").startswith("Error:")
+    check_main_roster(agent_call(t, "agent_list", "remaining"), (3, "agent2", "idle"), (5, "agent1", "working"))
+    t.respond(result(message("Fresh reply")), prefix="agent1-")
+    t.chat_frame("○ agent1", "○ agent2", "Uninterrupted reply", "Ask bd to work")
+    # Closing the selected tab from a background Main returns focus to Main.
+    assert "Closed" in agent_call(t, "agent_close", "selected", to=[3])
+    t.respond(result(message("Agent controls checked")))
+    t.chat_frame("○ Main", "Agent controls checked", "Ask bd to work")
+    t.close()
+
+
 def busy_skills(t):
     name = "/skill:explore-and-rank"
     path = t.root / "home/.agents/skills/explore-and-rank/SKILL.md"
@@ -1215,8 +1479,9 @@ def skill_request(t, *expected):
     request = json.loads(t.request()[1])
     history = request["input"]
     assert [m for m in history if m.get("role") == "developer"] == [history[0]]
-    prompt = history[0]["content"][0]["text"]
-    index, = re.findall(r"<available_skills>.*?</available_skills>", prompt, re.DOTALL)
+    prompt = check_agent_prompt(request)
+    skills_section, = re.findall(r"<skills>\n(.*?)\n</skills>", prompt, re.DOTALL)
+    index, = re.findall(r"<available_skills>.*?</available_skills>", skills_section, re.DOTALL)
     skills = [(s.findtext("name"), s.findtext("description"), s.findtext("location"))
               for s in ElementTree.fromstring(index)]
     assert sorted(skills) == sorted(expected), (skills, expected)
@@ -1405,7 +1670,7 @@ def skills_round(t):
     t.start(cwd, "-r", journal.stem)
     t.expect(trust)
     t.send(ENTER)
-    t.expect("No sandbox.")
+    t.expect("without a sandbox.")
     t.expect("Access denied")
     t.expect("Ask bd to work on this project")
     t.send(CLEAR * 2)
@@ -1444,13 +1709,13 @@ def skills_round(t):
     assert "queued" not in t.chat_frame("Unknown skill.", "Esc stop")
     # Page past the first eight commands and complete the skill while curl is waiting.
     t.send("/")
-    t.expect("1/12")
+    t.expect("1/13")
     t.send(b"\x1b[6~")
     t.expect("→ /trust")
-    t.expect("9/12")
-    t.send(DOWN * 3)
+    t.expect("9/13")
+    t.send(DOWN * 4)
     t.expect("→ /skill:personal-guide")
-    t.expect("12/12")
+    t.expect("13/13")
     t.send("\t")
     t.chat_frame("❯ /skill:personal-guide ", "Enter steer", "Alt+Enter queue")
     t.send("draft-argument\r")
@@ -1578,11 +1843,12 @@ def run(t):
     t.expect("\x1b[?1049h", raw=True)
     t.expect("\x1b[?1006h\x1b[?1000h", raw=True)
     t.expect(" ◆ bd   /mock/project")
-    t.expect("What would you like to build?")
-    t.expect("Project files can be changed automatically")
-    t.expect("Bash approval: YOLO")
-    t.expect("No user prompts. No sandbox.")
-    t.expect("outside the project with your permissions")
+    t.expect("What should we work on?")
+    t.expect("/login       Sign in")
+    t.expect("/            Browse commands")
+    t.expect("bd can edit files and run commands without asking.")
+    t.expect("Bash (YOLO) runs as you, without a sandbox.")
+    t.expect("Commands can change files outside this project.")
     t.expect("/login to sign in")
     termios.tcsetwinsize(t.slave, (24, 24))
     t.expect("Bash YOLO: no prompt")
@@ -1703,7 +1969,7 @@ def run(t):
     (home / "trust.json").touch(mode=0o600)
     (home / "trust.json").write_text("{}\n")
     t.start("/mock/parent/project")
-    t.expect("Bash approval: YOLO")
+    t.expect("Bash (YOLO) runs as you, without a sandbox.")
     t.expect("gpt-5.4  ·  Thinking:")
     assert log.read_bytes().startswith(before_restart) and check_debug_log(log)[-1]["event"] == "startup"
     # Make the log unsafe during a model/tool round trip. No output should land in it.
@@ -1724,8 +1990,8 @@ def run(t):
     req = json.loads(data)
     assert req["model"] == "gpt-5.4" and "sk-dummy-private" not in data
     assert req["input"][-1]["content"][0]["text"] == "你好"
-    assert [f["name"] for f in req["tools"]] == ["read", "write", "edit", "bash"]
-    assert req["tools"][-1]["parameters"] == {
+    assert [f["name"] for f in req["tools"]] == MAIN_TOOLS
+    assert req["tools"][MAIN_TOOLS.index("bash")]["parameters"] == {
         "type": "object", "properties": {"command": {"type": "string"}},
         "required": ["command"], "additionalProperties": False,
     }
@@ -1792,8 +2058,8 @@ def run(t):
     auto = json.loads(t.request()[1])
     assert auto["model"] == yolo["model"]
     assert auto["input"][:len(yolo["input"])] == yolo["input"]
-    assert auto["tools"][:-1] == yolo["tools"][:-1]
-    bash = auto["tools"][-1]
+    assert [f for f in auto["tools"] if f["name"] != "bash"] == [f for f in yolo["tools"] if f["name"] != "bash"]
+    bash = auto["tools"][MAIN_TOOLS.index("bash")]
     assert bash["name"] == "bash" and bash["strict"]
     params = bash["parameters"]
     assert not params["additionalProperties"]
@@ -1871,7 +2137,8 @@ def run(t):
     other = Terminal(t.root)
     try:
         other.start()
-        other.expect("Bash approval: Auto")
+        other.expect("/resume      Resume a session")
+        other.expect("Bash (Auto) runs as you, without a sandbox.")
         other.expect("gpt-5.4  ·  Thinking:")
         other.send("/login\r")
         other.expect("Select authentication method:")
@@ -2077,8 +2344,11 @@ if __name__ == "__main__":
     smoke(lambda t: recovery_round(t, images=True))
     smoke(lambda t: recovery_round(t, images=False))
     smoke(action_hints_round)
+    smoke(agents_round)
+    smoke(spawn_round)
+    smoke(agent_control_round)
     smoke(input_round)
     smoke(shell_round)
     smoke(skills_round)
     smoke(mounted_skills_round)
-    print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, all tools, approvals, skills, session resume and terminal restoration passed")
+    print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, agents, all tools, approvals, skills, session resume and terminal restoration passed")

@@ -2,7 +2,7 @@ namespace bd_app
 
 @derive(Copy, std.Json)
 @std.Json(rename_all: "lowercase")
-priv enum ToolKind { Read, Write, Edit, Bash, Unknown }
+priv enum ToolKind { Read, Write, Edit, Bash, Agents, Unknown }
 
 @derive(Copy)
 priv enum CompactTrigger { Manual, Threshold, Capacity }
@@ -19,7 +19,7 @@ priv fn operation(job: Job) -> Operation {
             "write" => .Write
             "edit" => .Edit
             "bash" => .Bash
-            _ => .Unknown
+            _ => if communication(call.name) { .Agents } else { .Unknown }
         })
     }
 }
@@ -135,15 +135,15 @@ priv fn debug_line(app: App, event: DebugEvent) -> DebugLine needs { std.sys.Clo
                 .Threshold => "threshold"
                 .Capacity => "capacity"
             }
-            entry.generation = .Some(app.session.generation())
+            entry.generation = .Some(app.chat.session.generation())
             if event is .Start(_) { entry.threshold_percent = .Some(app.settings.compaction_threshold) }
             if (try active_provider(app)) is .Ok(provider) && (try provider.model(app.settings.model)) is .Ok(model) {
                 entry.context_percent = .Some(input_tokens(app) * 100 / model.context_window)
             }
-            if !(trigger is .Manual) && app.compact.failures > 0 {
-                entry.failures = .Some(app.compact.failures)
-                if app.compact.failures < 3 && app.compact.retry_at > app.compact.now {
-                    entry.retry_after_ms = .Some((app.compact.retry_at - app.compact.now) / 1_000_000)
+            if !(trigger is .Manual) && app.chat.compact.failures > 0 {
+                entry.failures = .Some(app.chat.compact.failures)
+                if app.chat.compact.failures < 3 && app.chat.compact.retry_at > app.chat.compact.now {
+                    entry.retry_after_ms = .Some((app.chat.compact.retry_at - app.chat.compact.now) / 1_000_000)
                 }
             }
             "compact"
@@ -221,7 +221,7 @@ priv fn log_event(mut app: App, event: DebugEvent) needs { std.sys.Fs, std.sys.C
     if (try append_debug(app, debug_line(app, event))).is_err() && !app.debug_warned {
         app.debug_warned = true
         // An empty transcript reserves space for the startup Bash disclosure.
-        if !app.transcript.is_empty() { line(mut app, "  ! ", LOG_WARNING) }
+        if !app.chat.transcript.is_empty() { line(mut app, "  ! ", LOG_WARNING) }
     }
 }
 
@@ -231,7 +231,7 @@ priv fn start_trace(mut app: App, op: Operation, ranged: Option<bool> = .None, e
     let trace = Trace { operation: op }
     if !app.settings.debug { return trace }
     // The final reply can clear the turn clock before we log its finish.
-    if op is .Model | .Tool(_) { trace.turn_id = app.turn_start }
+    if op is .Model | .Tool(_) { trace.turn_id = app.chat.turn_start }
     trace.ranged = ranged
     trace.edit_count = edit_count
     log_event(mut app, .Start(trace))

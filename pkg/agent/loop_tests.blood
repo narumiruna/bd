@@ -37,6 +37,26 @@ test "each tool result reaches the next model turn once, including a failed test
     assert s.history.len() == 13
 }
 
+test "peer input wakes an idle session as assistant data and leaves follow-ups queued" {
+    let s = Session.new("instructions")
+    s.receive_peer("request")
+    assert s.busy() && s.next() is .Model && !s.has_steering()
+    assert s.history[1] is .Message(m) && m.role == .Assistant && m.content == "request"
+    s.reply(calls([call("first"), call("second")]))
+    assert s.submit("later", true) == .FollowUp
+    assert s.next() is .Tool(c) && c.call_id == "first"
+    s.result("one")
+    assert s.next() is .Tool(c) && c.call_id == "second"
+    s.result("two")
+    s.receive_peer("additional context")
+    assert s.next() is .Model && s.queued() == 1
+    assert s.history[6] is .Message(m) && m.role == .Assistant && m.content == "additional context"
+    s.reply(done())
+    assert s.next() is .Model && s.history[8] is .Message(m) && m.role == .User && m.content == "later"
+    s.reply(done())
+    assert s.next() is .Idle
+}
+
 test "a steer during a model request supersedes the returned calls before dispatch" {
     let s = Session.new("instructions")
     let _ = s.submit("write", false)

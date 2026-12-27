@@ -18,7 +18,24 @@ priv struct Activity {
     duration_ms: u64 = 0
 }
 
-priv fn activity(call: ai.Call, approval: coding_agent.Approval) -> Activity {
+priv fn activity(call: ai.Call, approval: coding_agent.Approval, peers: Vec<Chat> = []) -> Activity {
+    if communication(call.name) {
+        if call.name == "agent_list" { return Activity { tool: "List agents", literal: "List agents" } }
+        let label = match call.name {
+            "agent_spawn" => "Start"
+            "agent_cancel" => "Cancel"
+            "agent_close" => "Close"
+            _ => "Message"
+        }
+        let display = Activity { tool: label.clone(), literal: label.clone() }
+        let args = ai.validate_call(communication_tools(), call) ?? return display
+        let to = if args.get_view("name") is .Some(name) { tui.single_line(name) }
+            else { target_names(recipients(args) ?? return display, peers) }
+        let action = if call.name == "agent_send" { "↗" } else { label.clone() }
+        display.literal = "$action $to"
+        if args.get_view("message") is .Some(body) { display.literal.push("  ${tui.single_line(body)}") }
+        return display
+    }
     let tool = match call.name {
         "read" => "Read"
         "write" => "Write"
@@ -88,20 +105,20 @@ priv fn activity_row(a: Activity, active: bool) -> tui.ToolRow {
 }
 
 priv fn preview_tools(mut app: App) {
-    let .Some(first) = app.active else { return }
-    if app.siblings.is_empty() {
-        app.transcript.preview_activity(activity_row(first, true), first.literal)
+    let .Some(first) = app.chat.active else { return }
+    if app.chat.siblings.is_empty() {
+        app.chat.transcript.preview_activity(activity_row(first, true), first.literal)
         return
     }
     let details = if first.skip { "Skipping: ${first.literal}" } else { first.literal.clone() }
-    for i in 0..app.siblings.len() {
-        if app.siblings.get(i) is .Some(a) {
+    for i in 0..app.chat.siblings.len() {
+        if app.chat.siblings.get(i) is .Some(a) {
             details.push(if a.skip { "\n  … Skipping: " } else { "\n  … " })
             details.push(a.literal)
         }
     }
-    let row = tui.ToolRow { label: "${app.siblings.len() + 1} tools · Ctrl+O details" }
-    app.transcript.preview_activity(move row, details)
+    let row = tui.ToolRow { label: "${app.chat.siblings.len() + 1} tools · Ctrl+O details" }
+    app.chat.transcript.preview_activity(move row, details)
 }
 
 priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str, status: coding_agent.ToolStatus = .Ok,
@@ -130,7 +147,7 @@ priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str, stat
 // A policy skip may close only part of the batch. Count preceding results
 // (including images) to locate the first skipped call in FIFO order.
 priv fn show_undispatched(mut app: App, before: u64) {
-    let history = app.session.history
+    let history = app.chat.session.history
     if before >= history.len() || !(history[before] is .Output { .. }) { return }
     let first = before
     while first > 0 && (history[first - 1] is .Output { .. } || history[first - 1] is .ImageOutput { .. }) { first -= 1 }
@@ -141,7 +158,7 @@ priv fn show_undispatched(mut app: App, before: u64) {
         if at >= first || !(history[i] is .Output { .. }) { break }
         if history[at] is .Call(call) && history[i] is .Output { output, .. } {
             let status: coding_agent.ToolStatus = if output == agent.INTERRUPTED { .Interrupted } else { .Skipped }
-            completed(mut app.transcript, activity(call, app.settings.approval), output, status)
+            completed(mut app.chat.transcript, activity(call, app.settings.approval), output, status)
         }
         at += 1
     }

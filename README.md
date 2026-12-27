@@ -34,6 +34,7 @@ blood build bd.main -o bin/bd
 | --- | --- |
 | Change direction while `bd` works | Type a correction and press **Enter**. |
 | Queue a follow-up while `bd` works | Type the task and press **Alt+Enter** or **Ctrl+Q**. |
+| Work with [multiple agents](docs/bd.md#work-with-multiple-agents) | Ask Main to start teammates, or enter `/agent add Bob` and address `@Bob` or `@all`. Click a tab or press **Alt+1–9** to switch. Only Main can edit or run Bash. |
 | Use an [Agent Skill](docs/bd.md#agent-skills) | Type `/skill:` and press **Tab** to complete a name. |
 | Inspect tool calls and results | Press **Ctrl+O** to expand or collapse details. |
 | Edit pending messages | Press **Alt+↑** or **Alt+Q**. Select one with Enter, or press Delete to discard it. |

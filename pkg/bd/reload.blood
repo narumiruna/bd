@@ -29,8 +29,8 @@ priv fn bootstrap(dir: str, home: str, move settings: Settings, binding: Option<
 // Validate before leaving the worker scope. A failed reload must not cancel
 // an in-flight summary or replace the pinned skill directories.
 priv fn request_reload(mut app: App) needs { std.sys.Fs } {
-    if app.session.queued() > 0 || app.session.pending_call(0).is_some() || app.compact.waiting {
-        app.notice = BUSY_COMMAND.clone()
+    if peers_busy(app) || app.chat.session.queued() > 0 || app.chat.session.pending_call(0).is_some() || app.chat.compact.waiting {
+        app.chat.notice = BUSY_COMMAND.clone()
         return
     }
     let next = load_settings(app.dir) catch {
@@ -61,21 +61,18 @@ priv fn rebuild(mut app: App, mut pins: coding_agent.SkillPins, move cwd: str, a
     let next = bootstrap(app.dir, app.home, move settings, app.binding)
     let old = std.mem.replace(mut app, move next)
     app.lifecycle = .ReviewingSkills
-    app.compact.epoch = old.compact.epoch + 1
-    app.session.history = move old.session.history
-    app.session.checkpoint = move old.session.checkpoint
+    app.chat = move old.chat
+    app.peers = move old.peers
+    app.next_id = old.next_id
+    app.next_message = old.next_message
+    app.team_turn = old.team_turn
+    app.requests = old.requests
+    app.messages = old.messages
+    invalidate_compaction(mut app)
+    for peer in mut app.peers { invalidate_chat(mut peer) }
     app.session_ids = move old.session_ids
-    app.journal = move old.journal
-    app.skill_commands = move old.skill_commands
     app.skill_sources = move old.skill_sources
-    app.transcript = move old.transcript
-    app.sent = move old.sent
     app.keys = move keys
-    app.drafts = move old.drafts
-    app.attachment = move old.attachment
-    app.editor = move old.editor
-    app.draft = move old.draft
-    app.history_offset = old.history_offset
     app.reported = old.reported
     if app.settings.debug && !old.settings.debug { log_event(mut app, .Enabled) }
     initialize_project(mut app, mut pins, move cwd, false, ask)
@@ -85,5 +82,6 @@ priv fn initialize_project(mut app: App, mut pins: coding_agent.SkillPins, move 
     needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     app.cwd = move cwd
     app.branch = branch_name()
+    if ask && (app.chat.transcript.is_empty() || !app.peers.is_empty()) { app.resume_hint = has_saved_chat(app) }
     refresh_skills(mut app, mut pins, trust, ask)
 }

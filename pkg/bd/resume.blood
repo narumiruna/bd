@@ -28,10 +28,10 @@ priv fn chat_by_id(app: App, id: str) -> SavedChat needs { std.sys.Fs } fails { 
 }
 
 priv fn resume_command(app: App) -> Option<str> needs { std.sys.Fs } {
-    if app.journal.failed || app.journal.file.is_none() { return .None }
-    let id = app.journal.name.strip_suffix(".jsonl") ?? return .None
+    if app.chat.journal.failed || app.chat.journal.file.is_none() { return .None }
+    let id = app.chat.journal.name.strip_suffix(".jsonl") ?? return .None
     let chat = chat_by_id(app, id) ?? return .None
-    if chat.stat.file_id() != app.journal.file || chat.stat.len != app.journal.bytes { return .None }
+    if chat.stat.file_id() != app.chat.journal.file || chat.stat.len != app.chat.journal.bytes { return .None }
     .Some("bd -r $id")
 }
 
@@ -55,6 +55,10 @@ priv fn chat_title(path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } fail
             message.push_bytes(bytes[start..i])
             let text = message.to_str() ?? fail .StorageUnavailable
             let entry = std.json.decode<SessionEntry>(text) ?? fail .StorageUnavailable
+            if entry is .Message { role: .Assistant, content, peer: .Some(true), .. } {
+                let letter = decode_letter(content)?
+                return tui.label("↙ ${letter.sender}  ${letter.message}", 100)
+            }
             if move entry is .Message { role: .User, content, skill_command, attachment_at, .. } {
                 if attachment_at is .Some(at) && at < content.len() && content.is_char_boundary(at) {
                     return tui.label(content[..at], 100)
@@ -68,7 +72,13 @@ priv fn chat_title(path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } fail
     fail .StorageUnavailable
 }
 
-priv fn saved_chats(app: App) -> Vec<SavedChat> needs { std.sys.Fs } fails { StorageError } {
+priv fn has_saved_chat(app: App) -> bool needs { std.sys.Fs } {
+    if app.binding.is_none() { return false }
+    let chats = saved_chats(app, true) ?? return false
+    !chats.is_empty()
+}
+
+priv fn saved_chats(app: App, first_only: bool = false) -> Vec<SavedChat> needs { std.sys.Fs } fails { StorageError } {
     check_config(app)?
     let root = "${app.dir}/sessions"
     let dir = std.sys.Fs.open(root, .ReadNonBlockNoFollow) catch {
@@ -81,12 +91,16 @@ priv fn saved_chats(app: App) -> Vec<SavedChat> needs { std.sys.Fs } fails { Sto
     let chats: Vec<SavedChat> = []
     let files = std.sys.Fs.list(base) ?? fail .StorageUnavailable
     for file in files {
-        if !file.name.ends_with(".jsonl") || file.name == app.journal.name { continue }
-        let path = "$base/${file.name}"
-        let st = std.sys.Fs.lstat(path) ?? continue
-        if (try check_private(st)).is_err() || st.len == 0 { continue }
-        let title = chat_title(path, st) ?? file.name.clone()
-        chats.push(SavedChat { name: file.name.clone(), stat: st, title })
+        if !file.name.ends_with(".jsonl") || file.name == app.chat.journal.name { continue }
+        for peer in app.peers { if file.name == peer.journal.name { break } } else {
+            let path = "$base/${file.name}"
+            let st = std.sys.Fs.lstat(path) ?? continue
+            if (try check_private(st)).is_err() || st.len == 0 { continue }
+            // The welcome hint needs only the first eligible file, not any message text.
+            if first_only { return [SavedChat { name: file.name.clone(), stat: st }] }
+            let title = chat_title(path, st) ?? file.name.clone()
+            chats.push(SavedChat { name: file.name.clone(), stat: st, title })
+        }
     }
     chats.sort_by(|a, b| b.stat.modified.cmp(a.stat.modified))
     move chats
@@ -127,6 +141,7 @@ priv struct ReviewInput {
 
 // Indices preserve submission order even though steers dispatch before follow-ups.
 priv struct Recovery {
+    received: Set<u64> = Set.new()
     attachments: Map<u64, u64> = Map.new()
     skill_commands: Map<u64, str> = Map.new()
     results: std.VecDeque<ResultInfo> = std.VecDeque.new()
@@ -165,7 +180,9 @@ priv fn load_chat(app: App, chat: SavedChat, mut recovery: Recovery) -> (agent.S
             if (tag.as_str() ?? fail .StorageUnavailable) == "checkpoint" { continue }
             fail .StorageUnavailable
         }
-        if i == 1 && !(entry is .Message { role: .User, .. }) { fail .StorageUnavailable }
+        if i == 1 && !(entry is .Message { role: .User, .. } | .Message { role: .Assistant, peer: .Some(true), .. }) {
+            fail .StorageUnavailable
+        }
         restore_entry(mut session, mut pending, mut recovery, move entry)?
     }
     // A process can disappear before EOF cleanup. Only repair a complete,
@@ -202,7 +219,16 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             while recovery.steers.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
             while recovery.followups.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
         }
-        .Message { role, content, images, skill_command, attachment_at } => {
+        .Message { role, content, images, skill_command, attachment_at, peer, literal } => {
+            if literal == .Some(true) {
+                if role != .User || skill_command.is_some() || attachment_at.is_some() || !images.is_empty() { fail .StorageUnavailable }
+                let _ = session.literal_inputs.insert(session.history.len())
+            }
+            if peer == .Some(true) {
+                if role != .Assistant || !images.is_empty() { fail .StorageUnavailable }
+                let _ = decode_letter(content)?
+                let _ = recovery.received.insert(session.history.len())
+            }
             if attachment_at is .Some(at) {
                 if role != .User || skill_command.is_some() || !images.is_empty() || at == 0 || at >= content.len() ||
                     !content.is_char_boundary(at) || !content[at..].starts_with("\n\n$SHELL_DATA\n") ||
@@ -211,7 +237,7 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             }
             if !pending.is_empty() || (role != .User && skill_command.is_some()) { fail .StorageUnavailable }
             if role == .Developer {
-                if content != agent.STOP_NOTICE || !images.is_empty() { fail .StorageUnavailable }
+                if (content != agent.STOP_NOTICE && content != agent.CANCEL_NOTICE) || !images.is_empty() { fail .StorageUnavailable }
                 // A stopped turn's remaining inputs are for review only.
                 recovery.steers = std.VecDeque.new()
                 recovery.followups = std.VecDeque.new()
@@ -269,11 +295,14 @@ priv fn resume_by_id(mut app: App, id: str) needs { std.sys.Fs } fails { Storage
     if app.binding.is_none() { fail .LoginRequired }
     let chat = chat_by_id(app, id)?
     restore_chat(mut app, chat)?
-    app.startup_notices = true
+    app.chat.startup_notices = true
 }
 
 priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
     let chats = std.mem.take(mut app.resumes)
+    if chat_busy(app.chat) {
+        return line(mut app, "  ! ", "Message received. Finish this turn before resuming another conversation.")
+    }
     restore_chat(mut app, chats[chat_index]) catch {
         e => line(mut app, "  ! ", resume_message(e))
     }
@@ -284,6 +313,7 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
     let (session, saved) = load_chat(app, chat, mut recovery)?
     let transcript = tui.Transcript.new()
     let sent: Vec<str> = []
+    let literal_sent: Set<u64> = Set.new()
     let tools: std.VecDeque<Activity> = std.VecDeque.new()
     for index in 0..session.history.len() {
         match session.history[index] {
@@ -291,7 +321,11 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
                 if msg.role == .User {
                     let display = display_prompt(msg.content, recovery.skill_commands.lookup(index), recovery.attachments.lookup(index))
                     transcript.push_prompt(display, "", rendering(app.settings))
+                    if session.literal_inputs.contains(index) { let _ = literal_sent.insert(sent.len()) }
                     sent.push(move display)
+                } else if recovery.received.contains(index) {
+                    let letter = decode_letter(msg.content)?
+                    transcript.push("  ↙ ${letter.sender}  ", letter.message)
                 } else if msg.role == .Assistant { transcript.push_markdown(ASSISTANT, msg.content, rendering(app.settings)) }
             }
             .Call(call) => {
@@ -324,13 +358,21 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
         transcript.push(tag, input.content)
     }
     reset_drafts(mut app)
-    app.sent = move sent
-    app.skill_commands = move recovery.skill_commands
+    app.chat.sent = move sent
+    app.chat.literal_sent = move literal_sent
+    app.chat.skill_commands = move recovery.skill_commands
     if app.detailed_ui { transcript.toggle_tools() }
-    app.transcript = move transcript
+    app.chat.transcript = move transcript
     invalidate_compaction(mut app)
-    app.journal = Journal { generation: session.generation(), name: chat.name.clone(), file: chat.stat.file_id(), saved,
-        bytes: chat.stat.len, attachments: move recovery.attachments }
-    app.session = move session
+    app.chat.journal = Journal { generation: session.generation(), name: chat.name.clone(), file: chat.stat.file_id(), saved,
+        bytes: chat.stat.len, attachments: move recovery.attachments, received: move recovery.received }
+    app.chat.inbox.clear()
+    // Changing journals is not a new prompt. Respect both an existing stop
+    // on this tab and a restored instruction to wait for the user.
+    if session.history[session.history.len() - 1] is .Message(m) && m.role == .Developer && m.content == agent.STOP_NOTICE {
+        app.chat.paused = true
+    }
+    app.chat.session = move session
+    if !app.peers.is_empty() { app.resume_hint = has_saved_chat(app) }
     update_percent(mut app)
 }
