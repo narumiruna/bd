@@ -1,16 +1,6 @@
 namespace tui
 
 priv const CLEAR_BELOW: str = "\r\x1b[J"
-priv const LAVENDER: str = "\x1b[38;2;167;152;215m"
-// Metadata also appears on the editor's lighter #383448 background (4.88:1).
-pub const METADATA: str = "\x1b[38;2;160;165;182m"
-priv const MUTED: str = METADATA
-priv const PRIMARY: str = "\x1b[38;2;226;228;236m"
-priv const PROMPT: str = "\x1b[1;38;2;197;175;253;48;2;39;36;55m"
-priv const COMMAND: str = "\x1b[38;2;207;213;231m"
-priv const SUCCESS: str = "\x1b[38;2;153;222;187m"
-priv const ERROR: str = "\x1b[38;2;255;159;161m"
-priv const RESET: str = "\x1b[0m"
 
 // Keep controls visible but inert. In particular, neither ESC nor its C1
 // alternatives can begin a terminal command, and bidi overrides cannot hide text.
@@ -82,11 +72,12 @@ priv fn suffix(text: str, cells: u64) -> str {
     text[at..text.len()].clone()
 }
 
-priv fn editor_line(e: Editor, hidden: bool, cells: u64) -> (str, u64) {
+// The last result says whether the start of the input is still visible.
+priv fn editor_line(e: Editor, hidden: bool, cells: u64) -> (str, u64, bool) {
     if hidden {
         let mask = if e.text.is_empty() { "" } else { prefix("••••••", cells) }
         let width = std.text.str_width(mask)
-        return (move mask, width)
+        return (move mask, width, false)
     }
     let at = e.position()
     let right = shown(e, at, e.text.len(), cells)
@@ -94,37 +85,54 @@ priv fn editor_line(e: Editor, hidden: bool, cells: u64) -> (str, u64) {
     let first = std.text.cluster_bounded(right, 0, right.len()).width
     let desired = std.num.min(cells, std.num.max(cells / 3, first))
     let reserve = std.num.min(desired, std.text.str_width(right))
-    let line = suffix(shown(e, 0, at, cells), cells - reserve)
+    let left = shown(e, 0, at, cells)
+    let line = suffix(left, cells - reserve)
+    let start = line.len() == left.len()
     let width = std.text.str_width(line)
     line.push(prefix(right, cells - width))
-    (move line, width)
+    (move line, width, start)
+}
+
+// Style only the opening slash, never a path in the middle of a draft.
+priv fn input_text(line: str, start: bool, color: str) -> str {
+    if start && line.starts_with("/") {
+        let end = std.text.cluster_in(line, 0, line.len()).end
+        return "$ACCENT${line[0..end]}$color${line[end..]}"
+    }
+    "$color$line"
+}
+
+priv fn field_margin(prompt: str, framed: bool, color: str, border: str) -> str {
+    if !framed { return "$PANEL\x1b[K$color$prompt" }
+    if prompt.is_empty() { return "" }
+    "$border│$color${prompt["│".len()..]}"
 }
 
 @derive(Copy)
 pub enum FieldStyle { Plain, Framed }
 
-/// Draw the active field last so the cursor stays on the input row.
-pub fn Editor.field(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: str, style: FieldStyle = .Plain) -> str {
+/// Draw the active field last. Pass only a trusted foreground style as border.
+pub fn Editor.field(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: str, style: FieldStyle = .Plain, border: str = FRAME) -> str {
     let framed = style is .Framed
-    e.field_row(hidden, cols, placeholder, hint, framed, if framed { "│ ❯ " } else { "→ " })
+    e.field_row(hidden, cols, placeholder, hint, framed, if framed { "│ ❯ " } else { "→ " }, border, true)
 }
 
-priv fn Editor.field_row(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: str, framed: bool, margin: str) -> str {
+priv fn Editor.field_row(e: Editor, hidden: bool, cols: u64, placeholder: str, hint: str, framed: bool, margin: str, border: str, first: bool) -> str {
     let cells = room(cols)
     let prompt = prefix(margin, cells)
     let indent = std.text.str_width(prompt)
-    let (line, caret) = editor_line(e, hidden, cells - indent)
+    let (line, caret, start) = editor_line(e, hidden, cells - indent)
     let shown = if e.text.is_empty() { label(placeholder, cells - indent) } else { move line }
     let used = indent + std.text.str_width(shown)
-    let out = if framed { "$LAVENDER$prompt" } else { "\x1b[48;2;56;52;72m\x1b[K$LAVENDER$prompt" }
-    out.push(if e.text.is_empty() { MUTED } else { PRIMARY })
-    out.push(shown)
+    let out = field_margin(prompt, framed, ACCENT, border)
+    if e.text.is_empty() { out.push("$MUTED$shown") }
+    else { out.push(input_text(shown, first && start, PRIMARY)) }
     let right = label(hint, cells)
     let width = std.text.str_width(right)
     if width > 0 && used + 3 + width <= cells {
         out.push("\x1b[${1 + cells - width}G$MUTED$right")
     }
-    if framed { out.push("\x1b[${cols + 1}G${LAVENDER}│") }
+    if framed { out.push("\x1b[${cols + 1}G$border│") }
     out.push("$RESET\x1b[${1 + indent + caret}G\x1b[?25h")
     out
 }
@@ -141,8 +149,9 @@ priv fn row_margin(i: u64, start: u64, end: u64, total: u64, framed: bool, activ
     "$edge${std.text.repeat(" ", indent - std.num.min(indent, width))}$mark"
 }
 
-/// Show a window of visual rows, drawing the caret row last.
-pub fn Editor.multiline_field(e: Editor, cols: u64, rows: u64, hint: str, framed: bool = false) -> str {
+/// Show a window of visual rows, drawing the caret row last. As in field,
+/// border must be a trusted foreground style.
+pub fn Editor.multiline_field(e: Editor, cols: u64, rows: u64, hint: str, framed: bool = false, border: str = FRAME) -> str {
     let layout = layout(e, cols, framed)
     let active = layout.active
     let indent = room(cols) - layout.cells
@@ -156,9 +165,12 @@ pub fn Editor.multiline_field(e: Editor, cols: u64, rows: u64, hint: str, framed
         if i == active { continue }
         let row = layout.rows[i]
         let margin = row_margin(i, start, end, total, framed, false, indent)
-        let text = prefix("$margin${shown(e, row.start, row.end, layout.cells)}", room(cols))
-        if framed { out.push("$PRIMARY$text\x1b[${cols + 1}G${LAVENDER}│$RESET") }
-        else { out.push("\x1b[48;2;56;52;72m\x1b[K$PRIMARY$text$RESET") }
+        let text = prefix(shown(e, row.start, row.end, layout.cells), layout.cells)
+        out.push(field_margin(prefix(margin, indent), framed, PRIMARY, border))
+        if row.start == 0 { out.push(input_text(text, true, PRIMARY)) }
+        else { out.push(text) }
+        if framed { out.push("\x1b[${cols + 1}G$border│") }
+        out.push(RESET)
     }
     if end > active + 1 { out.push("\r\x1b[${end - active - 1}A") }
     let row = layout.rows[active]
@@ -168,7 +180,7 @@ pub fn Editor.multiline_field(e: Editor, cols: u64, rows: u64, hint: str, framed
     line.text.push(right)
     line.trailing = right.len()
     let margin = row_margin(active, start, end, total, framed, true, indent)
-    out.push(line.field_row(false, cols, "", hint, framed, margin))
+    out.push(line.field_row(false, cols, "", hint, framed, margin, border, row.start == 0))
     out
 }
 
@@ -176,8 +188,8 @@ pub fn Editor.render(e: Editor, status: str, hidden: bool, cols: u64) -> str {
     let cells = room(cols)
     let prompt = prefix("→ ", cells)
     let indent = std.text.str_width(prompt)
-    let (line, caret) = editor_line(e, hidden, cells - indent)
+    let (line, caret, start) = editor_line(e, hidden, cells - indent)
     let info = label(status, cells)
     let col = 1 + indent + caret
-    "$CLEAR_BELOW$LAVENDER$prompt$RESET$line\r\n$MUTED$info$RESET\r\x1b[1A\x1b[${col}G\x1b[?25h"
+    "$CLEAR_BELOW$ACCENT$prompt${input_text(line, start, RESET)}\r\n$MUTED$info$RESET\r\x1b[1A\x1b[${col}G\x1b[?25h"
 }

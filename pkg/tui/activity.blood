@@ -17,9 +17,9 @@ pub struct ToolRow {
 
 // Only link successful native file operations with the full path visible.
 // Encode each component separately; never accept a URI from tool output.
-priv fn file_link(root: str, row: ToolRow, line: str) -> str {
-    if !root.starts_with("/") || row.bash || row.file.is_empty() || row.file.starts_with("/") ||
-        !line.starts_with("  ✓ ${row.label} ${row.target}") || !row.target.starts_with(row.file) ||
+priv fn file_link(root: str, row: ToolRow, detail: str) -> str {
+    if !root.starts_with("/") || row.status != .Success || row.bash || row.file.is_empty() || row.file.starts_with("/") ||
+        !detail.starts_with(row.target) || !row.target.starts_with(row.file) ||
         single_line(row.file) != row.file { return "" }
     let uri = "file://"
     for part in std.path.join(root, row.file).split_views("/") {
@@ -49,29 +49,72 @@ priv fn middle(text: str, cells: u64) -> str {
     "$head…$tail"
 }
 
-priv fn compact(row: ToolRow, cols: u64) -> str {
-    let line = "  ${marker(row.status)} ${single_line(row.label)}"
-    let used = std.text.str_width(line)
-    if !row.target.is_empty() && used + 1 < cols {
+// Keep column boundaries separate from untrusted text until styling.
+priv struct ActivityText {
+    mark: str
+    name: str = ""
+    gap: str = ""
+    detail: str = ""
+    note: str = ""
+}
+
+priv fn activity_detail(row: ToolRow, description: str, cols: u64) -> str {
+    let text = label(description, cols)
+    let used = std.text.str_width(text)
+    let gap: u64 = if text.is_empty() { 0 } else { 1 }
+    if !row.target.is_empty() && used + gap < cols {
         let target = single_line(row.target)
-        line.push(" ")
-        let room = cols - used - 1
+        if gap > 0 { text.push(" ") }
+        let room = cols - used - gap
         if row.action == "Search" && (try target.find(" in ")) is .Ok(split) && room >= 10 {
             let term = label(target[0..split], room - 6)
             let path = middle(target[split + 4..target.len()], room - std.text.str_width(term) - 4)
-            line.push("$term in $path")
-        } else { line.push(middle(target, room)) }
+            text.push("$term in $path")
+        } else { text.push(middle(target, room)) }
     }
-    if !row.note.is_empty() {
-        // A full-width target must not lose its filename to a trailing colon.
-        let room = cols - std.num.min(cols, std.text.str_width(line))
-        if room >= 6 { line.push(": ${label(row.note, room - 2)}") }
-    } else if !row.flags.is_empty() {
-        let with_flags = "$line ${single_line(row.flags)}"
-        if std.text.str_width(with_flags) <= cols { line = move with_flags }
+    if row.note.is_empty() && !row.flags.is_empty() {
+        let with_flags = "$text ${single_line(row.flags)}"
+        if std.text.str_width(with_flags) <= cols { text = move with_flags }
     }
-    label(line, cols)
+    text
 }
+
+priv fn activity_text(row: ToolRow, cols: u64) -> ActivityText {
+    let line = ActivityText { mark: prefix(marker(row.status), cols) }
+    let used = std.text.str_width(line.mark) + 1
+    if used >= cols { return line }
+    // bd supplies both semantic Bash summaries and literal Bash commands.
+    let description = ""
+    if row.bash {
+        for start in ["Bash · ", "Bash   "] {
+            if (try row.label.strip_prefix(start)) is .Ok(rest) {
+                description = rest.clone()
+                break
+            }
+        }
+    }
+    let name = if description.is_empty() { label(row.label, cols - used) } else { label("Bash", cols - used) }
+    line.name = " $name"
+    let width = std.text.str_width(name)
+    let remaining = cols - used - width
+    if remaining <= 1 { return line }
+    // Reserve seven cells for the tool plus one separator where space permits.
+    let pad = if width < 7 && remaining > 8 - width { 8 - width } else { 1 }
+    line.detail = activity_detail(row, description, remaining - pad)
+    if !line.detail.is_empty() { line.gap = std.text.repeat(" ", pad) }
+    // A full-width target must not lose its filename to a trailing colon.
+    let room = remaining - line.gap.len() - std.text.str_width(line.detail)
+    if !row.note.is_empty() && room >= 6 { line.note = label(row.note, room - 2) }
+    line
+}
+
+priv fn ActivityText.plain(line: ActivityText) -> str {
+    let text = "${line.mark}${line.name}${line.gap}${line.detail}"
+    if !line.note.is_empty() { text.push(": ${line.note}") }
+    text
+}
+
+priv fn compact(row: ToolRow, cols: u64) -> str { activity_text(row, cols).plain() }
 
 @derive(Copy)
 priv struct Group {
@@ -90,18 +133,18 @@ priv fn count(mut details: str, n: u64, noun: str, plural: str) {
     details.push(if n == 1 { noun } else { plural })
 }
 
-priv fn timed_line(move line: str, ms: u64, cols: u64) -> str {
-    if ms == 0 { return move line }
+priv fn activity_time(line: ActivityText, ms: u64, cols: u64) -> str {
+    if ms == 0 { return "" }
     let elapsed = if ms < 1000 { "${ms}ms" } else { "${ms / 1000}.${ms / 100 % 10}s" }
-    let used = std.text.str_width(line) + elapsed.len()
-    if used + 5 <= cols { line.push("${std.text.repeat(" ", cols - used - 2)}$elapsed") }
-    move line
+    let used = std.text.str_width(line.plain()) + elapsed.len()
+    if used + 5 > cols { return "" }
+    "${std.text.repeat(" ", cols - used - 2)}$MUTED$elapsed"
 }
 
 priv fn grouped(g: Group, cols: u64) -> str {
     let n = g.reads + g.searches + g.listings
     let name = if n == g.bash { "Bash calls" } else { "inspections" }
-    let line = "  ✓ $n $name"
+    let line = "$n $name"
     let details = ""
     count(mut details, g.reads, "read", "reads")
     count(mut details, g.searches, "search", "searches")
@@ -113,4 +156,38 @@ priv fn grouped(g: Group, cols: u64) -> str {
         if std.text.str_width(mixed) <= cols { line = move mixed }
     }
     label(line, cols)
+}
+
+priv fn activity_line(row: ToolRow, group: Option<Group>, root: str, cols: u64) -> str {
+    if cols == 0 { return "" }
+    let ms = row.duration_ms
+    let link = ""
+    let line = if group is .Some(g) && g.reads + g.searches + g.listings > 1 {
+        ms = g.duration_ms
+        if cols > 2 { ActivityText { mark: "✓", gap: " ", detail: grouped(g, cols - 2) } }
+        else { ActivityText { mark: "✓" } }
+    } else {
+        let single = activity_text(row, cols)
+        link = file_link(root, row, single.detail)
+        single
+    }
+    let color = match row.status {
+        .Success => SUCCESS
+        .Running => COMMAND
+        _ => ERROR
+    }
+    let out = "\x1b[1m$color${line.mark}"
+    if !line.name.is_empty() { out.push("$PRIMARY${line.name}") }
+    if !line.detail.is_empty() || !line.note.is_empty() {
+        out.push("$RESET$COMMAND${line.gap}$link${line.detail}")
+        if !link.is_empty() { out.push("\x1b]8;;\x1b\\") }
+    }
+    if !line.note.is_empty() {
+        let style = if row.status == .Failed { FAILURE } else { ERROR }
+        out.push(": $style${line.note}")
+    }
+    out.push(RESET)
+    let time = activity_time(line, ms, cols)
+    if !time.is_empty() { out.push("$time$RESET") }
+    out
 }

@@ -20,6 +20,7 @@ pub struct Transcript {
     priv gaps: Set<u64> = Set.new()
     priv tight: bool = false
     priv prompts: Map<u64, u64> = Map.new()
+    priv prompt_rows: Map<u64, u64> = Map.new()
     priv prose: Set<u64> = Set.new()
     priv lists: Map<u64, u64> = Map.new()
     priv indents: Map<u64, u64> = Map.new()
@@ -50,16 +51,15 @@ pub fn Transcript.pending(t: Transcript) -> u64 { t.updates }
 pub fn Transcript.file_links(mut t: Transcript, root: str) { t.link_root = root.clone() }
 pub fn Transcript.diagram_links(mut t: Transcript, enabled: bool) { t.web_links = enabled }
 
-// A display block always has a pair of two-byte delimiters. Re-layout the
-// body without a prompt prefix and put the prefix back on the finished rows.
+// Display math has a pair of two-byte delimiters.
 priv fn narrow_text(block: Illustration, cols: u64) -> str {
-    let margin = std.text.str_width(block.margin)
     let source = block.source.clone()
+    let margin = std.text.str_width(block.tag)
     if block.kind is .Math && cols > margin {
         let raw = std.text.trim_view(block.source)
         if latex(raw[2..raw.len() - 2], true, cols - margin) is .Some(wrapped) { source = move wrapped }
     }
-    if !block.margin.is_empty() { source = "${block.margin}${source.replace("\r\n", "\r\n  ")}" }
+    if !block.tag.is_empty() { source = "${block.tag}$source" }
     if block.kind is .Diagram { source.push("\r\nMermaid diagram not rendered: needs ${block.width} columns, $cols available") }
     source
 }
@@ -100,6 +100,12 @@ priv fn wrap_math(text: str, math: Map<u64, u64>, at: u64, left: u64, cols: u64)
     ".,;:!?。，、：；？！".contains(text[end..next.end])
 }
 
+// Index the marker and padding by display row, not byte offset. This also
+// covers alternate rows of a diagram that no longer fits after a resize.
+priv fn Transcript.align_prompt(mut t: Transcript, first: u64, padding: u64) {
+    for i in first..t.starts.len() { t.prompt_rows.insert(i, padding) }
+}
+
 priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     let at = start
     let indent: u64 = 0
@@ -108,33 +114,32 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     let prompt_end: u64 = 0
     let prompt_first: u64 = 0
     let padding: u64 = 0
-    let art_margin_end: u64 = 0
+    let budget = if t.cols >= 60 { t.cols * 72 / 100 } else { t.cols }
+    // Leave a trailing cell before the screen edge or scrollbar if space permits.
+    let body = if budget >= 12 { budget - 3 } else if budget >= 4 { budget - 2 } else { budget }
     while at < t.text.len() {
         if t.tight && t.gaps.contains(at) { at += 2; continue }
         if t.prompts.lookup(at) is .Some(stop) {
             prompt_end = stop
             prompt_first = t.starts.len()
-            padding = t.cols
+            padding = body
         }
-        if !t.art.is_empty() && t.art.get_view(at) is .Some(block) {
-            if block.width > t.cols {
-                narrow_block(block, t.cols, mut t.starts, mut t.narrow)
-                at = block.end
-                padding = 0
-                continue
-            }
-            if at >= prompt_end && block.width + 2 <= t.cols { art_margin_end = block.end }
+        let width = if at < prompt_end { body } else { t.cols }
+        if !t.art.is_empty() && t.art.get_view(at) is .Some(block) && block.width > width {
+            narrow_block(block, width, mut t.starts, mut t.narrow)
+            at = block.end
+            padding = 0
+            if at == prompt_end { t.align_prompt(prompt_first, t.cols - budget) }
+            continue
         }
         if t.prose.contains(at) { prose = true }
         t.starts.push(at)
         if !t.expanded && t.groups.lookup(at) is .Some(group) { at = group.stop; continue }
         if !t.expanded && t.tools.lookup(at) is .Some(stop) { at = stop; continue }
-        let margin: u64 = if (prose || at < art_margin_end) && t.cols >= 60 { 2 } else { 0 }
-        let left = if prose { std.num.min(112, t.cols - margin) } else { t.cols - margin }
+        let left = if prose { std.num.min(112, width) } else { width }
         let line_width = left
-        if margin > 0 { t.indents.insert(at, margin) }
         if indent > 0 && !url && indent < left && std.text.cluster_in(t.text, at, t.text.len()).width <= left - indent {
-            t.indents.insert(at, margin + indent)
+            t.indents.insert(at, indent)
             left -= indent
         }
         if t.lists.lookup(at) is .Some(width) { indent = width }
@@ -157,16 +162,9 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
             left -= std.num.min(left, glyph.width)
             at = glyph.end
         }
-        // Shift the prompt as one block, preserving its continuation indents.
         if row < prompt_end {
             padding = std.num.min(padding, left)
-            if at == prompt_end && padding > 0 {
-                for i in prompt_first..t.starts.len() {
-                    let pos = t.starts[i]
-                    let extra = t.indents.lookup(pos) ?? 0
-                    t.indents.insert(pos, padding + extra)
-                }
-            }
+            if at == prompt_end { t.align_prompt(prompt_first, t.cols - budget + padding) }
         }
     }
     if !t.live.is_empty() { t.wrap_live() }
@@ -214,13 +212,21 @@ priv fn Transcript.tag(mut t: Transcript, tag: str) {
     if tag.is_empty() { return }
     let start = t.text.len()
     t.text.push(visible(tag, true))
-    let style: Style = if tag == "  ! " { .Error } else { .Tag }
+    let style: Style = if tag == STAMP { .Badge } else if tag == "  ! " { .Error } else { .Tag }
     t.spans.push(Span { start, end: t.text.len(), style })
 }
 
+// A final empty row inside a prompt or code panel still has a background.
+priv fn Transcript.needs_gap(t: Transcript) -> bool {
+    if t.text.is_empty() { return false }
+    if !t.text.ends_with("\r\n\r\n") || t.prompts.contains(t.latest) || t.tools.contains(t.latest) { return true }
+    if t.spans.is_empty() { return false }
+    let last = t.spans[t.spans.len() - 1]
+    last.style is .Fence && last.end == t.text.len()
+}
+
 priv fn Transcript.gap(mut t: Transcript) {
-    if t.text.is_empty() { return }
-    if t.text.ends_with("\r\n\r\n") && !t.tools.contains(t.latest) { return }
+    if !t.needs_gap() { return }
     let _ = t.gaps.insert(t.text.len())
     t.text.push("\r\n")
 }
@@ -230,38 +236,13 @@ pub fn Transcript.push_prompt(mut t: Transcript, text: str, tag: str = "", optio
     let start = t.text.len()
     t.gap()
     let label = t.text.len()
-    t.lists.insert(label, 2)
-    t.text.push("▌ ")
-    if !tag.is_empty() { t.text.push(single_line(tag)) }
-    t.spans.push(Span { start: label, end: t.text.len(), style: .Prompt })
+    let prefix = single_line(tag)
+    t.text.push(prefix)
     let base = t.text.len()
     let doc = markdown(text, options, .Prompt)
-    let offset: u64 = 0
-    let index: u64 = 0
-    let math: u64 = 0
-    for line in doc.text.split_views("\r\n") {
-        if offset > 0 {
-            t.text.push("\r\n")
-            t.lists.insert(t.text.len(), 2)
-            t.text.push("  ")
-        }
-        if index < doc.art.len() && doc.art[index].start == offset {
-            let block = doc.art[index]
-            let pos = if offset == 0 { label } else { t.text.len() - 2 }
-            let margin = t.text[pos..t.text.len()].clone()
-            let body = doc.text[offset..block.end]
-            let stop = t.text.len() + body.len() + block.height * 2
-            t.art.insert(pos, Illustration { start: pos, end: stop, width: block.width + std.text.str_width(margin), margin, ..block.clone() })
-            index += 1
-        }
-        while math < doc.math.len() && doc.math[math].start < offset + line.len() {
-            t.math.insert(t.text.len() + doc.math[math].start - offset, doc.math[math].bytes)
-            math += 1
-        }
-        t.text.push(line)
-        offset += line.len() + 2
-    }
-    t.spans.push(Span { start: base, end: t.text.len(), style: .Primary })
+    t.add_art(move doc.art, base, false, prefix)
+    for item in doc.math { t.math.insert(base + item.start, item.bytes) }
+    t.text.push(doc.text)
     t.prompts.insert(label, t.text.len() + 2) // Include finish_entry's CRLF.
     t.finish_entry(start)
     t.latest = label
@@ -294,10 +275,16 @@ pub fn Transcript.push_tool(mut t: Transcript, header: str, body: str) {
     t.finish_entry(start)
 }
 
-priv fn Transcript.add_art(mut t: Transcript, move blocks: Vec<Illustration>, base: u64, live: bool) {
+priv fn Transcript.add_art(mut t: Transcript, move blocks: Vec<Illustration>, base: u64, live: bool, tag: str = "") {
     for block in move blocks {
         block.start += base
         block.end += base + 2 // the CRLF after the last row
+        // Reflow only looks up artwork at row starts, before any prompt tag.
+        if block.start == base && !tag.is_empty() {
+            block.start -= tag.len()
+            block.width += std.text.str_width(tag)
+            block.tag = tag.clone()
+        }
         if live {
             block.end = std.num.min(block.end, t.text.len() + t.live.len())
             t.live_art.push(block.start)
@@ -326,7 +313,9 @@ pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str, options:
     doc.nodes.for_each { pos, node => t.nodes.insert(base + pos, node.clone()) }
     t.text.push(doc.text)
     for span in doc.spans {
-        t.spans.push(Span { start: base + span.start, end: base + span.end, style: span.style })
+        // Include the terminating CRLF so a final empty code row is styled.
+        let stop = if span.style is .Fence { span.end + 2 } else { span.end }
+        t.spans.push(Span { start: base + span.start, end: base + stop, style: span.style })
     }
     for pos in doc.prose { let _ = t.prose.insert(base + pos) }
     doc.lists.for_each { pos, width => t.lists.insert(base + pos, width) }
@@ -413,6 +402,7 @@ priv fn Transcript.reindex(mut t: Transcript, cols: u64) {
     t.cols = cols
     t.starts.clear()
     t.indents.clear()
+    t.prompt_rows.clear()
     t.narrow.clear()
     t.wrap(0)
     if t.scrolled() {
@@ -434,15 +424,16 @@ pub fn Transcript.show_latest(mut t: Transcript, cols: u64) {
 
 priv fn sgr(style: Style) -> str {
     match style {
-        .Prompt => PROMPT
-        .Primary => "\x1b[48;2;39;36;55m$PRIMARY"
-        .Command | .Node => COMMAND
+        .Badge => BADGE
+        .Command | .Code | .Node => COMMAND
         .Error => ERROR
-        .Tag => LAVENDER
-        .Heading => "${LAVENDER}\x1b[1m"
+        .Tag => ACCENT
+        .Heading => "$PRIMARY\x1b[1m"
         .Bold => "\x1b[1m"
         .Italic => "\x1b[3m"
-        .Code => "\x1b[38;2;197;175;253m"
+        .Inline => INLINE
+        .Language => "$PANEL$MUTED"
+        .Fence => "$PANEL$COMMAND"
         .Muted => MUTED
         .Link => "\x1b[4;38;2;137;180;250m"
     }
@@ -460,6 +451,13 @@ priv fn Transcript.first_span(t: Transcript, start: u64) -> u64 {
 
 // Change style only between graphemes, even when removing markup joined two scalars.
 priv fn Transcript.draw(t: Transcript, mut out: str, start: u64, limit: u64, mut index: u64) {
+    if start == limit {
+        while index < t.spans.len() && t.spans[index].end <= start { index += 1 }
+        if index < t.spans.len() && t.spans[index].start <= start && t.spans[index].style is .Fence {
+            out.push("$PANEL\x1b[K$RESET")
+        }
+        return
+    }
     let at = start
     let active = false
     let linked = false
@@ -488,7 +486,20 @@ priv fn Transcript.draw(t: Transcript, mut out: str, start: u64, limit: u64, mut
     }
     out.push(t.text[run..limit])
     if linked { out.push("\x1b]8;;\x1b\\") }
-    if active { out.push(RESET) }
+    if !active { return }
+    let span = t.spans[index]
+    if span.style is .Fence || span.style is .Language {
+        if std.text.str_width_range(t.text, start, limit) < t.cols { out.push("\x1b[K") }
+    }
+    out.push(RESET)
+    if span.style is .Heading && span.end == limit {
+        let used = std.text.str_width_range(t.text, start, limit)
+        if used + 3 <= t.cols {
+            let length: u64 = if t.cols >= 60 { 12 } else { 6 }
+            let rule = std.text.repeat("─", std.num.min(length, t.cols - used - 1))
+            out.push(" $MUTED$rule$RESET")
+        }
+    }
 }
 
 pub fn Transcript.render(mut t: Transcript, cols: u64, height: u64) -> str {
@@ -510,14 +521,17 @@ pub fn Transcript.render_scrollable(mut t: Transcript, cols: u64, height: u64) -
         t.reflow(cols - 1)
         t.full_width_rows = rows
     }
-    t.viewport(cols - 1, height, t.starts.len() > height)
+    t.viewport(cols - 1, height, true)
 }
 
-priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar: bool) -> str {
+priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: bool) -> str {
     t.height = height
     if cols == 0 || height == 0 || t.is_empty() { return "" }
     t.reflow(cols)
     let last = t.last_top()
+    // A narrower layout can fit after a breakpoint change. The reserved
+    // column still prevents natural autowrap even if the bar is hidden.
+    let scrollbar = gutter && last > 0
     // A resize or fold can temporarily put the anchor below the last
     // possible viewport top. Clamp the view, not the user's follow mode.
     let first = std.num.min(t.top ?? last, last)
@@ -536,36 +550,36 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
         let limit = if hard && narrow.is_none() { stop - 2 } else { stop }
         let indent = t.indents.lookup(start) ?? 0
         if indent > 0 { out.push(std.text.repeat(" ", indent)) }
-        if narrow is .Some(raw) { out.push("${sgr(.Code)}${label(raw, cols)}$RESET") }
+        let prompt = t.prompt_rows.lookup(i)
+        if prompt is .Some(pad) {
+            out.push(std.text.repeat(" ", pad))
+            out.push("$PROMPT\x1b[K")
+            if cols >= 4 { out.push("▌ ") }
+            out.push(MESSAGE)
+            if narrow is .Some(raw) { out.push(label(raw, cols - pad)) }
+            else if cols == 1 && std.text.str_width_range(t.text, start, limit) > 1 { out.push("…") }
+            else { out.push(t.text[start..limit]) }
+            out.push(RESET)
+        } else if narrow is .Some(raw) { out.push("$COMMAND${label(raw, cols)}$RESET") }
         else if !t.expanded && t.activities.get_view(start) is .Some(row) {
-            let color = match row.status {
-                .Success => SUCCESS
-                .Running => COMMAND
-                _ => ERROR
-            }
-            let line = if t.groups.lookup(start) is .Some(g) && g.reads + g.searches + g.listings > 1 {
-                timed_line(grouped(g, cols), g.duration_ms, cols)
-            } else { timed_line(compact(row, cols), row.duration_ms, cols) }
-            if row.status == .Success && line.starts_with("  ✓ ") {
-                let link = file_link(t.link_root, row, line)
-                let close = if link.is_empty() { "" } else { "\x1b]8;;\x1b\\" }
-                out.push("$color  ✓$MUTED$link${line[5..line.len()]}$close$RESET")
-            } else { out.push("$color$line$RESET") }
+            out.push(activity_line(row, t.groups.lookup(start), t.link_root, cols))
         } else if !t.expanded && t.tools.contains(start) {
             let entry = t.text[start..limit]
             let line = entry[0..entry.find("\r") ?? entry.len()]
             out.push("$MUTED${label(line, cols)}$RESET")
         } else if live {
             let part = t.live[start - t.text.len()..limit - t.text.len()]
-            if !part.is_empty() { out.push("$COMMAND${label(part, cols)}$RESET") }
+            if start == t.latest && part == STAMP { out.push("$BADGE$STAMP$RESET") }
+            else if !part.is_empty() { out.push("$COMMAND${label(part, cols)}$RESET") }
         } else if cols == 1 && std.text.str_width_range(t.text, start, limit) > 1 { out.push("…") }
         else { t.draw(mut out, start, limit, mut index) }
-        // Full rows soft-wrap naturally so a long sign-in URL stays copyable.
+        // URLs soft-wrap for copying. Advance prompts explicitly before CSI K
+        // can erase the last cell of a row still waiting for auto-wrap.
         if scrollbar {
-            let mark = if i - first >= offset && i - first < offset + thumb { "${LAVENDER}┃" } else { "${MUTED}│" }
+            let mark = if i - first >= offset && i - first < offset + thumb { "${ACCENT}┃" } else { "${MUTED}│" }
             out.push("\x1b[${cols + 1}G$mark$RESET")
             if i + 1 < end { out.push("\r\n") }
-        } else if i + 1 < end && (hard || live || indent + std.text.str_width_range(t.text, start, limit) < cols) {
+        } else if i + 1 < end && (gutter || hard || live || prompt.is_some() || indent + std.text.str_width_range(t.text, start, limit) < cols) {
             out.push("\r\n")
         }
     }
@@ -620,7 +634,7 @@ priv fn Transcript.begin_live(mut t: Transcript, message: bool) {
     t.dismiss_preview()
     t.preview = .Some(t.latest)
     let base = t.text.len()
-    if base > 0 && (message || base == t.message_end) && !t.text.ends_with("\r\n\r\n") {
+    if (message || base == t.message_end) && t.needs_gap() {
         let _ = t.gaps.insert(base)
         t.live = "\r\n"
     }

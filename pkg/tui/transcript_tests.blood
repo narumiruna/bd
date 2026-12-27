@@ -5,12 +5,12 @@ test "prompts align as right-side blocks across resizes and appends" {
     log.push_prompt("你好\nx")
     log.push("", "reply")
     let wide = log.render(10, 8)
-    assert wide.starts_with("    ${PROMPT}▌ ") && wide.contains("\r\n    ${sgr(.Primary)}  x")
+    assert wide.starts_with("    $PROMPT\x1b[K▌ ${MESSAGE}你好") && wide.contains("\r\n    $PROMPT\x1b[K▌ ${MESSAGE}x")
     assert wide.ends_with("\r\nreply")
-    assert log.render(6, 8).starts_with("${PROMPT}▌ ")
+    assert log.render(6, 8).starts_with("$PROMPT\x1b[K▌ ")
     assert log.render(10, 8) == wide
     log.push_prompt("ok")
-    assert log.render(10, 8).contains("\r\n      ${PROMPT}▌ ")
+    assert log.render(10, 8).contains("\r\n      $PROMPT\x1b[K▌ ")
 }
 
 test "prompt alignment uses the widest row and leaves room for the scrollbar" {
@@ -18,11 +18,96 @@ test "prompt alignment uses the widest row and leaves room for the scrollbar" {
     log.push("", "before")
     log.push_prompt("x\n👩‍💻e\u{301}")
     let page = log.render_scrollable(9, 2)
-    assert page.starts_with("   ${PROMPT}▌ ") && page.contains("\r\n   ${sgr(.Primary)}  👩‍💻e\u{301}")
+    assert page.starts_with("   $PROMPT\x1b[K▌ ") && page.contains("\r\n   $PROMPT\x1b[K▌ ${MESSAGE}👩‍💻e\u{301}")
     assert page.contains("\x1b[9G")
     let full = log.render_scrollable(9, 3)
-    assert full.starts_with("before\r\n    ${PROMPT}▌ ")
+    assert full.starts_with("before\r\n    $PROMPT\x1b[K▌ ")
     assert log.render_scrollable(9, 2) == page
+}
+
+test "a prompt reserves a single wine block at 72 percent and reflows without touching the text" {
+    let log = Transcript.new()
+    let body = std.text.repeat("界", 34)
+    log.push_prompt("$body👩‍💻 yes\n\nshort")
+    let pad = std.text.repeat(" ", 29)
+    let bar = "$pad$PROMPT\x1b[K▌ $MESSAGE"
+    let wide = log.render(100, 10)
+    assert wide == "$bar$body$RESET\r\n$bar👩‍💻 yes$RESET\r\n$bar$RESET\r\n${bar}short$RESET"
+    assert log.text == "$body👩‍💻 yes\r\n\r\nshort\r\n" && !log.text.contains("\x1b")
+    let narrow = log.render(46, 10)
+    assert narrow.starts_with(" $PROMPT\x1b[K▌ $MESSAGE") && narrow.contains("👩‍💻 yes")
+    assert log.render(100, 10) == wide
+    log.push_markdown(STAMP, "reply")
+    assert log.render(100, 10).ends_with("$wide\r\n\r\n$BADGE$STAMP$RESET\r\nreply")
+}
+
+test "tiny prompts keep wide clusters intact or replace them in one cell" {
+    let log = Transcript.new()
+    log.push_prompt("界")
+    assert log.render(1, 1) == "$PROMPT\x1b[K$MESSAGE…$RESET"
+    assert log.render(2, 1) == "$PROMPT\x1b[K${MESSAGE}界$RESET"
+    assert log.render(4, 1) == "$PROMPT\x1b[K▌ ${MESSAGE}界$RESET"
+}
+
+test "a reserved but unused scrollbar column cannot swallow a wrapped code cell" {
+    let log = Transcript.new()
+    let prompt = std.text.repeat("q", 41)
+    log.push_prompt("$prompt\n$prompt")
+    let code = std.text.repeat("x", 59)
+    log.push_markdown(STAMP, "```\n${code}Z\n```")
+    // At 60 columns the prompt cap causes overflow. The 59-column layout
+    // fits in five rows, but its last column is not the terminal edge.
+    let page = log.render_scrollable(60, 5)
+    assert !page.contains("┃") && page.ends_with("$code$RESET\r\n$PANEL${COMMAND}Z\x1b[K$RESET")
+    assert log.render_scrollable(60, 5) == page
+}
+
+test "full prompt rows advance before the next background erase, even in two columns" {
+    let log = Transcript.new()
+    log.push_prompt("abcd")
+    let paint = "$PROMPT\x1b[K$MESSAGE"
+    assert log.render(2, 2) == "${paint}ab$RESET\r\n${paint}cd$RESET"
+    assert log.render(1, 4).split("\r\n").len() == 4
+}
+
+test "trailing colored rows do not replace the normal gap between messages" {
+    let log = Transcript.new()
+    log.push_prompt("/skill:demo text\n")
+    let next = "▌ $MESSAGE$RESET\r\n\r\n$BADGE$STAMP"
+    log.append_preview(STAMP, "result")
+    assert log.render_scrollable(46, 10).contains(next)
+    log.push_markdown(STAMP, "result")
+    assert log.render_scrollable(46, 10).contains(next)
+    assert log.render_scrollable(46, 5).contains("▌ $MESSAGE$RESET\r\n$BADGE$STAMP")
+    log.push_markdown(STAMP, "```\ncode\n\n```")
+    log.push_prompt("ok")
+    assert log.render_scrollable(46, 20).contains("$PANEL\x1b[K$RESET\r\n\r\n")
+}
+
+test "the live and committed stamp share six cells and the heading rule fits only the final row" {
+    let log = Transcript.new()
+    log.append_preview(STAMP, "# abcdefgh")
+    let stamp = "$BADGE$STAMP$RESET\r\n"
+    assert std.text.str_width(STAMP) == 6 && log.render(88, 10).starts_with(stamp)
+    log.push_markdown(STAMP, "# abcdefgh")
+    let title = sgr(.Heading)
+    assert log.render(88, 10) == "$stamp${title}abcdefgh$RESET $MUTED────────────$RESET"
+    assert log.render(46, 10).ends_with("abcdefgh$RESET $MUTED──────$RESET")
+    assert log.render(8, 10).ends_with("abcdefgh$RESET")
+    assert log.render(6, 10).ends_with("${title}abcdef$RESET${title}gh$RESET $MUTED───$RESET")
+}
+
+test "inline backgrounds stop at the delimiter and fenced panels cover wrapped and empty rows" {
+    let log = Transcript.new()
+    log.push_markdown("", "a `x` b\n```sh\nabcdef\n\nxy\n\n```\nend")
+    let wide = log.render(80, 10)
+    assert wide.starts_with("a ${INLINE}x$RESET b\r\n$PANEL${MUTED}sh\x1b[K$RESET\r\n")
+    let blank = "$PANEL\x1b[K$RESET"
+    assert wide.ends_with("$PANEL${COMMAND}abcdef\x1b[K$RESET\r\n$blank\r\n$PANEL${COMMAND}xy\x1b[K$RESET\r\n$blank\r\nend")
+    let narrow = log.render(4, 10)
+    assert narrow.contains("$PANEL${COMMAND}abcd$RESET$PANEL${COMMAND}ef\x1b[K$RESET")
+    assert log.render(4, 2) == "$blank\r\nend"
+    assert log.render(80, 10) == wide
 }
 
 test "wide prose wraps by display cells while fenced code keeps the viewport width" {
@@ -30,7 +115,7 @@ test "wide prose wraps by display cells while fenced code keeps the viewport wid
     let text = std.text.repeat("界", 60)
     log.push_markdown("", "$text\n```\n$text\n```")
     let wide = log.render(160, 8)
-    assert wide.starts_with("  ${std.text.repeat("界", 56)}\r\n  界界界界\r\n")
+    assert wide.starts_with("${std.text.repeat("界", 56)}\r\n界界界界\r\n")
     assert wide.contains(text)
     // Full rows soft-wrap without CRLF; count indexed rows instead.
     let _ = log.render(50, 8)
@@ -73,7 +158,7 @@ test "wrapping keeps a page anchor through resize and preserves copyable URLs an
 test "transcript measures graphemes rather than ANSI and keeps control bytes inert" {
     let log = Transcript.new()
     log.push("bd ", "界e\u{301}👩‍💻")
-    assert log.render(4, 3) == "${LAVENDER}bd $RESET\r\n界e\u{301}\r\n👩‍💻"
+    assert log.render(4, 3) == "${ACCENT}bd $RESET\r\n界e\u{301}\r\n👩‍💻"
     assert log.render(4, 1) == "👩‍💻"
     assert log.render(1, 1) == "…"
     log.push("", "\x1b[2J\u{202e}text")
@@ -170,7 +255,7 @@ test "inspection ranges extend in place, never include previews, and split at ev
     for i in 0..8 {
         let action = if i < 4 { "Read" } else if i < 7 { "Search" } else { "List" }
         log.preview_activity(ToolRow { label: "Bash", action: action.clone(), bash: true }, "preview")
-        assert log.render(60, 5).contains("… Bash")
+        assert log.render(60, 5).contains("…$PRIMARY Bash")
         log.dismiss_preview()
         log.push_activity(ToolRow { action, label: "Bash", bash: true }, "Bash command $i", "result $i\x1b[2J")
     }
@@ -191,11 +276,11 @@ test "inspection ranges extend in place, never include previews, and split at ev
     for action in ["Write", "Edit", ""] {
         log.push_activity(ToolRow { action: action.clone(), label: "boundary" }, "other", "")
         log.push_activity(ToolRow { action: "Read", label: "Read" }, "one", "")
-        assert log.render(60, 2).contains("boundary") && log.render(60, 1).contains("✓${MUTED} Read")
+        assert log.render(60, 2).contains("boundary") && log.render(60, 1).contains("✓${PRIMARY} Read")
     }
     log.push("  ! ", "notice")
     log.push_activity(ToolRow { action: "Read", label: "Read" }, "one", "")
-    assert log.render(60, 2).contains("notice") && log.render(60, 1).contains("✓${MUTED} Read")
+    assert log.render(60, 2).contains("notice") && log.render(60, 1).contains("✓${PRIMARY} Read")
 }
 
 test "streaming follows incremental rows, preserves scroll anchors and finalizes in place" {
@@ -256,7 +341,7 @@ test "live tails reuse the index and expanded results do not add blank rows" {
 test "failed paths retain the filename and searches drop flags before targets" {
     let row = ToolRow { status: .Failed, label: "Read", target: "${std.text.repeat("界", 40)}/👩‍💻.blood", note: "Error: missing" }
     let line = compact(row, 60)
-    assert line.starts_with("  ! Read") && line.ends_with("👩‍💻.blood") && std.text.str_width(line) <= 60
+    assert line.starts_with("! Read") && line.ends_with("👩‍💻.blood") && std.text.str_width(line) <= 60
     let search = ToolRow { label: "Bash · Search", action: "Search", target: "term in pkg/ai", flags: "-n -i" }
     assert compact(search, 34).ends_with("term in pkg/ai")
     assert compact(search, 60).ends_with("term in pkg/ai -n -i")
