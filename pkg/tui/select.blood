@@ -38,6 +38,41 @@ pub fn Menu.render(m: Menu, cols: u64, rows: u64) -> str {
 
 /// Place one line per detail below the title. Reserve space for the selection.
 pub fn Menu.render_with_details(m: Menu, cols: u64, height: u64, details: [str]) -> str {
+    menu_rows(m, cols, height, details, false)
+}
+
+priv const SETTING_SEPARATOR: str = "  ·  "
+
+/// Align settings with a current value. Actions have just a name.
+pub fn Menu.render_settings(m: Menu, cols: u64, rows: u64) -> str {
+    menu_rows(m, cols, rows, [], true)
+}
+
+priv fn setting_row(item: str, marker: str, width: u64, selected: bool) -> str {
+    // Only the first separator belongs to the UI. The model ID can contain more.
+    let split = item.find(SETTING_SEPARATOR) ?? item.len()
+    let valued = split < item.len() && width >= 5
+    // Leave room for the longest standard value (Streaming). Drop the dot first.
+    let full = width >= 28
+    let column = if !valued { width } else if full { 14 } else { std.num.min(12, width * 2 / 3) }
+    let name = label(item[0..split], column)
+    let gap = ""
+    let value = ""
+    if valued {
+        let separator = if full { SETTING_SEPARATOR } else { " " }
+        gap = "${std.text.repeat(" ", column - std.text.str_width(name))}$separator"
+        value = label(item[split + SETTING_SEPARATOR.len()..], width - column - std.text.str_width(separator))
+    }
+    if selected {
+        let text = "$name$gap$value"
+        let pad = if std.text.str_width(text) < width { " " } else { "" }
+        return "$BADGE$marker$text$pad$RESET"
+    }
+    if !valued { return "$marker$COMMAND$name$RESET" }
+    "$marker$COMMAND$name$MUTED$gap\x1b[1m$PRIMARY$value$RESET"
+}
+
+priv fn menu_rows(m: Menu, cols: u64, height: u64, details: [str], settings: bool) -> str {
     let out = "$CLEAR_BELOW\x1b[?25l"
     if height == 0 { return out }
     let shown = if height > 2 { std.num.min(details.len(), height - 2) } else { 0 }
@@ -48,7 +83,10 @@ pub fn Menu.render_with_details(m: Menu, cols: u64, height: u64, details: [str])
     let below: u64 = 0
     if rows >= 2 || m.labels.is_empty() {
         let title = label(m.title, cells)
-        out.push("\x1b[1m$LAVENDER$title$RESET")
+        if settings {
+            let split = title.find(SETTING_SEPARATOR) ?? title.len()
+            out.push("\x1b[1m$PRIMARY${title[0..split]}$RESET$MUTED${title[split..]}$RESET")
+        } else { out.push("\x1b[1m$ACCENT$title$RESET") }
         if m.labels.is_empty() { return out }
         out.push("\r\n")
         below += 1
@@ -75,15 +113,23 @@ pub fn Menu.render_with_details(m: Menu, cols: u64, height: u64, details: [str])
             out.push("\r\n")
             below += 1
         }
-        let name = label(m.labels[i], width)
-        if i == selected { out.push("$LAVENDER$marker$name$RESET") }
-        else { out.push("$indent$name") }
+        if settings {
+            out.push(setting_row(m.labels[i], if i == selected { marker } else { indent }, width, i == selected))
+        } else {
+            let name = label(m.labels[i], width)
+            if i == selected { out.push("$ACCENT$marker$name$RESET") }
+            else { out.push("$indent$name") }
+        }
     }
     if footer {
         let hints = "↑↓ move   Enter select   Esc cancel"
-        if cells < std.text.str_width(hints) { hints = "↑↓ Enter Esc" }
-        out.push("\r\n$MUTED")
-        out.push(prefix(hints, cells))
+        let compact = cells < std.text.str_width(hints)
+        if settings && !compact {
+            out.push("\r\n$PRIMARY↑↓$MUTED move   ${PRIMARY}Enter$MUTED select   ${PRIMARY}Esc$MUTED cancel")
+        } else {
+            out.push("\r\n$MUTED")
+            out.push(prefix(if compact { "↑↓ Enter Esc" } else { hints }, cells))
+        }
         out.push(RESET)
         below += 1
     }

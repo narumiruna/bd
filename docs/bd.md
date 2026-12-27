@@ -72,7 +72,11 @@ Discovery and expansion do not run scripts. Skills can still influence the model
 
 ## Full-screen terminal
 
-`bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. The conversation wraps to the window width, including after a resize. On exit, `bd` restores the previous terminal screen.
+`bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. On exit, `bd` restores the previous terminal screen.
+
+The Blood theme uses a red `◆ bd` label for replies. Your messages appear on the right with a red bar on each line. In a transcript at least 60 columns wide, a message uses up to 72% of the available width. In smaller windows, it can use the full width. Resizing rewraps the conversation without changing the saved text.
+
+Replies start at the left edge. A short line follows each heading when space permits. Inline code has a shaded background. Fenced code uses the full row, including blank lines. Type `/` to see commands. The highlight covers the selected command and its description. In `/settings`, current values line up in a separate column.
 
 The footer shows the actions available now. At an empty idle prompt, look for `/help` and `Ctrl+D exit`. Start typing to see the clear shortcut. While a task runs, `Esc stop` replaces the exit hint. If a menu is open, Esc closes it first. Ctrl+D at an empty prompt during a task shows `Wait or stop to exit`. It does not schedule an exit. In narrow windows, shortcuts take priority over model details.
 
@@ -193,7 +197,7 @@ In `/settings`, select **LaTeX** → **On** or **Off**, or **Mermaid** → **Str
 
 In terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), such as Rex, you can check `bd` from another tab. `bd` automatically sends OSC 7501 when its status changes. It stays `working` across retries, tools, steering and queued follow-ups. Waiting for sign-in input is `blocked` with `kind=auth`. Completion reports `done`, failure that stops the task reports `error`, and cancellation returns to `idle`. A manual `/compact` reports its own result unless you start other work. Background auto compaction does not replace the task status. Reports contain only `app=bd`, the state and, when blocked, the kind. They never include prompts, commands or credentials. Terminals without support should ignore them.
 
-The progress row above the input (the header in compact windows or when scrolling) counts whole seconds from the start of the current turn, including model requests, tools, waits and steering. A queued follow-up starts a new clock. Completion, cancellation and errors clear it. Set `BD_REDUCED_MOTION=1` to hide the spinner without hiding elapsed time. On narrow screens the phase takes priority over the timer.
+The progress row above the input (the header in compact windows or when scrolling) counts whole seconds from the start of the current turn, including model requests, tools, waits and steering. A queued follow-up starts a new clock. Completion, cancellation and errors clear it. A moving pulse indicates activity, not a completion percentage. It shrinks to a spinner when space is limited. Set `BD_REDUCED_MOTION=1` to use a static marker without hiding elapsed time. On narrow screens the phase takes priority over the timer.
 
 `BD_DENSITY=compact` keeps the single-line input style and hides the context meter. `BD_DENSITY=detailed` starts with tool results expanded. By default, bd uses a framed input when there is room. `BD_THEME=mint` switches the header and frame accent to mint. `BD_FILE_LINKS=1` enables OSC 8 file links for successful native file operations with visible relative paths in supported terminals. These link to the machine running bd, so leave this off for remote sessions.
 
@@ -201,7 +205,7 @@ Edit summaries count removed and added lines in the replacement fragments, not t
 
 `BD_THEME=auto` (default) uses the background index in `COLORFGBG` at startup, falling back to dark if unavailable. If your terminal does not advertise its background, start with `BD_THEME=light bd` or `BD_THEME=dark bd`. This changes bd's palette, not the terminal background. Run `uv run --no-project scripts/bd-contrast.py` to check text contrast on both reference themes.
 
-In the transcript, `…` marks the current operation. Two or more consecutive successful inspections fold into one `✓` row. Counts are calls, not unique files: native Read and simple Bash `cat`, `rg`/`grep` and `ls` qualify. A single call stays on its own row. Messages, turn boundaries, writes, edits, other Bash commands, warnings, failures, skips and interruptions split groups. Ctrl+O shows the original commands and results with terminal controls made visible. It does not rerun tools or change the draft or model history.
+In the transcript, `…` marks the current operation. Compact rows align tool names and targets. A failed operation starts with `!` and highlights the reason when there is room. Two or more consecutive successful inspections fold into one `✓` row. Counts are calls, not unique files: native Read and simple Bash `cat`, `rg`/`grep` and `ls` qualify. A single call stays on its own row. Messages, turn boundaries, writes, edits, other Bash commands, warnings, failures, skips and interruptions split groups. Ctrl+O shows the original commands and results with terminal controls made visible. It does not rerun tools or change the draft or model history.
 
 Slash commands are local except for `/skill:name`, which sends a message, and the model summary requested by a normal `/compact`. If another `bd` is updating `~/.bd/`, retry after it finishes. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing.
 

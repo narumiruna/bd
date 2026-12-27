@@ -19,21 +19,37 @@ def contrast(fg, bg):
     return (high + 0.05) / (low + 0.05)
 
 
+# A combined ink/fill sequence is one style, not two interchangeable colors.
+rgb = r'[34]8;2;\d+;\d+;\d+'
 colors = set()
 for folder in ('pkg/bd', 'pkg/tui'):
     for path in (ROOT / folder).glob('*.blood'):
-        if path.name == 'theme.blood' or path.name.endswith('_tests.blood'):
+        # Mermaid chooses its own ink for user-specified fills.
+        if path.name in ('theme.blood', 'diagram_colors.blood') or path.name.endswith('_tests.blood'):
             continue
-        colors.update(re.findall(r'[34]8;2;\d+;\d+;\d+', path.read_text()))
+        colors.update(re.findall(rf'{rgb}(?:;{rgb})?', path.read_text()))
 
 palette = dict(re.findall(r'"([34]8;2;[\d;]+)" => "([34]8;2;[\d;]+)"',
                           (ROOT / 'pkg/bd/theme.blood').read_text()))
-# The decorative header rule is not a text label.
-colors.remove('38;2;93;98;117')
 assert colors == palette.keys(), colors.symmetric_difference(palette)
-for mode, background, styles in [('dark', '21;23;30', colors), ('light', '255;255;255', palette.values())]:
-    text = [s[5:] for s in styles if s.startswith('38;')]
-    surfaces = [background] + [s[5:] for s in styles if s.startswith('48;')]
-    worst = min((contrast(fg, bg), fg, bg) for fg in text for bg in surfaces)
+divider = '38;2;82;82;82'  # Decorative, never used for text.
+frame = '38;2;220;31;58'
+for mode, backgrounds in [('dark', ['10;10;10', '21;23;30']), ('light', ['255;255;255'])]:
+    pairs = []
+    text = []
+    for dark, light in palette.items():
+        style = dark if mode == 'dark' else light
+        if dark == divider:
+            continue
+        if dark == frame:
+            assert all(contrast(style[5:], bg) >= 3 for bg in backgrounds)
+        elif style.startswith('48;'):
+            backgrounds.append(style[5:])
+        elif ';48;2;' in style:
+            pairs.append(style[5:].split(';48;2;'))
+        else:
+            text.append(style[5:])
+    pairs.extend((fg, bg) for fg in text for bg in backgrounds)
+    worst = min((contrast(fg, bg), fg, bg) for fg, bg in pairs)
     print(f'{mode}: minimum {worst[0]:.2f}:1 ({worst[1]} on {worst[2]})')
     assert worst[0] >= 4.5, worst

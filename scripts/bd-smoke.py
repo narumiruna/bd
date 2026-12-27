@@ -763,7 +763,7 @@ def capacity_round(t):
 
 def login_with_debug(t):
     t.send("/settings\r")
-    t.expect("Debug mode  ·  Off")
+    t.expect("Debug mode      ·  Off")
     log = t.root / "home/.bd/debug.log"
     assert not log.exists()
     t.send(UP + ENTER)
@@ -1577,7 +1577,7 @@ def run(t):
     t.start()
     t.expect("\x1b[?1049h", raw=True)
     t.expect("\x1b[?1006h\x1b[?1000h", raw=True)
-    t.expect("bd  /mock/project")
+    t.expect(" ◆ bd   /mock/project")
     t.expect("What would you like to build?")
     t.expect("Project files can be changed automatically")
     t.expect("Bash approval: YOLO")
@@ -1935,7 +1935,7 @@ def run(t):
     assert not (project / "never-written").exists()
     t.send("/settings\r")
     t.expect("Settings  ·  openai-codex")
-    t.expect("Debug mode  ·  On")
+    t.expect("Debug mode      ·  On")
     t.send(UP + ENTER)
     t.expect("→ On")
     t.send(UP + ENTER)
@@ -2022,7 +2022,7 @@ def run(t):
     t.send("sk-original-session\r")
     t.expect("Key saved")
     t.send("/settings\r")
-    t.expect("Debug mode  ·  Off")
+    t.expect("Debug mode      ·  Off")
     t.send(UP + ENTER)
     t.expect("→ Off")
     t.send(DOWN + ENTER)
