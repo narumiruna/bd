@@ -48,14 +48,18 @@ priv fn swap_chat(mut app: App, index: u64) {
     std.mem.swap(mut app.chat, mut app.peers[index])
 }
 
-priv fn focus_agent(mut app: App, id: u64) {
+priv fn peer_index(app: App, id: u64) -> Option<u64> {
     for i in 0..app.peers.len() {
-        if app.peers[i].id != id { continue }
-        dismiss_completion(mut app)
-        swap_chat(mut app, i)
-        app.chat.repeat_delete = false
-        return
+        if app.peers[i].id == id { return .Some(i) }
     }
+    .None
+}
+
+priv fn focus_agent(mut app: App, id: u64) {
+    let i = peer_index(app, id) ?? return
+    dismiss_completion(mut app)
+    swap_chat(mut app, i)
+    app.chat.repeat_delete = false
 }
 
 priv fn valid_agent_name(name: str) -> bool {
@@ -99,25 +103,109 @@ priv fn add_agent(mut app: App, name: str) {
     line(mut app, "  bd  ", "$name · Read-only · Alt+1–9 switch · @Main or @all to send")
 }
 
+// Unlike the foreground indicator, agent controls also cover background summaries.
+priv fn agent_active(chat: Chat) -> bool {
+    chat_busy(chat) || chat.flight.is_some() || chat.compact.active.is_some()
+}
+
+priv fn close_blocker(chat: Chat) -> str {
+    if agent_active(chat) { return BUSY_COMMAND.clone() }
+    if has_draft(chat) { return "Review drafts before closing" }
+    if chat.screen != .Chat { return "Return to chat before closing" }
+    ""
+}
+
+priv fn remove_peer(mut app: App, id: u64) {
+    let i = peer_index(app, id) ?? return
+    let _ = app.peers.swap_remove(i) ?? return
+}
+
 priv fn close_agent(mut app: App) {
     if app.chat.id == MAIN_ID { return line(mut app, "  ! ", "Keep Main open. Switch to a teammate to close it.") }
-    if chat_busy(app.chat) || app.chat.compact.active.is_some() { app.chat.notice = BUSY_COMMAND.clone(); return }
-    if has_draft(app.chat) { app.chat.notice = "Review drafts before closing"; return }
+    app.chat.notice = close_blocker(app.chat)
+    if !app.chat.notice.is_empty() { return }
     let id = app.chat.id
     focus_agent(mut app, MAIN_ID)
-    for i in 0..app.peers.len() {
-        if app.peers[i].id == id { let _ = app.peers.swap_remove(i) ?? return; break }
+    remove_peer(mut app, id)
+}
+
+// As with Esc, join the worker before recording interrupted calls. Only an
+// explicit user stop prevents later messages from starting another turn.
+priv fn cancel_peer(mut app: App, lane: Lane)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { StorageError } {
+    let _ = poll_job(mut app, lane, true)?
+    if app.chat.compact.active.is_some() {
+        if app.chat.compact.trace.take() is .Some(trace) { log_event(mut app, .Finish { trace, outcome: .Cancelled }) }
+        if app.chat.compact.wait_trace.take() is .Some(trace) { log_event(mut app, .Finish { trace, outcome: .Cancelled }) }
+        invalidate_compaction(mut app)
     }
+    let paused = app.chat.paused
+    let screen = app.chat.screen
+    withdraw(mut app)
+    stop(mut app, "Cancelled by Main. Already completed actions are not undone.", .Cancelled)
+    app.chat.paused = paused
+    app.chat.screen = screen
+    save_session(mut app)
+}
+
+priv fn control_agents(mut app: App, call: ai.Call, lanes: [Lane]) -> coding_agent.ToolResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { StorageError } {
+    if app.chat.id != MAIN_ID { return message_error("Only Main can cancel or close agents.") }
+    let args = ai.validate_call(communication_tools(), call) ?? return message_error("Invalid agent tool arguments.")
+    let ids = match agent_targets(app, args) {
+        .Ok(ids) => move ids
+        .Err(reason) => return message_error(reason)
+    }
+    if call.name == "agent_close" {
+        for id in ids {
+            let peer = agent_by_id(app, id) ?? return message_error("Unknown agent ID $id.")
+            let reason = close_blocker(peer)
+            if !reason.is_empty() { return message_error("Cannot close ${peer.name} (#$id): $reason.") }
+        }
+        for id in ids { remove_peer(mut app, id) }
+        return coding_agent.ToolResult { output: "Closed agent IDs: ${std.json.encode(ids)}." }
+    }
+    if call.name != "agent_cancel" { return message_error("Invalid agent control.") }
+    let cancelled: Vec<u64> = []
+    for id in ids {
+        let i = peer_index(app, id) ?? continue
+        if !agent_active(app.peers[i]) { continue }
+        swap_chat(mut app, i)
+        defer swap_chat(mut app, i)
+        let lane = app.chat.lane
+        cancel_peer(mut app, lanes[lane])?
+        cancelled.push(id)
+    }
+    coding_agent.ToolResult { output: "Cancelled agent IDs: ${std.json.encode(cancelled)}." }
+}
+
+@derive(std.Json)
+priv struct AgentInfo {
+    agent_id: u64
+    name: str
+    role: str
+    status: str
+    you: bool
+}
+
+priv fn agent_roster(app: App) -> Vec<AgentInfo> {
+    let agents: Vec<AgentInfo> = []
+    for id in agent_ids(app) {
+        let peer = agent_by_id(app, id) ?? continue
+        agents.push(AgentInfo {
+            agent_id: id, name: peer.name.clone(), you: id == app.chat.id
+            role: if id == MAIN_ID { "writer" } else { "read-only" }
+            status: if agent_active(peer) { "working" } else if peer.paused { "stopped" } else { "idle" }
+        })
+    }
+    agents
 }
 
 priv fn agent_list(app: App) -> str {
     let rows: Vec<str> = []
-    for id in agent_ids(app) {
-        let peer = agent_by_id(app, id) ?? continue
-        let role = if id == MAIN_ID { "writer" } else { "read-only" }
-        let state = if chat_working(peer) { "working" } else if peer.paused { "stopped" } else { "idle" }
-        let you = if id == app.chat.id { " · you" } else { "" }
-        rows.push("${peer.name} · $role · $state$you")
+    for info in agent_roster(app) {
+        let you = if info.you { " · you" } else { "" }
+        rows.push("#${info.agent_id} ${info.name} · ${info.role} · ${info.status}$you")
     }
     std.text.join(rows, "\n")
 }

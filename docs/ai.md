@@ -95,4 +95,6 @@ tool.types.insert("apply", .Boolean)
 
 `ai.validate_call` returns a string map. For a boolean parameter, it accepts only JSON `true` or `false` (not quoted strings) and returns the corresponding text `"true"` or `"false"`. For a list of strings, use `tool.types.insert("names", .StringArray)` with `names` in `parameters`. The validator checks each item and returns the array as JSON text. Decode it with `std.json.decode<Vec<str>>(raw)?`.
 
+For an array of positive integers, use `tool.types.insert("to", .PositiveIntegerArray)` with `to` in `parameters`. Each item must be a JSON integer greater than zero that fits in a `u64`. Decode the returned JSON text with `std.json.decode<Vec<u64>>(raw)?`. Check length and uniqueness in the tool if required.
+
 A reply can contain text, calls, or both. Keep assistant text in the history and append each `.Call` with one matching `.Output { call_id, output }` or `.ImageOutput { call_id, output, image }`. Before dispatch, use `ai.validate_call(tools, call)` to check the name, argument types, and exact keys. Return a tool error for invalid arguments or a denied call. The library does not execute tools. See [the agent loop](../pkg/agent/loop.blood) and [the coding tools](../pkg/coding-agent/tools.blood).

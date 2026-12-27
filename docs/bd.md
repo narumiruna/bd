@@ -34,25 +34,31 @@ To open a teammate manually:
 1. Enter `/agent add Bob`. This opens Bob's tab. It does not send a model request.
 2. Enter `@Main Read the parser and ask Bob to check edge cases. Compare his reply with your findings.` You can keep typing in Bob's tab while Main works. Main can ask Bob directly, and Bob can reply without you forwarding either message.
 3. Click a tab, press **Alt+1** for Main or **Alt+2** for Bob, or enter `/agent switch Main`. The underline marks the selected tab. `●` means working, `○` idle or stopped, and `!` an error. Switching preserves each draft, cursor, input history and scroll position. Background replies do not change the selection.
-4. Enter `/agent list` to check names, permissions and status. To remove Bob, switch to Bob, finish or stop his work, resolve drafts and enter `/agent close`. Main stays open. The tab row disappears when only Main remains.
+4. Enter `/agent list` to check IDs, names, permissions and status. To remove Bob, switch to Bob, finish or stop his work, resolve drafts and enter `/agent close`. Main stays open. The tab row disappears when only Main remains.
 
 Use unique names of up to 24 display columns and 64 UTF-8 bytes. Letters, digits, `-` and `_` are allowed. Names are case-insensitive; `all` is reserved.
 
 **Addressing.** Plain text goes to the selected agent. At the start of a prompt, `@Bob message` goes only to Bob and `@all message` goes to every agent, including the selected one. For example, `@all Review README.md for outdated commands` starts independent requests. Addressed text does not run slash commands, expand skills or attach shell output. Only a matching name or `@all` selects a recipient. Other `@` references keep the usual file completion and go to the current tab if sent. Use a path such as `./Bob` to refer to a file instead.
 
-**Tools for agents.** Main has the following tools from the first request. Teammates can list agents and send messages but cannot start other agents. Each agent’s model prompt lists only its available tools in `<tools>`, followed by `<rules>` and, when applicable, `<skills>`.
+**Tools for agents.** Main has all five tools from the first request. Teammates can list agents and send messages. Each agent’s prompt lists only its available tools in `<tools>`, followed by `<rules>` and, when applicable, `<skills>`.
 
-| Tool | Behavior |
-| --- | --- |
-| `agent_list()` | List all agents, including the caller, with their permissions and status. |
-| `agent_send(to, message)` | Send one message to the named agents. Use an array even for one name: `["Bob"]` or `["Bob", "Amy"]`. If a name is unknown, repeated, stopped or belongs to the sender, no one receives the message. |
-| `agent_spawn(name, task)` | Start one read-only teammate in a background tab. The task is its first message from Main. No other conversation history is copied. |
+| Tool | Available to | Behavior |
+| --- | --- | --- |
+| `agent_list()` | All agents | Return a JSON array with `agent_id`, `name`, `role`, `status` and `you` for each agent. The caller has `you: true`. An agent with a background summary in progress counts as `working`. |
+| `agent_spawn(name, message)` | Main | Open a read-only teammate in the background and send its first message. Example result: `{"agent_id":2,"name":"Bob","message_id":1,"status":"queued"}`. |
+| `agent_send(to, message)` | All agents | Send the same message to one or more agents. To reply, use the incoming `sender_id`, not the message `id`. |
+| `agent_cancel(to)` | Main | Stop current work but keep the tabs, conversations and drafts. Idle agents are unchanged. A new message can start work again. |
+| `agent_close(to)` | Main | Close teammates with no active work, open menus or drafts. Cancel active work first. If the selected tab closes, focus returns to Main. |
 
-Each task or message can contain up to 8,192 UTF-8 bytes. `Queued` confirms that the message entered the inbox, not that the task finished. Look for `↗ Bob` when sending and `↙ Main` when receiving. A normal final answer stays in its own tab. Agents must use `agent_send` to reply to each other.
+Tools use numeric agent IDs, not names. Set `to` to an array of one to eight distinct IDs, such as `[2]` or `[2, 4]`. If any ID is unknown, repeated or belongs to the caller, the entire call fails. Sending to a stopped agent or closing a busy agent also fails for the whole group.
+
+Main is always `1`. IDs belong to the current `bd` run, not to a saved session or a tab position. They survive `/new` and `/reload`. Reopening a name after closing it gives the new agent a new ID. After restarting `bd`, call `agent_list()` again.
+
+Each message must contain non-whitespace text and fit in 8,192 UTF-8 bytes. A queue confirmation means the message reached the inbox. It does not mean the recipient finished the work. Look for `↗ Bob` when sending and `↙ Main` when receiving. A normal final answer stays in its own tab. Agents use `agent_send` for both requests and replies.
 
 An idle recipient starts work on delivery. A busy recipient gets messages in order after outstanding tools finish, before the next model request. Messages do not skip tools or grant user authorization. Only the message and its source are forwarded, not the sender's full history. Messages can still contain file contents and are sent to the provider and saved in plaintext journals. These tabs are not a sandbox.
 
-**Stopping and cost.** After closing menus, **Esc** stops only the selected agent. Ctrl+C clears the input. A stopped agent needs another user prompt before peers can wake it. Agents do not poll the model for messages. Concurrent requests and automatic replies can incur separate charges. Between explicit user prompts, the team can send up to 32 message deliveries (one per recipient, including the first task for a new agent) and start up to 64 foreground model requests, including retries. A new user prompt resets these limits.
+**Stopping and cost.** After closing menus, **Esc** stops only the selected agent. Unlike `agent_cancel`, it prevents peers from waking that agent until you send it another prompt. Ctrl+C clears the input. Agents do not poll the model for messages. Concurrent requests and automatic replies can incur separate charges. Between explicit user prompts, the team can send up to 32 message deliveries (one per recipient, including the first message for a new agent) and start up to 64 foreground model requests, including retries. A new user prompt resets these limits.
 
 Each agent has its own journal. `/new` and `/resume` affect only the selected conversation. The resume picker excludes conversations already open in another tab. Restarting restores one journal at a time, not the team or pending work. Wait for all agents to finish before changing shared settings, using the external editor or quitting. Close teammates before changing the login.
 
@@ -370,4 +376,4 @@ Choose **Off** to stop writing. Other running instances keep their current setti
 
 To operate a disposable bd session step by step, see [Debug the bd terminal from Pi](development.md#debug-the-bd-terminal-from-pi).
 
-After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, the four project tools, concurrent agents, starting teammates from a model request, single- and multi-recipient messages, read-only enforcement, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live OpenAI access.
+After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, the four project tools, concurrent agents, starting, cancelling and closing teammates from model requests, single- and multi-recipient messages, stale agent IDs, read-only enforcement, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live OpenAI access.

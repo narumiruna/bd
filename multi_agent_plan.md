@@ -46,10 +46,12 @@ bd  ~/Projects/bloody                               Ready
 
 ### 3. 讓 Agent 直接傳訊
 
-所有成員都能用 `agent_list()` 列出成員，用 `agent_send(to, message)` 指定一位或多位收件者，例如 `to: ["Bob", "Amy"]`。只有 Main 能用 `agent_spawn(name, task)` 在背景建立唯讀成員並交付任務。使用者仍可在聊天中用 `@bob` 或 `@all` 指定對象。
+所有成員都能用 `agent_list()` 取得成員的 `agent_id`，並用 `agent_send(to, message)` 傳訊或回覆。工具用數字 ID 清單指定一位或多位成員，例如 `to: [2, 4]`。Main 的 ID 是 1。ID 只在這次執行期間有效，關閉後不重用。使用者仍可在聊天中用 `@bob` 或 `@all` 指定對象。
+
+只有 Main 能用 `agent_spawn(name, message)` 在背景建立唯讀成員、送出第一則訊息並取得 `agent_id`。`agent_cancel(to)` 取消指定成員目前的工作，保留分頁和草稿，之後仍可傳訊。`agent_close(to)` 只關閉沒有工作、選單或草稿的成員。兩者都先檢查整份 ID 清單。
 
 1. bd 從工作身分決定寄件者，驗證整份收件者清單並分配訊息 ID。收件者不可重複、包含自己、已停止或不存在；驗證失敗時不送出任何副本。成功代表已入列，不代表對方已完成任務。
-2. 寄件方顯示 `↗ Bob`，收件方顯示 `↙ Main`。只傳指定內容，不複製完整對話。保留訊息來源，不把其他 Agent 的文字當成使用者授權。
+2. 寄件方顯示 `↗ Bob`，收件方顯示 `↙ Main`。只傳指定內容，不複製完整對話。回覆時用 `sender_id` 指定收件者，不把其他 Agent 的文字當成使用者授權。
 3. 收件匣依到達順序交付，每位收件者對每則訊息只處理一次。閒置時由新訊息喚醒，不輪詢模型；忙碌時等既有工具呼叫都有結果後，在下一次模型請求前交付。
 4. 不用 `Steer` 傳遞一般訊息，因為 `pkg/agent/loop.blood` 的 `Session.next()` 會跳過尚未執行的工具。使用者手動停止的 Agent 不因收到訊息自動重啟。
 
@@ -68,4 +70,5 @@ bd  ~/Projects/bloody                               Ready
 - [x] `pkg/bd/agents_tests.blood`：切換時保留草稿、游標、歷史與捲動位置。唯讀成員無法使用 Bash、write 或 edit。
 - [x] `pkg/agent/loop_tests.blood` 與 `pkg/bd/messages_tests.blood`：工具結果先於收件匣交付，訊息依序進入下一次請求一次。只有指定成員收到訊息，停止的成員不自動重啟，團隊受訊息與請求上限約束。
 - [x] `uv run --no-project scripts/bd-smoke.py`：在離線 PTY 同時保留兩個未回覆的請求，模擬雙向傳訊、點擊分頁與停止 Bob，確認 Main 繼續工作。另驗證 Main 透過 `agent_spawn` 建立三位隊友，只向其中兩位傳訊，並收到三位分別送回的結果。
+- [x] `scripts/bd-smoke.py` 的 `agent_control_round`：同時取消兩位隊友不影響第三位，取消後可再傳訊。關閉時保護草稿和目前焦點，同名重建後拒絕舊 ID。
 - [x] 依 [工作區指引](AGENTS.md) 建置執行檔、執行 `blood check` 和 `blood test`。另以 `bd_debug` 驗證中文名稱、指定收件者、縮放與關閉分頁。測試使用模擬回覆，沒有呼叫線上模型。

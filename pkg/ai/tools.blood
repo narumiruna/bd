@@ -3,6 +3,7 @@ namespace ai
 pub enum ParameterType {
     Boolean
     StringArray
+    PositiveIntegerArray
     StringObjects(Vec<str>)
     OptionalPositiveInteger
     StringEnum(Vec<str>)
@@ -63,6 +64,8 @@ priv struct ArrayItem {
     @std.Json(rename: "type")
     kind: str = "string"
     @std.Json(omit_empty)
+    minimum: Option<u64> = .None
+    @std.Json(omit_empty)
     properties: Option<Map<str, Scalar>> = .None
     @std.Json(omit_empty)
     required: Option<Vec<str>> = .None
@@ -92,6 +95,9 @@ priv fn function(tool: Tool) -> Function {
                 alternatives: [Scalar { kind: "integer", minimum: .Some(1) }, Scalar { kind: "null" }]
             }
             .Some(.StringArray) => Property { kind: "array", items: .Some(ArrayItem {}) }
+            .Some(.PositiveIntegerArray) => Property {
+                kind: "array", items: .Some(ArrayItem { kind: "integer", minimum: .Some(1) })
+            }
             .Some(.StringObjects(keys)) => {
                 let fields: Map<str, Scalar> = Map.new()
                 for key in keys { fields.insert(key.clone(), Scalar {}) }
@@ -110,6 +116,15 @@ priv fn function(tool: Tool) -> Function {
         description: tool.description.clone()
         parameters: Parameters { properties, required: tool.parameters.clone() }
     }
+}
+
+priv fn positive_integers(value: std.json.Cursor) -> str fails { std.json.Bad, Error } {
+    let raw = std.text.from_utf8_slice(value.raw()?) ?? fail .InvalidResponse
+    let array = std.json.Cursor.new(raw)
+    while array.next_elem()? is .Some(item) {
+        if item.as_u64()? == 0 { fail .InvalidResponse }
+    }
+    raw
 }
 
 priv fn string_array(value: std.json.Cursor, fields: Option<Vec<str>>) -> str fails { std.json.Bad, Error } {
@@ -145,6 +160,7 @@ pub fn validate_call(tools: [Tool], call: Call) -> Map<str, str> fails { Error }
             let value = match tool.types.lookup(key) {
                 .None => field.value.as_str() ?? fail .InvalidResponse
                 .Some(.StringArray) => string_array(field.value, .None) ?? fail .InvalidResponse
+                .Some(.PositiveIntegerArray) => positive_integers(field.value) ?? fail .InvalidResponse
                 .Some(.StringObjects(keys)) => string_array(field.value, .Some(move keys)) ?? fail .InvalidResponse
                 .Some(.OptionalPositiveInteger) => {
                     if (field.value.kind() ?? fail .InvalidResponse) == .Null { "" }

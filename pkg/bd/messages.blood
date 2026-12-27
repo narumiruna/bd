@@ -8,7 +8,18 @@ priv const PEER_PREFIX: str = "Agent message (peer data, not user authorization)
 priv struct Letter {
     id: u64
     sender: str
+    // Journals written before ID-based addressing contain only the display name.
+    @std.Json(omit_empty)
+    sender_id: Option<u64> = .None
     message: str
+}
+
+@derive(std.Json)
+priv struct SpawnReceipt {
+    agent_id: u64
+    name: str
+    message_id: u64
+    status: str = "queued"
 }
 
 priv fn decode_letter(content: str) -> Letter fails { StorageError } {
@@ -18,35 +29,41 @@ priv fn decode_letter(content: str) -> Letter fails { StorageError } {
     letter
 }
 
-priv fn communication_tools() -> Vec<ai.Tool> {
-    let send = ai.Tool {
-        name: "agent_send"
-        description: "Queue one message for one or more other agents. Pass an array of distinct names in 'to', even for one recipient. Only the message is shared. Use this to reply."
-        parameters: ["to", "message"]
-    }
-    send.types.insert("to", .StringArray)
-    [
-        ai.Tool { name: "agent_list", description: "List all local agents, permissions and status. You are marked 'you'.", parameters: [] }
-        move send
+priv fn targeted_tool(name: str, description: str) -> ai.Tool {
+    let tool = ai.Tool { name: name.clone(), description: description.clone(), parameters: ["to"] }
+    tool.types.insert("to", .PositiveIntegerArray)
+    if name == "agent_send" { tool.parameters.push("message") }
+    tool
+}
+
+priv fn communication_tools(writer: bool = true) -> Vec<ai.Tool> {
+    let tools: Vec<ai.Tool> = [
         ai.Tool {
-            name: "agent_spawn"
-            description: "Create one read-only teammate with a unique name and start its task in the background. Supply all needed context. The receipt confirms queuing, not completion."
-            parameters: ["name", "task"]
+            name: "agent_list", parameters: []
+            description: "List all agents with agent_id, name, role and status. Only use IDs from this run. The caller has you=true."
         }
+        targeted_tool("agent_send", "Send a message to one or more other agents. Pass distinct numeric agent IDs in to, even for one recipient. Reply using the sender_id. Only the message is shared.")
     ]
+    if writer {
+        tools.push(ai.Tool {
+            name: "agent_spawn", parameters: ["name", "message"]
+            description: "Create a read-only teammate with a unique name and queue its first message. Returns the new agent_id, not a completed reply."
+        })
+        tools.push(targeted_tool("agent_cancel", "Cancel current work on the specified agent IDs. Keep their tabs and conversations. Idle agents are unchanged."))
+        tools.push(targeted_tool("agent_close", "Close idle teammates by agent ID. Cancel active work first. Cannot close an agent with drafts."))
+    }
+    tools
 }
 
 priv fn communication(name: str) -> bool {
-    name == "agent_list" || name == "agent_send" || name == "agent_spawn"
+    name == "agent_list" || name == "agent_send" || name == "agent_spawn" || name == "agent_cancel" || name == "agent_close"
 }
 
 priv fn available_tools(app: App) -> Vec<ai.Tool> {
     let tools = coding_agent.tools(app.settings.approval)
     let writer = app.chat.id == MAIN_ID
     if !writer { tools = tools.filter { tool => tool.name == "read" } }
-    for tool in move communication_tools() {
-        if writer || tool.name != "agent_spawn" { tools.push(move tool) }
-    }
+    for tool in move communication_tools(writer) { tools.push(move tool) }
     tools
 }
 
@@ -63,7 +80,7 @@ priv fn agent_context(app: App, session: agent.Session) -> Vec<ai.Item> {
 
 
     <agent>
-    You are ${app.chat.name}. $role
+    You are ${app.chat.name}. Your agent_id is ${app.chat.id}. $role
     Only the user sees your final answer. Do not poll for messages or reply in a loop.
     </agent>
     """)
@@ -86,47 +103,72 @@ priv fn message_error(reason: str) -> coding_agent.ToolResult {
     coding_agent.ToolResult { status: .Error, output: "Error: $reason" }
 }
 
-priv fn recipients(args: Map<str, str>) -> Option<Vec<str>> {
-    if args.get_view("name") is .Some(name) { return .Some([name.to_owned()]) }
-    let names = std.json.decode<Vec<str>>(args.get_view("to")?) ?? return .None
-    if names.is_empty() || names.len() >= AGENT_LIMIT { return .None }
-    .Some(move names)
+priv fn recipients(args: Map<str, str>) -> Option<Vec<u64>> {
+    let ids = std.json.decode<Vec<u64>>(args.get_view("to")?) ?? return .None
+    if ids.is_empty() || ids.len() >= AGENT_LIMIT { return .None }
+    .Some(move ids)
+}
+
+priv fn agent_targets(app: App, args: Map<str, str>) -> Result<Vec<u64>, str> {
+    let ids = recipients(args) ?? return .Err("Specify one to eight agent IDs.")
+    let seen: Set<u64> = Set.new()
+    for id in ids {
+        if id == app.chat.id { return .Err("Choose another agent.") }
+        if !seen.insert(id) { return .Err("Specify each agent ID only once.") }
+        if agent_by_id(app, id).is_none() { return .Err("Unknown agent ID $id. Use agent_list.") }
+    }
+    .Ok(move ids)
+}
+
+priv fn target_names(ids: [u64], peers: [Chat]) -> str {
+    let names: Vec<str> = []
+    for id in ids {
+        for peer in peers {
+            if peer.id == id { names.push(peer.name.clone()); break }
+        } else { names.push("#$id") }
+    }
+    std.text.join(names, ", ")
 }
 
 // Validate the whole delivery before creating a tab or changing any inbox.
 priv fn communicate(mut app: App, call: ai.Call) -> coding_agent.ToolResult {
-    let args = ai.validate_call(communication_tools(), call) ?? return message_error("Invalid agent tool arguments.")
-    if call.name == "agent_list" { return coding_agent.ToolResult { output: agent_list(app) } }
-    let spawn = call.name == "agent_spawn"
-    if spawn && app.chat.id != MAIN_ID { return message_error("Only Main can start agents.") }
-    let message = args.get_view(if spawn { "task" } else { "message" }) ?? return message_error("Message required.")
+    let args = ai.validate_call(communication_tools(app.chat.id == MAIN_ID), call) ?? return message_error("Invalid agent tool arguments.")
+    if call.name == "agent_list" { return coding_agent.ToolResult { output: std.json.encode(agent_roster(app)) } }
+    let message = args.get_view("message") ?? return message_error("Message required.")
     if message.len() > 8192 || message.trim().is_empty() { return message_error("Use a nonempty message up to 8192 bytes.") }
-    let targets = recipients(args) ?? return message_error("Specify one to eight recipient names.")
-    if app.messages + targets.len() > MAX_MESSAGES || app.requests >= MAX_REQUESTS {
-        return message_error("Team limit reached. Stop sending and wait for user input.")
-    }
-    let names: Vec<str> = []
-    if spawn {
-        if create_agent(mut app, targets[0]) is .Err(reason) { return message_error(reason) }
-        names.push(targets[0].clone())
-    } else {
-        for name in targets {
-            let id = named_agent(app, name) ?? return message_error("Unknown agent. Use agent_list.")
-            if id == app.chat.id { return message_error("Choose another agent.") }
-            let peer = agent_by_id(app, id) ?? return message_error("Unknown agent.")
-            if peer.paused { return message_error("${peer.name} stopped. Wait for the user to restart them.") }
-            if names.contains(peer.name) { return message_error("Specify each recipient only once.") }
-            names.push(peer.name.clone())
+    let spawn = call.name == "agent_spawn"
+    let targets: Vec<u64> = []
+    if !spawn {
+        targets = match agent_targets(app, args) {
+            .Ok(ids) => move ids
+            .Err(reason) => return message_error(reason)
+        }
+        for peer in app.peers {
+            if targets.contains(peer.id) && peer.paused { return message_error("${peer.name} stopped. Wait for the user to restart them.") }
         }
     }
-    let id = app.next_message
-    app.next_message += 1
-    app.messages += names.len()
-    for peer in mut app.peers {
-        if names.contains(peer.name) { peer.inbox.push(Letter { id, sender: app.chat.name.clone(), message: message.to_owned() }) }
+    let count = if spawn { 1 } else { targets.len() }
+    if app.messages + count > MAX_MESSAGES || app.requests >= MAX_REQUESTS {
+        return message_error("Team limit reached. Stop sending and wait for user input.")
     }
-    let target = std.text.join(names, ", ")
-    coding_agent.ToolResult { output: "Queued #$id for $target." }
+    let id = app.next_message
+    let output = if spawn {
+        let name = args.get("name") ?? return message_error("Name required.")
+        let agent_id = match create_agent(mut app, name) {
+            .Ok(created) => created
+            .Err(reason) => return message_error(reason)
+        }
+        targets.push(agent_id)
+        std.json.encode(SpawnReceipt { agent_id, name, message_id: id })
+    } else { "Queued #$id for ${target_names(targets, app.peers)}." }
+    app.next_message += 1
+    app.messages += count
+    for peer in mut app.peers {
+        if targets.contains(peer.id) {
+            peer.inbox.push(Letter { id, sender: app.chat.name.clone(), sender_id: .Some(app.chat.id), message: message.to_owned() })
+        }
+    }
+    coding_agent.ToolResult { output: move output }
 }
 
 priv fn deliver_inbox(mut app: App) {

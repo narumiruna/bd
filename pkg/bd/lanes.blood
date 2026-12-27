@@ -59,16 +59,20 @@ priv struct Flight {
     retry: Option<Batch> = .None
 }
 
-priv fn start_job(mut app: App, lane: Lane, project: std.os.Fd, move job: Job) needs { std.sys.Fs, std.sys.Clock } {
+priv fn start_job(mut app: App, lanes: [Lane], project: std.os.Fd, move job: Job)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { StorageError } {
     if job is .Tool { call, .. } && communication(call.name) {
         let trace = start_trace(mut app, operation(job))
-        let result = communicate(mut app, call)
+        let result = if call.name == "agent_cancel" || call.name == "agent_close" {
+            control_agents(mut app, call, lanes)?
+        } else { communicate(mut app, call) }
         let reply = Reply.Tool(move result)
         trace_reply(mut trace, reply)
         let outcome = receive(mut app, move reply)
         log_event(mut app, .Finish { trace, outcome })
         return
     }
+    let lane: view Lane = lanes[app.chat.lane]
     let jobs = dispatch(app.chat.session, move job, project)
     app.chat.working = match jobs[0] {
         .Model { .. } => "Thinking"

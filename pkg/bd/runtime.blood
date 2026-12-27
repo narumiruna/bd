@@ -167,7 +167,7 @@ priv fn advance(mut app: App, lanes: [Lane], project: std.os.Fd, summaries: std.
     }
     if app.chat.job.take() is .Some(job) {
         check_config(app)?
-        if !(job is .Model { .. }) || reserve_request(mut app) { start_job(mut app, lane, project, move job) }
+        if !(job is .Model { .. }) || reserve_request(mut app) { start_job(mut app, lanes, project, move job)? }
         save_session(mut app)
         changed = true
     }
@@ -175,8 +175,8 @@ priv fn advance(mut app: App, lanes: [Lane], project: std.os.Fd, summaries: std.
 }
 
 priv fn polling(app: App) -> bool {
-    if chat_busy(app.chat) || app.chat.compact.active.is_some() { return true }
-    for peer in app.peers { if chat_busy(peer) || peer.compact.active.is_some() { return true } }
+    if agent_active(app.chat) { return true }
+    for peer in app.peers { if agent_active(peer) { return true } }
     false
 }
 
@@ -223,9 +223,17 @@ priv fn pump(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.T
                 redraw = true
             }
             if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
-            for i in 0..app.peers.len() {
+            // A background Main can close several tabs, including the selected
+            // one. Neither the remaining work nor the focus is tied to a slot.
+            let pending = [peer.id for peer in app.peers]
+            for id in pending {
+                let i = peer_index(app, id) ?? continue
+                let selected = app.chat.id
                 swap_chat(mut app, i)
-                defer swap_chat(mut app, i)
+                defer {
+                    if peer_index(app, selected) is .Some(back) { swap_chat(mut app, back) }
+                    else { dismiss_completion(mut app) }
+                }
                 if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
             }
             report_status(mut app)
