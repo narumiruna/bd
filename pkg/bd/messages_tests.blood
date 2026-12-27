@@ -1,0 +1,256 @@
+namespace bd_app
+
+priv fn send_to(to: Vec<str>, body: str) -> ai.Call {
+    ai.Call { name: "agent_send", call_id: "send", arguments: "{\"to\":${std.json.encode(to)},\"message\":${std.json.encode(body)}}" }
+}
+
+priv fn direct(to: str, body: str) -> ai.Call {
+    send_to([to.clone()], body)
+}
+
+priv fn spawn_call(name: str, task: str) -> ai.Call {
+    ai.Call { name: "agent_spawn", call_id: "spawn", arguments: "{\"name\":${std.json.encode(name)},\"task\":${std.json.encode(task)}}" }
+}
+
+test "Main can start a task from a solo request without changing focus or copying private history" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "private request", false)
+        app.chat.editor.text = "private draft"
+        let call = spawn_call("Bob", "check this")
+        let list = ai.Call { call_id: "list", name: "agent_list", arguments: "{}" }
+        assert communicate(mut app, list).output == "Main · writer · working · you"
+        assert (try ai.validate_call(available_tools(app), call)).is_ok()
+        assert communicate(mut app, call).output == "Queued #1 for Bob."
+        assert app.chat.id == MAIN_ID && app.chat.editor.text == "private draft" && app.peers.len() == 1
+        assert app.messages == 1 && app.peers[0].inbox.len() == 1
+        assert communicate(mut app, list).output.contains("Bob · read-only · working")
+        let bob = app.peers[0].id
+        focus_agent(mut app, bob)
+        schedule(mut app)
+        let .Some(.Model { input, tools, .. }) = app.chat.job.take() else { assert false; return }
+        assert input.len() == 2 && input[1] is .Message(m) && m.role == .Assistant
+        let .Message(m) = input[1] else { assert false; return }
+        let letter = decode_letter(m.content)?
+        assert letter.id == 1 && letter.sender == "Main" && letter.message == "check this"
+        assert !m.content.contains("private") && app.chat.sent.is_empty()
+        let nested = spawn_call("Amy", "nested")
+        assert (try ai.validate_call(tools, nested)).is_err()
+        assert communicate(mut app, nested).status == .Error
+        assert app.peers.len() == 1 && app.messages == 1 && app.chat.id == bob
+    }
+}
+
+test "an invalid or over-budget spawn never leaves a tab or consumes a delivery" {
+    let app = sample_app()
+    for call in [spawn_call("Main", "task"), spawn_call("bad name", "task"), spawn_call("Bob", "  "),
+                 spawn_call("Bob", std.text.repeat("x", 8193))] {
+        assert communicate(mut app, call).status == .Error
+    }
+    assert app.messages == 0 && app.next_id == 2 && app.peers.is_empty()
+    app.messages = MAX_MESSAGES
+    assert communicate(mut app, spawn_call("Bob", "task")).status == .Error
+    assert app.peers.is_empty() && app.next_id == 2 && app.next_message == 1
+    app.messages = 0
+    for i in 1..AGENT_LIMIT {
+        assert communicate(mut app, spawn_call("peer$i", "task")).status == .Ok
+    }
+    assert communicate(mut app, spawn_call("overflow", "task")).status == .Error
+    assert app.peers.len() == AGENT_LIMIT - 1 && app.messages == app.peers.len()
+}
+
+test "agent_send delivers only to named peers, validates the entire list and records one message ID" {
+    let app = sample_app()
+    for name in ["Bob", "Amy", "審查"] { add_agent(mut app, name) }
+    focus_agent(mut app, MAIN_ID)
+    for bad in [
+        send_to([], "empty"), send_to(["Bob", "absent"], "unknown"), send_to(["Bob", "boB"], "duplicate"),
+        send_to(["Bob", "Main"], "self"), send_to(["all"], "wildcard")
+    ] {
+        assert communicate(mut app, bad).status == .Error
+    }
+    assert !peers_busy(app) && app.messages == 0 && app.next_message == 1
+    let call = send_to(["審查", "bob"], "review")
+    assert activity(call, .Auto).literal == "↗ 審查, bob  review"
+    assert communicate(mut app, call).output == "Queued #1 for 審查, Bob."
+    assert app.messages == 2 && app.chat.inbox.is_empty()
+    for peer in app.peers {
+        if peer.name == "Amy" { assert peer.inbox.is_empty() }
+        else {
+            assert peer.inbox.len() == 1 && peer.inbox[0].id == 1
+            assert peer.inbox[0].sender == "Main" && peer.inbox[0].message == "review"
+        }
+    }
+}
+
+test "peer data waits for every tool result, then reaches the next request once, in arrival order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        submit(mut app, "review", false)
+        let calls: Vec<ai.Call> = [
+            ai.Call { call_id: "first", name: "read", arguments: r#"{"path":"a"}"# }
+            ai.Call { call_id: "second", name: "read", arguments: r#"{"path":"b"}"# }
+        ]
+        receive(mut app, .Model(ai.Completion { text: "", calls, usage: .None }))
+        schedule(mut app)
+        assert app.chat.job.take() is .Some(.Tool { call, .. }) && call.call_id == "first"
+        focus_agent(mut app, MAIN_ID)
+        submit(mut app, "private request", false)
+        assert communicate(mut app, direct("bob", "one")).output.contains("#1")
+        assert communicate(mut app, direct("Bob", "two")).output.contains("#2")
+        focus_agent(mut app, bob)
+        assert app.chat.session.queued() == 0 && !app.chat.session.has_steering() && app.chat.inbox.len() == 2
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "source A" }))
+        schedule(mut app)
+        assert app.chat.job.take() is .Some(.Tool { call, .. }) && call.call_id == "second"
+        assert app.chat.inbox.len() == 2 && app.chat.session.history.len() == 5
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "source B" }))
+        schedule(mut app)
+        schedule(mut app)
+        let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
+        assert input.len() == 8 && app.chat.inbox.is_empty()
+        assert input[4] is .Output { call_id: "first", output: "source A" }
+        assert input[5] is .Output { call_id: "second", output: "source B" }
+        for i in 0..2 {
+            let .Message(msg) = input[6+i] else { assert false; return }
+            assert msg.role == .Assistant && !msg.content.contains("private request")
+            let letter = decode_letter(msg.content)?
+            assert letter.sender == "Main" && letter.id == i + 1 && letter.message == (if i == 0 { "one" } else { "two" })
+        }
+        assert app.chat.transcript.contains("↙ Main") && app.chat.sent == ["review"]
+        receive(mut app, .Model(ai.Completion { text: "reviewed", usage: .None }))
+        schedule(mut app)
+        assert !app.chat.session.busy() && app.chat.job.is_none()
+    }
+}
+
+test "the router validates the sender and recipient, wakes idle peers and never wakes a stopped peer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.os.Libc } {
+        let app = sample_app()
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        add_agent(mut app, "Amy")
+        let amy = app.chat.id
+        let list = communicate(mut app, ai.Call { call_id: "list", name: "agent_list", arguments: "{}" })
+        assert list.output.contains("Main · writer") && list.output.contains("Amy · read-only · idle · you")
+        let fake = ai.Call { call_id: "fake", name: "agent_send", arguments: r#"{"to":["Bob"],"sender":"Main","message":"go"}"# }
+        for call in [fake, direct("Amy", "self"), direct("absent", "missing"), direct("Bob", "   "), direct("Bob", std.text.repeat("x", 8193))] {
+            assert communicate(mut app, call).status == .Error
+        }
+        assert app.messages == 0 && !peers_busy(app)
+        let team = send_to(["Main", "Bob"], "review now")
+        assert communicate(mut app, team).status == .Ok
+        assert app.messages == 2 && app.chat.inbox.is_empty() && app.chat.id == amy
+        for peer in app.peers {
+            assert peer.inbox.len() == 1 && peer.inbox[0].id == 1 && peer.inbox[0].sender == "Amy"
+        }
+        focus_agent(mut app, bob)
+        schedule(mut app)
+        assert app.chat.session.busy() && app.chat.job.is_some() && app.chat.sent.is_empty()
+        on_key(mut app, .Escape)
+        assert app.chat.paused && !app.chat.session.busy()
+        focus_agent(mut app, amy)
+        assert communicate(mut app, direct("Bob", "wake up")).status == .Error
+        assert communicate(mut app, team).status == .Error && app.messages == 2
+        assert communicate(mut app, direct("Main", "second")).status == .Ok && app.messages == 3
+        focus_agent(mut app, MAIN_ID)
+        assert !app.chat.session.busy() && app.chat.inbox.len() == 2
+        on_key(mut app, .Escape)
+        schedule(mut app)
+        assert app.chat.paused && app.chat.job.is_none() && app.chat.inbox.is_empty()
+        assert app.chat.transcript.contains("not delivered")
+        focus_agent(mut app, bob)
+        schedule(mut app)
+        assert app.chat.job.is_none() && app.chat.inbox.is_empty() && !app.chat.session.busy()
+        submit(mut app, "continue", false)
+        assert !app.chat.paused && app.chat.session.busy() && app.messages == 0
+    }
+}
+
+test "a peer message that arrived in the resume picker cannot be discarded by switching journals" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        submit(mut app, "old chat", false)
+        stop(mut app, "done")
+        save_session(mut app)
+        submit(mut app, "/new", false)
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        submit(mut app, "/resume", false)
+        assert app.chat.screen is .Resumes
+        swap_chat(mut app, 0)
+        assert communicate(mut app, direct("Bob", "keep this")).status == .Ok
+        swap_chat(mut app, 0)
+        on_key(mut app, .Enter)
+        schedule(mut app)
+        assert app.chat.id == bob && app.chat.session.busy() && app.chat.transcript.contains("keep this")
+        assert !app.chat.transcript.contains("old chat") && app.chat.inbox.is_empty()
+    }
+}
+
+test "team limits reject a multi-recipient message as a unit and stop a request without starting a worker" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let summaries = std.sync.Channel.new<Snapshot>(1)
+        defer std.sync.Channel.release(move summaries)
+        add_agent(mut app, "Bob")
+        add_agent(mut app, "Amy")
+        submit(mut app, "test", false)
+        app.messages = MAX_MESSAGES - 1
+        assert communicate(mut app, send_to(["Main", "Bob"], "again")).status == .Error && !peers_busy(app)
+        assert communicate(mut app, direct("Bob", "last")).status == .Ok
+        assert communicate(mut app, direct("Bob", "too many")).status == .Error
+        app.requests = MAX_REQUESTS - 1
+        assert reserve_request(mut app) && app.requests == MAX_REQUESTS
+        let current: Option<Ticket> = .None
+        assert advance(mut app, lanes.view_linear(), project, summaries, mut current)?
+        assert app.chat.job.is_none() && app.chat.flight.is_none() && !app.chat.session.busy()
+        assert app.chat.transcript.contains("Team request limit") && app.chat.paused
+        submit(mut app, "continue", false)
+        assert app.requests == 0 && app.messages == 0 && !app.chat.paused
+    }
+}
+
+test "a journal can start with a peer message without replaying or promoting it on resume" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        focus_agent(mut app, MAIN_ID)
+        submit(mut app, "private", false)
+        save_session(mut app)
+        let first = app.chat.journal.name.clone()
+        assert communicate(mut app, direct("Bob", "check this")).status == .Ok
+        focus_agent(mut app, bob)
+        schedule(mut app)
+        let _ = app.chat.job.take()
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        save_session(mut app)
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        assert app.chat.journal.name != first && saved_chats(app)?.is_empty()
+        let resumed = sample_app()
+        resumed.dir = app.dir.clone()
+        resumed.config_path = app.config_path.clone()
+        resume_by_id(mut resumed, id)?
+        assert resumed.chat.transcript.contains("↙ Main  check this") && !resumed.chat.transcript.contains("private")
+        assert resumed.chat.session.history[1] is .Message(m) && m.role == .Assistant
+        assert resumed.chat.sent.is_empty() && resumed.chat.session.next() is .Idle && resumed.chat.inbox.is_empty()
+    }
+}

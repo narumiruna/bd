@@ -1,0 +1,156 @@
+namespace bd_app
+
+test "agent tabs preserve drafts, caret, recall, scroll and jobs; background work blocks exit" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "private prompt", false)
+        schedule(mut app)
+        for i in 0..40 { line(mut app, "", "line $i") }
+        let _ = frame(mut app, 80, 14)
+        on_key(mut app, .PageUp)
+        on_key(mut app, .Text("abc"))
+        on_key(mut app, .Left)
+        assert app.chat.transcript.scrolled()
+        add_agent(mut app, "審查")
+        assert app.chat.sent.is_empty() && app.chat.editor.text.is_empty() && app.chat.job.is_none()
+        assert !app.chat.transcript.scrolled() && !app.chat.transcript.contains("private prompt")
+        assert program_status(app) == .Working && exit_blocker(app) == BUSY_EXIT
+        submit(mut app, "/model", false)
+        assert app.chat.screen is .Chat && app.chat.notice == BUSY_COMMAND
+        let _ = frame(mut app, 80, 14)
+        on_key(mut app, .Text("def"))
+        on_key(mut app, .Click { col: 3, row: 2 })
+        assert app.chat.name == "Main" && app.chat.transcript.scrolled() && app.chat.job.is_some()
+        assert app.chat.sent == ["private prompt"] && app.chat.editor.text == "abc" && app.chat.editor.position() == 2
+        on_key(mut app, .Escape)
+        assert !app.chat.session.busy() && exit_blocker(app).contains("審查")
+        on_key(mut app, .AltDigit(2))
+        assert app.chat.editor.text == "def" && app.chat.sent.is_empty() && !app.chat.paused
+    }
+}
+
+test "agent names are unique and bounded; closing cannot remove Main or running agents or lose drafts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "/agent close", false)
+        for invalid in ["", "Main", "mAin", "AlL", "two words", "a\x1b[31m", "a/b", "@b", std.text.repeat("審", 13)] {
+            add_agent(mut app, invalid)
+        }
+        assert app.peers.is_empty() && app.chat.name == "Main"
+        for i in 1..AGENT_LIMIT { submit(mut app, "/agent add reviewer-$i", false) }
+        add_agent(mut app, "overflow")
+        let id = app.chat.id
+        let lane = app.chat.lane
+        assert id == AGENT_LIMIT && app.peers.len() == AGENT_LIMIT - 1
+        submit(mut app, "work", false)
+        submit(mut app, "/agent close", false)
+        assert app.chat.id == id && app.chat.session.busy()
+        stop(mut app, "stop", .Cancelled)
+        app.chat.editor.text = "draft"
+        close_agent(mut app)
+        assert app.chat.id == id
+        let _ = app.chat.editor.take()
+        close_agent(mut app)
+        assert app.chat.id == MAIN_ID && agent_by_id(app, id).is_none()
+        add_agent(mut app, "new")
+        assert app.chat.lane == lane && app.chat.id > id && !app.chat.paused && app.chat.session.history.len() == 1
+    }
+}
+
+test "closing after a history edit keeps the parked draft and the tab that owns it" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        add_agent(mut app, "Bob")
+        app.chat.sent.push("old")
+        on_key(mut app, .Text("parked"))
+        on_key(mut app, .Up)
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Text("/agent close"))
+        on_key(mut app, .Enter)
+        assert app.chat.name == "Bob" && app.chat.editor.text == "parked" && app.chat.notice.contains("draft")
+    }
+}
+
+test "invalidating a shared model clears a peer's summary without accepting the old ticket" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        submit(mut app, std.text.repeat("long request ", 100), false)
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        manual_compact(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        assert app.chat.foreground is .Compacting && snapshot.ticket.owner == bob
+        focus_agent(mut app, MAIN_ID)
+        assert program_status(app) == .Working && agent_list(app).contains("Bob · read-only · working")
+        select_model(mut app, "gpt-5.4-mini")
+        assert program_status(app) != .Working
+        route_summary(mut app, handoff_result(snapshot.ticket))
+        assert app.chat.id == MAIN_ID && app.chat.session.generation() == 0
+        let .Some(peer) = agent_by_id(app, bob) else { assert false; return }
+        assert peer.foreground is .Idle && peer.compact.active.is_none() && peer.session.generation() == 0
+    }
+}
+
+test "addressed user prompts keep focus and drafts and cannot run commands or transfer attached shell data" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        submit(mut app, "/new", false)
+        let sizes: Vec<(u64, u64)> = [(100, 24), (42, 12)]
+        for (cols, rows) in sizes {
+            let page = frame(mut app, cols, rows)
+            assert page.contains("Read-only · Only Main edits or runs Bash")
+            assert !page.contains("Auto-edit: on") && !page.contains("changed automatically")
+        }
+        on_key(mut app, .Text("!touch not-run"))
+        assert frame(mut app, 100, 24).contains(MAIN_SHELL_ONLY)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.local_shell.is_empty() && app.chat.notice.contains("Main")
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Text("unfinished"))
+        on_key(mut app, .AltDigit(1))
+        app.chat.attachment = "private shell output"
+        submit(mut app, "@bob sk-DO-NOT-SEND", false)
+        assert !peers_busy(app)
+        on_key(mut app, .Text("@Bob /exit"))
+        on_key(mut app, .Enter)
+        assert app.chat.id == MAIN_ID && !app.chat.session.busy() && app.chat.session.history.len() == 1
+        assert app.lifecycle is .Running && app.chat.attachment == "private shell output"
+        submit(mut app, "@all shared request", true)
+        assert app.chat.session.history[1] is .Message(m) && m.role == .User && m.content == "shared request"
+        assert app.chat.attachment == "private shell output"
+        focus_agent(mut app, bob)
+        assert app.chat.session.history[1] is .Message(m) && m.role == .User && m.content == "/exit"
+        assert app.chat.editor.text == "unfinished" && app.chat.session.queued() == 1 && !app.chat.session.has_steering()
+        assert app.chat.session.queued_input(0) is .Some(q) && q.follow && q.text == "shared request"
+    }
+}
+
+test "a teammate cannot execute Bash or mutate files even with valid forged tool calls" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-peer") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let gate = login_gate()
+            defer std.sync.Channel.release(move gate)
+            let pending = std.sync.Mutex.new<str>("")
+            defer { let _ = std.sync.Mutex.into_inner(move pending) }
+            std.sys.write_text("$root/original", "old")?
+            for call in [
+                ai.Call { call_id: "b", name: "bash", arguments: r#"{"command":"touch forbidden"}"# }
+                ai.Call { call_id: "w", name: "write", arguments: r#"{"path":"forbidden","content":"written"}"# }
+                ai.Call { call_id: "e", name: "edit", arguments: r#"{"path":"original","edits":[{"old_text":"old","new_text":"new"}]}"# }
+            ] {
+                assert (try coding_agent.arguments(call, .Yolo)).is_ok()
+                let job = Job.Tool { call: call.clone(), approval: .Yolo }
+                assert work(job, project, "$root/.bd", pending, gate, .None, true) is .Tool(r) && r.status == .Error && r.output.contains("Read-only")
+            }
+            assert !std.sys.Fs.exists("$root/forbidden")? && std.sys.Fs.read_text("$root/original")? == "old"
+        }?
+    }
+}

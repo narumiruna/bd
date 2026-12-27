@@ -1,7 +1,7 @@
 namespace bd_app
 
 priv enum Job {
-    Model { model: ai.Model, effort: Option<ai.Effort>, input: Vec<ai.Item>, binding: Option<[u8; 32]>, approval: coding_agent.Approval }
+    Model { model: ai.Model, effort: Option<ai.Effort>, input: Vec<ai.Item>, tools: Vec<ai.Tool>, binding: Option<[u8; 32]>, approval: coding_agent.Approval }
     Tool { call: ai.Call, approval: coding_agent.Approval }
     Login { login: ai.Login, callback: str }
 }
@@ -18,13 +18,30 @@ priv fn buffer_text(pending: std.sync.Mutex<str>, delta: str) {
     pending.with { mut text => text.push(delta) }
 }
 
-priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, skill: Option<coding_agent.Skill> = .None) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+// Serialize only login lookup/rotation. Channel waiters can be cancelled
+// without waiting for another lane's token refresh or stopping its request.
+priv fn login_gate() -> std.sync.Channel<bool> {
+    let gate = std.sync.Channel.new<bool>(1)
+    let _ = gate.try_send(true)
+    move gate
+}
+
+priv fn model_login(gate: std.sync.Channel<bool>, dir: str, provider: ai.Provider, binding: Option<[u8; 32]>, refresh: bool)
+    -> ai.Credential needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { StorageError } {
+    let _ = gate.recv() ?? fail .StorageBusy
+    defer { let _ = gate.try_send(true) }
+    if !refresh { return borrowed_login(dir, provider, binding)? }
+    borrowed_login(dir, provider, binding) ?? current_credential(dir, provider, binding)?
+}
+
+priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, gate: std.sync.Channel<bool>,
+    skill: Option<coding_agent.Skill> = .None, read_only: bool = false) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
     match job {
-        .Model { model, effort, input, binding, approval } => {
-            let credential = borrowed_login(dir, model.provider, binding) ?? current_credential(dir, model.provider, binding) catch {
+        .Model { model, effort, input, tools, binding, .. } => {
+            let credential = model_login(gate, dir, model.provider, binding, true) catch {
                 e => return .Storage(e)
             }
-            let result = try ai.respond_stream_with_diagnostics(model, credential, input, coding_agent.tools(approval), effort, true) { delta =>
+            let result = try ai.respond_stream_with_diagnostics(model, credential, input, tools, effort, true) { delta =>
                 buffer_text(pending, delta)
             }
             match move result {
@@ -32,7 +49,10 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
                 .Err(e) => .Error(e)
             }
         }
-        .Tool { call, approval } => .Tool(approval.run_with_skill(call, project, dir, skill))
+        .Tool { call, approval } => {
+            if read_only && call.name != "read" { return .Tool(message_error("Read-only agent. Only Main can change files or run Bash.")) }
+            .Tool(approval.run_with_skill(call, project, dir, skill))
+        }
         .Login { login, callback } => .Login(try ai.finish_login(login, callback))
     }
 }
@@ -40,9 +60,9 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
 priv const SKIP_FAILED: str = "Skipped: an earlier action failed. Reassess before continuing."
 
 priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome needs { std.sys.Fs } {
-    let active = app.active.take()
-    if active.is_some() { app.transcript.dismiss_preview() }
-    app.working = ""
+    let active = app.chat.active.take()
+    if active.is_some() { app.chat.transcript.dismiss_preview() }
+    app.chat.working = ""
     match move reply {
         .Storage(e) => {
             if e is .LoginRequired || e is .LoginChanged { app.binding = .None; invalidate_compaction(mut app) }
@@ -70,41 +90,41 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
             .Provider(e)
         }
         .Model(response) => {
-            if app.compact.sent_generation == app.session.generation() {
-                app.compact.measured_at = app.session.history.len()
-                app.compact.measured = if response.usage is .Some(u) { std.num.min(u.input_tokens, 10000000) } else { 0 }
+            if app.chat.compact.sent_generation == app.chat.session.generation() {
+                app.chat.compact.measured_at = app.chat.session.history.len()
+                app.chat.compact.measured = if response.usage is .Some(u) { std.num.min(u.input_tokens, 10000000) } else { 0 }
             }
-            app.streaming = ""
-            if !response.text.is_empty() { app.transcript.push_markdown(ASSISTANT, response.text, rendering(app.settings)) }
-            else { app.transcript.dismiss_preview() }
+            app.chat.streaming = ""
+            if !response.text.is_empty() { app.chat.transcript.push_markdown(ASSISTANT, response.text, rendering(app.settings)) }
+            else { app.chat.transcript.dismiss_preview() }
             // Steering continues this turn; only a follow-up starts a new clock.
-            if response.calls.is_empty() && !app.session.has_steering() {
-                if app.turn_start.is_some() && (app.elapsed >= 1_000_000_000 || !app.changed.is_empty()) {
-                    let files = if app.changed.is_empty() { "" } else if app.changed.len() == 1 { " · 1 file updated" }
-                        else { " · ${app.changed.len()} files updated" }
-                    app.transcript.push_compact("✓ Completed in ${app.elapsed / 1_000_000_000}s$files")
+            if response.calls.is_empty() && !app.chat.session.has_steering() {
+                if app.chat.turn_start.is_some() && (app.chat.elapsed >= 1_000_000_000 || !app.chat.changed.is_empty()) {
+                    let files = if app.chat.changed.is_empty() { "" } else if app.chat.changed.len() == 1 { " · 1 file updated" }
+                        else { " · ${app.chat.changed.len()} files updated" }
+                    app.chat.transcript.push_compact("✓ Completed in ${app.chat.elapsed / 1_000_000_000}s$files")
                 }
-                app.transcript.end_group()
-                app.turn_start = .None
-                app.elapsed = 0
+                app.chat.transcript.end_group()
+                app.chat.turn_start = .None
+                app.chat.elapsed = 0
             }
-            app.session.reply(move response)
-            app.action_failed = false
+            app.chat.session.reply(move response)
+            app.chat.action_failed = false
             update_percent(mut app)
             .Ok
         }
         .Tool(result) => {
             let display = active ?? Activity { tool: "Tool", literal: "Tool" }
-            if result.status == .Error && display.tool != "Read" { app.action_failed = true }
+            if result.status == .Error && display.tool != "Read" { app.chat.action_failed = true }
             let output = coding_agent.text_output(result.status, move result.output)
-            let outcome = completed(mut app.transcript, display, output, result.status, result.truncated)
+            let outcome = completed(mut app.chat.transcript, display, output, result.status, result.truncated)
             if outcome is .Ok && (display.tool == "Edit" || display.tool == "Write") && !display.file.is_empty() {
-                let _ = app.changed.insert(display.file.clone())
+                let _ = app.chat.changed.insert(display.file.clone())
             }
-            if move result.image is .Some(image) { app.session.image_result(move output, move image) }
+            if move result.image is .Some(image) { app.chat.session.image_result(move output, move image) }
             else {
-                if !app.journal.failed { app.journal.results.push_back(ResultInfo { status: result.status, truncated: result.truncated, at: app.session.history.len() }) }
-                app.session.result(move output)
+                if !app.chat.journal.failed { app.chat.journal.results.push_back(ResultInfo { status: result.status, truncated: result.truncated, at: app.chat.session.history.len() }) }
+                app.chat.session.result(move output)
             }
             outcome
         }
@@ -112,27 +132,33 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
 }
 
 priv fn schedule(mut app: App) {
-    if app.job.is_some() || (app.screen != .Chat && app.screen != .Drafts) || !app.session.busy() { return }
-    let before = app.session.history.len()
-    if app.compact.waiting && app.compact.active.is_some() { return }
-    let step = if app.compact.waiting { agent.Step.Model } else { app.session.next_named(mut app.skill_commands) }
-    while step is .Tool(call) && app.action_failed && call.name != "read" {
-        app.session.result(SKIP_FAILED.clone())
-        step = app.session.next_named(mut app.skill_commands)
+    if app.chat.job.is_some() || app.chat.flight.is_some() || (app.chat.screen != .Chat && app.chat.screen != .Drafts) || !chat_busy(app.chat) { return }
+    let before = app.chat.session.history.len()
+    if app.chat.compact.waiting && app.chat.compact.active.is_some() { return }
+    let step = if app.chat.compact.waiting { agent.Step.Model } else { app.chat.session.next_named(mut app.chat.skill_commands) }
+    while step is .Tool(call) && app.chat.action_failed && call.name != "read" {
+        app.chat.session.result(SKIP_FAILED.clone())
+        step = app.chat.session.next_named(mut app.chat.skill_commands)
     }
-    if !(step is .Tool(_)) { app.action_failed = false }
+    if !(step is .Tool(_)) {
+        app.chat.action_failed = false
+        if !app.chat.paused && !app.chat.inbox.is_empty() {
+            deliver_inbox(mut app)
+            step = .Model
+        }
+    }
     show_undispatched(mut app, before)
-    for i in before..app.session.history.len() {
-        if app.session.history[i] is .Message(msg) && msg.role == .User {
-            app.transcript.push_prompt(app.skill_commands.get_view(i) ?? msg.content, "", rendering(app.settings))
+    for i in before..app.chat.session.history.len() {
+        if app.chat.session.history[i] is .Message(msg) && msg.role == .User {
+            app.chat.transcript.push_prompt(app.chat.skill_commands.get_view(i) ?? msg.content, "", rendering(app.settings))
         }
     }
     match move step {
         .Idle => {
-            if app.notice == BUSY_COMMAND || app.notice == BUSY_EXIT { app.notice = "" }
-            app.turn_start = .None
-            app.elapsed = 0
-            app.foreground = .Done
+            if app.chat.notice == BUSY_COMMAND || app.chat.notice == BUSY_EXIT { app.chat.notice = "" }
+            app.chat.turn_start = .None
+            app.chat.elapsed = 0
+            app.chat.foreground = .Done
         }
         .Model => {
             let provider = active_provider(app) ?? {
@@ -147,9 +173,9 @@ priv fn schedule(mut app: App) {
         }
         .Tool(call) => {
             let approval = app.settings.approval
-            app.active = .Some(activity(call, approval))
+            app.chat.active = .Some(activity(call, approval))
             preview_tools(mut app)
-            app.job = .Some(.Tool { call, approval })
+            app.chat.job = .Some(.Tool { call, approval })
         }
     }
 }

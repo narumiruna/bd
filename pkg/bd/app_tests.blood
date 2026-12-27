@@ -13,8 +13,8 @@ test "OAuth HTTP failures give sign-in guidance rather than model selection" {
             let app = sample_app()
             let outcome = receive(mut app, .Login(.Err(.Http { status })))
             assert outcome is .Provider(.Http { status: code }) && code == status
-            assert app.transcript.contains("sign-in failed (HTTP $status)") && app.transcript.contains("/login")
-            assert !app.transcript.contains("/model") && program_status(app) == .Error
+            assert app.chat.transcript.contains("sign-in failed (HTTP $status)") && app.chat.transcript.contains("/login")
+            assert !app.chat.transcript.contains("/model") && program_status(app) == .Error
         }
     }
 }
@@ -32,17 +32,17 @@ test "slash commands stay local; cancelled sign-in never exposes credentials or 
         for command in ["/login", "/settings", "/model", "/unknown"] {
             submit(mut app, command, false)
             on_key(mut app, .Escape)
-            assert app.screen is .Chat
+            assert app.chat.screen is .Chat
         }
         submit(mut app, "/login", false)
         on_key(mut app, .Down)
         on_key(mut app, .Enter)
         on_key(mut app, .Text("sk-test-secret"))
-        assert app.screen is .ApiKey
+        assert app.chat.screen is .ApiKey
         on_key(mut app, .Escape)
-        assert app.editor.text.is_empty() && !app.transcript.contains("sk-test-secret")
-        assert app.settings.model == "gpt-5.4" && app.session.history.len() == 1
-        assert !app.session.busy() && app.job.is_none()
+        assert app.chat.editor.text.is_empty() && !app.chat.transcript.contains("sk-test-secret")
+        assert app.settings.model == "gpt-5.4" && app.chat.session.history.len() == 1
+        assert !app.chat.session.busy() && app.chat.job.is_none()
     }
 }
 
@@ -51,19 +51,19 @@ test "/new clears the conversation and recall history but keeps the account and 
         let app = sample_app()
         submit(mut app, "first", false)
         submit(mut app, "/new", false)
-        assert app.session.busy() && app.transcript.contains("first")
+        assert app.chat.session.busy() && app.chat.transcript.contains("first")
         schedule(mut app)
-        assert app.job.take() is .Some(.Model { .. })
+        assert app.chat.job.take() is .Some(.Model { .. })
         receive(mut app, .Model(ai.Completion { text: "done", usage: .None, calls: [] }))
         schedule(mut app)
-        assert app.session.history.len() > 1
+        assert app.chat.session.history.len() > 1
         on_key(mut app, .Text("/n"))
         on_key(mut app, .Enter)
-        assert app.session.history.len() == 1 && !app.session.busy()
-        assert app.transcript.is_empty() && app.job.is_none()
+        assert app.chat.session.history.len() == 1 && !app.chat.session.busy()
+        assert app.chat.transcript.is_empty() && app.chat.job.is_none()
         assert app.binding.is_some() && app.settings.model == "gpt-5.4"
         on_key(mut app, .Up)
-        assert app.editor.text.is_empty()
+        assert app.chat.editor.text.is_empty()
     }
 }
 
@@ -72,16 +72,16 @@ test "busy commands do not alter model, steers and follow-ups are cancelled on f
         let app = sample_app()
         submit(mut app, "read first", false)
         schedule(mut app)
-        assert app.job.take() is .Some(.Model { model, .. }) && model.id == "gpt-5.4"
+        assert app.chat.job.take() is .Some(.Model { model, .. }) && model.id == "gpt-5.4"
         submit(mut app, "/model", false)
         submit(mut app, "next", true)
         submit(mut app, "correction", false)
-        assert app.screen is .Chat && app.session.queued() == 2
+        assert app.chat.screen is .Chat && app.chat.session.queued() == 2
         receive(mut app, request_error(.Http { status: 401 }))
         schedule(mut app)
-        assert app.job.is_none() && !app.session.busy()
-        assert app.transcript.contains("not sent") && app.transcript.contains("correction")
-        assert app.transcript.contains("/login")
+        assert app.chat.job.is_none() && !app.chat.session.busy()
+        assert app.chat.transcript.contains("not sent") && app.chat.transcript.contains("correction")
+        assert app.chat.transcript.contains("/login")
     }
 }
 
@@ -90,7 +90,7 @@ test "YOLO and project files run without a menu and return one result per call" 
         let app = sample_app()
         submit(mut app, "change", false)
         schedule(mut app)
-        assert app.job.take() is .Some(.Model { approval: .Yolo, .. })
+        assert app.chat.job.take() is .Some(.Model { approval: .Yolo, .. })
         let cmd = ai.Call { name: "bash", call_id: "cmd", arguments: r#"{"command":"printf ok"}"# }
         let file = ai.Call { name: "write", call_id: "file", arguments: r#"{"path":"a","content":"ok"}"# }
         let change = ai.Call { name: "edit", call_id: "change", arguments: r#"{"path":"a","old_text":"ok","new_text":"done"}"# }
@@ -98,13 +98,13 @@ test "YOLO and project files run without a menu and return one result per call" 
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [cmd, file, change, next] }))
         for id in ["cmd", "file", "change", "next"] {
             schedule(mut app)
-            assert app.screen is .Chat
-            assert app.job.take() is .Some(.Tool { call, approval: .Yolo }) && call.call_id == id
+            assert app.chat.screen is .Chat
+            assert app.chat.job.take() is .Some(.Tool { call, approval: .Yolo }) && call.call_id == id
             receive(mut app, .Tool(coding_agent.ToolResult { output: "ok" }))
-            assert app.session.history[app.session.history.len() - 1] is .Output { call_id, .. } && call_id == id
+            assert app.chat.session.history[app.chat.session.history.len() - 1] is .Output { call_id, .. } && call_id == id
         }
         schedule(mut app)
-        assert app.job.take() is .Some(.Model { input, .. }) && input.len() == 10
+        assert app.chat.job.take() is .Some(.Model { input, .. }) && input.len() == 10
     }
 }
 
@@ -117,9 +117,9 @@ test "Auto skip and invalid calls continue the same task without extra model tur
             app.settings.approval = .Auto
             submit(mut app, "check", false)
             schedule(mut app)
-            assert app.job.take() is .Some(.Model { approval: .Auto, .. })
+            assert app.chat.job.take() is .Some(.Model { approval: .Auto, .. })
             submit(mut app, "/settings", false)
-            assert app.screen is .Chat && app.notice == BUSY_COMMAND && !app.transcript.contains("Finish the task")
+            assert app.chat.screen is .Chat && app.chat.notice == BUSY_COMMAND && !app.chat.transcript.contains("Finish the task")
             let skip = ai.Call {
                 name: "bash", call_id: "a"
                 arguments: r#"{"reason":"Not needed","risk":"unknown","approved":false,"command":"> marker"}"#
@@ -128,17 +128,19 @@ test "Auto skip and invalid calls continue the same task without extra model tur
             receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [skip.clone(), bad.clone()] }))
             for id in ["a", "b"] {
                 schedule(mut app)
-                let .Some(job) = app.job.take() else { assert false; return }
+                let .Some(job) = app.chat.job.take() else { assert false; return }
                 assert job is .Tool { call, approval: .Auto } && call.call_id == id
                 let pending = std.sync.Mutex.new<str>("")
-                receive(mut app, work(job, project, root, pending))
+                let gate = login_gate()
+                defer std.sync.Channel.release(move gate)
+                receive(mut app, work(job, project, root, pending, gate))
                 assert std.sync.Mutex.into_inner(move pending).is_empty()
             }
             assert !std.sys.Fs.exists("$root/marker")?
-            assert !app.transcript.contains("denied") && !app.transcript.contains("Completed")
-            assert app.transcript.contains("Skipped by model: Not needed")
+            assert !app.chat.transcript.contains("denied") && !app.chat.transcript.contains("Completed")
+            assert app.chat.transcript.contains("Skipped by model: Not needed")
             schedule(mut app)
-            let .Some(.Model { input, approval: .Auto, .. }) = app.job.take() else { assert false; return }
+            let .Some(.Model { input, approval: .Auto, .. }) = app.chat.job.take() else { assert false; return }
             assert input.len() == 6
             assert input[2] is .Call(a) && a == skip
             assert input[3] is .Call(b) && b == bad
@@ -179,23 +181,23 @@ test "streaming is display-only across queue notices and replaces partial Markdo
         let app = sample_app()
         submit(mut app, "task", false)
         schedule(mut app)
-        let _ = app.job.take()
+        let _ = app.chat.job.take()
         preview_reply(mut app, "**你")
         submit(mut app, "later", true)
         preview_reply(mut app, "好**\r")
         preview_reply(mut app, "\nnext\x1b[99J")
         let preview = frame(mut app, 100, 22)
-        assert preview.contains("Streaming") && preview.contains("Follow-up  later") && !app.transcript.contains("later")
+        assert preview.contains("Streaming") && preview.contains("Follow-up  later") && !app.chat.transcript.contains("later")
         assert preview.contains("**你好**") && preview.contains("next␛[99J") && !preview.contains("\x1b[99J")
-        assert app.transcript.contains("**你好**\r\nnext␛[99J")
-        assert app.session.history.len() == 2 && app.session.queued() == 1
+        assert app.chat.transcript.contains("**你好**\r\nnext␛[99J")
+        assert app.chat.session.history.len() == 2 && app.chat.session.queued() == 1
         let final = "**你好**\r\nnext\x1b[99J!"
         receive(mut app, .Model(ai.Completion { text: final.clone(), usage: .None }))
         let done = frame(mut app, 100, 22)
         assert done.contains("\x1b[1m你好$RESET") && done.contains("next␛[99J!")
         assert !done.contains("**你好**") && done.split("你好").len() == 2
-        assert app.streaming.is_empty() && app.session.history.len() == 3
-        assert app.session.history[2] is .Message(msg) && msg.role == .Assistant && msg.content == final
+        assert app.chat.streaming.is_empty() && app.chat.session.history.len() == 3
+        assert app.chat.session.history[2] is .Message(msg) && msg.role == .Assistant && msg.content == final
     }
 }
 
@@ -205,16 +207,16 @@ test "interrupted previews remain marked on screen but cannot enter the next req
             let app = sample_app()
             submit(mut app, "task", false)
             schedule(mut app)
-            let _ = app.job.take()
+            let _ = app.chat.job.take()
             preview_reply(mut app, "partial")
             if cancel { on_key(mut app, .Escape) }
             else { receive(mut app, request_error(.TransportFailed)) }
             preview_reply(mut app, "late delta")
-            assert app.streaming.is_empty() && !app.session.busy() && !app.transcript.contains("late delta")
-            assert app.transcript.contains("partial") && app.transcript.contains("Interrupted response")
+            assert app.chat.streaming.is_empty() && !app.chat.session.busy() && !app.chat.transcript.contains("late delta")
+            assert app.chat.transcript.contains("partial") && app.chat.transcript.contains("Interrupted response")
             submit(mut app, "again", false)
             schedule(mut app)
-            let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+            let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
             for item in input { assert item is .Message(m) && m.role != .Assistant && m.content != "partial" }
         }
     }
@@ -225,11 +227,11 @@ test "only replies render Markdown; queued input survives the running Bash previ
         let app = sample_app()
         submit(mut app, "**文字**", false)
         schedule(mut app)
-        let _ = app.job.take()
+        let _ = app.chat.job.take()
         let call = ai.Call { name: "bash", call_id: "job", arguments: r#"{"command":"echo **文字**"}"# }
         receive(mut app, .Model(ai.Completion { text: "**文字**", usage: .None, calls: [call] }))
         schedule(mut app)
-        let _ = app.job.take()
+        let _ = app.chat.job.take()
         let preview = "… Bash    echo **文字**"
         let running = frame(mut app, 100, 20)
         assert plain_screen(running).contains(preview) && running.contains("**文字**") && running.contains("\x1b[1m文字$RESET")
@@ -239,8 +241,8 @@ test "only replies render Markdown; queued input survives the running Bash previ
         let done = frame(mut app, 100, 20)
         assert !plain_screen(done).contains(preview) && done.contains("queued message") && done.contains("Error: **文字**")
         assert !done.contains("✓") && !done.contains("Completed")
-        assert app.session.history[2] is .Message(msg) && msg.content == "**文字**"
-        assert app.session.history[4] is .Output { output, .. } && output == "Error: **文字**"
+        assert app.chat.session.history[2] is .Message(msg) && msg.content == "**文字**"
+        assert app.chat.session.history[4] is .Output { output, .. } && output == "Error: **文字**"
     }
 }
 
@@ -248,7 +250,7 @@ test "chat arrows recall only submitted messages and restore the draft and curso
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         on_key(mut app, .Up)
-        assert app.editor.text.is_empty()
+        assert app.chat.editor.text.is_empty()
         submit(mut app, "第一句", false)
         submit(mut app, "/unknown", false)
         submit(mut app, "sk-rejected", false)
@@ -257,44 +259,44 @@ test "chat arrows recall only submitted messages and restore the draft and curso
         on_key(mut app, .Left)
         on_key(mut app, .Down)
         on_key(mut app, .Up)
-        assert app.editor.text == "second"
+        assert app.chat.editor.text == "second"
         on_key(mut app, .Up)
         on_key(mut app, .Up)
-        assert app.editor.text == "第一句"
+        assert app.chat.editor.text == "第一句"
         on_key(mut app, .Down)
-        assert app.editor.text == "second"
+        assert app.chat.editor.text == "second"
         on_key(mut app, .Down)
         on_key(mut app, .Text("!"))
-        assert app.editor.text == "a!b"
+        assert app.chat.editor.text == "a!b"
         on_key(mut app, .Up)
         on_key(mut app, .Text("!"))
         on_key(mut app, .Enter)
         on_key(mut app, .Up)
-        assert app.editor.text == "second!"
+        assert app.chat.editor.text == "second!"
         on_key(mut app, .Up)
-        assert app.editor.text == "second"
+        assert app.chat.editor.text == "second"
         on_key(mut app, .Interrupt)
         on_key(mut app, .Down)
-        assert app.editor.text.is_empty()
+        assert app.chat.editor.text.is_empty()
     }
 }
 
 test "clearing recalled input leaves the parked draft and cursor recoverable" {
     provide { std.sys.Host, std.os.Libc } {
         let app = sample_app()
-        app.sent = ["last"]
+        app.chat.sent = ["last"]
         on_key(mut app, .Text("草稿"))
         on_key(mut app, .Left)
         on_key(mut app, .Up)
-        assert app.editor.text == "last"
+        assert app.chat.editor.text == "last"
         on_key(mut app, .Interrupt)
         on_key(mut app, .CtrlD)
-        assert app.editor.text.is_empty() && app.lifecycle is .Running
+        assert app.chat.editor.text.is_empty() && app.lifecycle is .Running
         on_key(mut app, .Undo)
-        assert app.editor.text == "last"
+        assert app.chat.editor.text == "last"
         on_key(mut app, .Interrupt)
         on_key(mut app, .Down)
-        assert app.editor.text == "草稿" && app.editor.position() == "草".len()
+        assert app.chat.editor.text == "草稿" && app.chat.editor.position() == "草".len()
     }
 }
 
@@ -308,16 +310,18 @@ test "read passes original image bytes through the worker to the next model requ
             let app = sample_app()
             submit(mut app, "inspect screenshot", false)
             schedule(mut app)
-            let _ = app.job.take()
+            let _ = app.chat.job.take()
             let call = ai.Call { name: "read", call_id: "pic", arguments: r#"{"path":"screenshot"}"# }
             receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
             schedule(mut app)
-            let .Some(job) = app.job.take() else { assert false; return }
+            let .Some(job) = app.chat.job.take() else { assert false; return }
             let pending = std.sync.Mutex.new<str>("")
-            assert receive(mut app, work(job, project, "$root/.bd", pending)) is .Ok
+            let gate = login_gate()
+            defer std.sync.Channel.release(move gate)
+            assert receive(mut app, work(job, project, "$root/.bd", pending, gate)) is .Ok
             assert std.sync.Mutex.into_inner(move pending).is_empty()
             schedule(mut app)
-            let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+            let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
             assert input[3] is .ImageOutput { call_id: "pic", output, image } &&
                 output == "Read image file screenshot [image/png]" && image.format == .Png && image.data == bytes
         }?
@@ -347,41 +351,41 @@ test "/reload applies saved settings only while idle and preserves the conversat
         submit(mut app, "/reload", false)
         assert app.lifecycle is .Running && app.settings.approval is .Yolo
         schedule(mut app)
-        let _ = app.job.take()
+        let _ = app.chat.job.take()
         receive(mut app, .Model(ai.Completion { text: "done", usage: .None, calls: [] }))
         schedule(mut app)
-        let count = app.session.history.len()
+        let count = app.chat.session.history.len()
         on_key(mut app, .Text("/re"))
-        assert app.suggestions.labels[app.suggestions.index] == "/reload"
+        assert app.chat.suggestions.labels[app.chat.suggestions.index] == "/reload"
         on_key(mut app, .Enter)
         assert app.lifecycle is .Reload { .. }
         rebuild(mut app, mut pins, home.path().clone(), true)
         assert app.settings == next && app.binding.is_some()
         assert key_label(app, .AltEnter) == "Ctrl+R"
-        assert app.session.history.len() == count && !app.session.busy()
-        assert app.lifecycle is .Running && app.sent == ["first"]
-        assert app.transcript.contains("✓ Reloaded · Conversation kept\r\n  Settings + skills · Auto · Debug on")
-        assert app.transcript.render_scrollable(110, 24).split("✓ Reloaded").len() == 2
+        assert app.chat.session.history.len() == count && !app.chat.session.busy()
+        assert app.lifecycle is .Running && app.chat.sent == ["first"]
+        assert app.chat.transcript.contains("✓ Reloaded · Conversation kept\r\n  Settings + skills · Auto · Debug on")
+        assert app.chat.transcript.render_scrollable(110, 24).split("✓ Reloaded").len() == 2
         write_private(keys, r#"{"follow_up":"Ctrl+O"}"#)?
         write_private(path, std.json.encode(key_settings()))?
         submit(mut app, "/reload", false)
-        assert app.lifecycle is .Running && app.settings == next && app.transcript.contains("Invalid ~/.bd/keybindings.json")
+        assert app.lifecycle is .Running && app.settings == next && app.chat.transcript.contains("Invalid ~/.bd/keybindings.json")
         assert key_label(app, .AltEnter) == "Ctrl+R"
         write_private(keys, "{}")?
         for invalid in ["{}", r#"{"markdown":{"latex":"false"}}"#] {
             write_private(path, invalid)?
             submit(mut app, "/reload", false)
-            assert app.lifecycle is .Running && app.settings == next && app.transcript.contains("Invalid settings")
+            assert app.lifecycle is .Running && app.settings == next && app.chat.transcript.contains("Invalid settings")
         }
         write_private(path, std.json.encode(account_settings()))?
         submit(mut app, "/reload", false)
-        assert app.settings == next && app.transcript.contains("Provider changed")
+        assert app.settings == next && app.chat.transcript.contains("Provider changed")
         write_private(path, std.json.encode(next))?
         save_login(app.dir, next, .ApiKey { key: "sk-other-test" })?
         submit(mut app, "/reload", false)
-        assert app.lifecycle is .Running && app.binding.is_none() && app.transcript.contains("login changed")
-        assert app.transcript.render_scrollable(110, 24).split("✓ Reloaded").len() == 2
-        assert app.session.history.len() == count
+        assert app.lifecycle is .Running && app.binding.is_none() && app.chat.transcript.contains("login changed")
+        assert app.chat.transcript.render_scrollable(110, 24).split("✓ Reloaded").len() == 2
+        assert app.chat.session.history.len() == count
     }
 }
 
@@ -402,21 +406,21 @@ test "recall refreshes dismissed slash suggestions for the restored draft only" 
             let app = sample_app()
             submit(mut app, "prior", false)
             if busy { on_key(mut app, .Text("/mod")) }
-            app.session.reply(ai.Completion { text: "done", usage: .None })
+            app.chat.session.reply(ai.Completion { text: "done", usage: .None })
             schedule(mut app)
             if !busy { on_key(mut app, .Text("/mod")) }
-            assert app.suggestions.labels == ["/model"]
+            assert app.chat.suggestions.labels == ["/model"]
             on_key(mut app, .Escape)
             on_key(mut app, .Left)
-            assert app.suggestions.labels.is_empty()
+            assert app.chat.suggestions.labels.is_empty()
             on_key(mut app, .Up)
-            assert app.editor.text == "prior" && app.suggestions.labels.is_empty()
+            assert app.chat.editor.text == "prior" && app.chat.suggestions.labels.is_empty()
             on_key(mut app, .Down)
-            assert app.editor.text == "/mod" && app.suggestions.labels == ["/model"]
+            assert app.chat.editor.text == "/mod" && app.chat.suggestions.labels == ["/model"]
             on_key(mut app, .Text("!"))
-            assert app.editor.text == "/mo!d" && app.suggestions.labels.is_empty()
+            assert app.chat.editor.text == "/mo!d" && app.chat.suggestions.labels.is_empty()
             on_key(mut app, .Enter)
-            assert app.screen is .Chat && app.transcript.contains("Commands:")
+            assert app.chat.screen is .Chat && app.chat.transcript.contains("Commands:")
         }
     }
 }
@@ -441,7 +445,7 @@ test "inspection summaries recognize literal quotes, discovery and read-only Git
     }
     let app = provide { std.os.Libc } { shell_preview("rg -n 'fn main' pkg") }
     assert plain_screen(frame(mut app, 80, 16)).contains("Bash    Searching for fn main in pkg -n")
-    app.transcript.toggle_tools()
+    app.chat.transcript.toggle_tools()
     assert frame(mut app, 80, 16).contains("rg -n 'fn main' pkg")
 }
 
@@ -465,7 +469,7 @@ test "semantic activities accept only simple inspection words and known switches
         let app = provide { std.os.Libc } { shell_preview(command) }
         let compact = plain_screen(frame(mut app, 60, 16))
         assert compact.contains("Bash    Searching for ToolArgTooLarge in pkg/ai -")
-        app.transcript.toggle_tools()
+        app.chat.transcript.toggle_tools()
         assert frame(mut app, 60, 16).contains(command)
     }
     let call = ai.Call { name: "bash", call_id: "a", arguments: r#"{"command":"ls -la pkg","reason":"Check package names","risk":"low","approved":true}"# }
@@ -499,22 +503,22 @@ test "a failed action skips later changes but not reads and resets at the next r
         let app = sample_app()
         submit(mut app, "change", false)
         schedule(mut app)
-        let _ = app.job.take()
+        let _ = app.chat.job.take()
         let a = ai.Call { name: "edit", call_id: "a", arguments: r#"{"path":"a","edits":[]}"# }
         let b = ai.Call { name: "bash", call_id: "b", arguments: r#"{"command":"build"}"# }
         let c = ai.Call { name: "read", call_id: "c", arguments: r#"{"path":"c"}"# }
         let d = ai.Call { name: "write", call_id: "d", arguments: r#"{"path":"d","content":""}"# }
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [a,b,c,d] }))
         schedule(mut app)
-        assert app.job.take() is .Some(.Tool { call, .. }) && call.call_id == "a"
+        assert app.chat.job.take() is .Some(.Tool { call, .. }) && call.call_id == "a"
         receive(mut app, .Tool(coding_agent.ToolResult { output: "Error: not found", status: .Error }))
         schedule(mut app)
-        assert app.job.take() is .Some(.Tool { call, .. }) && call.call_id == "c"
-        assert app.transcript.contains("build")
+        assert app.chat.job.take() is .Some(.Tool { call, .. }) && call.call_id == "c"
+        assert app.chat.transcript.contains("build")
         receive(mut app, .Tool(coding_agent.ToolResult { output: "ok" }))
         schedule(mut app)
-        let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
-        assert input.len() == 10 && !app.action_failed
+        let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
+        assert input.len() == 10 && !app.chat.action_failed
         assert input[7] is .Output { call_id: "b", output } && output == SKIP_FAILED
         assert input[8] is .Output { call_id: "c", output: "ok" }
         assert input[9] is .Output { call_id: "d", output } && output == SKIP_FAILED
@@ -526,20 +530,20 @@ test "multi-read preserves escaped results and closes every call without a batch
         let app = sample_app()
         submit(mut app, "read", false)
         schedule(mut app)
-        let _ = app.job.take()
+        let _ = app.chat.job.take()
         let calls: Vec<ai.Call> = []
         for id in ["a", "b", "c"] { calls.push(ai.Call { name: "read", call_id: id.clone(), arguments: r#"{"path":"a"}"# }) }
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls }))
         let escaped = std.text.repeat("\"", 51200)
         for id in ["a", "b", "c"] {
             schedule(mut app)
-            assert app.job.take() is .Some(.Tool { call, .. }) && call.call_id == id
+            assert app.chat.job.take() is .Some(.Tool { call, .. }) && call.call_id == id
             let result = if id == "a" { coding_agent.ToolResult { output: "Error: missing", status: .Error } }
                 else { coding_agent.ToolResult { output: escaped.clone() } }
             receive(mut app, .Tool(move result))
         }
         schedule(mut app)
-        let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+        let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
         assert input[5] is .Output { call_id: "a", output: "Error: missing" }
         assert input[6] is .Output { call_id: "b", output } && output == escaped
         assert input[7] is .Output { call_id: "c", output } && output == escaped
@@ -551,19 +555,19 @@ test "a steering correction closes remaining calls after an image without splitt
         let app = sample_app()
         submit(mut app, "inspect", false)
         schedule(mut app)
-        let _ = app.job.take()
+        let _ = app.chat.job.take()
         let a = ai.Call { name: "read", call_id: "a", arguments: r#"{"path":"img"}"# }
         let b = ai.Call { name: "write", call_id: "b", arguments: r#"{"path":"out","content":"ok"}"# }
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [a,b] }))
         schedule(mut app)
-        let _ = app.job.take()
+        let _ = app.chat.job.take()
         submit(mut app, "read only", false)
         receive(mut app, .Tool(coding_agent.ToolResult { output: "img", image: .Some(ai.Image { format: .Png, data: [137,80,78,71] }) }))
         schedule(mut app)
-        let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
+        let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
         assert input[4] is .ImageOutput { call_id: "a", .. }
         assert input[5] is .Output { call_id: "b", output } && output.starts_with("Skipped:")
         assert input[6] is .Message(m) && m.content == "read only"
-        assert !app.action_failed
+        assert !app.chat.action_failed
     }
 }

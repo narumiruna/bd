@@ -1,0 +1,96 @@
+namespace bd_app
+
+priv fn tab_click(app: App, col: u64, row: u64 = 2) -> Option<u64> {
+    tab_target(app, .Click { col, row })
+}
+
+test "only a multi-agent chat replaces the divider with clickable tabs" {
+    let app = sample_app()
+    let before = frame(mut app, 80, 24)
+    assert before.contains("\x1b[2;1H$DIVIDER") && !before.contains(TAB_UNDERLINE)
+    assert tab_click(app, 3).is_none() && tab_target(app, .AltDigit(1)).is_none()
+    add_agent(mut app, "Bob")
+    let chat = frame(mut app, 80, 24)
+    assert !chat.contains("\x1b[2;1H$DIVIDER")
+    assert plain_screen(chat).contains("\x1b[2;1H  ○ Main  ○ Bob")
+    assert tab_click(app, 3) == .Some(1)
+    app.chat.screen = .ApiKey
+    assert !frame(mut app, 80, 24).contains(TAB_UNDERLINE)
+    assert app.tabs.is_empty() && tab_click(app, 3).is_none() && tab_target(app, .AltDigit(1)).is_none()
+    app.chat.screen = .Chat
+    close_agent(mut app)
+    assert frame(mut app, 80, 24) == before
+}
+
+test "tab activity changes brightness and marker independently of selection" {
+    let app = sample_app()
+    add_agent(mut app, "Alice")
+    let _ = app.chat.session.submit("task", false)
+    add_agent(mut app, "Bob")
+    let bob = app.chat.id
+    let busy = frame(mut app, 80, 24)
+    assert busy.contains("${tui.PRIMARY}● Alice$RESET")
+    assert busy.contains("${DIM}○ ${TAB_UNDERLINE}Bob$RESET")
+    for peer in mut app.peers {
+        if peer.name == "Alice" { let _ = peer.session.stop(); peer.foreground = .Done }
+    }
+    let done = frame(mut app, 80, 24)
+    assert done.contains("${DIM}○ Alice$RESET") && done.contains("${TAB_UNDERLINE}Bob$RESET")
+    assert app.chat.id == bob
+    app.chat.foreground = .Error
+    assert frame(mut app, 80, 24).contains("${tui.ERROR}! ${TAB_UNDERLINE}Bob$RESET")
+}
+
+test "Chinese tab names use display cells for both edges and leave the gaps inactive" {
+    let app = sample_app()
+    add_agent(mut app, "審查員")
+    let reviewer = app.chat.id
+    add_agent(mut app, "Bob")
+    let screen = plain_screen(frame(mut app, 80, 24))
+    assert screen.contains("\x1b[2;1H  ○ Main  ○ 審查員  ○ Bob")
+    for col in 3..=8 { assert tab_click(app, col) == .Some(1) }
+    for col in 11..=18 { assert tab_click(app, col) == .Some(reviewer) }
+    for col in 21..=25 { assert tab_click(app, col) == .Some(app.chat.id) }
+    let gaps: Vec<u64> = [1, 2, 9, 10, 19, 20, 26]
+    for col in gaps { assert tab_click(app, col).is_none() }
+    assert tab_click(app, 11, 1).is_none() && tab_click(app, 11, 3).is_none()
+    assert tab_target(app, .WheelUp).is_none() && tab_target(app, .WheelDown).is_none()
+    let keyboard = tui.Keyboard.new()
+    assert keyboard.feed("\x1b[<0;1").is_empty()
+    let keys = keyboard.feed("8;2M\x1b[<0;18;2m")
+    assert keys.len() == 1 && tab_target(app, keys[0]) == .Some(reviewer)
+}
+
+test "resizing favors the selected tab and replaces old hit targets" {
+    let app = sample_app()
+    add_agent(mut app, "審查員")
+    let reviewer = app.chat.id
+    let _ = frame(mut app, 80, 24)
+    assert tab_click(app, 3) == .Some(1) && tab_click(app, 18) == .Some(reviewer)
+    let narrow = plain_screen(frame(mut app, 7, 12))
+    assert narrow.contains("\x1b[2;1H ○ 審…")
+    assert tab_click(app, 2) == .Some(reviewer) && tab_click(app, 6) == .Some(reviewer)
+    assert tab_click(app, 7).is_none() && tab_click(app, 18).is_none()
+    assert tab_target(app, .AltDigit(1)) == .Some(1)
+    let _ = frame(mut app, 80, 4)
+    assert app.tabs.is_empty() && tab_click(app, 3).is_none()
+    let _ = frame(mut app, 80, 6)
+    assert tab_click(app, 3) == .Some(1) && tab_click(app, 18) == .Some(reviewer)
+}
+
+test "Alt digits use ordered tab positions, not IDs or the peer storage order" {
+    let app = sample_app()
+    add_agent(mut app, "Alice")
+    let alice = app.chat.id
+    add_agent(mut app, "Bob")
+    let bob = app.chat.id
+    focus_agent(mut app, alice)
+    let _ = frame(mut app, 80, 24)
+    assert tab_target(app, .AltDigit(1)) == .Some(1)
+    assert tab_target(app, .AltDigit(2)) == .Some(alice) && tab_target(app, .AltDigit(3)) == .Some(bob)
+    close_agent(mut app)
+    assert tab_click(app, 11).is_none()
+    let _ = frame(mut app, 80, 24)
+    assert tab_click(app, 11) == .Some(bob) && tab_target(app, .AltDigit(2)) == .Some(bob)
+    assert tab_target(app, .AltDigit(0)).is_none() && tab_target(app, .AltDigit(3)).is_none()
+}

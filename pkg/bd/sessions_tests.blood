@@ -27,8 +27,8 @@ test "session journal appends model history once across reload and advances UUID
         assert !std.sys.Fs.exists(root)? && resume_command(app).is_none()
         submit(mut app, "第一行\nsecond", false)
         save_session(mut app)
-        let path = "$root/${app.journal.name}"
-        let id = app.journal.name.strip_suffix(".jsonl")?
+        let path = "$root/${app.chat.journal.name}"
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
         let uuid = std.Uuid.parse(id)?
         assert uuid.version() == 7 && (uuid.lo >> 62) == 0b10
         assert uuid.text() == id && resume_command(app) == .Some("bd -r $id")
@@ -37,8 +37,8 @@ test "session journal appends model history once across reload and advances UUID
         let first = std.sys.Fs.read_text(path)?
         assert first.lines().len() == 2
         let call = ai.Call { name: "read", call_id: "a", arguments: "{}" }
-        app.session.reply(ai.Completion { text: "reading", calls: [call], usage: .None })
-        app.session.image_result("ok", ai.Image { format: .Png, data: [1, 2, 3] })
+        app.chat.session.reply(ai.Completion { text: "reading", calls: [call], usage: .None })
+        app.chat.session.image_result("ok", ai.Image { format: .Png, data: [1, 2, 3] })
         submit(mut app, "not sent", true)
         stop(mut app, "Stopped")
         app.home = home.path().clone()
@@ -48,10 +48,10 @@ test "session journal appends model history once across reload and advances UUID
         submit(mut app, "/reload", false)
         assert app.lifecycle is .Reload { .. }
         rebuild(mut app, mut pins, home.path().clone(), true)
-        assert app.journal.saved == 2 && app.journal.name == "$id.jsonl"
+        assert app.chat.journal.saved == 2 && app.chat.journal.name == "$id.jsonl"
         save_session(mut app)
         save_session(mut app)
-        assert app.journal.name == "$id.jsonl" && std.sys.Fs.list(root)?.len() == 1
+        assert app.chat.journal.name == "$id.jsonl" && std.sys.Fs.list(root)?.len() == 1
         let text = std.sys.Fs.read_text(path)?
         assert text.starts_with(first) && text.ends_with("\n")
         let lines = text.lines()
@@ -66,11 +66,11 @@ test "session journal appends model history once across reload and advances UUID
         assert std.sys.Fs.list(root)?.len() == 1 && resume_command(app).is_none()
         submit(mut app, "next", false)
         save_session(mut app)
-        let next = app.journal.name.strip_suffix(".jsonl")?
+        let next = app.chat.journal.name.strip_suffix(".jsonl")?
         assert next > id && std.Uuid.parse(next)?.text() == next
         assert resume_command(app) == .Some("bd -r $next")
         assert std.sys.Fs.read_text(path)? == text
-        assert std.sys.Fs.read_text("$root/${app.journal.name}")?.lines().len() == 2
+        assert std.sys.Fs.read_text("$root/${app.chat.journal.name}")?.lines().len() == 2
     }
 }
 
@@ -82,29 +82,29 @@ test "resuming by ID continues only the selected journal and never falls back to
         app.dir = open_dir(home.path())?
         app.config_path = app.dir.clone()
         submit(mut app, "first", false)
-        app.session.reply(ai.Completion { text: "finished", usage: .None })
-        assert app.session.next() is .Idle
+        app.chat.session.reply(ai.Completion { text: "finished", usage: .None })
+        assert app.chat.session.next() is .Idle
         save_session(mut app)
-        let id = app.journal.name.strip_suffix(".jsonl")?
-        let path = "${app.dir}/sessions/${app.journal.name}"
-        let file = app.journal.file
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        let path = "${app.dir}/sessions/${app.chat.journal.name}"
+        let file = app.chat.journal.file
         submit(mut app, "/new", false)
         submit(mut app, "other", false)
         save_session(mut app)
-        let other = "${app.dir}/sessions/${app.journal.name}"
+        let other = "${app.dir}/sessions/${app.chat.journal.name}"
         let original = std.sys.Fs.read_text(other)?
 
         let resumed = App { dir: app.dir.clone(), config_path: app.config_path.clone(), settings: app.settings.clone() }
         assert (try resume_by_id(mut resumed, id)) is .Err(.LoginRequired)
-        assert resumed.sent.is_empty() && resume_command(resumed).is_none()
+        assert resumed.chat.sent.is_empty() && resume_command(resumed).is_none()
         resumed.binding = app.binding
         resume_by_id(mut resumed, id)?
-        assert resumed.sent == ["first"] && resumed.transcript.contains("finished")
-        assert resumed.session.next() is .Idle && resumed.job.is_none()
+        assert resumed.chat.sent == ["first"] && resumed.chat.transcript.contains("finished")
+        assert resumed.chat.session.next() is .Idle && resumed.chat.job.is_none()
         assert resume_command(resumed) == .Some("bd -r $id")
         submit(mut resumed, "continue", false)
         save_session(mut resumed)
-        assert resumed.journal.file == file && resumed.journal.saved == 4
+        assert resumed.chat.journal.file == file && resumed.chat.journal.saved == 4
         assert std.sys.Fs.read_text(path)?.contains("continue") && std.sys.Fs.read_text(other)? == original
 
         std.sys.write_text(path, "partial")?
@@ -115,7 +115,7 @@ test "resuming by ID continues only the selected journal and never falls back to
         assert (try resume_by_id(mut resumed, id)) is .Err(.StorageUnavailable)
         std.sys.Fs.symlink(other, path)?
         assert (try resume_by_id(mut resumed, id)) is .Err(.UnsafePermissions)
-        assert resumed.journal.file == file && resumed.sent == ["first", "continue"]
+        assert resumed.chat.journal.file == file && resumed.chat.sent == ["first", "continue"]
     }
 }
 
@@ -134,7 +134,7 @@ test "session ID generation failure leaves chat usable without creating a journa
         app.config_path = app.dir.clone()
         submit(mut app, "hello", false)
         save_session(mut app)
-        assert app.journal.failed && app.session.busy() && app.transcript.contains("Cannot save")
+        assert app.chat.journal.failed && app.chat.session.busy() && app.chat.transcript.contains("Cannot save")
         assert std.sys.Fs.list("${app.dir}/sessions")?.is_empty()
     }
 }
@@ -152,7 +152,7 @@ test "session journal never overwrites a colliding UUIDv7 file" {
         write_private(path, "existing\n")?
         submit(mut app, "hello", false)
         save_session(mut app)
-        assert app.journal.failed && app.session.busy() && app.transcript.contains("Cannot save")
+        assert app.chat.journal.failed && app.chat.session.busy() && app.chat.transcript.contains("Cannot save")
         assert std.sys.Fs.read_text(path)? == "existing\n" && std.sys.Fs.list(root)?.len() == 1
         assert resume_command(app).is_none()
     }
@@ -166,10 +166,11 @@ test "session journal rejects symlink directories without stopping chat" {
         app.dir = open_dir(home.path())?
         app.config_path = app.dir.clone()
         std.sys.Fs.symlink(app.dir, "${app.dir}/sessions")?
+        assert !has_saved_chat(app)
         submit(mut app, "hello", false)
         save_session(mut app)
-        assert app.journal.failed && app.session.busy() && app.transcript.contains("Cannot save")
-        assert !std.sys.Fs.exists("${app.dir}/${app.journal.name}")?
+        assert app.chat.journal.failed && app.chat.session.busy() && app.chat.transcript.contains("Cannot save")
+        assert !std.sys.Fs.exists("${app.dir}/${app.chat.journal.name}")?
     }
 }
 
@@ -180,28 +181,36 @@ test "/resume restores idle history and appends only new messages" {
         let app = sample_app()
         app.dir = open_dir(home.path())?
         app.config_path = app.dir.clone()
+        assert !has_saved_chat(app)
+        let root = "${app.dir}/sessions"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        write_private("$root/empty.jsonl", "")?
+        std.sys.Fs.symlink("$root/empty.jsonl", "$root/link.jsonl")?
+        assert !has_saved_chat(app)
         submit(mut app, "/resume", false)
-        assert app.screen is .Chat && app.transcript.contains("No previous")
+        assert app.chat.screen is .Chat && app.chat.transcript.contains("No previous")
         submit(mut app, "第一行\nsecond", false)
         let call = ai.Call { name: "read", call_id: "a", arguments: "{}" }
-        app.session.reply(ai.Completion { text: "reading", calls: [call], usage: .None })
-        app.session.image_result("ok", ai.Image { format: .Png, data: [1, 2, 3] })
-        app.session.reply(ai.Completion { text: "finished", usage: .None })
-        assert app.session.next() is .Idle
+        app.chat.session.reply(ai.Completion { text: "reading", calls: [call], usage: .None })
+        app.chat.session.image_result("ok", ai.Image { format: .Png, data: [1, 2, 3] })
+        app.chat.session.reply(ai.Completion { text: "finished", usage: .None })
+        assert app.chat.session.next() is .Idle
         save_session(mut app)
-        let path = "${app.dir}/sessions/${app.journal.name}"
+        let path = "${app.dir}/sessions/${app.chat.journal.name}"
         let original = std.sys.Fs.read_text(path)?
+        assert !has_saved_chat(app)
         submit(mut app, "/new", false)
+        assert frame(mut app, 88, 24).contains("Resume a session") && app.resumes.is_empty()
         on_key(mut app, .Text("/resu"))
         on_key(mut app, .Enter)
-        assert app.screen is .Resumes && app.menu.labels[0].contains("第一行")
+        assert app.chat.screen is .Resumes && app.menu.labels[0].contains("第一行")
         on_key(mut app, .Escape)
-        assert app.session.history.len() == 1
+        assert app.chat.session.history.len() == 1
         submit(mut app, "/resume", false)
         on_key(mut app, .Enter)
-        assert app.screen is .Chat && !app.session.busy() && app.session.next() is .Idle
-        assert app.transcript.contains("finished") && app.sent == ["第一行\nsecond"]
-        assert app.session.history[4] is .ImageOutput { image, .. } && image.data == [1, 2, 3]
+        assert app.chat.screen is .Chat && !app.chat.session.busy() && app.chat.session.next() is .Idle
+        assert app.chat.transcript.contains("finished") && app.chat.sent == ["第一行\nsecond"]
+        assert app.chat.session.history[4] is .ImageOutput { image, .. } && image.data == [1, 2, 3]
         submit(mut app, "continue", false)
         save_session(mut app)
         let updated = std.sys.Fs.read_text(path)?
@@ -218,11 +227,11 @@ test "/resume lists UUIDv7 and legacy journals and appends to the selected legac
         app.config_path = app.dir.clone()
         let root = "${app.dir}/sessions"
         submit(mut app, "Recent chat", false)
-        app.session.reply(ai.Completion { text: "done", usage: .None })
-        assert app.session.next() is .Idle
+        app.chat.session.reply(ai.Completion { text: "done", usage: .None })
+        assert app.chat.session.next() is .Idle
         save_session(mut app)
-        assert std.Uuid.parse(app.journal.name.strip_suffix(".jsonl")?)?.version() == 7
-        let recent = "$root/${app.journal.name}"
+        assert std.Uuid.parse(app.chat.journal.name.strip_suffix(".jsonl")?)?.version() == 7
+        let recent = "$root/${app.chat.journal.name}"
         let untouched = std.sys.Fs.read_text(recent)?
         submit(mut app, "/new", false)
 
@@ -233,12 +242,12 @@ test "/resume lists UUIDv7 and legacy journals and appends to the selected legac
         write_private("$root/$legacy", original)?
         let file = std.sys.Fs.lstat("$root/$legacy")?.file_id()
         submit(mut app, "/resume", false)
-        assert app.screen is .Resumes && app.menu.labels.len() == 2
+        assert app.chat.screen is .Resumes && app.menu.labels.len() == 2
         if app.menu.labels[0].contains("Recent chat") { on_key(mut app, .Down) }
         assert app.menu.labels[app.menu.index].contains("Legacy chat")
         assert app.menu.labels[1 - app.menu.index].contains("Recent chat")
         on_key(mut app, .Enter)
-        assert app.journal.name == legacy && app.journal.file == file && app.sent == ["Legacy chat"]
+        assert app.chat.journal.name == legacy && app.chat.journal.file == file && app.chat.sent == ["Legacy chat"]
         assert resume_command(app) == .Some("bd -r q3J9Xk_2mN8vL0aBcD-eFg")
         submit(mut app, "continue", false)
         provide { UnavailableRandom } { save_session(mut app) }
@@ -250,7 +259,7 @@ test "/resume lists UUIDv7 and legacy journals and appends to the selected legac
         assert std.sys.Fs.read_text(recent)? == untouched && std.sys.Fs.list(root)?.len() == 2
         submit(mut app, "/new", false)
         resume_by_id(mut app, "q3J9Xk_2mN8vL0aBcD-eFg")?
-        assert app.sent == ["Legacy chat", "continue"] && app.journal.file == file
+        assert app.chat.sent == ["Legacy chat", "continue"] && app.chat.journal.file == file
     }
 }
 
@@ -263,19 +272,19 @@ test "/resume keeps the current conversation if a journal changed or is incomple
         app.config_path = app.dir.clone()
         submit(mut app, "old", false)
         save_session(mut app)
-        let path = "${app.dir}/sessions/${app.journal.name}"
+        let path = "${app.dir}/sessions/${app.chat.journal.name}"
         stop(mut app, "stop")
         submit(mut app, "/new", false)
         submit(mut app, "current", false)
         stop(mut app, "stop")
         submit(mut app, "/resume", false)
-        assert app.screen is .Resumes
+        assert app.chat.screen is .Resumes
         std.sys.write_text(path, "partial")?
         on_key(mut app, .Enter)
-        assert app.transcript.contains("Cannot resume") && app.sent == ["current"]
+        assert app.chat.transcript.contains("Cannot resume") && app.chat.sent == ["current"]
         submit(mut app, "/resume", false)
         on_key(mut app, .Enter)
-        assert app.session.history[1] is .Message(msg) && msg.content == "current"
+        assert app.chat.session.history[1] is .Message(msg) && msg.content == "current"
     }
 }
 
@@ -299,18 +308,18 @@ priv fn oversized_session(home: str, kind: OversizedResults) -> App
     let app = open_recovery_app(home)?
     submit(mut app, "inspect", false)
     if kind is .ImageBatch {
-        app.session.reply(ai.Completion { text: "", calls: [recovery_read(0), recovery_read(1)], usage: .None })
+        app.chat.session.reply(ai.Completion { text: "", calls: [recovery_read(0), recovery_read(1)], usage: .None })
     }
     // Eight 256 KiB results reach 8 MiB after JSON and curl escaping, before framing.
     let count: u64 = if kind is .EscapedText { 8 } else { 2 }
     for i in 0..count {
         if !(kind is .ImageBatch) {
-            app.session.reply(ai.Completion { text: "", calls: [recovery_read(i)], usage: .None })
+            app.chat.session.reply(ai.Completion { text: "", calls: [recovery_read(i)], usage: .None })
         }
         if kind is .EscapedText {
-            app.session.result("payload-$i:${std.text.repeat("\"\\", 128 * 1024)}")
+            app.chat.session.result("payload-$i:${std.text.repeat("\"\\", 128 * 1024)}")
         } else {
-            app.session.image_result("payload-$i", ai.Image { format: .Png, data: Vec.filled(3456 * 1024, (i + 1).to_u8()) })
+            app.chat.session.image_result("payload-$i", ai.Image { format: .Png, data: Vec.filled(3456 * 1024, (i + 1).to_u8()) })
         }
     }
     move app
@@ -325,8 +334,8 @@ priv fn original_result(item: ai.Item, kind: OversizedResults, i: u64) -> bool {
 }
 
 priv fn recovery_idle(app: App) -> bool {
-    !app.session.busy() && app.session.queued() == 0 && app.job.is_none() &&
-        app.compact.active.is_none() && app.compact.queued.is_none() && !app.compact.waiting
+    !app.chat.session.busy() && app.chat.session.queued() == 0 && app.chat.job.is_none() &&
+        app.chat.compact.active.is_none() && app.chat.compact.queued.is_none() && !app.chat.compact.waiting
 }
 
 test "resumed oversized image history and escaped text recover before or after restart without replaying tools or rewriting the journal" {
@@ -339,70 +348,70 @@ test "resumed oversized image history and escaped text recover before or after r
             defer std.r#test.TempDir.close_quiet(move home)
             let app = oversized_session(home.path(), kind)?
             let model = active_provider(app)?.model(app.settings.model)?
-            let tools = coding_agent.tools(app.settings.approval)
-            assert (try ai.check_fit(model, app.session.history, tools, effective_thinking(app.settings), .Parallel)) is .Err(.RequestTooLarge)
+            let tools = available_tools(app)
+            assert (try ai.check_fit(model, app.chat.session.history, tools, effective_thinking(app.settings), .Parallel)) is .Err(.RequestTooLarge)
             if kind is .EscapedText { assert input_tokens(app) > model.context_window }
             schedule(mut app)
-            assert recovery_idle(app) && app.session.generation() == 0
-            assert app.transcript.contains("8 MiB") && app.transcript.contains("/compact") && !app.transcript.contains("omitted")
+            assert recovery_idle(app) && app.chat.session.generation() == 0
+            assert app.chat.transcript.contains("8 MiB") && app.chat.transcript.contains("/compact") && !app.chat.transcript.contains("omitted")
             save_session(mut app)
-            let id = app.journal.name.strip_suffix(".jsonl")?
-            let file = app.journal.file
-            let path = "${app.dir}/sessions/${app.journal.name}"
+            let id = app.chat.journal.name.strip_suffix(".jsonl")?
+            let file = app.chat.journal.file
+            let path = "${app.dir}/sessions/${app.chat.journal.name}"
             let prefix = std.sys.Fs.read_text(path)?
             let count: u64 = if kind is .EscapedText { 8 } else { 2 }
-            assert app.journal.saved == 3 + 2 * count && app.journal.bytes == prefix.len() && prefix.len() < SESSION_LIMIT
+            assert app.chat.journal.saved == 3 + 2 * count && app.chat.journal.bytes == prefix.len() && prefix.len() < SESSION_LIMIT
             if resume_first {
                 app = open_recovery_app(home.path())?
                 submit(mut app, "/resume", false)
-                assert app.screen is .Resumes
+                assert app.chat.screen is .Resumes
                 on_key(mut app, .Enter)
-                assert app.journal.name == "$id.jsonl" && app.journal.file == file && app.session.next() is .Idle
+                assert app.chat.journal.name == "$id.jsonl" && app.chat.journal.file == file && app.chat.session.next() is .Idle
             }
             // Reproduce the original blocked retry for images. Text can go straight to /compact after /resume.
             if kind is .Images {
                 submit(mut app, "continue", false)
                 schedule(mut app)
-                assert recovery_idle(app) && app.session.generation() == 0
-                assert app.transcript.contains("8 MiB") && app.transcript.contains("/compact") && !app.transcript.contains("omitted")
+                assert recovery_idle(app) && app.chat.session.generation() == 0
+                assert app.chat.transcript.contains("8 MiB") && app.chat.transcript.contains("/compact") && !app.chat.transcript.contains("omitted")
                 save_session(mut app)
-                assert app.journal.saved == 5 + 2 * count && app.journal.bytes > prefix.len() && app.journal.bytes < prefix.len() + 1024
+                assert app.chat.journal.saved == 5 + 2 * count && app.chat.journal.bytes > prefix.len() && app.chat.journal.bytes < prefix.len() + 1024
                 let stopped = std.sys.Fs.read_text(path)?
                 assert stopped.starts_with(prefix)
                 prefix = move stopped
             }
 
-            let saved = app.journal.saved
+            let saved = app.chat.journal.saved
             submit(mut app, "/compact", false)
-            assert app.screen is .ConfirmRecovery && app.menu.index == 0 && recovery_idle(app)
+            assert app.chat.screen is .ConfirmRecovery && app.menu.index == 0 && recovery_idle(app)
             assert frame(mut app, 100, 26).contains("Recover locally?")
             on_key(mut app, .Down)
             on_key(mut app, .Enter)
             schedule(mut app)
-            assert app.screen is .Chat && recovery_idle(app) && app.transcript.contains("Context reduced locally")
-            let .Some(cp) = app.session.checkpoint.clone() else { assert false; return }
+            assert app.chat.screen is .Chat && recovery_idle(app) && app.chat.transcript.contains("Context reduced locally")
+            let .Some(cp) = app.chat.session.checkpoint.clone() else { assert false; return }
             // The newest separate exchange fits. A parallel pair must be covered together.
             assert cp.generation == 1 && cp.usage.is_none() && cp.boundary == (if kind is .ImageBatch { 6 } else { 2 * count })
             assert cp.summary.contains("inspect") && !cp.summary.contains("payload-") && !cp.summary.contains("private-file")
             save_session(mut app)
             save_session(mut app)
-            assert app.journal.saved == saved && app.journal.generation == 1 && resume_command(app) == .Some("bd -r $id")
+            assert app.chat.journal.saved == saved && app.chat.journal.generation == 1 && resume_command(app) == .Some("bd -r $id")
             if !resume_first {
                 app = open_recovery_app(home.path())?
                 resume_by_id(mut app, id)?
-                assert app.session.next() is .Idle && !app.transcript.contains("Historical handoff")
+                assert app.chat.session.next() is .Idle && !app.chat.transcript.contains("Historical handoff")
             }
-            assert app.journal.file == file && app.journal.generation == 1 && app.session.history.len() == saved
+            assert app.chat.journal.file == file && app.chat.journal.generation == 1 && app.chat.session.history.len() == saved
             for i in 0..count {
                 let at = if kind is .ImageBatch { 2 + i } else { 2 + 2 * i }
-                assert app.session.history[at] is .Call(c) && c.call_id == "read-$i"
-                assert original_result(app.session.history[at + (if kind is .ImageBatch { 2 } else { 1 })], kind, i)
+                assert app.chat.session.history[at] is .Call(c) && c.call_id == "read-$i"
+                assert original_result(app.chat.session.history[at + (if kind is .ImageBatch { 2 } else { 1 })], kind, i)
             }
 
             submit(mut app, "next question", false)
             schedule(mut app)
-            let .Some(.Model { input, model, effort, approval, .. }) = app.job.take() else { assert false; return }
-            assert ai.fits(model, input, coding_agent.tools(approval), effort, .Parallel)
+            let .Some(.Model { input, model, effort, tools, .. }) = app.chat.job.take() else { assert false; return }
+            assert ai.fits(model, input, tools, effort, .Parallel)
             assert input_tokens(app) + std.num.min(model.max_tokens, 16384) <= model.context_window
             assert input.len() == 2 + saved - cp.boundary + 1
             assert input[0] is .Message(m) && m.role == .Developer && m.content == app.skills.prompt()
@@ -419,9 +428,9 @@ test "resumed oversized image history and escaped text recover before or after r
             assert input[input.len() - 1] is .Message(m) && m.role == .User && m.content == "next question"
             assert receive(mut app, .Model(ai.Completion { text: "recovered reply", usage: .None })) is .Ok
             schedule(mut app)
-            assert recovery_idle(app) && app.transcript.contains("recovered reply")
+            assert recovery_idle(app) && app.chat.transcript.contains("recovered reply")
             save_session(mut app)
-            assert app.journal.saved == saved + 2 && app.journal.file == file && resume_command(app) == .Some("bd -r $id")
+            assert app.chat.journal.saved == saved + 2 && app.chat.journal.file == file && resume_command(app) == .Some("bd -r $id")
             let updated = std.sys.Fs.read_text(path)?
             assert updated.starts_with(prefix) && updated.ends_with("\n") && updated.len() < SESSION_LIMIT
             let added = updated[prefix.len()..].lines()
@@ -441,8 +450,8 @@ test "a failed local recovery append warns that the checkpoint is not saved and 
         let app = oversized_session(home.path(), .ImageBatch)?
         schedule(mut app)
         save_session(mut app)
-        let path = "${app.dir}/sessions/${app.journal.name}"
-        let bytes = app.journal.bytes
+        let path = "${app.dir}/sessions/${app.chat.journal.name}"
+        let bytes = app.chat.journal.bytes
         submit(mut app, "/compact", false)
         assert frame(mut app, 100, 26).contains("Recover locally?")
         on_key(mut app, .Down)
@@ -452,8 +461,8 @@ test "a failed local recovery append warns that the checkpoint is not saved and 
         save_session(mut app)
         std.sys.Fs.close_quiet(move lock)
         assert locked.is_ok()
-        assert app.session.generation() == 1 && app.journal.generation == 0 && app.journal.failed
-        assert app.transcript.contains("Continuing without saving") && resume_command(app).is_none()
+        assert app.chat.session.generation() == 1 && app.chat.journal.generation == 0 && app.chat.journal.failed
+        assert app.chat.transcript.contains("Continuing without saving") && resume_command(app).is_none()
         save_session(mut app)
         assert std.sys.Fs.lstat(path)?.len == bytes && recovery_idle(app)
     }
@@ -472,12 +481,12 @@ test "resumed inspection ranges use the recorded schema and preserve failures an
             ai.Call { name: "bash", call_id: "two", arguments: r#"{"command":"ls -a","reason":"List files","risk":"low","approved":true}"# }
             ai.Call { name: "read", call_id: "three", arguments: r#"{"path":"missing"}"# }
         ]
-        app.session.reply(ai.Completion { text: "", calls, usage: .None })
-        app.session.result("Exit status: 0\nreport body")
-        app.session.result("Exit status: 0\nlist body")
-        app.session.result("Error: not found")
-        app.session.reply(ai.Completion { text: "done", usage: .None })
-        assert app.session.next() is .Idle
+        app.chat.session.reply(ai.Completion { text: "", calls, usage: .None })
+        app.chat.session.result("Exit status: 0\nreport body")
+        app.chat.session.result("Exit status: 0\nlist body")
+        app.chat.session.result("Error: not found")
+        app.chat.session.reply(ai.Completion { text: "done", usage: .None })
+        assert app.chat.session.next() is .Idle
         save_session(mut app)
         submit(mut app, "/new", false)
         submit(mut app, "/resume", false)

@@ -13,19 +13,19 @@ priv fn check_config(app: App) needs { std.sys.Fs } fails { StorageError } {
 // A turn spans all model/tool jobs. Polling already wakes for input while
 // busy; only repaint the active status row, without moving the editor caret.
 priv fn tick(mut app: App) -> bool needs { std.sys.Clock } {
-    let .Some(start) = app.turn_start else { return false }
+    let .Some(start) = app.chat.turn_start else { return false }
     let now = std.sys.Clock.now()
-    if now - app.last_tick < 125_000_000 { return false }
-    app.elapsed = now - start
-    app.last_tick = now
+    if now - app.chat.last_tick < 125_000_000 { return false }
+    app.chat.elapsed = now - start
+    app.chat.last_tick = now
     true
 }
 
 priv fn start_turn(mut app: App) needs { std.sys.Clock } {
-    app.last_tick = std.sys.Clock.now()
-    app.turn_start = .Some(app.last_tick)
-    app.changed = Set.new()
-    app.elapsed = 0
+    app.chat.last_tick = std.sys.Clock.now()
+    app.chat.turn_start = .Some(app.chat.last_tick)
+    app.chat.changed = Set.new()
+    app.chat.elapsed = 0
 }
 
 // Re-resolve the pinned working directory on every scan. Its original
@@ -40,7 +40,6 @@ priv fn project_location(project: std.os.Fd) -> str needs { std.sys.Fs } {
 
 priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, mut scan: coding_agent.PathScan, busy: bool) -> Option<tui.Key>
     needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Tty, std.sys.Clock } fails { std.sys.IoError, StorageError } {
-    let foreground = !app.working.is_empty()
     let keys = loop {
         if poll_paths(mut app, mut scan) { render(mut app, terminal)? }
         let events = terminal.read(busy || app.paths.pending)?
@@ -49,10 +48,10 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.
             if busy { let _ = tick(mut app) }
             render(mut app, terminal)?
             // Input collected before a resize referred to the previous page.
-            if (app.screen is .TrustSkills || confirming(app.screen)) && events.contains(.Enter) { return .None }
+            if (app.chat.screen is .TrustSkills || confirming(app.chat.screen)) && events.contains(.Enter) { return .None }
         } else if busy && !events.is_empty() {
             let _ = tick(mut app)
-        } else if busy && rows >= 3 && cols > 1 && app.turn_start.is_some() {
+        } else if busy && rows >= 3 && cols > 1 && app.chat.turn_start.is_some() {
             let before = if app.progress_row > 0 { progress(app, cols - 1) } else { header(app, cols - 1) }
             if tick(mut app) {
                 let after = if app.progress_row > 0 { progress(app, cols - 1) } else { header(app, cols - 1) }
@@ -67,30 +66,30 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.
         let key = bound_key(app, physical)
         if key is .Shortcut(_) { continue }
         // Stop the worker first so that it can snapshot completed operations.
-        if foreground && stops_work(app, key) { return .Some(move key) }
-        if key is .External && app.screen is .Chat {
-            if foreground || app.session.busy() {
-                app.notice = BUSY_COMMAND.clone()
+        if app.chat.flight.is_some() && stops_work(app, key) { return .Some(move key) }
+        if key is .External && app.chat.screen is .Chat {
+            if chat_busy(app.chat) || peers_busy(app) {
+                app.chat.notice = BUSY_COMMAND.clone()
                 continue
             }
-            app.notice = ""
+            app.chat.notice = ""
             if !external_editor(mut app, mut terminal)? { continue }
             check_config(app)?
             render(mut app, terminal)?
             return .None
         }
-        let was_confirming = confirming(app.screen)
-        let hidden = app.screen is .ApiKey || app.screen is .Callback
+        let was_confirming = confirming(app.chat.screen)
+        let hidden = app.chat.screen is .ApiKey || app.chat.screen is .Callback
         chat_key(mut app, pins, key)
         // Render any new trust choices before accepting another key.
         if app.lifecycle is .Reload { .. } { return .None }
         save_session(mut app)
         // Consent must come in a separate read after the command was displayed.
-        if was_confirming != confirming(app.screen) {
+        if was_confirming != confirming(app.chat.screen) {
             render(mut app, terminal)?
             return .None
         }
-        if app.lifecycle is .Quit || app.job.is_some() || (foreground && app.working.is_empty()) || (hidden && app.screen is .Chat) { return .None }
+        if app.lifecycle is .Quit || app.chat.job.is_some() || (hidden && app.chat.screen is .Chat) { return .None }
     }
     if busy { render(mut app, terminal)? }
     .None
@@ -99,18 +98,18 @@ priv fn input(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.
 priv fn finish_jobs(mut app: App, move traces: Vec<Trace>, mut done: Map<u64, Finished>, retries: u64 = 0) needs { std.sys.Fs, std.sys.Clock } {
     let i: u64 = 0
     for trace in move traces {
-        if i > 0 { app.active = app.siblings.pop_front() }
+        if i > 0 { app.chat.active = app.chat.siblings.pop_front() }
         let outcome = if done.remove(i) is .Some(item) {
             if app.settings.debug {
                 trace_reply(mut trace, item.reply)
                 trace.duration_ms = .Some(item.duration_ms)
             }
-            if app.active.take() is .Some(a) {
+            if app.chat.active.take() is .Some(a) {
                 a.duration_ms = item.duration_ms
-                app.active = .Some(move a)
+                app.chat.active = .Some(move a)
             }
             receive(mut app, move item.reply, retries)
-        } else if app.active.is_some() {
+        } else if app.chat.active.is_some() {
             receive(mut app, .Tool(coding_agent.ToolResult { output: agent.INTERRUPTED.clone(), status: .Interrupted }))
         } else { Outcome.Cancelled }
         log_event(mut app, .Finish { trace, outcome })
@@ -118,120 +117,67 @@ priv fn finish_jobs(mut app: App, move traces: Vec<Trace>, mut done: Map<u64, Fi
     }
 }
 
-priv fn run_attempt(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, mut scan: coding_agent.PathScan, project: std.os.Fd, jobs: [Job],
-    results: std.sync.Channel<Summary>, mut done: Map<u64, Finished>) -> Option<tui.Key>
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
-            std.sys.Process, std.sys.Env, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
-    render(mut app, terminal)?
-    let cancel: Option<tui.Key> = .None
-    let replies = std.sync.Channel.new<Finished>(jobs.len())
-    defer std.sync.Channel.release(move replies)
-    // Coalesce text between terminal polls without blocking the worker on
-    // rendering. Both mailboxes belong only to this job, even on cancellation.
-    let pending = std.sync.Mutex.new<str>("")
-    defer { let _ = std.sync.Mutex.into_inner(move pending) }
-    let dir = app.dir.clone()
-    let grants: Vec<Option<coding_agent.Skill>> = []
-    for item in jobs {
-        grants.push(if item is .Tool { call, approval } { app.skills.for_read(call, approval) } else { .None })
+priv fn route_summary(mut app: App, move result: Summary) needs { std.sys.Clock, std.sys.Fs } {
+    if result.ticket.owner == app.chat.id {
+        accept_summary(mut app, move result)
+        return
     }
-    scope {
-        let worker = fork { work_group(jobs, project, dir, pending, replies, grants) }
-        defer worker.cancel()
-        while !(app.lifecycle is .Quit) && !app.working.is_empty() {
-            if poll_summary(mut app, results) {
-                save_session(mut app)
-                render(mut app, terminal)?
-            }
-            let before = done.len()
-            collect_replies(replies, mut done)
-            let ready = done.len() == jobs.len()
-            let delta = pending.with { mut text => std.mem.take(mut text) }
-            if !delta.is_empty() && !(done.get_view(0) is .Some(item) && item.reply is .Model(_)) {
-                check_config(app)?
-                preview_reply(mut app, delta)
-                if !ready { render(mut app, terminal)? }
-            }
-            if ready { break }
-            if done.len() != before {
-                app.working = "Tools · ${done.len()} of ${jobs.len()} finished"
-                render(mut app, terminal)?
-            }
-            cancel = input(mut app, mut pins, mut terminal, mut scan, true)?
-            if cancel.is_some() {
-                // Close before draining: results published during the input poll
-                // still count, but late replies during teardown cannot be accepted.
-                std.sync.Channel.close(replies)
-                if app.active.is_some() { collect_replies(replies, mut done) }
-                break
-            }
-        }
+    for i in 0..app.peers.len() {
+        if app.peers[i].id != result.ticket.owner { continue }
+        swap_chat(mut app, i)
+        accept_summary(mut app, move result)
+        swap_chat(mut app, i)
+        return
     }
-    check_config(app)?
-    let _ = tick(mut app)
-    move cancel
 }
 
-priv fn run_job(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, mut scan: coding_agent.PathScan, project: std.os.Fd, move job: Job, results: std.sync.Channel<Summary>)
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
-            std.sys.Process, std.sys.Env, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
-    check_config(app)?
-    if app.session.busy() { let _ = tick(mut app) }
-    let jobs = dispatch(app.session, move job, project)
-    app.working = match jobs[0] {
-        .Model { .. } => "Thinking"
-        .Tool { .. } => if jobs.len() > 1 { "Running ${jobs.len()} tools" }
-            else if app.active is .Some(a) { "Running ${a.tool}" } else { "Running tool" }
-        .Login { .. } => "Signing in"
+priv fn advance(mut app: App, lanes: [Lane], project: std.os.Fd, summaries: std.sync.Channel<Snapshot>, mut current: Option<Ticket>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { StorageError } {
+    let lane: view Lane = lanes[app.chat.lane]
+    let changed = poll_job(mut app, lane, false)?
+    if app.chat.flight.is_some() {
+        save_session(mut app)
+        return changed
     }
-    let (ranged, edits): (Option<bool>, Option<u64>) = if app.active is .Some(a) { (a.ranged, a.edit_count) } else { (.None, .None) }
-    let traces: Vec<Trace> = [start_trace(mut app, operation(jobs[0]), ranged, edits)]
-    for i in 1..jobs.len() {
-        if jobs[i] is .Tool { call, approval } {
-            let display = activity(call, approval)
-            traces.push(start_trace(mut app, operation(jobs[i]), display.ranged, display.edit_count))
-            app.siblings.push_back(move display)
-        }
+    app.chat.compact.now = std.sys.Clock.now()
+    let was_busy = chat_busy(app.chat)
+    schedule(mut app)
+    if app.chat.session.busy() && app.chat.turn_start.is_none() { start_turn(mut app) }
+    if app.chat.compact.waiting && app.chat.compact.wait_trace.is_none() {
+        let trace = start_trace(mut app, .Wait)
+        app.chat.compact.wait_trace = .Some(trace)
+    } else if !app.chat.compact.waiting && app.chat.compact.wait_trace.take() is .Some(trace) {
+        let outcome: Outcome = if app.chat.job.is_some() { .Ok } else { .Cancelled }
+        log_event(mut app, .Finish { trace, outcome })
     }
-    if !app.siblings.is_empty() { preview_tools(mut app) }
-    // Keep the original input frozen, including completed tool results. Do not
-    // advance the session, consume queued prompts or redispatch tools on retry.
-    let retries: u64 = 0
-    let cancel = loop {
-        let done: Map<u64, Finished> = Map.new()
-        let key = run_attempt(mut app, mut pins, mut terminal, mut scan, project, jobs, results, mut done)?
-        if key.is_none() && jobs[0] is .Model { .. } && done.get_view(0) is .Some(item) && item.reply is .Error(failure) {
-            let delay = retry_delay(failure, retries)
-            if delay > 0 {
-                traces[0].duration_ms = .Some(item.duration_ms)
-                trace_reply(mut traces[0], item.reply)
-                traces[0].retry_after_ms = .Some(delay * 1000)
-                log_event(mut app, .Finish { trace: traces[0], outcome: .Provider(failure.error) })
-                retries += 1
-                let interrupt = wait_for_retry(mut app, mut pins, mut terminal, mut scan, results, failure, retries, delay)?
-                if interrupt.is_some() { break move interrupt }
-                check_config(app)?
-                app.working = "Thinking · Retry $retries/$MAX_RETRIES"
-                traces[0] = start_trace(mut app, .Model)
-                continue
-            }
-        }
-        finish_jobs(mut app, move traces, mut done, retries)
-        break move key
-    }
-    if jobs[0] is .Tool { call, .. } && call.name == "bash" { app.branch = branch_name() }
-    let .Some(key) = cancel else { return }
-    on_key(mut app, key)
     save_session(mut app)
-    // A cancelled refresh may have retired its token before the worker stopped.
-    if !(app.lifecycle is .Quit) && jobs[0] is .Model { .. } {
-        let saved = saved_identity(app.dir, app.settings.provider) ?? .None
-        if saved != app.binding {
-            invalidate_compaction(mut app)
-            app.binding = .None
-            line(mut app, "  ! ", "Use /login to sign in again.")
+    if current.is_none() && app.chat.compact.queued.take() is .Some(snapshot) {
+        check_config(app)?
+        let trigger: CompactTrigger = if snapshot.ticket.manual { .Manual }
+            else if app.chat.compact.waiting { .Capacity } else { .Threshold }
+        let trace = start_trace(mut app, .Compact(trigger))
+        if summaries.try_send(move snapshot) is .Err(.Full { item }) | .Err(.Closed { item }) {
+            finish_compaction(mut app, Summary { ticket: item.ticket, response: .None })
+            log_event(mut app, .Finish { trace, outcome: .Cancelled })
+        } else {
+            current = app.chat.compact.active.clone()
+            app.chat.compact.trace = .Some(trace)
         }
+        changed = true
     }
+    if app.chat.job.take() is .Some(job) {
+        check_config(app)?
+        if !(job is .Model { .. }) || reserve_request(mut app) { start_job(mut app, lane, project, move job) }
+        save_session(mut app)
+        changed = true
+    }
+    changed || (was_busy && !chat_busy(app.chat))
+}
+
+priv fn polling(app: App) -> bool {
+    if chat_busy(app.chat) || app.chat.compact.active.is_some() { return true }
+    for peer in app.peers { if chat_busy(peer) || peer.compact.active.is_some() { return true } }
+    false
 }
 
 priv fn branch_name() -> str needs { std.sys.Process } {
@@ -241,6 +187,61 @@ priv fn branch_name() -> str needs { std.sys.Process } {
     cmd.timeout_ns = 250_000_000
     let result = std.sys.Process.run(cmd) ?? return ""
     tui.label(result.stdout.trim(), 32)
+}
+
+// Only one summary runs at a time. Waiting snapshots stay with their owners.
+// Replacing a conversation cancels its summary, never another chat's model or tools.
+priv fn pump(mut app: App, mut pins: coding_agent.SkillPins, mut terminal: tui.Terminal, mut scan: coding_agent.PathScan,
+    project: std.os.Fd, slots: [Lane], gate: std.sync.Channel<bool>) needs {
+    std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
+    std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
+} fails { std.sys.IoError, StorageError } {
+    let jobs = std.sync.Channel.new<Snapshot>(1)
+    defer std.sync.Channel.release(move jobs)
+    let results = std.sync.Channel.new<Summary>(1)
+    defer std.sync.Channel.release(move results)
+    let dir = app.dir.clone()
+    let current: Option<Ticket> = .None
+    scope {
+        let background = fork {
+            if (try jobs.recv()) is .Ok(snapshot) {
+                let _ = results.try_send(summarize(dir, move snapshot, gate))
+            }
+        }
+        defer background.cancel()
+        let redraw = true
+        while app.lifecycle is .Running {
+            if current is .Some(ticket) {
+                if !(agent_by_id(app, ticket.owner) is .Some(owner) && owner.compact.active == current) { break }
+                if results.try_recv() is .Ok(result) {
+                    route_summary(mut app, move result)
+                    break
+                }
+            }
+            if !app.local_shell.is_empty() {
+                run_shell(mut app, mut terminal, project)?
+                redraw = true
+            }
+            if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
+            for i in 0..app.peers.len() {
+                swap_chat(mut app, i)
+                defer swap_chat(mut app, i)
+                if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
+            }
+            report_status(mut app)
+            let busy = polling(app)
+            if !busy && (app.chat.notice == BUSY_EXIT || app.chat.notice == BUSY_COMMAND) { app.chat.notice = "" }
+            if redraw { render(mut app, terminal)? }
+            redraw = !busy
+            if input(mut app, mut pins, mut terminal, mut scan, busy)? is .Some(key) {
+                let lane = app.chat.lane
+                let _ = poll_job(mut app, slots[lane], true)?
+                on_key(mut app, key)
+                save_session(mut app)
+                redraw = true
+            }
+        }
+    }
 }
 
 priv fn event_loop(mut app: App, prompt: str, trust: bool) needs {
@@ -272,68 +273,30 @@ priv fn event_loop(mut app: App, prompt: str, trust: bool) needs {
             let _ = input(mut app, mut pins, mut terminal, mut scan, false)?
             continue
         }
-        // End this scope on session, account or model changes. Cancellation
-        // covers both the blocked channel receive and any in-flight HTTP job.
-        let epoch = app.compact.epoch
-        let jobs = std.sync.Channel.new<Snapshot>(1)
-        defer std.sync.Channel.release(move jobs)
-        let results = std.sync.Channel.new<Summary>(1)
-        defer std.sync.Channel.release(move results)
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
         let dir = app.dir.clone()
+        let slots = lanes.view_linear()
         scope {
-            let background = fork {
-                loop {
-                    let snapshot = jobs.recv() ?? break
-                    let _ = results.try_send(summarize(dir, move snapshot))
+            let workers = fork {
+                let _ = std.tasks.for_n_bounded(AGENT_LIMIT, AGENT_LIMIT) { i =>
+                    run_lane(slots[i], project, dir, gate)
                 }
             }
-            defer background.cancel()
-            while app.lifecycle is .Running && app.compact.epoch == epoch {
-                let _ = poll_summary(mut app, results)
-                if !app.local_shell.is_empty() {
-                    run_shell(mut app, mut terminal, project)?
-                    continue
-                }
-                schedule(mut app)
-                report_status(mut app)
-                // A queued follow-up can wait for capacity before its first job.
-                if app.session.busy() && app.turn_start.is_none() { start_turn(mut app) }
-                if app.compact.waiting && app.compact.wait_trace.is_none() {
-                    let trace = start_trace(mut app, .Wait)
-                    app.compact.wait_trace = .Some(trace)
-                } else if !app.compact.waiting && app.compact.wait_trace.take() is .Some(trace) {
-                    let outcome: Outcome = if app.job.is_some() { .Ok } else { .Cancelled }
-                    log_event(mut app, .Finish { trace, outcome })
-                }
-                save_session(mut app)
-                if app.compact.queued.take() is .Some(snapshot) {
-                    check_config(app)?
-                    let trigger: CompactTrigger = if snapshot.ticket.manual { .Manual }
-                        else if app.compact.waiting { .Capacity } else { .Threshold }
-                    let trace = start_trace(mut app, .Compact(trigger))
-                    if jobs.try_send(move snapshot) is .Err(.Full { item }) | .Err(.Closed { item }) {
-                        finish_compaction(mut app, Summary { ticket: item.ticket, response: .None })
-                        log_event(mut app, .Finish { trace, outcome: .Cancelled })
-                        continue
-                    }
-                    app.compact.trace = .Some(trace)
-                }
-                if app.job.take() is .Some(job) {
-                    run_job(mut app, mut pins, mut terminal, mut scan, project, move job, results)?
-                } else {
-                    render(mut app, terminal)?
-                    if app.compact.active.is_none() {
-                        let _ = input(mut app, mut pins, mut terminal, mut scan, false)?
-                    } else {
-                        // Don't repaint an idle terminal on every background poll.
-                        while app.compact.active.is_some() && app.lifecycle is .Running && app.job.is_none() && app.local_shell.is_empty() &&
-                              (!app.session.busy() || app.compact.waiting) {
-                            let _ = input(mut app, mut pins, mut terminal, mut scan, true)?
-                            if app.lifecycle is .Reload { .. } { break }
-                            report_status(mut app)
-                            if poll_summary(mut app, results) { break }
-                        }
-                    }
+            defer workers.cancel()
+            while app.lifecycle is .Running {
+                pump(mut app, mut pins, mut terminal, mut scan, project, slots, gate)?
+            }
+            if app.lifecycle is .Quit {
+                for i in 0..app.peers.len() {
+                    swap_chat(mut app, i)
+                    defer swap_chat(mut app, i)
+                    let lane = app.chat.lane
+                    let _ = poll_job(mut app, slots[lane], true)?
+                    on_key(mut app, .Eof)
+                    save_session(mut app)
                 }
             }
         }
@@ -379,6 +342,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
 
 Start an interactive coding agent in the current directory.
 At the prompt, type /login to sign in, / for commands or /help for shortcuts.
+Use /agent add NAME for a read-only teammate. Address @NAME or @all in chat.
 Use /exit or press Ctrl+D at an empty, idle prompt to quit.
 Use /trust to review project skill decisions saved in ~/.bd/trust.json.
 
@@ -425,7 +389,7 @@ Examples:
             resume_by_id(mut app, id) catch {
                 e => { std.sys.Stdio.eprintln(resume_message(e)); return 1 }
             }
-        } else if app.detailed_ui { app.transcript.toggle_tools() }
+        } else if app.detailed_ui { app.chat.transcript.toggle_tools() }
         event_loop(mut app, opts.prompt, opts.trust)?
         if resume_command(app) is .Some(command) {
             std.sys.Stdio.write_out("To resume this session:\n$command\n") ?? return 1

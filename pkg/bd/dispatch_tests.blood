@@ -22,8 +22,8 @@ test "parallel file groups respect normalized targets and categories; ordered re
             receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls }))
             for expected in [2u64, 2, 3] {
                 schedule(mut app)
-                let .Some(job) = app.job.take() else { assert false; return }
-                let jobs = dispatch(app.session, move job, project)
+                let .Some(job) = app.chat.job.take() else { assert false; return }
+                let jobs = dispatch(app.chat.session, move job, project)
                 assert jobs.len() == expected
                 if expected == 3 {
                     submit(mut app, "later", true)
@@ -31,20 +31,22 @@ test "parallel file groups respect normalized targets and categories; ordered re
                 }
                 let replies = std.sync.Channel.new<Finished>(jobs.len())
                 defer std.sync.Channel.release(move replies)
-                work_group(jobs, project, "$root/.bd", pending, replies)
+                let gate = login_gate()
+                defer std.sync.Channel.release(move gate)
+                work_group(jobs, project, "$root/.bd", pending, replies, gate)
                 let done: Map<u64, Finished> = Map.new()
                 collect_replies(replies, mut done)
                 for at in 0..jobs.len() {
                     let .Some(item) = done.remove(at) else { assert false; return }
                     let .Tool { call, approval } = jobs[at] else { assert false; return }
-                    app.active = .Some(activity(call, approval))
+                    app.chat.active = .Some(activity(call, approval))
                     receive(mut app, move item.reply)
                 }
-                assert !app.action_failed
+                assert !app.chat.action_failed
             }
             schedule(mut app)
-            let .Some(.Model { input, .. }) = app.job.take() else { assert false; return }
-            assert input.len() == 19 && app.session.queued() == 1
+            let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
+            assert input.len() == 19 && app.chat.session.queued() == 1
             for i in 0..8 {
                 assert input[2 + i] is .Call(c) && input[10 + i] is .Output { call_id, .. } && call_id == c.call_id
             }
@@ -95,13 +97,13 @@ test "missing paths with ambiguous spellings are never dispatched together" {
                 let write = ai.Call { call_id: "b", name: "write", arguments: "{\"path\":\"$b\",\"content\":\"bad\"}" }
                 receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [edit.clone(), write] }))
                 schedule(mut app)
-                let .Some(job) = app.job.take() else { assert false; return }
-                assert dispatch(app.session, move job, project).len() == 1
+                let .Some(job) = app.chat.job.take() else { assert false; return }
+                assert dispatch(app.chat.session, move job, project).len() == 1
                 let result = coding_agent.Approval.Yolo.run(edit, project, "$root/.bd")
                 assert result.status == .Error
                 receive(mut app, .Tool(move result))
                 schedule(mut app)
-                assert app.session.history[5] is .Output { call_id: "b", output } && output == SKIP_FAILED
+                assert app.chat.session.history[5] is .Output { call_id: "b", output } && output == SKIP_FAILED
             }
         }?
     }
@@ -119,10 +121,10 @@ test "exit preserves completed calls and rejects replies published after cancell
         let second = ai.Call { call_id: "b", name: "read", arguments: r#"{"path":"second"}"# }
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [first, second.clone()] }))
         schedule(mut app)
-        let _ = app.job.take()
-        app.siblings.push_back(activity(second, .Yolo))
+        let _ = app.chat.job.take()
+        app.chat.siblings.push_back(activity(second, .Yolo))
         preview_tools(mut app)
-        app.working = "Running 2 tools"
+        app.chat.working = "Running 2 tools"
         submit(mut app, "later", true)
         on_key(mut app, .ToggleTools)
         let live = frame(mut app, 80, 24)
@@ -140,11 +142,11 @@ test "exit preserves completed calls and rejects replies published after cancell
         finish_jobs(mut app, [trace.clone(), trace], mut done)
         on_key(mut app, .Eof)
         save_session(mut app)
-        assert app.lifecycle is .Quit && app.active.is_none() && app.siblings.is_empty()
+        assert app.lifecycle is .Quit && app.chat.active.is_none() && app.chat.siblings.is_empty()
         let resumed = reopen(app.dir)
-        assert resumed.session.history[4] is .Output { call_id: "a", output: "kept" }
-        assert resumed.session.history[5] is .Output { call_id: "b", output } && output == agent.INTERRUPTED
-        assert !resumed.transcript.contains("late result") && resumed.transcript.contains("not sent · follow-up  later")
+        assert resumed.chat.session.history[4] is .Output { call_id: "a", output: "kept" }
+        assert resumed.chat.session.history[5] is .Output { call_id: "b", output } && output == agent.INTERRUPTED
+        assert !resumed.chat.transcript.contains("late result") && resumed.chat.transcript.contains("not sent · follow-up  later")
     }
 }
 
@@ -164,14 +166,14 @@ test "image replay does not interpret markers in the filename as read warnings" 
         let call = ai.Call { call_id: "i", name: "read", arguments: "{\"path\":${std.json.encode(name)}}" }
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call.clone()] }))
         schedule(mut app)
-        let _ = app.job.take()
+        let _ = app.chat.job.take()
         let result = coding_agent.Approval.Yolo.run(call, project, app.dir)
         assert result.image.is_some() && result.status == .Ok && !result.truncated
         receive(mut app, .Tool(move result))
         save_session(mut app)
         let resumed = reopen(app.dir)
-        assert resumed.session.history[3] is .ImageOutput { .. }
-        assert resumed.transcript.contains("✓ Read") && !resumed.transcript.contains("! Warning")
+        assert resumed.chat.session.history[3] is .ImageOutput { .. }
+        assert resumed.chat.transcript.contains("✓ Read") && !resumed.chat.transcript.contains("! Warning")
     }
 }
 
@@ -186,13 +188,13 @@ test "session replay keeps typed read status even for literal failure text" {
         let call = ai.Call { call_id: "r", name: "read", arguments: r#"{"path":"notes"}"# }
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
         schedule(mut app)
-        let _ = app.job.take()
+        let _ = app.chat.job.take()
         receive(mut app, .Tool(coding_agent.ToolResult { output: "Error: literal" }))
         save_session(mut app)
         let resumed = reopen(app.dir)
         let view = plain_screen(frame(mut resumed, 80, 24))
         assert view.contains("✓ Read    notes") && !view.contains("! Read    notes")
-        assert resumed.session.history[3] is .Output { output: "File contents:\nError: literal", .. }
+        assert resumed.chat.session.history[3] is .Output { output: "File contents:\nError: literal", .. }
         let legacy = std.json.decode<SessionEntry>(r#"{"type":"output","call_id":"r","output":"plain"}"#)?
         assert legacy is .Output { status: .None, truncated: false, .. }
     }
