@@ -294,4 +294,6 @@ Choose **Off** to stop writing. Other running instances keep their current setti
 
 ## Offline terminal check
 
+To operate a disposable bd session step by step, see [Debug the bd terminal from Pi](development.md#debug-the-bd-terminal-from-pi).
+
 After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live OpenAI access.

@@ -55,7 +55,7 @@ class Terminal:
         self.transcript = b""
         self.pending = b""
 
-    def start(self, cwd="/mock/project", *args, stdin=None, wsl=False):
+    def start(self, cwd="/mock/project", *args, stdin=None, wsl=False, private=False):
         self.pending = b""
         self.start_offset = len(self.transcript)
         mounts = []
@@ -83,7 +83,7 @@ class Terminal:
             mounts.extend(["--setenv", "WSL_DISTRO_NAME", "Mock"])
         self.proc = subprocess.Popen(
             [
-                "bwrap", "--unshare-net", "--die-with-parent", "--clearenv",
+                "bwrap", "--unshare-all" if private else "--unshare-net", "--die-with-parent", "--clearenv",
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
                 "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
                 "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
@@ -148,7 +148,7 @@ class Terminal:
         assert all(a != b for a, b in zip(states, states[1:])), states
 
     def cleanup(self):
-        if self.proc.poll() is None:
+        if hasattr(self, "proc") and self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait()
         os.close(self.master)
@@ -183,7 +183,8 @@ class Terminal:
         if isinstance(data, dict):
             data = json.dumps(data) if prefix else event("completed", response=data).decode()
         path = self.root / "outgoing"
-        path.write_text(data + str(status))
+        with path.open("x") as out:
+            out.write(data + str(status))
         path.rename(self.root / (prefix + "reply"))
 
 

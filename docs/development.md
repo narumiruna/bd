@@ -26,6 +26,39 @@ Run `prek install` once from the repository root to run `blood check` and `blood
 
 If Blood warns that it ignores the workspace's `.blood/` directory, move that legacy directory outside the checkout and rerun the hooks. Blood 0.0.23 uses the user cache by default.
 
+## Debug the bd terminal from Pi
+
+Build `bin/bd` as above. On Linux, install Pi (tested with 1.12.0), uv, Python 3.11+ and Bubblewrap with user namespaces enabled. The first start can use the network to install `pyte` through uv.
+
+Start Pi in the repository root and trust the project if you have reviewed its extensions. If Pi is already running, use **/reload in Pi** to load [`bd_debug`](../.pi/extensions/bd-debug.ts). Then ask, for example:
+
+> Use bd_debug to open /help, resize to 42 columns by 12 rows, and check whether the scroll and exit hints still fit. Stop when done.
+
+The tool runs the real local binary in a [temporary terminal](../scripts/bd-debug.py) with an empty project, a separate home, a dummy login and debug logging on. The child has no network access. It cannot operate an existing bd session. Pi can still send tool inputs and results to its own provider. Do not enter secrets.
+
+Each call controls the same terminal. For example, these are separate tool arguments, not shell commands:
+
+```jsonl
+{"action":"start"}
+{"action":"send","text":"/help","keys":["Enter"]}
+{"action":"resize","cols":42,"rows":12}
+{"action":"send","keys":["Esc"]}
+{"action":"send","text":"Say hello","keys":["Enter"]}
+{"action":"reply","text":"Hello!","waitFor":"Hello!"}
+{"action":"log"}
+{"action":"stop"}
+```
+
+- `send` types text, then presses the listed keys. Only add `Enter` to submit. A model request waits for a simulated `reply` or cancellation with `Esc`.
+- `screen` returns the current text, terminal size, [program status](bd.md#activity-and-results) and cursor position without typing. Screen actions accept `waitFor` to wait up to three seconds for a substring. `log` returns the last 20 debug events (up to 32 KiB).
+- `stop` discards the terminal and temporary files. Aborting a tool call, switching Pi branches or sessions, reloading Pi, or quitting Pi also closes it. After rebuilding bd, stop and start the tool to load the new binary.
+
+Run the extension smoke test without a model:
+
+```sh
+pi -ne -e ./scripts/bd-debug-smoke.js --offline --no-session -p /bd-debug-smoke
+```
+
 ## Measure startup, restart, and reply latency
 
 Run `./bin/host measure` after building. These are example medians of 21 runs on Linux x86-64 with a Ryzen 9 7950X3D, Blood 0.0.22, Clang 21.1.8, and util-linux 2.41.3.
