@@ -1,0 +1,725 @@
+namespace bd_app
+
+test "full screen keeps the header and prompt pinned, reflows on resize and hides credentials" {
+    let app = sample_app()
+    app.cwd = "/tmp/demo\x1b[99J\nunsafe"
+    let start = frame(mut app, 90, 24)
+    assert start.contains("bd  /tmp/demo␛[99J↵unsafe") && start.contains("● Ready")
+    assert start.contains("/resume    Continue a session") && start.contains("Project files can be changed automatically")
+    assert start.contains("\x1b[23;1H") && start.contains("\x1b[24;1H")
+    assert start.contains("gpt-5.4") && start.ends_with("\x1b[5G\x1b[?25h")
+    line(mut app, "  bd  ", "first\nsecond\nthird\nfourth\nlast")
+    let _ = app.session.submit("task", false)
+    app.working = "Running \x1b[99J"
+    assert !frame(mut app, 90, 24).contains("\x1b[99J")
+    app.working = "Thinking"
+    let small = frame(mut app, 42, 6)
+    assert small.contains("Thinking") && !small.contains("first") && small.contains("last")
+    assert !small.contains("███████") && small.contains("\x1b[5;1H")
+    app.working = ""
+    let _ = app.session.stop()
+    app.screen = .ApiKey
+    app.editor.apply(.Text("sk-not-a-real-key"))
+    let hidden = frame(mut app, 90, 20)
+    assert hidden.contains("••••••") && !hidden.contains("sk-not-a-real-key")
+    assert hidden.contains("API key (hidden)") && hidden.contains("first")
+    app.notice = "External editor unavailable for hidden input."
+    let refused = frame(mut app, 90, 20)
+    assert refused.contains(app.notice) && !refused.contains("sk-not-a-real-key")
+}
+
+test "slash suggestions filter immediately, Tab completes and Enter opens a local picker" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        on_key(mut app, .Text("/"))
+        assert app.suggestions.labels == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust", "/help", "/exit"]
+        on_key(mut app, .Up)
+        assert frame(mut app, 50, 4).contains("→ /exit")
+        on_key(mut app, .Down)
+        on_key(mut app, .Down)
+        on_key(mut app, .Tab)
+        assert app.editor.text == "/settings" && app.screen is .Chat
+        on_key(mut app, .Escape)
+        assert app.editor.text == "/settings" && app.suggestions.labels.is_empty()
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Text("/mod"))
+        let filtered = frame(mut app, 70, 18)
+        assert filtered.contains("→ /model") && !filtered.contains("→ /settings")
+        assert filtered.contains("Tab complete")
+        on_key(mut app, .Enter)
+        assert app.screen is .Models && app.editor.text.is_empty()
+        assert app.session.history.len() == 1 && app.job.is_none()
+        on_key(mut app, .Escape)
+        on_key(mut app, .Text("/missing"))
+        assert app.suggestions.labels.is_empty()
+        on_key(mut app, .Enter)
+        assert app.transcript.contains("Commands:") && !app.session.busy()
+    }
+}
+
+test "short terminals show a command before allowing selection" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        on_key(mut app, .Text("/"))
+        assert frame(mut app, 80, 3).contains("→ /model")
+        on_key(mut app, .Down)
+        assert frame(mut app, 12, 2).contains("→ /settings")
+        on_key(mut app, .Enter)
+        assert app.screen is .Settings
+        on_key(mut app, .Escape)
+        for rows in 1..3 {
+            on_key(mut app, .Text("/"))
+            let _ = frame(mut app, if rows == 1 { 80 } else { 11 }, rows)
+            on_key(mut app, .Down)
+            on_key(mut app, .Enter)
+            assert app.screen is .Chat && app.transcript.contains("Commands:")
+        }
+    }
+}
+
+test "busy actions fit the footer without displacing the draft or the queue count" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "task", false)
+        app.working = "Thinking"
+        let narrow = frame(mut app, 42, 12)
+        assert narrow.contains("Enter steer") && narrow.contains("Alt+Enter queue") && narrow.contains("Esc stop")
+        assert !narrow.contains("Working…") && !narrow.contains("Ctrl+O")
+        let wide = frame(mut app, 110, 24)
+        assert wide.contains("gpt-5.4  ·  Thinking: default") && wide.contains("Ctrl+O details")
+        assert wide.contains("Alt+Enter queue") && wide.contains("Esc stop") && !wide.contains("Working…")
+        on_key(mut app, .Text(std.text.repeat("草稿", 30)))
+        let draft = frame(mut app, 42, 6)
+        assert draft.contains("草稿") && draft.ends_with("\x1b[9G\x1b[?25h") && draft.contains("Alt+Enter queue")
+        for _ in 0..12 { submit(mut app, "later", true) }
+        let queued = footer(app, 39)
+        assert std.text.str_width(queued) <= 39 && queued.contains("12 queued") && queued.contains("Esc stop")
+        for cells in 0..110 { assert std.text.str_width(footer(app, cells)) <= cells }
+        let short = frame(mut app, 42, 2)
+        assert short.contains("Busy") && short.contains("12 queued") && short.contains("Esc stop")
+        assert frame(mut app, 12, 2).contains("Busy Esc")
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Text("/re"))
+        let menu = frame(mut app, 42, 12)
+        assert menu.contains("12 queued") && menu.contains("Enter fills") && menu.contains("Esc cancel") && !menu.contains("stop")
+        for cells in 0..110 { assert std.text.str_width(footer(app, cells)) <= cells }
+    }
+}
+
+test "reload suggestions track the task and Enter fills only while busy" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "task", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        app.working = "Thinking"
+        on_key(mut app, .Text("/re"))
+        on_key(mut app, .Tab)
+        assert app.editor.text == "/reload" && app.lifecycle is .Running
+        on_key(mut app, .Escape)
+        assert app.suggestions.labels.is_empty() && app.editor.text == "/reload"
+        let blocked = frame(mut app, 42, 12)
+        assert blocked.contains("Run when idle") && !blocked.contains("Alt+Enter") && !blocked.contains("Enter steer")
+        on_key(mut app, .Interrupt)
+        assert frame(mut app, 42, 12).contains("Alt+Enter queue")
+        on_key(mut app, .Text("/re"))
+        on_key(mut app, .Enter)
+        assert app.editor.text == "/reload" && app.suggestions.labels.is_empty() && app.lifecycle is .Running
+        assert app.session.queued() == 0 && !app.transcript.contains(BUSY_COMMAND)
+        assert frame(mut app, 42, 12).contains("Run when idle")
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Text("/re"))
+        for busy in [true, false] {
+            let action = if busy { "Enter fills" } else { "Enter runs" }
+            let widths: Vec<u64> = [42, 110]
+            for cols in widths {
+                let view = frame(mut app, cols, if cols == 42 { 12 } else { 24 })
+                assert view.contains("→ /reload") && view.contains("Tab complete") && view.contains(action)
+                assert view.contains("↑↓") && view.contains("Esc cancel")
+                assert !view.contains("Ctrl+C stop") && !view.contains("Esc stop")
+                assert !view.contains("Enter select") && !view.contains("Alt+Enter") && !view.contains("Enter steer")
+                assert view.contains("gpt-5.4") == (cols == 110)
+            }
+            if busy {
+                receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+                schedule(mut app)
+            }
+        }
+        on_key(mut app, .Escape)
+        let idle = frame(mut app, 42, 12)
+        assert app.editor.text == "/re" && idle.contains("Ctrl+C clear") && !idle.contains("Enter run") && !idle.contains("Enter send")
+    }
+}
+
+test "restricted input keeps one replaceable notice outside the transcript across resizes" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "task", false)
+        preview_reply(mut app, "streamed answer")
+        let draft = "/reload ${std.text.repeat("long text ", 18)}suffix"
+        on_key(mut app, .Text(draft.clone()))
+        let widths: Vec<u64> = [38, 42, 59, 110]
+        let heights: Vec<u64> = [10, 12, 34, 24]
+        for i in 0..widths.len() {
+            for _ in 0..10 {
+                let view = frame(mut app, widths[i], heights[i])
+                assert view.split(BUSY_COMMAND).len() == 2 && view.contains("Esc stop")
+                assert view.contains("streamed answer") && view.ends_with("\x1b[?25h")
+                assert !view.contains("Enter steer") && !view.contains("Alt+Enter")
+                on_key(mut app, .Enter)
+            }
+            assert app.editor.text == draft && !app.transcript.contains(BUSY_COMMAND) && app.session.queued() == 0
+        }
+        app.notice = "Other notice\x1b[99J"
+        let replaced = frame(mut app, 42, 12)
+        assert replaced.contains("Other notice␛[99J") && !replaced.contains(BUSY_COMMAND)
+    }
+}
+
+test "available actions follow the visible selection and current keybindings" {
+    let app = sample_app()
+    let _ = app.session.submit("active", false)
+    app.transcript.push("", "active")
+    app.editor.apply(.Text("/re"))
+    app.suggestions.labels = ["/reload", "/skill:review"]
+    let local = frame(mut app, 42, 12)
+    assert local.contains("Enter fills") && local.contains("Esc cancel") && !local.contains("stop")
+    app.suggestions.index = 1
+    let _ = app.session.submit("already pending", true)
+    let skill = frame(mut app, 38, 10)
+    assert skill.contains("Enter steer") && skill.contains("Alt+Enter queue") && !skill.contains("stop")
+    assert skill.contains("1 queued") && skill.contains("Esc close")
+    let _ = app.session.take_queued()
+    app.keys = parse_keys(r#"{"complete":"Alt+X","submit":"Ctrl+N","toggle_tools":"Alt+M"}"#, true)?
+    let mapped = frame(mut app, 110, 24)
+    assert mapped.contains("Ctrl+N steer") && mapped.contains("Ctrl+Q queue") && mapped.contains("Alt+X complete")
+    for cells in 0..110 { assert std.text.str_width(footer(app, cells)) <= cells }
+    app.file_menu = true
+    app.suggestions.labels = ["/reload", "folder/中 文.md"]
+    let files = frame(mut app, 110, 24)
+    assert files.contains("→ folder/中 文.md") && !files.contains("Restart bd")
+    assert files.contains("Ctrl+N inserts") && files.contains("Alt+X insert") && files.contains("Esc cancel")
+    assert !files.contains("queue") && !files.contains("stop")
+    app.suggestions.labels.clear()
+    let pending = frame(mut app, 42, 12)
+    assert pending.contains("Esc cancel") && !pending.contains("Esc stop") && !pending.contains("steer")
+    dismiss_completion(mut app)
+    app.editor = tui.Editor.new()
+    app.editor.text = "/skill:review work"
+    let full = frame(mut app, 110, 24)
+    assert full.contains("Ctrl+N steer") && full.contains("Ctrl+Q queue") && full.contains("Alt+M details")
+    assert full.contains("Esc stop") && !full.contains("Run when idle")
+}
+
+test "pending preview shows original commands, hidden counts and retrieval without terminal controls" {
+    let app = sample_app()
+    app.keys = parse_keys("{}", true)?
+    app.transcript.push("", "active")
+    let _ = app.session.submit("active", false)
+    let _ = app.session.submit_named("expanded body", false, .Some("/skill:inspect path"))
+    let _ = app.session.submit("next\x1b[99J\nline", true)
+    for i in 0..10 { let _ = app.session.submit("later $i", i % 2 == 0) }
+    let view = frame(mut app, 110, 24)
+    assert view.contains("Steering  /skill:inspect path") && !view.contains("expanded body")
+    assert view.contains("Follow-up  next␛[99J↵line") && !view.contains("\x1b[99J")
+    assert view.contains("+5 Steering") && view.contains("+4 Follow-up") && !view.contains("later 1")
+    assert view.contains("12 queued") && view.contains("Alt+Q retrieve")
+    let short = frame(mut app, 42, 6)
+    assert short.contains("6 Steering") && short.contains("6 Follow-up") && !short.contains("later")
+    assert short.contains("Ctrl+Q queue") && short.contains("Esc stop")
+    for cells in 0..110 { assert std.text.str_width(footer(app, cells)) <= cells }
+    app.drafts = app.session.take_queued()
+    let retrieved = frame(mut app, 42, 12)
+    assert !retrieved.contains("queued") && !retrieved.contains("/skill:inspect")
+    assert retrieved.contains("12 drafts") && retrieved.contains("Alt+Q retrieve")
+    edit_draft(mut app, 1)
+    let edit = frame(mut app, 42, 12)
+    assert edit.contains("Editing Follow-up") && edit.contains("Enter queue") && edit.contains("Esc back")
+    assert !edit.contains("Esc stop") && !edit.contains("Enter steer") && !edit.contains("retrieve")
+}
+
+test "shell drafts and pending output never imply immediate execution or expose the attachment" {
+    let app = sample_app()
+    app.attachment = "private output"
+    for text in ["!cmd", "!!cmd"] {
+        app.editor = tui.Editor.new()
+        app.editor.text = text.clone()
+        let idle = frame(mut app, 59, 34)
+        assert idle.contains("Enter confirm shell") && idle.contains("Sharing shell output · Esc detach")
+        assert !idle.contains("private output") && !idle.contains("Enter send")
+    }
+    app.working = "Running Bash"
+    let running = frame(mut app, 42, 12)
+    assert running.contains("Esc stop") && !running.contains("Ctrl+C cancel")
+}
+
+test "busy progress stays visible across model and tool steps until idle" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "task", false)
+        assert frame(mut app, 80, 24).contains("Working… · 0s")
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { .. })
+        app.working = "Thinking"
+        assert frame(mut app, 120, 24).contains("Thinking · 0s")
+        let call = ai.Call { name: "read", call_id: "one", arguments: "{}" }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
+        let between = frame(mut app, 42, 6)
+        assert between.contains("Busy") && !between.contains("Ready")
+        schedule(mut app)
+        assert app.job.take() is .Some(.Tool { .. })
+        app.working = "Running read"
+        on_key(mut app, .Text("correction"))
+        assert frame(mut app, 42, 6).contains("Running read")
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "ok" }))
+        assert frame(mut app, 42, 6).contains("Busy")
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { .. })
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None, calls: [] }))
+        schedule(mut app)
+        assert !frame(mut app, 80, 24).contains("Working…")
+    }
+}
+
+test "Working survives Ctrl+C and clears on failure or Escape" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "first", false)
+        app.working = "Thinking"
+        let keyboard = tui.Keyboard.new()
+        for key in keyboard.feed("\x1b[27;5;99~") { on_key(mut app, key) }
+        assert app.session.busy() && frame(mut app, 80, 24).contains("Thinking")
+        on_key(mut app, .Escape)
+        assert !app.session.busy() && app.working.is_empty() && app.lifecycle is .Running
+        assert !frame(mut app, 80, 24).contains("Working…")
+        submit(mut app, "second", false)
+        assert frame(mut app, 80, 24).contains("Working…")
+        receive(mut app, request_error(.Http { status: 500 }))
+        assert !frame(mut app, 80, 24).contains("Working…")
+    }
+}
+
+test "signing in displays a cancellable wait state without a send prompt" {
+    let app = sample_app()
+    app.working = "Signing in"
+    let waiting = frame(mut app, 80, 24)
+    assert waiting.contains("Signing in…  ·  Ctrl+C cancel")
+    assert !waiting.contains("Ask bd") && !waiting.contains("Enter send") && !waiting.contains("\x1b[?25h")
+}
+
+test "commands complete but cannot run while busy and never appear in a secret field" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.screen = .Callback
+        on_key(mut app, .Text("/mod"))
+        on_key(mut app, .Tab)
+        assert app.suggestions.labels.is_empty() && app.editor.text == "/mod"
+        on_key(mut app, .Escape)
+        submit(mut app, "task", false)
+        on_key(mut app, .Text("/mod"))
+        assert app.suggestions.labels == ["/model"]
+        on_key(mut app, .Enter)
+        assert app.editor.text == "/model" && app.screen is .Chat && app.session.queued() == 0
+    }
+}
+
+test "welcome shows the active mode and unsandboxed Bash access before any task" {
+    let app = sample_app()
+    let start = frame(mut app, 80, 24)
+    assert start.contains("Bash approval: YOLO. No user prompts. No sandbox.")
+    assert start.contains("outside the project with your permissions")
+    app.settings.approval = .Auto
+    let compact = frame(mut app, 32, 7)
+    assert compact.contains("Bash Auto: no prompt or sandbox")
+    assert compact.contains("outside the project") && compact.contains("with your permissions")
+    assert frame(mut app, 80, 24).contains("Bash approval: Auto.")
+}
+
+test "startup keeps the Bash warning readable on narrow and short terminals" {
+    let app = sample_app()
+    let narrow = frame(mut app, 24, 24)
+    assert narrow.contains("Bash YOLO") && narrow.contains("no prompt") && narrow.contains("sandbox")
+    assert narrow.contains("outside") && narrow.contains("project") && narrow.contains("permissions.")
+    let both = frame(mut app, 24, 4)
+    assert both.contains("Bash YOLO: no prompt") && both.contains("sandbox. Runs as you")
+    assert both.contains("outside the project.")
+    let short = frame(mut app, 40, 5)
+    assert short.contains("Bash YOLO: no prompt or sandbox")
+    assert short.contains("outside the project") && short.contains("with your permissions.")
+    let wide = frame(mut app, 80, 3)
+    assert wide.contains("No user prompts. No sandbox.") && wide.contains("outside the project with your permissions")
+    assert wide.ends_with("\x1b[3G\x1b[?25h")
+    assert frame(mut app, 80, 2).contains("Bash YOLO: no prompt or sandbox. Runs as you outside the project.")
+}
+
+priv fn shell_preview(command: str) -> App needs { std.os.Libc } {
+    let app = sample_app()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { submit(mut app, "task", false) }
+    schedule(mut app)
+    let _ = app.job.take()
+    let call = ai.Call { name: "bash", call_id: "test", arguments: "{\"command\":\"$command\"}" }
+    provide { std.sys.MemFs } {
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
+    }
+    schedule(mut app)
+    app
+}
+
+test "Bash is scheduled without a prompt even before the first measured frame" {
+    let app = provide { std.os.Libc } { shell_preview("echo hello") }
+    assert app.screen is .Chat && app.job is .Some(.Tool { approval: .Yolo, .. })
+    let widths: Vec<u64> = [0, 32, 80]
+    for cols in widths {
+        let view = frame(mut app, cols, 7)
+        assert view.contains("… Bash   echo hello") && !view.contains("Deny")
+    }
+}
+
+test "a long Bash preview scrolls and reflows without gating or rescheduling the job" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = shell_preview("echo 012345678901234567890123456789012345678901234567890123456END")
+        let tail = frame(mut app, 32, 5)
+        assert tail.contains("… Bash   echo") && !tail.contains("END") && !tail.contains("Allow once")
+        on_key(mut app, .ToggleTools)
+        assert frame(mut app, 32, 5).contains("END")
+        on_key(mut app, .PageUp)
+        assert frame(mut app, 32, 5).contains("… Bash   echo")
+        on_key(mut app, .PageDown)
+        assert frame(mut app, 80, 12).contains("END")
+        assert app.screen is .Chat && app.job.take() is .Some(.Tool { call, approval: .Yolo }) && call.call_id == "test"
+    }
+}
+
+test "tiny and narrow frames always leave a usable editor or selector" {
+    let app = sample_app()
+    let widths: Vec<u64> = [1, 2, 8, 19, 65, 70]
+    for rows in 1..18 {
+        for cols in widths {
+            let editor = frame(mut app, cols, rows)
+            assert editor.ends_with("\x1b[?25h")
+            login_menu(mut app)
+            let picker = frame(mut app, cols, rows)
+            assert picker.contains("\x1b[?25l")
+            app.screen = .Chat
+        }
+    }
+}
+
+test "mixed history separates replies, resets styling and keeps chat controls pinned" {
+    let app = sample_app()
+    app.transcript.push_compact("  ✓ Write  中文.md")
+    app.transcript.push_compact("  ✓ Bash   git status")
+    app.transcript.push_markdown("  bd", "1. **完成**")
+    let view = frame(mut app, 88, 48)
+    assert view.contains("中文.md$RESET\r\n${DIM}  ✓ Bash")
+    assert view.contains("git status$RESET\r\n\r\n\x1b[38;2;167;152;215m  bd$RESET\r\n  1. \x1b[1m完成$RESET")
+    assert view.split("${DIVIDER}─").len() == 2 && view.contains("\x1b[2;1H${DIVIDER}─")
+    assert view.contains("\x1b[47;1H${ACCENT}╰") && view.contains("╭─")
+    app.editor.apply(.Text("/"))
+    complete(mut app)
+    let slash = frame(mut app, 40, 14)
+    assert slash.contains("\x1b[2;1H${DIVIDER}─") && slash.contains("完成") && slash.contains("→ /model")
+}
+
+test "expanded preview is literal across pages and cancellation replaces it with an interruption" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let command = std.text.repeat(r#"echo \"**文字**\" `date` \u001b\n"#, 5)
+        let app = shell_preview(command)
+        let .Some(.Tool { call, .. }) = app.job.take() else { assert false; return }
+        let preview = activity(call, .Yolo).literal
+        assert app.transcript.render(32, 1).contains("… Bash")
+        on_key(mut app, .ToggleTools)
+        app.transcript.show_latest(32)
+        let pages = ""
+        while true {
+            let row = app.transcript.render(32, 1)
+            pages.push(row.replace("\x1b[38;2;207;213;231m", "").replace(RESET, ""))
+            if !app.transcript.scrolled() { break }
+            on_key(mut app, .PageDown)
+        }
+        assert pages == "  … ${preview.replace("\r\n", "")}"
+        on_key(mut app, .Escape)
+        assert app.transcript.contains("! Interrupted Bash") && app.transcript.contains("task")
+        assert !app.transcript.contains("… Bash")
+        assert app.transcript.contains("Stopped") && !app.transcript.contains("✓")
+    }
+}
+
+test "transcript scrollbar tracks wrapped history and disappears when it fits" {
+    let app = sample_app()
+    app.transcript.push("", std.text.repeat("界", 30))
+    assert !frame(mut app, 20, 6).contains("┃")
+    app.transcript.push("", "end")
+    let bottom = frame(mut app, 20, 6)
+    assert bottom.contains("end\x1b[20G\x1b[38;2;167;152;215m┃") && bottom.contains("│")
+    app.transcript.page(true)
+    let first = frame(mut app, 20, 6)
+    assert first.contains("${std.text.repeat("界", 9)}\x1b[20G\x1b[38;2;167;152;215m┃")
+    assert !first.contains("end\x1b[20G")
+    let large = frame(mut app, 20, 7)
+    assert !large.contains("┃") && !large.contains("│") && app.transcript.scrolled()
+    assert frame(mut app, 20, 6) == first
+    app.transcript.page(false)
+    assert !app.transcript.scrolled()
+}
+
+test "Ctrl+O toggles tool results without editing the draft or model history" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = shell_preview("echo hello")
+        let _ = app.job.take()
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "first\nsecond" }))
+        app.editor.apply(.Text("draft"))
+        let folded = frame(mut app, 100, 24)
+        assert folded.contains("Ctrl+O details") && folded.contains("✓${DIM} Bash") && !folded.contains("second")
+        on_key(mut app, .ToggleTools)
+        assert frame(mut app, 100, 24).contains("Ctrl+O collapse")
+        assert frame(mut app, 100, 24).contains("first\r\nsecond")
+        on_key(mut app, .ToggleTools)
+        assert frame(mut app, 100, 24) == folded
+        assert app.editor.text == "draft"
+        assert app.session.history[3] is .Output { output, .. } && output == "first\nsecond"
+    }
+}
+
+test "Shift Enter adds a visible line in the same unsent chat message" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        on_key(mut app, .Text("第一行"))
+        on_key(mut app, .ShiftEnter)
+        let draft = frame(mut app, 80, 24)
+        assert draft.contains("\x1b[21;1H") && draft.contains("第一行")
+        assert draft.ends_with("\x1b[5G\x1b[?25h")
+        on_key(mut app, .Text("第二行"))
+        assert app.editor.text == "第一行\n第二行" && !app.session.busy()
+        on_key(mut app, .Up)
+        assert frame(mut app, 80, 24).contains("\x1b[1A")
+        on_key(mut app, .Enter)
+        assert app.editor.text.is_empty() && app.session.busy()
+    }
+}
+
+test "wrapped drafts share the frame width with navigation and keep progress separate" {
+    let app = sample_app()
+    let _ = app.session.submit("task", false)
+    app.transcript.push("", "task")
+    let draft = std.text.repeat("界", 47)
+    app.editor.apply(.Text(draft.clone()))
+    let wide = frame(mut app, 59, 34)
+    assert app.framed && app.progress_row > 0 && wide.split("Working…").len() == 2
+    assert wide.ends_with("\x1b[47G\x1b[?25h")
+    app.compact_ui = true
+    let compact = frame(mut app, 59, 34)
+    assert !app.framed && app.progress_row == 0 && compact.contains("Busy")
+    assert compact.ends_with("\x1b[41G\x1b[?25h")
+    let short = frame(mut app, 42, 2)
+    assert short.contains("↑2") && short.contains("Busy") && short.contains("Esc stop")
+    assert app.editor.text == draft && app.editor.position() == draft.len()
+}
+
+test "multiline arrows edit the draft before history and restore its caret" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.sent.push("older")
+        on_key(mut app, .Text("界ab\nxyz"))
+        on_key(mut app, .Up)
+        assert app.history_offset == 0 && frame(mut app, 80, 12).ends_with("\x1b[6G\x1b[?25h")
+        on_key(mut app, .Up)
+        assert app.editor.text == "older"
+        on_key(mut app, .Down)
+        on_key(mut app, .Text("!"))
+        assert app.editor.text == "界a!b\nxyz"
+    }
+}
+
+test "movement keeps slash selection and picker navigation stays in the picker" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        on_key(mut app, .Text("/"))
+        on_key(mut app, .PageDown)
+        assert app.suggestions.index == 8 && app.suggestions.labels[8] == "/trust"
+        on_key(mut app, .PageUp)
+        on_key(mut app, .WheelDown)
+        on_key(mut app, .Left)
+        on_key(mut app, .Right)
+        on_key(mut app, .Enter)
+        assert app.screen is .Settings
+        let _ = frame(mut app, 80, 24)
+        on_key(mut app, .PageDown)
+        assert app.menu.index == app.menu.labels.len() - 1
+        on_key(mut app, .WheelUp)
+        assert app.menu.index == app.menu.labels.len() - 2
+        on_key(mut app, .Home)
+        assert app.menu.index == 0
+        on_key(mut app, .WheelDown)
+        assert app.menu.index == 1
+        on_key(mut app, .End)
+        on_key(mut app, .PageUp)
+        assert app.menu.index == 0
+    }
+}
+
+test "/thinking saves the selected level and shows the effective effort while working" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        save_settings(app.dir, app.settings)?
+        assert frame(mut app, 80, 24).contains("Thinking: default")
+        on_key(mut app, .Text("/thi"))
+        on_key(mut app, .Enter)
+        assert app.screen is .Thinking && app.menu.index == 0
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert load_settings(app.dir)?.thinking == .Some(.Low)
+        submit(mut app, "/thinking", false)
+        assert app.menu.index == 1
+        on_key(mut app, .Escape)
+        select_model(mut app, "gpt-4o")
+        assert frame(mut app, 80, 24).contains("Thinking: default")
+        select_model(mut app, "gpt-5.4")
+        submit(mut app, "task", false)
+        assert frame(mut app, 80, 24).contains("Thinking: low")
+        schedule(mut app)
+        assert app.job.take() is .Some(.Model { effort: .Some(.Low), .. })
+    }
+}
+
+test "review replay across terminal sizes keeps the current operation and failures visible" {
+    for light in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc } { replay_theme(light) }
+    }
+}
+
+priv fn replay_theme(light: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, std.os.Libc } {
+        let app = sample_app()
+        app.light = light
+        app.cwd = "/src/bd"
+        submit(mut app, "review bd 中文 👩‍💻\ncheck tests", false)
+        for command in ["cat main", "rg -n test pkg", "ls", "cat notes", "cat main", "rg test", "cat app", "grep test app", "ls && pwd", "cat missing"] {
+            let call = ai.Call { name: "bash", call_id: "c", arguments: "{\"command\":\"$command\"}" }
+            let result = if command == "cat missing" { "Error: exit status: 1" } else { "Exit status: 0\nok\n" }
+            completed(mut app.transcript, activity(call, .Yolo), result, if command == "cat missing" { .Error } else { .Ok })
+        }
+        let call = ai.Call { name: "bash", call_id: "next", arguments: r#"{"command":"rg -n test pkg"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [call] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        app.working = "Running Bash"
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 12_000_000_000 })
+        assert tick(mut app)
+        let widths: Vec<u64> = [40, 60, 80, 120]
+        let heights: Vec<u64> = [10, 16, 24, 36]
+        for i in 0..widths.len() {
+            let folded = frame(mut app, widths[i], heights[i])
+            let metadata = if light { "\x1b[38;2;75;79;99m" } else { DIM }
+            assert folded.contains("8 Bash calls") && folded.contains("✓${metadata} Bash   ls && pwd")
+            assert folded.contains("! Bash · Read missing") && folded.contains("… Bash · Searching for test")
+            assert folded.contains("Alt+Enter queue") && folded.contains("Esc stop")
+            assert folded.contains("Ctrl+O details") == (widths[i] >= 60)
+            on_key(mut app, .ToggleTools)
+            let details = frame(mut app, widths[i], heights[i])
+            assert details.contains("rg -n test pkg") && details.contains("Error: exit status: 1")
+            assert folded.contains("/src/bd") && details.contains("Ctrl+O collapse") == (widths[i] >= 60)
+            on_key(mut app, .ToggleTools)
+            assert frame(mut app, widths[i], heights[i]) == folded
+        }
+        on_key(mut app, .Escape)
+        assert frame(mut app, 80, 24).contains("! Interrupted Bash")
+}
+
+test "steering keeps the clock while a queued follow-up starts a new turn" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "review", false)
+        submit(mut app, "focus on tests", false)
+        submit(mut app, "then document", true)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 12_000_000_000 })
+        receive(mut app, .Model(ai.Completion { text: "ok", usage: .None }))
+        schedule(mut app)
+        let _ = app.job.take()
+        assert tick(mut app) && header(app, 60).contains("Busy · 12s")
+        assert footer(app, 39).contains("1 queued") && footer(app, 39).contains("Esc stop")
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        assert app.session.busy() && app.turn_start.is_none() && app.elapsed == 0
+    }
+}
+
+test "comfortable chrome, compact fallback, history updates and opt-in native file links" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.home = "/home/me"
+        app.cwd = "/home/me/src/project"
+        app.branch = "main"
+        app.compact.percent = 60
+        let start = frame(mut app, 120, 24)
+        assert start.contains("~/src/project  ⎇ main") && start.contains("━━━━━━────  Context 60%")
+        assert start.contains("╭─") && start.contains("│ ❯ ")
+        app.compact_ui = true
+        assert !frame(mut app, 120, 24).contains("╭─")
+        let a = activity(ai.Call { name: "read", call_id: "x", arguments: r#"{"path":"a b#c"}"# }, .Yolo)
+        completed(mut app.transcript, a, "text")
+        assert !frame(mut app, 120, 24).contains("\x1b]8;")
+        app.file_links = true
+        assert frame(mut app, 120, 24).contains("\x1b]8;;file:///home/me/src/project/a%20b%23c")
+        app.transcript.push("", std.text.repeat("row\n", 30))
+        let _ = frame(mut app, 120, 24)
+        on_key(mut app, .PageUp)
+        app.transcript.push("", "new output")
+        assert frame(mut app, 120, 24).contains("↓ 1 update · End")
+        on_key(mut app, .End)
+        assert !app.transcript.scrolled() && frame(mut app, 120, 24).contains("new output")
+    }
+}
+
+test "new tasks sit on the right while pending inputs are separate from the transcript" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "你好", false)
+        submit(mut app, "now", false)
+        submit(mut app, "next", true)
+        let rows = app.transcript.render_scrollable(20, 6).split("\r\n")
+        assert rows.len() == 1
+        assert rows[0].starts_with("${std.text.repeat(" ", 14)}\x1b[") && rows[0].contains("你好")
+        let view = frame(mut app, 42, 12)
+        assert view.contains("Steering  now") && view.contains("Follow-up  next")
+        assert view.contains("2 queued") && view.contains("${key_label(app, .TakeQueue)} retrieve")
+    }
+}
+
+test "turn clock survives job transitions, respects motion preference and leaves history alone" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "第一行 👩‍💻\nreview", false)
+        schedule(mut app)
+        let _ = app.job.take()
+        app.working = "Thinking"
+        let first = frame(mut app, 60, 16)
+        assert first.contains("Thinking · 0s") && first.contains("▌ $RESET") && !first.contains("0 queued")
+        assert first.contains("  review") && first.contains("Ctrl+O details")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100_000_000 })
+        assert !tick(mut app)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+        assert tick(mut app) && progress(app, 60).contains("Thinking · 1s")
+        let call = ai.Call { name: "read", call_id: "a", arguments: r#"{"path":"cli/bd/main.blood"}"# }
+        receive(mut app, .Model(ai.Completion { text: std.text.repeat("work\n", 20), usage: .None, calls: [call] }))
+        schedule(mut app)
+        let _ = app.job.take()
+        app.working = "Running Read"
+        app.motion = false
+        assert frame(mut app, 40, 10).contains("… Reading cli/bd/main.blood")
+        on_key(mut app, .Text("draft"))
+        on_key(mut app, .PageUp)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 11_000_000_000 })
+        assert tick(mut app) && header(app, 80).contains("↑ History · PgDn  Running Read · 12s")
+        assert app.editor.text == "draft" && app.transcript.scrolled()
+        on_key(mut app, .Escape)
+        assert !tick(mut app) && header(app, 80).contains("Ready") && !header(app, 80).contains("12s")
+        submit(mut app, "next", false)
+        assert header(app, 80).contains("Busy · 0s")
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        assert !tick(mut app) && !header(app, 80).contains("0s")
+    }
+}

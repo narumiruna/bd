@@ -1,5 +1,9 @@
 # Development
 
+[`cli/bd`](../cli/bd/) sets up the runtime and passes the command-line arguments to `bd_app.run` in [`pkg/bd`](../pkg/bd/). Keep `bd` behavior and its tests in `pkg/bd`.
+
+[`cli/codemode`](../cli/codemode/) implements the worker’s JSON Lines protocol. The interpreter lives in [`pkg/codemode`](../pkg/codemode/).
+
 ## Check the workspace
 
 Install the [quick start prerequisites](../README.md#quick-start). Run these commands from the repository root on Linux:
@@ -7,14 +11,14 @@ Install the [quick start prerequisites](../README.md#quick-start). Run these com
 ```sh
 blood pkg fetch
 blood check
-blood build cli.main
+blood build cli.main -o codemode-worker
 blood build host.main
 blood build bd.main
 BLOOD_NO_VERDICT_CACHE=1 blood test
 blood lint
 ```
 
-The integration tests launch `./cli` and `./host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
+The integration tests launch `./codemode-worker` and `./host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
 
 For core tests only, run `blood test pkg/codemode --engine vm`. This does not require either executable.
 
@@ -31,7 +35,7 @@ Run `./host measure` after building. These are example medians of 21 runs on Lin
 | lookup / 2 | 1,080 µs | 1,103 µs | 1,272 µs | 57 µs | 1 µs | 288 B |
 | filter / 3 | 1,101 µs | 1,060 µs | 1,222 µs | 70 µs | 3 µs | 348 B |
 
-Cold check and first call each start a fresh worker and include compilation. Restart includes closing the old worker, starting the new one, recompiling, and restoring. The [measurement code](../pkg/host/measure.blood) includes local protocol overhead and reports in-memory tool time separately. It excludes build time and does not flush OS caches.
+Cold check and first call each start a fresh worker and include compilation. Restart includes closing the old worker, starting the new one, recompiling, and restoring. The [measurement code](../examples/host/measure.blood) includes local protocol overhead and reports in-memory tool time separately. It excludes build time and does not flush OS caches.
 
 ## Why does CodeMode use its own interpreter?
 

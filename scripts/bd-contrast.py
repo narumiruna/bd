@@ -20,14 +20,14 @@ def contrast(fg, bg):
 
 
 colors = set()
-for folder in ('apps/bd', 'pkg/tui'):
+for folder in ('pkg/bd', 'pkg/tui'):
     for path in (ROOT / folder).glob('*.blood'):
         if path.name == 'theme.blood' or path.name.endswith('_tests.blood'):
             continue
         colors.update(re.findall(r'[34]8;2;\d+;\d+;\d+', path.read_text()))
 
 palette = dict(re.findall(r'"([34]8;2;[\d;]+)" => "([34]8;2;[\d;]+)"',
-                          (ROOT / 'apps/bd/theme.blood').read_text()))
+                          (ROOT / 'pkg/bd/theme.blood').read_text()))
 # The decorative header rule is not a text label.
 colors.remove('38;2;93;98;117')
 assert colors == palette.keys(), colors.symmetric_difference(palette)

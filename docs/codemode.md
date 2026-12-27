@@ -9,7 +9,7 @@ A **worker** runs the script. The **host** authorizes and runs tools, saves the 
 
 ## Examples
 
-Build `./cli` and `./host` as shown in the [quick start](../README.md#quick-start). Run these commands from the repository root:
+Build `./codemode-worker` and `./host` as shown in [Development](../README.md#development). Run these commands from the repository root:
 
 ```sh
 ./host lookup  # 44
@@ -72,7 +72,7 @@ Promise.allSettled(paths.map(path => Tools.read(path)))
 Try it with two paths. Reply to the second read first:
 
 ```sh
-./cli <<'JSON'
+./codemode-worker <<'JSON'
 {"op":"start","source":"let paths = await Tools.list(); Promise.allSettled(paths.map(path => Tools.read(path)))","allow":["list","read"]}
 {"op":"resume","id":1,"value":["a","b"]}
 {"op":"resume","id":3,"error":true}
@@ -104,17 +104,17 @@ For a reply of `{"items":[{"id":7,"open":true,"score":2},{"id":8,"open":false,"s
 
 ## Connect a host
 
-- **From any language:** run [`apps/cli`](../apps/cli/) as a child process and exchange JSON over standard input and output.
+- **From any language:** run [`./codemode-worker`](../cli/codemode/) as a child process and exchange JSON over standard input and output.
 - **From Blood:** embed [`pkg/codemode`](../pkg/codemode/) directly. The library requires no capabilities.
 
-[`pkg/host`](../pkg/host/) is a working example of the first approach. It supplies the tools and manages the worker processes.
+[`examples/host`](../examples/host/) is a working example of the first approach. It supplies the tools and manages the worker processes.
 
 ### Try the JSON Lines protocol
 
 Send one UTF-8 JSON object per line. Here the second line supplies the tool result that a host would normally compute after receiving the first response:
 
 ```sh
-./cli <<'JSON'
+./codemode-worker <<'JSON'
 {"op":"start","source":"1 + Tools.lookup(7)","allow":["lookup"]}
 {"op":"resume","id":1,"value":14}
 JSON
@@ -146,7 +146,7 @@ A tool request reaches the host only if the worker pauses. If the final result i
 
 A pending promise does not require a pending tool. For example, `Promise.race([])` stays `waiting` with both lists empty. Cancel that run instead of polling it. After `done`, cancellation, or a terminal failure, stop delivering replies. Cancel any external work separately.
 
-The [CLI tool table](../apps/cli/input.blood) recognizes `lookup(i32) → i32`, `list() → Vec<str>`, and `read(str) → str`. Include only authorized names in `allow`. Keep this channel private: snapshots can contain intermediate tool results.
+The [CLI tool table](../cli/codemode/input.blood) recognizes `lookup(i32) → i32`, `list() → Vec<str>`, and `read(str) → str`. Include only authorized names in `allow`. Keep this channel private: snapshots can contain intermediate tool results.
 
 ### Host-defined tools
 
@@ -161,11 +161,11 @@ Structured signatures use the extended interpreter: tool calls return promises e
 3. To change workers at a call, save `run.dump()?`. Recompile the same source bytes with the same ordered signatures and call [`codemode.restore(move program, snapshot)?`](../pkg/codemode/snapshot.blood). Restore executes no script instructions.
 4. Deliver the result with `run.resume(id, .Ok(value))?`. Use `.Error` for a rejected request or `.Cancel` to end the run. Handle the returned event as in step 2. Drop the `Run` to abandon a wait with no pending ID.
 
-See the [library tests](../pkg/codemode/run_tests.blood) for a complete round trip and the [host implementation](../pkg/host/fixture.blood) for authorization and process replacement.
+See the [library tests](../pkg/codemode/run_tests.blood) for a complete round trip and the [host implementation](../examples/host/fixture.blood) for authorization and process replacement.
 
 ### Keep state between turns
 
-A worker holds **one** ordinary run or one session. Use separate workers for independent sessions. The host assigns a unique `session` ID and consecutive `turn` numbers (unsigned integers). Sessions always use the extended interpreter. For example, send these lines to `./cli`:
+A worker holds **one** ordinary run or one session. Use separate workers for independent sessions. The host assigns a unique `session` ID and consecutive `turn` numbers (unsigned integers). Sessions always use the extended interpreter. For example, send these lines to `./codemode-worker`:
 
 ```jsonl
 {"op":"open","session":7,"allow":["lookup"]}
@@ -299,19 +299,19 @@ Lower `steps`, `calls`, `bytes`, or `output` at start with [`codemode.Limits`](.
 
 Managed bytes measure work, not process memory. Synchronous slots, values, and list entries cost eight bytes plus UTF-8 payloads. Promise runs also charge for bindings, captured variables, promises, and queued work. Discarding a value does not refund its cost. A large batch can hit the snapshot limit before the tool count limit.
 
-The [example host](../pkg/host/worker.blood) enforces one five-second deadline across tool waits and worker restarts. Each worker gets two CPU seconds, 256 MiB of address space, 32 file descriptors, and no core dumps. These limits do not isolate tenants.
+The [example host](../examples/host/worker.blood) enforces one five-second deadline across tool waits and worker restarts. Each worker gets two CPU seconds, 256 MiB of address space, 32 file descriptors, and no core dumps. These limits do not isolate tenants.
 
 ## Run the CLI on WASI
 
-Blood 0.0.23 builds the same entry point for WASI Preview 1. The Linux host is not part of this artifact. With `wasm-ld` and Node.js 26.15.1, run the parity test from the project root:
+Blood builds the same entry point for WASI Preview 1. The Linux host is not part of this artifact. With `wasm-ld` and Node.js 26.15.1, run the parity test from the project root:
 
 ```sh
 blood pkg fetch
-blood build cli.main
+blood build cli.main -o codemode-worker
 out=$(mktemp -d)
 trap 'rm -rf -- "$out"' EXIT
 blood build cli.main --target wasm32-wasip1 -o "$out/cli.wasm"
-node scripts/wasi-smoke.mjs ./cli "$out/cli.wasm"
+node scripts/wasi-smoke.mjs ./codemode-worker "$out/cli.wasm"
 ```
 
 Deploy `cli.wasm` with stdin and stdout connected to the same private JSON Lines channel. Give each run or session its own instance and allow only `fd_read`, `fd_write` and `proc_exit` from `wasi_snapshot_preview1`. Do not provide directories, environment variables, sockets or threads. The [test runner](../scripts/wasi-smoke.mjs) caps linear memory at 1,024 pages (64 MiB) in the in-memory module before instantiation. A parent process kills each worker after 10 seconds. These are host controls, not guarantees provided by the artifact. Set equivalent limits in your runtime and separately limit the host process. Node's experimental WASI API alone is not a security boundary.

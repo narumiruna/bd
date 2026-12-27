@@ -1,0 +1,155 @@
+namespace bd_app
+
+priv enum Job {
+    Model { model: ai.Model, effort: Option<ai.Effort>, input: Vec<ai.Item>, binding: Option<[u8; 32]>, approval: coding_agent.Approval }
+    Tool { call: ai.Call, approval: coding_agent.Approval }
+    Login { login: ai.Login, callback: str }
+}
+
+priv enum Reply {
+    Model(ai.Completion)
+    Tool(coding_agent.ToolResult)
+    Login(Result<ai.Credential, ai.Error>)
+    Storage(StorageError)
+    Error(ai.StreamDiagnostic)
+}
+
+priv fn buffer_text(pending: std.sync.Mutex<str>, delta: str) {
+    pending.with { mut text => text.push(delta) }
+}
+
+priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, skill: Option<coding_agent.Skill> = .None) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    match job {
+        .Model { model, effort, input, binding, approval } => {
+            let credential = borrowed_login(dir, model.provider, binding) ?? current_credential(dir, model.provider, binding) catch {
+                e => return .Storage(e)
+            }
+            let result = try ai.respond_stream_with_diagnostics(model, credential, input, coding_agent.tools(approval), effort, true) { delta =>
+                buffer_text(pending, delta)
+            }
+            match move result {
+                .Ok(reply) => .Model(move reply)
+                .Err(e) => .Error(e)
+            }
+        }
+        .Tool { call, approval } => .Tool(approval.run_with_skill(call, project, dir, skill))
+        .Login { login, callback } => .Login(try ai.finish_login(login, callback))
+    }
+}
+
+priv const SKIP_FAILED: str = "Skipped: an earlier action failed. Reassess before continuing."
+
+priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome needs { std.sys.Fs } {
+    let active = app.active.take()
+    if active.is_some() { app.transcript.dismiss_preview() }
+    app.working = ""
+    match move reply {
+        .Storage(e) => {
+            if e is .LoginRequired || e is .LoginChanged { app.binding = .None; invalidate_compaction(mut app) }
+            stop(mut app, storage_message(e))
+            .StorageError
+        }
+        .Error(failure) => {
+            let reason = explain(failure.error, failure.issue)
+            if retries > 0 {
+                reason.push(if retries == 1 { " Stopped after 1 retry." } else { " Stopped after $retries retries." })
+            }
+            if retries == MAX_RETRIES && failure.error is .InvalidResponse {
+                reason.push(" Reply validation failed. Completed tool actions were not rolled back. Check existing results before retrying.")
+            } else if retry_delay(failure, 0) > 0 { reason.push(" Try again later.") }
+            stop(mut app, reason)
+            .Provider(failure.error)
+        }
+        .Login(.Ok(credential)) => signed_in(mut app, credential)
+        .Login(.Err(e)) => {
+            let reason = match e {
+                .Http { status } => "OpenAI sign-in failed (HTTP $status). Check your account and try /login again."
+                _ => explain(e)
+            }
+            stop(mut app, reason)
+            .Provider(e)
+        }
+        .Model(response) => {
+            if app.compact.sent_generation == app.session.generation() {
+                app.compact.measured_at = app.session.history.len()
+                app.compact.measured = if response.usage is .Some(u) { std.num.min(u.input_tokens, 10000000) } else { 0 }
+            }
+            app.streaming = ""
+            if !response.text.is_empty() { app.transcript.push_markdown(ASSISTANT, response.text) }
+            else { app.transcript.dismiss_preview() }
+            // Steering continues this turn; only a follow-up starts a new clock.
+            if response.calls.is_empty() && !app.session.has_steering() {
+                if app.turn_start.is_some() && (app.elapsed >= 1_000_000_000 || !app.changed.is_empty()) {
+                    let files = if app.changed.is_empty() { "" } else if app.changed.len() == 1 { " · 1 file updated" }
+                        else { " · ${app.changed.len()} files updated" }
+                    app.transcript.push_compact("  ✓ Completed in ${app.elapsed / 1_000_000_000}s$files")
+                }
+                app.transcript.end_group()
+                app.turn_start = .None
+                app.elapsed = 0
+            }
+            app.session.reply(move response)
+            app.action_failed = false
+            update_percent(mut app)
+            .Ok
+        }
+        .Tool(result) => {
+            let display = active ?? Activity { tool: "Tool", literal: "Tool" }
+            if result.status == .Error && display.tool != "Read" { app.action_failed = true }
+            let output = coding_agent.text_output(result.status, move result.output)
+            let outcome = completed(mut app.transcript, display, output, result.status, result.truncated)
+            if outcome is .Ok && (display.tool == "Edit" || display.tool == "Write") && !display.file.is_empty() {
+                let _ = app.changed.insert(display.file.clone())
+            }
+            if move result.image is .Some(image) { app.session.image_result(move output, move image) }
+            else {
+                if !app.journal.failed { app.journal.results.push_back(ResultInfo { status: result.status, truncated: result.truncated, at: app.session.history.len() }) }
+                app.session.result(move output)
+            }
+            outcome
+        }
+    }
+}
+
+priv fn schedule(mut app: App) {
+    if app.job.is_some() || (app.screen != .Chat && app.screen != .Drafts) || !app.session.busy() { return }
+    let before = app.session.history.len()
+    if app.compact.waiting && app.compact.active.is_some() { return }
+    let step = if app.compact.waiting { agent.Step.Model } else { app.session.next_named(mut app.skill_commands) }
+    while step is .Tool(call) && app.action_failed && call.name != "read" {
+        app.session.result(SKIP_FAILED.clone())
+        step = app.session.next_named(mut app.skill_commands)
+    }
+    if !(step is .Tool(_)) { app.action_failed = false }
+    show_undispatched(mut app, before)
+    for i in before..app.session.history.len() {
+        if app.session.history[i] is .Message(msg) && msg.role == .User {
+            app.transcript.push_prompt(app.skill_commands.get_view(i) ?? msg.content)
+        }
+    }
+    match move step {
+        .Idle => {
+            if app.notice == BUSY_COMMAND || app.notice == BUSY_EXIT { app.notice = "" }
+            app.turn_start = .None
+            app.elapsed = 0
+            app.foreground = .Done
+        }
+        .Model => {
+            let provider = active_provider(app) ?? {
+                stop(mut app, "Use /login to sign in.")
+                return
+            }
+            let model = provider.model(app.settings.model) ?? {
+                stop(mut app, "Unknown model. Use /model to select another.")
+                return
+            }
+            plan_request(mut app, model)
+        }
+        .Tool(call) => {
+            let approval = app.settings.approval
+            app.active = .Some(activity(call, approval))
+            preview_tools(mut app)
+            app.job = .Some(.Tool { call, approval })
+        }
+    }
+}

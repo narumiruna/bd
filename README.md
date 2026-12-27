@@ -4,9 +4,9 @@
 
 ## Quick start
 
-On Linux, install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and Clang 16 or later. `bd` also needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`.
+On Linux, install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and Clang 16 or later. `bd` also needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`.
 
-The CodeMode host and workspace integration tests also require `prlimit` from util-linux. For `./cli` and `./host`, see [Build the CodeMode worker and example host](#development).
+The CodeMode host and workspace integration tests also require `prlimit` from util-linux. For `./codemode-worker` and `./host`, see [Build the CodeMode worker and example host](#development).
 
 > [!WARNING]
 > `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Only use `bd` in projects you can share with your model provider. Read [what `bd` can access](docs/bd.md#what-bd-can-access) before signing in.
@@ -59,7 +59,7 @@ Install `prlimit` from util-linux in addition to Blood and Clang. From the repos
 
 ```sh
 blood pkg fetch
-blood build cli.main
+blood build cli.main -o codemode-worker
 blood build host.main
 ./host lookup
 ```

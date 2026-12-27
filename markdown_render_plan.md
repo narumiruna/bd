@@ -4,9 +4,9 @@
 
 讓 `bd` 互動介面中的模型回覆更易讀，同時保留可複製的程式碼與網址。只改顯示層，不改送回模型的對話歷史、工具參數或非互動 CLI 輸出。這是 `docs/prd/bd.md` 第一版範圍之外的增量功能。
 
-目前 `apps/bd/worker.blood` 的 `receive` 在 `.Model(response)` 收到完整回覆後，用 `line` 顯示 `response.text`，再將原始 `response` 交給 `app.session.reply`。第一版以完整訊息為解析單位，不新增串流協定，也不跨訊息配對標記。
+目前 `pkg/bd/worker.blood` 的 `receive` 在 `.Model(response)` 收到完整回覆後，用 `line` 顯示 `response.text`，再將原始 `response` 交給 `app.session.reply`。第一版以完整訊息為解析單位，不新增串流協定，也不跨訊息配對標記。
 
-**只有 `.Model` 的非空文字走 Markdown 路徑。** 使用者輸入、工具預覽、Bash 核准畫面、錯誤、登入資訊及系統提示仍用 `apps/bd/app.blood` 的 `line` → `Transcript.push`。不可根據標籤或內容猜測來源，尤其不可讓 Markdown 隱藏待核准指令的任何字元。
+**只有 `.Model` 的非空文字走 Markdown 路徑。** 使用者輸入、工具預覽、Bash 核准畫面、錯誤、登入資訊及系統提示仍用 `pkg/bd/app.blood` 的 `line` → `Transcript.push`。不可根據標籤或內容猜測來源，尤其不可讓 Markdown 隱藏待核准指令的任何字元。
 
 ## 第一版顯示規格
 
@@ -41,8 +41,8 @@
 
 ### 3. 接入 bd 並驗收
 
-- [ ] 在 `apps/bd/worker.blood` 的 `.Model` 分支改用 `app.transcript.push_markdown("  bd  ", response.text)`，保持原有非空判斷與 `app.session.reply(move response)`。不改其他 `line` 呼叫。
-- [ ] 在 `apps/bd/app_tests.blood` 或 `view_tests.blood` 驗證來源分流：同一段 `**文字**` 在模型回覆中加粗，在使用者訊息和 Bash 預覽中逐字保留；session 歷史保留原始標記。
+- [ ] 在 `pkg/bd/worker.blood` 的 `.Model` 分支改用 `app.transcript.push_markdown("  bd  ", response.text)`，保持原有非空判斷與 `app.session.reply(move response)`。不改其他 `line` 呼叫。
+- [ ] 在 `pkg/bd/app_tests.blood` 或 `view_tests.blood` 驗證來源分流：同一段 `**文字**` 在模型回覆中加粗，在使用者訊息和 Bash 預覽中逐字保留；session 歷史保留原始標記。
 - [ ] 在 `pkg/tui/transcript_tests.blood` 補跨列、跨頁、resize、追加後保持錨點、`show_latest`、寬度 0/1、中日文、組合字元、emoji、長網址與多行程式碼測試。移除渲染器加入的 SGR 後，結果應與相同顯示文字走純文字路徑一致。
 - [ ] 在解析器測試覆蓋每種支援語法、空區塊、未閉合標記、連續星號與惡意控制字元。確認只有渲染器能產生終端控制序列，沒有內容遺失或樣式外溢。
 
@@ -52,7 +52,7 @@
 
 ```sh
 blood check
-blood build cli.main
+blood build cli.main -o codemode-worker
 blood build host.main
 blood test
 ```

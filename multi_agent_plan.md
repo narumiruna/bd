@@ -31,15 +31,15 @@ bd  ~/Projects/bloody                               Ready
 
 ### 1. 分離 Agent 狀態與畫面焦點
 
-目前 `apps/bd/app.blood` 的 `App` 只有一份 `session`、`job`、`transcript` 和編輯狀態。將這些欄位移入個別 Agent，讓 `App` 保留成員清單、選取的 Agent ID、終端機尺寸和全域設定。每個成員重用一個 `agent.Session`，以穩定 ID 辨識，不用分頁位置當識別碼。
+目前 `pkg/bd/app.blood` 的 `App` 只有一份 `session`、`job`、`transcript` 和編輯狀態。將這些欄位移入個別 Agent，讓 `App` 保留成員清單、選取的 Agent ID、終端機尺寸和全域設定。每個成員重用一個 `agent.Session`，以穩定 ID 辨識，不用分頁位置當識別碼。
 
 先提供 `/agent add <名稱>` 和 `/agent close`，拒絕重名、關閉忙碌中的成員或移除最後一位成員。第一版共用模型設定，角色與對話歷史各自獨立。
 
-在 `apps/bd/worker.blood` 和 `apps/bd/main.blood` 讓每個模型與工具工作攜帶 Agent ID 和工作 ID。回覆按原始工作投遞，不按當前分頁投遞。取消後的遲到回覆不得寫入新工作。
+在 `pkg/bd/worker.blood` 和 `pkg/bd/runtime.blood` 讓每個模型與工具工作攜帶 Agent ID 和工作 ID。回覆按原始工作投遞，不按當前分頁投遞。取消後的遲到回覆不得寫入新工作。
 
 ### 2. 加入可點擊的分頁
 
-`pkg/tui/terminal.blood` 已啟用 SGR 滑鼠追蹤，但 `pkg/tui/input.blood` 目前只保留滾輪事件。新增帶行列座標的左鍵按下事件，支援分段到達的輸入。由 `apps/bd/view.blood` 計算分頁位置，聊天畫面依同一份位置資料處理點擊。切換時即使背景工作未完成，也要能操作新分頁。
+`pkg/tui/terminal.blood` 已啟用 SGR 滑鼠追蹤，但 `pkg/tui/input.blood` 目前只保留滾輪事件。新增帶行列座標的左鍵按下事件，支援分段到達的輸入。由 `pkg/bd/view.blood` 計算分頁位置，聊天畫面依同一份位置資料處理點擊。切換時即使背景工作未完成，也要能操作新分頁。
 
 ### 3. 讓 Agent 直接傳訊
 
@@ -60,9 +60,9 @@ bd  ~/Projects/bloody                               Ready
 
 ## 驗收與測試
 
-- [ ] `apps/bd/view_tests.blood`：單一 Agent 維持原版面；兩位時顯示分頁。Alice 忙碌、Bob 被選取時，Alice 名字較亮，Bob 有底線。Alice 完成後名字變暗，焦點不變。
+- [ ] `pkg/bd/view_tests.blood`：單一 Agent 維持原版面；兩位時顯示分頁。Alice 忙碌、Bob 被選取時，Alice 名字較亮，Bob 有底線。Alice 完成後名字變暗，焦點不變。
 - [ ] `pkg/tui/input_tests.blood`：分段滑鼠輸入只產生一次點擊，放開不重複觸發，控制序列不進入輸入框。驗證中文名稱、分頁邊界、窄視窗與縮放後的點擊位置。
-- [ ] `apps/bd/app_tests.blood`：切換後送出的文字只給目前成員，切回時草稿、游標和捲動位置不變。背景回覆與取消後的遲到回覆不串到其他對話。
+- [ ] `pkg/bd/app_tests.blood`：切換後送出的文字只給目前成員，切回時草稿、游標和捲動位置不變。背景回覆與取消後的遲到回覆不串到其他對話。
 - [ ] `pkg/agent/loop_tests.blood` 與 bd 整合測試：Bob 執行工具期間收到 Alice 的訊息，原工具結果不遺失，訊息只交付一次，Bob 可以直接回覆。廣播不送回自己。
 - [ ] 使用模擬回覆驗證停止、團隊預算耗盡與唯讀權限。閒置時不發送模型請求，停止 Bob 不影響 Alice。
-- [ ] 依 [工作區指引](AGENTS.md) 執行 `blood check`、`blood build cli.main`、`blood build host.main`、`blood test`，再於支援滑鼠的終端機手動驗證兩個分頁。
+- [ ] 依 [工作區指引](AGENTS.md) 執行 `blood check`、`blood build cli.main -o codemode-worker`、`blood build host.main`、`blood test`，再於支援滑鼠的終端機手動驗證兩個分頁。

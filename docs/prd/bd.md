@@ -126,7 +126,7 @@ The developer can inspect a focused diff, see the new test and its result, and v
 
 The existing [`pkg/ai`](../../pkg/ai) provides [OpenAI credentials and text generation](../ai.md) and [per-provider model catalogs](../../pkg/ai/models.blood). Catalog membership does not guarantee account access. The agent uses the [Responses interface](../../pkg/ai/responses.blood) to exchange tool calls and results. The text-only API remains available.
 
-Package responsibilities: `apps/bd` owns commands, settings, and integration; `pkg/tui` owns terminal input, rendering, and selectors; `pkg/agent` owns the conversation, execution loop, and queues; `pkg/coding-agent` supplies the coding instructions and four tools.
+Package responsibilities: `cli/bd` starts the application; `pkg/bd` owns commands, settings, and integration; `pkg/tui` owns terminal input, rendering, and selectors; `pkg/agent` owns the conversation, execution loop, and queues; `pkg/coding-agent` supplies the coding instructions and four tools.
 
 First-version choices:
 
