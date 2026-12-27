@@ -1,0 +1,280 @@
+namespace tui
+
+// A frame is laid out in its own coordinates. Only the final painting pass
+// needs absolute terminal positions. Along = the flow axis, across = its normal.
+@derive(Copy)
+priv struct FlowRoute {
+    edge: u64
+    group: u64
+    src: u64
+    dst: u64
+    horizontal: bool
+    reverse: bool
+    turn: u64 = 0
+    before: bool = false
+    outside: bool = false
+    track: u64 = 0
+    src_side: bool = false
+    dst_side: bool = false
+}
+
+@derive(Copy)
+priv struct FlowRule { group: u64, horizontal: bool, at: u64 }
+priv struct FlowPlan {
+    rects: Vec<FlowRect>
+    routes: Vec<FlowRoute> = []
+    rules: Vec<FlowRule> = []
+}
+
+@derive(Copy)
+priv struct FlowSlot {
+    rank: u64 = 0
+    degree: u64 = 0
+    done: bool = false
+    incoming: u64 = 0
+    outgoing: u64 = 0
+    label: u64 = 0
+    across: u64 = 0
+}
+
+@derive(Copy)
+priv struct FlowBand {
+    start: u64 = 0
+    size: u64 = 0
+    span: u64 = 0
+    overhang: u64 = 0
+    last: u64 = 0
+    gap: u64 = 0
+    separator: bool = false
+}
+
+priv fn flow_measure(n: FlowNode) -> FlowRect {
+    if n.shape is .Dot { return FlowRect { w: 1, h: 1 } }
+    let width: u64 = 1
+    let lines = n.text.split("\n")
+    for line in lines { width = std.num.max(width, std.text.str_width(line)) }
+    let inset: u64 = if n.shape is .Subroutine | .Pill | .DoubleCircle { 6 } else { 4 }
+    let extra: u64 = if n.shape is .Cylinder { 3 } else { 2 }
+    FlowRect { w: width + inset, h: lines.len() + extra }
+}
+
+// Collapse each descendant to the child visible from this frame. Edges
+// internal to a child are routed by that child's layout, never duplicated.
+priv fn flow_child(g: FlowGraph, group: u64, id: u64) -> u64 {
+    let n = id
+    while n != 0 && g.nodes[n].parent != group { n = g.nodes[n].parent }
+    n
+}
+
+priv fn flow_ranks(g: FlowGraph, group: u64, children: Vec<u64>, routes: Vec<FlowRoute>, mut slots: Vec<FlowSlot>) -> u64 {
+    for r in routes {
+        if g.nodes[r.src].section == g.nodes[r.dst].section && r.src != r.dst { slots[r.dst].degree += 1 }
+    }
+    // Prefer roots. In a cycle, peel the first node with the fewest
+    // remaining predecessors and draw its return links in the outer lane.
+    for i in 0..children.len() {
+        let first: u64 = 0
+        for n in children {
+            if !slots[n].done && (first == 0 || slots[n].degree < slots[first].degree) { first = n }
+        }
+        slots[first].done = true
+        let rank = slots[first].rank + 1
+        for r in routes {
+            if r.src != first || slots[r.dst].done || g.nodes[r.src].section != g.nodes[r.dst].section { continue }
+            slots[r.dst].degree -= 1
+            if slots[r.dst].rank < rank { slots[r.dst].rank = rank }
+        }
+    }
+    let count: u64 = 0
+    for part in 0..g.nodes[group].sections {
+        let base = count
+        for n in children {
+            if g.nodes[n].section != part { continue }
+            slots[n].rank += base
+            count = std.num.max(count, slots[n].rank + 1)
+        }
+    }
+    count
+}
+
+// A top-entry wire needs a bend below the title and room for its tip.
+priv fn flow_title_gap(g: FlowGraph, group: u64) -> u64 {
+    let dir = g.nodes[g.nodes[group].parent].direction
+    if dir == "LR" || dir == "RL" { return 3 }
+    for e in g.edges {
+        let inner = if dir == "BT" { e.src } else { e.dst }
+        let outer = if dir == "BT" { e.dst } else { e.src }
+        if flow_child(g, group, inner) != 0 && flow_child(g, group, outer) == 0 { return 5 }
+    }
+    3
+}
+
+priv fn flow_arrange(g: FlowGraph, group: u64, mut plan: FlowPlan) -> bool {
+    let children: Vec<u64> = []
+    for n in 1..g.nodes.len() {
+        if g.nodes[n].parent != group { continue }
+        children.push(n)
+        if g.nodes[n].shape is .Frame {
+            if !flow_arrange(g, n, mut plan) { return false }
+        } else { plan.rects[n] = flow_measure(g.nodes[n]) }
+    }
+    if children.is_empty() {
+        plan.rects[group] = flow_measure(g.nodes[group])
+        return true
+    }
+    let dir = g.nodes[group].direction
+    let horizontal = dir == "LR" || dir == "RL"
+    let reverse = dir == "RL" || dir == "BT"
+    let routes: Vec<FlowRoute> = []
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        let src = flow_child(g, group, e.src)
+        let dst = flow_child(g, group, e.dst)
+        if src == 0 || dst == 0 || src == dst && (src != e.src || dst != e.dst) { continue }
+        routes.push(FlowRoute { edge: i, group, src, dst, horizontal, reverse })
+    }
+    let slots = Vec.filled<FlowSlot>(g.nodes.len(), FlowSlot {})
+    let count = flow_ranks(g, group, children, routes, mut slots)
+    if count == 0 { return false }
+    let gap: u64 = if horizontal { 4 } else { 2 }
+    let bands = Vec.filled<FlowBand>(count, FlowBand { gap })
+    bands[count-1].gap = 0
+    for n in children { bands[slots[n].rank].last = n }
+    for k in 1..count {
+        if g.nodes[bands[k-1].last].section != g.nodes[bands[k].last].section {
+            bands[k-1].separator = true
+            bands[k-1].gap = 3
+        }
+    }
+    // Ordinary adjacent links share a trunk at splits/joins. Reserve a
+    // separate outside track for a cycle, bypass, self-loop or repeated link.
+    let seen: Set<u64> = Set.new()
+    for r in mut routes {
+        let a = slots[r.src].rank
+        let b = slots[r.dst].rank
+        let fresh = seen.insert(r.src * g.nodes.len() + r.dst)
+        r.outside = b != a+1 || !fresh || bands[a].separator
+        if r.outside { continue }
+        slots[r.src].outgoing += 1
+        slots[r.dst].incoming += 1
+    }
+    let leading: u64 = 0
+    let gutter: u64 = 0
+    let outer_label: u64 = 0
+    for r in mut routes {
+        let a = slots[r.src].rank
+        let b = slots[r.dst].rank
+        let link = g.edges[r.edge].link
+        let width = std.text.str_width(link.label)
+        if r.outside {
+            r.src_side = bands[a].last == r.src && r.src != r.dst
+            r.dst_side = bands[b].last == r.dst
+            if !r.src_side { bands[a].gap = std.num.max(bands[a].gap, 3) }
+            if !r.dst_side {
+                if b == 0 { leading = 3 }
+                else { bands[b-1].gap = std.num.max(bands[b-1].gap, 3) }
+            }
+            r.track = gutter + 1
+            if horizontal { outer_label = std.num.max(width, outer_label) }
+            gutter += if width == 0 { 2 } else if horizontal { 3 } else { width + 3 }
+            continue
+        }
+        r.before = slots[r.dst].incoming > 1 && slots[r.src].outgoing == 1
+        if horizontal {
+            if width > 0 { bands[a].gap = std.num.max(bands[a].gap, width + 7) }
+        } else {
+            if width > 0 {
+                let n = if r.before { r.src } else { r.dst }
+                slots[n].label = std.num.max(slots[n].label, width + 2)
+            }
+            if r.before && width > 0 || !link.tail.is_empty() { bands[a].gap = 3 }
+        }
+    }
+    let span: u64 = 0
+    for n in children {
+        let k = slots[n].rank
+        let rect = plan.rects[n]
+        let size = if horizontal { rect.w } else { rect.h }
+        let breadth = if horizontal { rect.h } else { rect.w }
+        let anchor = if g.nodes[n].shape is .Frame { breadth-1 } else { breadth/2 }
+        let occupied = std.num.max(breadth, anchor + slots[n].label)
+        if bands[k].span > 0 { bands[k].span += if horizontal { 1 } else { 3 } }
+        slots[n].across = bands[k].span
+        if n == bands[k].last { bands[k].overhang = occupied - breadth }
+        bands[k].span += occupied - bands[k].overhang
+        if bands[k].size < size { bands[k].size = size }
+        span = std.num.max(span, bands[k].span)
+    }
+    // A long label on the last branch extends the drawing to the right,
+    // but must not pull a straight vertical path off its center line.
+    let extent = span
+    for band in bands {
+        extent = std.num.max(extent, span/2 - band.span/2 + band.span + band.overhang)
+    }
+    let length = leading
+    for band in mut bands {
+        band.start = length
+        length += band.size + band.gap
+    }
+    let width = if horizontal { std.num.max(length, outer_label) } else { extent + gutter }
+    let height = if horizontal { span + gutter } else { length }
+    let left: u64 = 0
+    let top: u64 = 0
+    if group != 0 {
+        let old = width
+        width = std.num.max(width + 4, std.text.str_width(g.nodes[group].text) + 4)
+        left = (width - old) / 2
+        top = flow_title_gap(g, group)
+        height += top + 2
+    }
+    if width > 4096 || height > 4096 || width*height > 65536 { return false }
+    plan.rects[group] = FlowRect { w: width, h: height }
+    for n in children {
+        let band = bands[slots[n].rank]
+        let box = plan.rects[n]
+        let size = if horizontal { box.w } else { box.h }
+        let start = band.start + (band.size - size)/2
+        let along = if reverse { length - start - size } else { start }
+        let across = span/2 - band.span/2 + slots[n].across
+        plan.rects[n].x = left + if horizontal { along } else { across }
+        plan.rects[n].y = top + if horizontal { across } else { along }
+    }
+    let origin = if horizontal { left } else { top }
+    for band in bands {
+        if !band.separator { continue }
+        let middle = band.start + band.size + band.gap/2
+        let at = origin + if reverse { length - middle - 1 } else { middle }
+        plan.rules.push(FlowRule { group, horizontal, at })
+    }
+    for r in move routes {
+        if g.edges[r.edge].link.stroke is .Invisible { continue }
+        if r.outside {
+            r.track += extent + if horizontal { top } else { left }
+        } else {
+            let band = bands[slots[r.src].rank]
+            let offset: u64 = if horizontal { 1 } else { 0 }
+            let branch = if r.before { band.gap - 2 } else if !g.edges[r.edge].link.tail.is_empty() { 1 } else { offset }
+            let middle = band.start + band.size + branch
+            r.turn = origin + if reverse { length - middle - 1 } else { middle }
+        }
+        plan.routes.push(move r)
+    }
+    true
+}
+
+priv fn flow_layout(g: FlowGraph) -> Option<FlowPlan> {
+    let plan = FlowPlan { rects: Vec.filled<FlowRect>(g.nodes.len(), FlowRect {}) }
+    if !flow_arrange(g, 0, mut plan) { return .None }
+    // Parents may have been declared after a forward reference, so do not
+    // assume that their indices precede their children.
+    let local = plan.rects.clone()
+    for n in 1..g.nodes.len() {
+        let parent = g.nodes[n].parent
+        while parent != 0 {
+            plan.rects[n].x += local[parent].x
+            plan.rects[n].y += local[parent].y
+            parent = g.nodes[parent].parent
+        }
+    }
+    .Some(move plan)
+}

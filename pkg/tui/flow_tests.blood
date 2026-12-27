@@ -1,0 +1,123 @@
+namespace tui
+
+priv fn checked_flow(source: str) -> FlowArt {
+    let .Some(art) = flow_art(source, false) else { return FlowArt { text: "" } }
+    if !art.warnings.is_empty() { return FlowArt { text: "" } }
+    move art
+}
+
+test "flow renderer measures the exact LR path in cells" {
+    let art = checked_flow("flowchart LR\r\n  A[Start] --> B[Done]")
+    assert art.text == "┌───────┐    ┌──────┐\r\n│ Start ├───▶│ Done │\r\n└───────┘    └──────┘"
+    for line in art.text.split("\r\n") { assert std.text.str_width(line) == 21 }
+}
+
+test "flow renderer indexes Unicode labels separately from borders, wires and directives" {
+    let art = checked_flow("graph LR; 開[\"👩‍💻; é\"]:::first:::hot --> B[完]:::last; classDef hot fill:#333; class B cold; style B color:red; click 開 \"https://example.org/a;b\"; linkStyle 0 stroke:#ccc")
+    assert art.classes.get("開")? == "hot" && art.classes.get("B")? == "last"
+    assert art.directives.len() == 5
+    assert art.directives[3] == "click 開 \"https://example.org/a;b\""
+    assert !art.text.contains("example") && !art.text.contains("hot")
+    let labels: Vec<str> = []
+    let last: u64 = 0
+    for part in art.nodes {
+        assert part.start >= last && part.start < part.end && part.end <= art.text.len()
+        let raw = art.text[part.start..part.end]
+        if part.border { assert !raw.contains("▶") && !raw.contains("\r") }
+        else { labels.push("${part.id}:$raw") }
+        last = part.end
+    }
+    assert labels.len() == 2 && labels[0] == "開:👩‍💻; é" && labels[1] == "B:完"
+    let rows = art.text.split("\r\n")
+    assert rows.len() == 3 && std.text.str_width(rows[1]) == std.text.str_width(rows[0])
+}
+
+test "flow renderer draws vertical splits and joins once and respects reverse directions" {
+    let text = checked_flow("flowchart TB; A[Parse] --> B{Supported?}; B -->|yes| C[Draw]; B -->|no| D[Source]; C & D --> E[Done]").text
+    assert text.contains("╔═") && text.contains("║ Supported? ║") && text.contains("╤")
+    assert text.contains("▼yes") && text.contains("▼no") && text.contains("┴")
+    assert text.split("Done").len() == 2 && text.split("Supported?").len() == 2
+    assert checked_flow("graph TD; A-->B").text == checked_flow("graph TB; A-->B").text
+    let back = checked_flow("graph BT; A-->B").text
+    assert back.contains("│ B │\r\n└───┘\r\n  ▲") && back.ends_with("│ A │\r\n└───┘")
+    assert checked_flow("graph RL; A-->B").text.contains("│ B │◀───┤ A │")
+}
+
+test "flow renderer preserves cycles, self loops, dashed and thick labelled links and end marks" {
+    let text = checked_flow("flowchart LR; A -. retry .-> B ==>|submit| C x--x D o--o E; E -->|again| A").text
+    assert text.contains("┄") && text.contains("retry") && text.contains("━") && text.contains("submit")
+    assert text.contains("×──×") && text.contains("○──○") && text.contains("again") && text.contains("▲")
+    let looped = checked_flow("graph TD; Login -->|repeat| Login").text
+    assert looped.contains("repeat") && looped.contains("◀") && looped.split("Login").len() == 2
+    assert checked_flow("graph LR; A <--> B").text.contains("◀──▶")
+}
+
+test "flow renderer supports records, nested groups, local directions and late labels" {
+    let art = checked_flow("flowchart LR\r\nsubgraph p [Pipeline]\r\ndirection TB\r\nsubgraph ui [UI]\r\nA([Input]) --> B\r\nend\r\nB -- yes --> C@{ shape: cyl, label: \"items, all\" }\r\nend\r\nB[[Process]] --> D((Done)) %% comment")
+    assert art.text.contains("Pipeline") && art.text.contains("UI") && art.text.contains("items, all")
+    assert art.text.contains("Process") && art.text.contains("▼yes") && art.text.contains("▶")
+    assert !art.text.contains("comment") && !art.text.contains("subgraph")
+    assert checked_flow("flowchart TD; A[\"α<br/>β\"] --> B").text.contains("│ α │\r\n│ β │")
+}
+
+test "flow renderer continues links through frames to exposed members" {
+    let art = checked_flow("graph LR; Start --> Input; subgraph data [Storage]; Input --> Output; end; Output --> Finish")
+    assert art.text.contains("┼▶│ Input ├───▶│ Output ├─┼")
+    assert art.text.contains("Storage") && art.text.split("Input").len() == 2
+    let entry = checked_flow("graph TD; Start -->|read| Input; subgraph data [Storage]; Input --> Output; end")
+    assert entry.text.contains("│read") && entry.text.contains("Storage") && entry.text.contains("▼")
+}
+
+test "flow renderer shares state v1 and v2 semantics, including choice and nested regions" {
+    let body = "\r\n[*] --> Session\r\nstate Session {\r\nstate \"Signed out\" as Idle\r\nIdle : Waiting\r\n[*] --> Idle\r\nIdle --> Check : login\r\nstate Check <<choice>>\r\nCheck --> [*] : OK\r\n--\r\n[*] --> Poll\r\nPoll --> [*]\r\n}\r\nSession --> [*]"
+    let text = checked_flow("stateDiagram-v2$body").text
+    assert checked_flow("stateDiagram$body").text == text
+    assert text.contains("Session") && text.contains("┄┄") && text.contains("║ Check ║")
+    assert text.contains("Signed out") && text.contains("Waiting") && text.contains("▼login")
+    assert text.split("●").len() == 4 && text.split("◎").len() == 4
+}
+
+test "flow renderer keeps valid prefixes with actionable warnings" {
+    let .Some(partial) = flow_art("flowchart LR\r\nA --> B\r\nbroken !\r\nother ?", true) else { assert false; return }
+    assert partial.text.contains("│ broken │") && partial.warnings.len() == 2
+    assert partial.warnings[0] == "dropped, expected a link: \"!\""
+    let .Some(art) = flow_art("graph LR; A[Start] --> B[Done]; C-->", false) else { assert false; return }
+    assert art.warnings.len() == 1 && art.warnings[0] == "dropped, link has no target"
+    let .Some(open) = flow_art("graph TD\r\nA[開始 --> B", true) else { assert false; return }
+    assert open.text.contains("開始 --> B") && open.warnings.len() == 1
+    assert flow_art("pie\r\nA:1", false).is_none() && flow_art("graph LR", false).is_none()
+}
+
+test "flow renderer bounds graph size and keeps a usable truncated prefix" {
+    let source = "graph TD"
+    for i in 0..150 { source.push("; X$i") }
+    let .Some(art) = flow_art(source, true) else { assert false; return }
+    assert art.warnings[0].starts_with("diagram truncated:") && art.text.contains("X127") && !art.text.contains("X128")
+    assert flow_art(std.text.repeat("a", 65537), true).is_none()
+    let nested = "graph TD; A"
+    for i in 0..10 { nested.push("; subgraph G$i") }
+    let .Some(groups) = flow_art(nested, false) else { assert false; return }
+    assert groups.warnings[0].starts_with("diagram truncated:")
+    let dense = "graph LR; ${std.text.repeat("A-->B;", 520)}"
+    let .Some(edges) = flow_art(dense, true) else { assert false; return }
+    assert edges.warnings[0].contains("512 edge") && edges.text.len() <= 65536
+    let path = "graph LR; Root"
+    for n in 0..50 { path.push(" --> N$n[${std.text.repeat("x", 90)}]") }
+    let .Some(trimmed) = flow_art(path, true) else { assert false; return }
+    assert trimmed.text.contains("Root") && trimmed.warnings[0].contains("drawing size limit")
+}
+
+test "flow renderer streams incomplete Unicode records without splitting labels or leaking controls" {
+    let source = "graph LR; A[開始] --> B@{shape: cyl, label: \"é; 👩‍💻\"}:::hot; B -. 処理 .-> C[\x1b終]"
+    for end in 0..=source.len() {
+        if !source.is_char_boundary(end) { continue }
+        if flow_art(source[0..end], true) is .Some(art) {
+            assert !art.text.contains("\x1b") && !art.text.ends_with("\r\n")
+            for part in art.nodes {
+                assert art.text.is_char_boundary(part.start) && art.text.is_char_boundary(part.end)
+            }
+        }
+    }
+    let text = checked_flow(source).text
+    assert text.contains("é; 👩‍💻") && text.contains("処理") && text.contains("␛終")
+}

@@ -10,7 +10,11 @@ priv struct Settings {
     debug: bool = false
     @std.Json(omit_empty)
     thinking: Option<ai.Effort> = .None
+    @std.Json(omit_empty)
+    markdown: Option<tui.MarkdownOptions> = .None
 }
+
+priv fn rendering(s: Settings) -> tui.MarkdownOptions { s.markdown ?? tui.MarkdownOptions {} }
 
 @derive(Copy, Show)
 priv enum StorageError {
@@ -112,9 +116,12 @@ priv fn read_settings(root: str) -> Settings needs { std.sys.Fs } fails { Storag
     let settings = std.json.decode<Settings>(json) ?? fail .InvalidSettings
     // Preferences are available before sign-in, but an empty object is invalid.
     if settings.compaction_threshold > 100 { fail .InvalidSettings }
+    let fields = std.json.Cursor.new(json)
+    if settings.markdown.is_none() && (try fields.field("markdown")).is_ok() { fail .InvalidSettings }
     if settings.provider.is_empty() && settings.model.is_empty() {
-        let fields = std.json.Cursor.new(json)
-        if (try fields.field("approval")).is_err() && (try fields.field("debug")).is_err() && (try fields.field("compaction_threshold")).is_err() && settings.thinking.is_none() { fail .InvalidSettings }
+        if settings.thinking.is_none() && settings.markdown.is_none() &&
+            (try fields.field("approval")).is_err() && (try fields.field("debug")).is_err() &&
+            (try fields.field("compaction_threshold")).is_err() { fail .InvalidSettings }
     } else {
         let _ = settings_provider(settings)?
     }
@@ -127,6 +134,12 @@ priv fn load_settings(dir: str) -> Settings needs { std.sys.Fs } fails { Storage
     read_settings(directory_path(lock))?
 }
 
+// Change only the selection. Another session may have updated any preference.
+priv fn merge_selection(old: Settings, selection: Settings) -> Settings fails { StorageError } {
+    if old.approval != selection.approval { fail .ApprovalChanged }
+    Settings { provider: selection.provider.clone(), model: selection.model.clone(), ..old }
+}
+
 priv fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails { StorageError } {
     let _ = settings_provider(settings)?
     let lock = lock_dir(dir, .ExclusiveNonBlocking)?
@@ -134,18 +147,21 @@ priv fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails {
     let root = directory_path(lock)
     let old = read_settings(root)?
     if !old.provider.is_empty() && old.provider != settings.provider { fail .InvalidSettings }
-    if old.approval != settings.approval { fail .ApprovalChanged }
-    let next = settings.clone()
-    next.compaction_threshold = old.compaction_threshold
-    next.debug = old.debug
-    next.thinking = old.thinking
+    let next = merge_selection(old, settings)?
     write_private("$root/settings.json", std.json.encode(next), .SettingsNotSynced)?
 }
 
 @derive(Copy)
-priv enum Preference { Threshold(u64), Approval(coding_agent.Approval), Debug(bool), Thinking(Option<ai.Effort>) }
+priv enum Preference {
+    Threshold(u64)
+    Approval(coding_agent.Approval)
+    Debug(bool)
+    Thinking(Option<ai.Effort>)
+    Mermaid(tui.MermaidMode)
+    Latex(bool)
+}
 
-priv fn save_preference(dir: str, preference: Preference) needs { std.sys.Fs } fails { StorageError } {
+priv fn save_preference(dir: str, preference: Preference) -> Settings needs { std.sys.Fs } fails { StorageError } {
     let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     let root = directory_path(lock)
@@ -159,12 +175,15 @@ priv fn save_preference(dir: str, preference: Preference) needs { std.sys.Fs } f
         .Approval(value) => next.approval = value
         .Debug(value) => next.debug = value
         .Thinking(value) => next.thinking = value
+        .Mermaid(value) => next.markdown = .Some(tui.MarkdownOptions { mermaid: value, ..rendering(old) })
+        .Latex(value) => next.markdown = .Some(tui.MarkdownOptions { latex: value, ..rendering(old) })
     }
     let path = "$root/settings.json"
     if (try write_private(path, std.json.encode(next), .SettingsNotSynced)) is .Err(e) {
         if e is .SettingsNotSynced { restore_settings(path, old)? }
         fail e
     }
+    next
 }
 
 priv fn check_credential(provider: ai.Provider, credential: ai.Credential) fails { StorageError } {
@@ -220,12 +239,7 @@ priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) need
     defer std.sys.Fs.close_quiet(move lock)
     let root = directory_path(lock)
     let old = read_settings(root)?
-    if old.approval != settings.approval { fail .ApprovalChanged }
-    // A different session may have changed logging since this one started.
-    let next = settings.clone()
-    next.compaction_threshold = old.compaction_threshold
-    next.debug = old.debug
-    next.thinking = old.thinking
+    let next = merge_selection(old, settings)?
     let auth = read_auth(root)?
     let previous = auth.remove(settings.provider)
     auth.insert(settings.provider.clone(), credential.clone())

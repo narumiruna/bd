@@ -1,0 +1,152 @@
+namespace tui
+
+priv struct PieSlice { name: str, raw: str, value: f64 }
+
+// Keep the original decimal spelling for showData, not a rounded float.
+priv fn pie_chart(lines: Vec<str>) -> Option<str> {
+    let options = lines[0][3..].trim()
+    let show = options == "showData" || options.starts_with("showData ")
+    if show { options = options[8..].trim() }
+    if !options.is_empty() && !options.starts_with("title ") { return .None }
+    let title = if options.is_empty() { "" } else { options[6..].trim() }
+    let slices: Vec<PieSlice> = []
+    let width: u64 = 0
+    let total: f64 = 0.0
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.starts_with("title ") && title.is_empty() { title = line[6..].trim(); continue }
+        if line == "showData" { show = true; continue }
+        let parts = std.text.rsplit_once(line, ":") ?? return .None
+        let quoted = parts.before.trim()
+        if quoted.len() < 3 || !quoted.starts_with("\"") || !quoted.ends_with("\"") { return .None }
+        let name = chart_unquote(quoted)
+        let raw = parts.after.trim()
+        if raw.is_empty() || raw.len() > 32 { return .None }
+        for j in 0..raw.len() {
+            if !std.text.is_ascii_digit(raw.byte(j)) && raw.byte(j) != 46 { return .None }
+        }
+        let value = std.num.parse_f64(raw) ?? return .None
+        if value > 1000000000000.0 { return .None }
+        total += value
+        width = std.num.max(width, std.text.str_width(name))
+        if width > 256 { return .None }
+        slices.push(PieSlice { name: move name, raw: move raw, value })
+    }
+    if total <= 0.0 { return .None }
+    let out = chart_unquote(title)
+    for slice in slices {
+        if !out.is_empty() { out.push("\r\n") }
+        let fraction = slice.value / total
+        let n = std.num.min(25, (fraction * 25.0 + 0.5).to_u64())
+        let percent = (fraction * 100.0 + 0.5).to_u64()
+        out.push(chart_pad(slice.name, width))
+        out.push(" │${std.text.repeat("█", n)}${std.text.repeat("░", 25-n)} $percent%")
+        if show { out.push(" (${slice.raw})") }
+        if out.len() > 65536 { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn mind_label(raw: str) -> Option<str> {
+    let tag = std.num.min(chart_find(raw,":::"), chart_find(raw,"::icon("))
+    let line = raw[..tag].trim().replace("<br/>", " ").replace("<br />", " ").replace("<br>", " ")
+    if line.is_empty() { return .None }
+    // Mermaid shapes: square, rounded, circle, bang, cloud and hexagon.
+    let at: u64 = 0
+    while at < line.len() {
+        let b = line.byte(at)
+        if b < 128 && !std.text.is_ascii_alnum(b) && b != 95 && b != 45 { break }
+        at += 1
+    }
+    for (open, close) in [("((", "))"), ("))", "(("), (")", "("), ("{{", "}}"), ("[", "]"), ("(", ")")] {
+        if !line[at..].starts_with(open) { continue }
+        if !line.ends_with(close) || line.len() <= at + open.len() + close.len() { return .None }
+        return .Some(chart_unquote(line[at+open.len()..line.len()-close.len()].trim()))
+    }
+    .Some(chart_unquote(line))
+}
+
+priv struct MindNode { indent: u64, text: str, depth: u64, last: bool = true }
+
+priv fn chart_mindmap(lines: Vec<str>, mut art: FlowArt) -> Option<str> {
+    let nodes: Vec<MindNode> = []
+    let path: Vec<u64> = []
+    for i in 1..lines.len() {
+        let raw = lines[i]
+        let line = raw.trim()
+        if line.starts_with("::icon(") { continue }
+        if line.starts_with("classDef ") { art.directives.push(line.clone()); continue }
+        let tag = chart_find(line, ":::")
+        if tag < line.len() {
+            let id = if tag == 0 { nodes.len() } else { nodes.len() + 1 }
+            art.classes.insert("$id", line[tag+3..].trim())
+            if tag == 0 { continue }
+        }
+        let indent = raw.len() - line.len()
+        let before = path.len()
+        while !path.is_empty() && nodes[path[path.len()-1]].indent > indent { let _ = path.pop() ?? return .None }
+        if !path.is_empty() && nodes[path[path.len()-1]].indent == indent {
+            let prev = path.pop() ?? return .None
+            nodes[prev].last = false
+        } else if path.len() < before { return .None }
+        if path.is_empty() && !nodes.is_empty() || path.len() > 32 || nodes.len() >= 128 { return .None }
+        let .Some(text) = mind_label(line) else { return .None }
+        if text.is_empty() { return .None }
+        let depth = path.len()
+        path.push(nodes.len())
+        nodes.push(MindNode { indent, text: move text, depth })
+    }
+    if nodes.is_empty() { return .None }
+    let guides: Vec<str> = []
+    let out = ""
+    for node in nodes {
+        while guides.len() > node.depth { let _ = guides.pop() ?? return .None }
+        if node.depth > 0 {
+            out.push("\r\n")
+            for j in 1..guides.len() { out.push(guides[j]) }
+            out.push(if node.last { "└── " } else { "├── " })
+        }
+        let start = out.len()
+        out.push(node.text)
+        art.nodes.push(FlowRegion { id: "${art.nodes.len() + 1}", start, end: out.len(), border: false })
+        guides.push(if node.last { "    " } else { "│   " })
+        if out.len() > 65536 { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn chart_timeline(lines: Vec<str>) -> Option<str> {
+    let out = ""
+    let width: u64 = 0
+    let periods = false
+    let current = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if !out.is_empty() { out.push("\r\n") }
+        if i == 1 && line.starts_with("title ") { out.push("── ${line[6..].trim()} ──") }
+        else if line.starts_with("section ") { out.push("◆ ${line[8..].trim()}"); current = false }
+        else {
+            let parts = if !line.starts_with(":") && line.contains(" : ") { line.split(" : ") } else { line.split(":") }
+            let period = parts[0].trim()
+            let first = !period.is_empty()
+            if first {
+                periods = true
+                current = true
+                width = std.text.str_width(period)
+                out.push(period)
+            }
+            if !current { return .None }
+            for j in 1..parts.len() {
+                let event = parts[j].trim()
+                if event.is_empty() { return .None }
+                if j > 1 { out.push("\r\n") }
+                if j > 1 || !first { out.push(std.text.repeat(" ", width)) }
+                out.push(" ─ $event")
+                if out.len() > 65536 { return .None }
+            }
+        }
+        if out.len() > 65536 { return .None }
+    }
+    if !periods { return .None }
+    .Some(move out)
+}

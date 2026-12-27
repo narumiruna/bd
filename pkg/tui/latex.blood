@@ -1,0 +1,452 @@
+namespace tui
+
+// Math bodies only. The caller owns delimiters, Markdown and literal fallback.
+// See latex_symbols.blood for the Pi TUI attribution and license.
+priv fn latex(source: str, display: bool, cols: u64 = std.u64.MAX) -> Option<str> {
+    if source.len() > 16384 { return .None }
+    // Reserve C0 markers for box references and operator boundaries. They can
+    // neither be supplied by the input nor survive the final layout pass.
+    for c in source.chars() {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || (c >= 127 && c <= 159) { return .None }
+    }
+    let p = Latex { source: source.replace("\r\n", "\n"), display }
+    let raw = p.sequence(0) ?? return .None
+    if p.fences != 0 { return .None }
+    let result = latex_finish(raw, p.boxes, display, cols) ?? return .None
+    if result.is_empty() || result.len() > LATEX_LIMIT { return .None }
+    let lines: u64 = 1
+    for c in result.chars() {
+        if c == 10 { lines += 1 }
+        else if c < 32 && c != 13 { return .None }
+    }
+    if lines > LATEX_LINES { return .None }
+    .Some(move result)
+}
+
+priv const LATEX_LIMIT: u64 = 65536
+priv const LATEX_LINES: u64 = 512
+priv const LATEX_DEPTH: u64 = 32
+
+@derive(Copy)
+priv struct BadLatex {}
+
+priv struct Latex {
+    source: str
+    display: bool
+    at: u64 = 0
+    depth: u64 = 0
+    script_depth: u64 = 0
+    fences: u64 = 0
+    stack: bool = true
+    boxes: Vec<LatexBox> = []
+    bytes: u64 = 0
+}
+
+priv fn Latex.peek(p: Latex) -> u8 {
+    if p.at == p.source.len() { 0 } else { p.source.byte(p.at) }
+}
+
+priv fn Latex.space(mut p: Latex) {
+    while p.at < p.source.len() {
+        let ch = std.text.decode_char(p.source, p.at)
+        if !std.text.is_whitespace(ch.c) { break }
+        p.at += ch.len
+    }
+}
+
+priv fn Latex.take_char(mut p: Latex) -> str fails { BadLatex } {
+    if p.at == p.source.len() { fail BadLatex {} }
+    let start = p.at
+    p.at += std.text.decode_char(p.source, start).len
+    p.source[start..p.at].clone()
+}
+
+priv fn Latex.name(mut p: Latex) -> str fails { BadLatex } {
+    if p.peek() != '\\' { fail BadLatex {} }
+    p.at += 1
+    let start = p.at
+    while std.text.is_ascii_alpha(p.peek()) { p.at += 1 }
+    if p.at == start { return p.take_char()? }
+    p.source[start..p.at].clone()
+}
+
+// '}' and ']' consume the closing delimiter. For an environment cell the
+// separator belongs to the enclosing row parser, not to the cell itself.
+priv fn Latex.sequence(mut p: Latex, stop: u8) -> str fails { BadLatex } {
+    if p.depth >= LATEX_DEPTH { fail BadLatex {} }
+    p.depth += 1
+    let out = ""
+    while p.at < p.source.len() {
+        let c = p.peek()
+        if stop == '&' {
+            let rest = p.source[p.at..p.source.len()]
+            if c == '&' || rest.starts_with("\\\\") || rest.starts_with("\\end{") { break }
+        } else if c == stop { break }
+        if c == '}' { fail BadLatex {} }
+        if c == '^' || c == '_' {
+            if out.ends_with(" ") { out = std.text.trim_end(out) }
+            let named = out.ends_with("\x04")
+            if named { out = out[0..out.len()-1].clone() }
+            out.push(p.scripts()?)
+            if named { out.push("\x04") }
+        } else if c == '\\' || c == '{' {
+            let part = p.argument()?
+            if part == "\x05" {
+                if out.ends_with(" ") { out = std.text.trim_end(out) }
+                if out.ends_with("\x04") { out = out[0..out.len()-1].clone() }
+            } else if part.contains("/") && p.before_script() {
+                // A script on a linear fraction must not attach to its denominator.
+                out.push("($part)")
+            } else { out.push(part) }
+        } else if std.text.is_ascii_space(c) {
+            p.space()
+            out.push(" ")
+        } else if c == '=' || c == '<' || c == '>' ||
+            ((c == '+' || c == '-') && p.display && p.depth == 1 && latex_binary_sign(out, p.boxes)) {
+            out.push(" ${p.take_char()?} ")
+        } else if c == '&' || c == '~' {
+            if c == '~' { out.push(" ") }
+            p.at += 1
+        } else { out.push(p.take_char()?) }
+        if out.len() > LATEX_LIMIT { fail BadLatex {} }
+    }
+    if stop != 0 {
+        if p.at == p.source.len() { fail BadLatex {} }
+        if stop != '&' { p.at += 1 }
+    }
+    p.depth -= 1
+    out
+}
+
+// Keep unary signs and exponents compact. Only space arithmetic in the
+// display row, not in indices, text, or a fraction's numerator/denominator.
+priv fn latex_binary_sign(out: str, boxes: Vec<LatexBox>) -> bool {
+    let s = std.text.trim_end_view(out)
+    if s.is_empty() || out.ends_with("\n") { return false }
+    let last = std.text.decode_char(s, s.floor_char_boundary(s.len() - 1)).c
+    if last == 2 { return !boxes.is_empty() && !boxes[boxes.len() - 1].operator }
+    last == 4 || std.text.is_alphanumeric(last) || last == ')' || last == ']' || last == '}'
+}
+
+priv fn Latex.argument(mut p: Latex, linear: bool = false) -> str fails { BadLatex } {
+    p.space()
+    let stack = p.stack
+    if linear { p.stack = false }
+    let value = match p.peek() {
+        '}' | '^' | '_' => fail BadLatex {},
+        '{' => { p.at += 1; p.sequence('}')? },
+        '\\' => {
+            // Commands may also nest without braces (e.g. \sqrt\sqrt x).
+            if p.depth >= LATEX_DEPTH { fail BadLatex {} }
+            p.depth += 1
+            let command = p.name()?
+            let result = p.command(command)?
+            p.depth -= 1
+            result
+        },
+        _ => p.take_char()?,
+    }
+    p.stack = stack
+    value
+}
+
+priv fn latex_simple(value: str, numeric: bool = false) -> bool {
+    for c in value.chars() {
+        if c != '.' && (!std.text.is_alphanumeric(c) || (numeric && std.text.is_alphabetic(c))) { return false }
+    }
+    !value.is_empty()
+}
+
+priv fn latex_group(value: str, numeric: bool = false) -> str {
+    if latex_simple(value, numeric) || (numeric && value.char_count() == 1) { value.clone() } else { "($value)" }
+}
+
+priv fn Latex.fraction(mut p: Latex, small: bool) -> str fails { BadLatex } {
+    let stack = p.display && p.stack && !small
+    let top = p.argument(stack)?.trim()
+    let bottom = p.argument(stack)?.trim()
+    // Use the same word boundaries as named operators so adjacent terms
+    // cannot turn two fractions into a different number (1/23/4).
+    if !stack { return "\x03${latex_group(top)}/${latex_group(bottom, true)}\x04" }
+    let fraction = latex_stack(top, bottom, "", true, p.boxes)?
+    p.store(move fraction)?
+}
+
+priv fn Latex.root(mut p: Latex) -> str fails { BadLatex } {
+    p.space()
+    let degree = "2"
+    if p.peek() == '[' {
+        p.at += 1
+        degree = p.sequence(']')?.trim()
+    }
+    let symbol = match degree {
+        "2" => "√", "3" => "∛", "4" => "∜", _ => "${latex_script(degree, false)}√",
+    }
+    let value = p.argument()?.trim()
+    "$symbol${latex_group(value)}"
+}
+
+priv fn latex_script(raw: str, sub: bool) -> str {
+    // TeX often puts spaces around signs even in a single short index.
+    let value = ""
+    let space = false
+    let sign = true
+    for c in raw.chars() {
+        if c == ' ' { space = true; continue }
+        let next = c == '+' || c == '-' || c == '='
+        if space && !next && !sign { value.push(" ") }
+        sign = next
+        space = false
+        std.text.push_char(mut value, c)
+    }
+    let out = ""
+    for c in value.chars() {
+        let key = std.text.from_scalar(c)
+        let small = if sub { latex_subscript(key) } else { latex_superscript(key) }
+        if small.is_empty() {
+            let marker = if sub { "_" } else { "^" }
+            if value.char_count() == 1 { return "$marker$value" }
+            if sub {
+                let word = for i in 0..value.len() { if !std.text.is_ascii_alpha(value.byte(i)) { break false } } else { true }
+                if word { return "$marker$value" }
+            }
+            return "$marker($value)"
+        }
+        out.push(small)
+    }
+    out
+}
+
+// A word or a fraction is easier to read inline. Stack single symbols,
+// uppercase expressions and nested scripts when Unicode alone won't do.
+priv fn latex_stackable(value: str) -> bool {
+    if value.contains("/") { return false }
+    if value.contains("\x01") || value.char_count() <= 1 || value.contains("*") || value.contains("∗") { return true }
+    for i in 0..value.len() { if std.text.is_ascii_upper(value.byte(i)) { return true } }
+    false
+}
+
+priv fn Latex.before_script(p: Latex) -> bool {
+    let rest = std.text.trim_start_view(p.source[p.at..])
+    rest.starts_with("^") || rest.starts_with("_")
+}
+
+priv fn Latex.scripts(mut p: Latex) -> str fails { BadLatex } {
+    let first = p.peek()
+    let lower = ""
+    let upper = ""
+    p.script_depth += 1
+    for i in 0..2 {
+        let marker = p.peek()
+        p.at += 1
+        let value = p.argument(true)?
+        if marker == '_' { lower = move value } else { upper = move value }
+        let end = p.at
+        p.space()
+        if p.peek() != '_' && p.peek() != '^' { p.at = end; break }
+        if first == p.peek() || i == 1 { fail BadLatex {} }
+    }
+    p.script_depth -= 1
+    let sub = latex_script(lower, true)
+    let sup = latex_script(upper, false)
+    if p.display && (p.script_depth > 0 || sub.starts_with("_") || sup.starts_with("^")) &&
+        latex_stackable(upper) && latex_stackable(lower) {
+        let script = latex_stack(upper, lower, "", false, p.boxes)?
+        return p.store(move script)?
+    }
+    if first == '_' { "$sub$sup" } else { "$sup$sub" }
+}
+
+// Named limits use brackets inline (lim[x→0]); sums use normal scripts.
+// Explicit limits/nolimits override each operator's display convention.
+priv fn Latex.operator(mut p: Latex, name: str, bracket: bool, limits: bool) -> str fails { BadLatex } {
+    let stack = limits
+    let start = p.at
+    p.space()
+    if p.peek() == '\\' {
+        let modifier = p.name()?
+        if modifier == "limits" || modifier == "nolimits" { stack = modifier == "limits" }
+        else { p.at = start }
+    } else { p.at = start }
+    let lower = ""
+    let upper = ""
+    let sub = false
+    let sup = false
+    while true {
+        let end = p.at
+        p.space()
+        let c = p.peek()
+        if c != '_' && c != '^' { p.at = end; break }
+        if (c == '_' && sub) || (c == '^' && sup) { fail BadLatex {} }
+        p.at += 1
+        let value = latex_normalize(p.argument(true)?).replace(" ", "")
+        if c == '_' { lower = move value; sub = true }
+        else { upper = move value; sup = true }
+    }
+    if p.display && stack && (sub || sup) {
+        let op = latex_stack(upper, lower, name, false, p.boxes)?
+        return p.store(move op)?
+    }
+    let out = name.clone()
+    if sub { out.push(if bracket { "[$lower]" } else { latex_script(lower, true) }) }
+    if sup { out.push(latex_script(upper, false)) }
+    if bracket { " $out " } else { out }
+}
+
+priv fn Latex.store(mut p: Latex, move child: LatexBox) -> str fails { BadLatex } {
+    if child.lines.is_empty() || child.base >= child.lines.len() { fail BadLatex {} }
+    for line in child.lines { p.bytes += line.len() }
+    if p.bytes > LATEX_LIMIT { fail BadLatex {} }
+    let id = p.boxes.len()
+    p.boxes.push(move child)
+    "\x01$id\x02"
+}
+
+priv fn Latex.raw_group(mut p: Latex) -> str fails { BadLatex } {
+    p.space()
+    if p.peek() != '{' { fail BadLatex {} }
+    p.at += 1
+    let start = p.at
+    let depth: u64 = 1
+    while p.at < p.source.len() {
+        let c = p.peek()
+        p.at += 1
+        if c == '\\' && p.at < p.source.len() { p.at += 1; continue }
+        if c == '{' { depth += 1 }
+        if c == '}' { depth -= 1 }
+        if depth == 0 { return p.source[start..p.at-1].clone() }
+    }
+    fail BadLatex {}
+}
+
+priv fn Latex.environment(mut p: Latex) -> str fails { BadLatex } {
+    let env = p.raw_group()?
+    let aligned_at = env == "alignedat" || env == "alignat" || env == "alignat*"
+    let equation = env == "equation" || env == "equation*" || env == "displaymath"
+    let grid = match env {
+        "aligned" | "align" | "align*" | "alignedat" | "alignat" | "alignat*" | "gather" | "gathered" |
+        "multline" | "multline*" | "split" => false,
+        _ if equation => false,
+        "array" | "cases" | "cases*" | "matrix" | "smallmatrix" | "pmatrix" | "bmatrix" | "Bmatrix" | "vmatrix" | "Vmatrix" => true,
+        _ => fail BadLatex {},
+    }
+    p.space()
+    if (aligned_at || env == "array") && p.peek() == '{' { let _ = p.raw_group()? }
+    let display = p.display
+    if grid { p.display = false }
+    let rows: Vec<Vec<str>> = []
+    let aligned: Vec<str> = []
+    let count: u64 = 0
+    while true {
+        let cells: Vec<str> = []
+        let row = ""
+        let nonempty = false
+        let column: u64 = 0
+        while true {
+            count += 1
+            if count > 4096 { fail BadLatex {} }
+            let cell = p.sequence('&')?
+            if grid {
+                let text = latex_normalize(cell)
+                if text.contains("\x01") || text.contains("\n") { fail BadLatex {} }
+                if !text.is_empty() { nonempty = true }
+                cells.push(move text)
+            } else {
+                if column > 0 && column % 2 == 0 { row.push(" ") }
+                row.push(cell)
+                column += 1
+            }
+            if p.peek() != '&' { break }
+            p.at += 1
+        }
+        if nonempty { rows.push(move cells) }
+        if !std.text.trim_view(row).is_empty() { aligned.push(move row) }
+        if rows.len() + aligned.len() > 256 { fail BadLatex {} }
+        if p.name()? == "end" {
+            if p.raw_group()? != env { fail BadLatex {} }
+            break
+        }
+        if !equation && p.peek() == '[' {
+            let close = p.source.find_from("]", p.at + 1) ?? fail BadLatex {}
+            if p.source[p.at..close].contains("\n") { fail BadLatex {} }
+            p.at = close + 1
+        }
+    }
+    p.display = display
+    if !grid { return std.text.join(aligned, "\n").trim() }
+    p.store(latex_matrix(env, move rows)?)?
+}
+
+priv fn Latex.command(mut p: Latex, cmd: str) -> str fails { BadLatex } {
+    match cmd {
+        "\\" => "\n",
+        " " | "\n" | "\r" | "," | ":" | ";" | ">" | "enspace" | "enskip" | "medspace" | "quad" | "qquad" | "thickspace" | "thinspace" => " ",
+        "!" | "negmedspace" | "negthickspace" | "negthinspace" => "\x05",
+        "bf" | "cal" | "it" | "rm" | "sf" | "sl" | "tt" => { p.space(); "" },
+        "displaystyle" | "limits" | "nolimits" | "scriptstyle" | "scriptscriptstyle" | "textstyle" |
+        "big" | "Big" | "bigg" | "Bigg" | "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr" | "Bigr" | "biggr" | "Biggr" => "",
+        "left" | "middle" | "right" => {
+            if cmd == "left" { p.fences += 1 }
+            else if p.fences == 0 { fail BadLatex {} }
+            else if cmd == "right" { p.fences -= 1 }
+            if p.peek() == '.' { p.at += 1 }
+            else if p.display && cmd == "middle" && p.peek() == '|' { p.at += 1; return "∣" }
+            ""
+        },
+        "{" | "}" | "$$" | "%" | "#" | "_" | "&" => cmd.clone(),
+        "|" => "‖",
+        "not" => {
+            let value = p.argument(true)?.trim()
+            if value.is_empty() || value.contains("\x01") { fail BadLatex {} }
+            let symbol = latex_negation(value)
+            if !symbol.is_empty() { return " $symbol " }
+            let n = std.text.decode_char(value, 0).len
+            " ${value[0..n]}\u{338}${value[n..value.len()]} "
+        },
+        "argmax" | "argmin" | "inf" | "injlim" | "lim" | "liminf" | "limsup" | "max" | "min" | "projlim" | "sup" => p.operator(cmd, true, true)?,
+        "bigcap" | "bigcup" | "bigodot" | "bigoplus" | "bigotimes" | "bigsqcup" | "biguplus" | "bigvee" |
+        "bigwedge" | "coprod" | "int" | "iint" | "iiint" | "oint" | "prod" | "sum" => p.operator(latex_symbol(cmd), false, true)?,
+        "arccos" | "arcsin" | "arctan" | "arg" | "cos" | "cosh" | "cot" | "coth" | "csc" | "deg" | "det" |
+        "dim" | "exp" | "gcd" | "hom" | "ker" | "lg" | "ln" | "log" | "Pr" | "sec" | "sin" | "sinh" | "tan" | "tanh" => "\x03$cmd\x04",
+        "operatorname" => {
+            let star = p.peek() == '*'
+            if star { p.at += 1 }
+            let name = latex_normalize(p.argument()?)
+            p.operator(name, true, star)?
+        },
+        "frac" | "dfrac" | "tfrac" => p.fraction(cmd == "tfrac")?,
+        "sqrt" => p.root()?,
+        "boxed" | "fbox" => "[${p.argument()?.trim()}]",
+        "binom" | "dbinom" | "tbinom" => {
+            let top = p.argument()?
+            "($top choose ${p.argument()?})"
+        },
+        "mathbb" => {
+            let value = p.argument()?
+            let out = ""
+            for c in value.chars() { out.push(latex_blackboard(std.text.from_scalar(c))) }
+            out
+        },
+        "mod" | "bmod" => " mod ",
+        "pmod" => " (mod ${p.argument()?.trim()})",
+        "pod" => " (${p.argument()?.trim()})",
+        "overset" | "stackrel" | "underset" => {
+            let script = latex_script(p.argument()?, cmd == "underset")
+            "${p.argument()?.trim()}$script"
+        },
+        "text" | "textbf" | "textit" | "textmd" | "textnormal" | "textrm" | "textsc" | "textsf" |
+        "textsl" | "texttt" | "textup" | "mbox" => p.argument()?,
+        "emph" | "mathcal" | "mathbf" | "mathfrak" | "mathit" | "mathrm" | "mathnormal" | "mathscr" |
+        "mathsf" | "mathtt" | "mathup" | "overbrace" | "pmb" | "smash" | "substack" | "underbrace" |
+        "bm" | "boldsymbol" => p.argument()?.trim(),
+        "begin" => p.environment()?,
+        _ => {
+            let symbol = latex_symbol(cmd)
+            if !symbol.is_empty() { return symbol }
+            let accent = latex_accent(cmd)
+            if accent.is_empty() { fail BadLatex {} }
+            let value = p.argument()?
+            if value.char_count() == 1 { "$value$accent" } else { "$cmd($value)" }
+        },
+    }
+}

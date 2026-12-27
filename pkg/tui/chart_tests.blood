@@ -1,0 +1,130 @@
+namespace tui
+
+priv fn chart_test(source: str) -> Option<str> {
+    let art = chart_art(source.replace("\n","\r\n")) ?? return .None
+    .Some(move art.text)
+}
+
+test "Mermaid class compartments, generic identities, aliases and byte regions" {
+    let source = "classDiagram\r\n%% package\r\nclass Store~T~:::hot {\r\n <<interface>>\r\n +add(T item) void\r\n -List~T~ items\r\n}\r\nclass User[\"使用者\"]\r\nUser : +int id\r\nUser \"1\" o-- \"0..*\" Store : owns\r\nlink User \"https://example.org\"\r\nclassDef hot fill:#f96\r\nclass User,Store hot"
+    let .Some(art) = chart_art(source) else { assert false; return }
+    assert art.classes.get("Store")? == "hot"
+    let labels = move art.nodes
+    let out = move art.text
+    assert out.contains("使用者") && out.contains("+int id")
+    assert out.contains("◇ 1") && out.contains("│ owns") && out.contains("│ 0..*")
+    assert out.contains("«interface»") && out.contains("Store<T>")
+    assert out.contains("│ -List<T> items    │\r\n├───────────────────┤\r\n│ +add(T item) void │")
+    assert !out.contains("https:") && !out.contains("hot")
+    let found = false
+    let end: u64 = 0
+    for item in labels {
+        assert item.start >= end && item.end <= out.len()
+        assert out.is_char_boundary(item.start) && out.is_char_boundary(item.end)
+        if item.id == "User" && !item.border && out[item.start..item.end] == "使用者" { found = true }
+        end = item.end
+    }
+    assert found
+}
+
+test "Mermaid class branches, dashed relationships and cycles" {
+    let out = chart_test("classDiagram\n<<abstract>> A\nA <|-- B\nA <|.. C\nB *-- D\nB o-- E\nC ..> F\nC --> G\nD --|> A") ?? ""
+    for text in ["«abstract»", "△", "▽", "◆", "◇", "╎", "▼", "↩ A"] {
+        assert out.contains(text)
+    }
+    let line = chart_test("classDiagram\nAnimal <|.. Fish") ?? ""
+    assert line.contains("△") && line.contains("╎")
+    let nested = chart_test("classDiagram\nclass Data { +List~List~int~~ items }") ?? ""
+    assert nested.contains("List<List<int>> items")
+}
+
+test "Mermaid ER attributes and cardinalities belong to the right endpoints" {
+    let out = chart_test("erDiagram\nUSER ||--o{ ORDER : places\nUSER {\n int id PK\n string name \"full name\"\n}\nORDER }|..o| LINE : \"includes\"") ?? ""
+    assert out.contains("int id PK") && out.contains("string name \"full name\"")
+    assert out.contains("│ 1\r\n") && out.contains("│ places") && out.contains("│ 0..*")
+    assert out.contains("╎ 1..*") && out.contains("╎ includes") && out.contains("╎ 0..1")
+    let alias = chart_test("erDiagram\nA[帳戶] }o--|{ B[明細] : has") ?? ""
+    assert alias.contains("帳戶") && alias.contains("明細") && alias.contains("0..*") && alias.contains("1..*")
+}
+
+test "Mermaid sequence lifelines, activation, alias, self, notes and nested blocks" {
+    let out = chart_test("sequenceDiagram\nactor A as Alice\nparticipant B as 服務\nautonumber\nloop retry\nNote over A,B: Hello world\nA->>+B: hello!\nalt yes\nB->>B: think\nelse no\nB-->>-A: bye\nend\nend") ?? ""
+    assert out.contains("│ Alice │") && out.contains("│ 服務 │")
+    assert out.contains("── loop retry ─") && out.contains("── alt yes ─") && out.contains("── else no ─")
+    assert out.contains("│ Hello world │") && out.contains("1. hello!") && out.contains("▶║")
+    assert out.contains("╟──╮") && out.contains("│ 2. think") && out.contains("║◀─╯")
+    assert out.contains("3. bye") && out.contains("◀┄") && out.contains("┄╢")
+}
+
+test "Mermaid aliases and side notes reserve display cells, not bytes" {
+    let out = chart_test("sequenceDiagram\nparticipant A as 使用者\nactor B as Zoë\nparticipant C\nNote left of A: start\nNote right of B: work\nopt trial\nactivate B\nA<<->>C: check\ndeactivate B\nC--xB: cancel\nend") ?? ""
+    assert out.contains("│ start │  │") && out.contains("│ │ work │")
+    assert out.contains("◀─") && out.contains("─╫─") && out.contains("─▶") && out.contains("×┄")
+    let rows = out.split("\r\n")
+    assert rows.len() >= 6
+    assert std.text.str_width(rows[0]) == std.text.str_width(rows[1])
+    assert std.text.str_width(rows[0]) == std.text.str_width(rows[rows.len()-1])
+}
+
+test "Mermaid pie decimals, showData and title on either line" {
+    let out = chart_test("pie showData title Usage\n\"甲\" : 1.50\n\"B:C\" : .5\n\"none\" : 0") ?? ""
+    assert out.starts_with("Usage\r\n甲   │") && out.contains("75% (1.50)") && out.contains("25% (.5)")
+    assert out.ends_with("0% (0)")
+    let no_data = chart_test("pie\ntitle Usage\n\"A\":40\n\"B\":60") ?? ""
+    assert no_data.starts_with("Usage\r\nA │██████████░") && no_data.ends_with("60%")
+}
+
+test "Mermaid mind map tree guides retain indentation across comments" {
+    let out = chart_test("mindmap\n  root((Root))\n    A\n      B\n    %% comment\n      C[中文]:::hot\n    D{{Last}}\n      ::icon(fa fa-check)\n      final") ?? ""
+    assert out == "Root\r\n├── A\r\n│   ├── B\r\n│   └── 中文\r\n└── Last\r\n    └── final"
+    let shapes = chart_test("mindmap\n  root((Topic))\n    A))Bang((\n    B)Cloud(\n    C(First<br/>second) %% dropped") ?? ""
+    assert shapes == "Topic\r\n├── Bang\r\n├── Cloud\r\n└── First second"
+}
+
+test "Mermaid timeline continuation and section headings" {
+    let out = chart_test("timeline\ntitle Changes\nsection First\n甲 : one : two\n   : three\nsection Second\nB : four") ?? ""
+    assert out == "── Changes ──\r\n◆ First\r\n甲 ─ one\r\n   ─ two\r\n   ─ three\r\n◆ Second\r\nB ─ four"
+    assert (chart_test("timeline\n18:00 : Meet : Eat") ?? "") == "18:00 ─ Meet\r\n      ─ Eat"
+}
+
+test "Mermaid git graph newest first, branch heads, cross-lane merges and tags" {
+    let out = chart_test("gitGraph LR:\ncommit id:\"start\"\nbranch feat\ncommit id: \"work\"\ncheckout main\nbranch fix\ncommit id: \"patch\"\nswitch main\nmerge fix\nmerge feat id: \"release\" tag: \"v1\"") ?? ""
+    assert out.starts_with("◉") && out.ends_with("start")
+    assert out.contains("release ⇐ feat [v1] (main)") && out.contains("├─┼─┐")
+    assert out.contains("work (feat)") && out.contains("patch (fix)") && out.contains("├─┘")
+}
+
+test "Mermaid charts preserve Gantt and fall back on malformed or oversized input" {
+    let gantt = chart_test("gantt\ntitle Plan\nDesign :a, 2026-01-01, 3d\nShip :milestone, after a, 0d") ?? ""
+    assert gantt == "Plan\r\nDesign │███ 3d (2026-01-01)\r\nShip   │   ◆"
+    for bad in ["", "flowchart TD\nA --> B", "sequenceDiagram\nloop", "sequenceDiagram\nA->>: empty",
+        "sequenceDiagram\nA->>B: init\nalt bad", "sequenceDiagram\nNote left of : hi",
+        "classDiagram\nclass Foo {", "classDiagram\nA --|>", "classDiagram\nA ..> 🐾: broken\n}",
+        "erDiagram\nA ||--🐶 : no", "erDiagram\nX {", "erDiagram\n界 -- 界 : malformed",
+        "pie\n\"A\":0", "pie\n\"A\":1.2.3", "pie\n\"A\":-1", "pie\n\"A\":NaN",
+        "gantt\nBad :a, 2026-02-29, 1d", "mindmap\na\nb", "timeline\nsection A\n : no period", "gitGraph\ncheckout missing",
+        "gitGraph\ncommit id: \"oops", "gitGraph\ncommit\nmerge main"] {
+        assert chart_test(bad).is_none()
+    }
+    assert chart_test("mindmap\n${std.text.repeat("x",65536)}").is_none()
+    assert chart_test("sequenceDiagram\n${std.text.repeat("loop again\n", 34)}A->>B: hi\n${std.text.repeat("end\n", 34)}").is_none()
+    let large = std.text.repeat("A->>B: ${std.text.repeat("測",100)}\n", 100)
+    assert chart_test("sequenceDiagram\n$large").is_none()
+    let chain = "classDiagram"
+    for i in 0..34 { chain.push("\nA$i --> A${i+1}") }
+    assert chart_test(chain).is_none()
+}
+
+test "Mermaid content stays inert and Unicode-safe at partial statement boundaries" {
+    let out = chart_test("sequenceDiagram\nA->>B: \x1b[31m\u{9b}中文") ?? ""
+    assert out.contains("␛[31m�中文") && !out.contains("\x1b") && !out.contains("\u{9b}")
+    for (kind, line) in [("erDiagram", "魚 ||..o{ 🐟 : 餌"), ("classDiagram", "猫 \"1\" *-- \"*\" 🐟 : eats"),
+        ("sequenceDiagram", "甲-->>乙: café ⚓"), ("mindmap", "  節點((树))"), ("gitGraph", "commit id: \"最新\"")] {
+        for i in 0..=line.len() {
+            if !line.is_char_boundary(i) { continue }
+            if chart_test("$kind\n${line[..i]}") is .Some(art) {
+                assert art.len() <= 65536 && !art.replace("\r\n","").contains("\n")
+            }
+        }
+    }
+}

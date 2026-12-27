@@ -1,0 +1,273 @@
+namespace tui
+
+priv const SAMPLE_FLOW: str = "```mermaid\nflowchart LR\nA[Start] --> B[Done]\n```"
+
+test "inline math handles all delimiters, formatting and escaped markers" {
+    assert markdown(r"$x^2$").text == "x²"
+    assert markdown(r"$x$ 以及 $y$").text == "x 以及 y"
+    assert markdown(r"[$x^2$](https://example.org)").text == "x² (https://example.org)"
+    assert markdown(r"``code ` $x_1$ ``").text == r"``code ` $x_1$ ``"
+    assert markdown(r"中文 $\alpha_i$，\(s \to \infty\)，$$\sqrt{2}$$，\[\frac{1}{2}\]。").text == "中文 αᵢ，s → ∞，√2，1/2。"
+    assert markdown(r"\$x^2\$ and $\$5$ and `\(x\)`").text == r"$x^2$ and $5 and \(x\)"
+    assert markdown(r"**$x^2$** *$\beta$* [注] $x*y$").text == "x² β [注] x*y"
+    let table = markdown("# $$x^2$$\n- $$F_1 = u^2$$\n| value |\n| --- |\n| $$\\mathbb{C}^3$$ |")
+    assert table.text.starts_with("x²\r\n• F₁ = u²\r\n╭") && table.text.contains("│ ℂ³")
+    assert markdown(r"$x^2$", MarkdownOptions { latex: false }).text == r"$x^2$"
+}
+
+test "unmatched math openers leave later Markdown and math independent" {
+    for opener in [r"\(", r"\["] {
+        let input = "Literal $opener then **bold** and $$x^2$$"
+        for enabled in [true, false] {
+            let doc = markdown(input, MarkdownOptions { latex: enabled })
+            let formula = if enabled { "x²" } else { r"$x^2$" }
+            assert doc.text == "Literal $opener then bold and $formula"
+            assert doc.spans.len() == 1 && doc.spans[0].style is .Bold
+        }
+    }
+    assert markdown(r"\[ then [docs](https://example.org) and \(y_1\)").text == r"\[ then docs (https://example.org) and y₁"
+    assert markdown(r"Literal \( then \(y_1\)").text == r"Literal \( then y₁"
+    assert markdown(r"\[ then \[x^2\]").text == r"\[ then x²"
+    assert markdown(r"\\(literal\\) then \(x^2\)").text == r"\\(literal\\) then x²"
+}
+
+test "unmatched math and dollar amounts stay literal and do not consume following markup" {
+    for s in [r"$", r"$$", r"$$x^2", r"$x^2", r"\(\mathbb{C}^3", r"\[x_1", r"$\unknown{a*b*c}$", r"$$\frac{1}$$",
+        r"Costs $5 and $10 or $8k–$12k", r"paths $HOME/$USER $XDG_CONFIG_HOME/$APP_CONFIG ${PATH}"] {
+        assert markdown(s).text == s
+    }
+    assert markdown(r"Costs +$50 for **this** option.").text == r"Costs +$50 for this option."
+    let table = markdown("$$$$\nx = 1\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n$$$$\ny^2\n$$$$")
+    assert table.text.starts_with("$$$$\r\nx = 1") && table.text.contains("│ 1 │ 2 │") && table.text.ends_with("y²")
+    for fence in ["```", "~~~", "````"] {
+        let raw = "${fence}text\n$$x^2$$\n\\(y_2\\)\n$fence"
+        assert markdown(raw).text == "text\r\n$$x^2$$\r\n\\(y_2\\)"
+        assert markdown(raw, MarkdownOptions {}, .Preview).text == plain(raw)
+    }
+}
+
+test "an unmatched display opener does not consume a later display block" {
+    let source = "\\[ then **bold** and $$x^2$$\n\\[\ny^2\n\\]"
+    let doc = markdown(source)
+    assert doc.text == "\\[ then bold and x²\r\ny²"
+    assert doc.art.len() == 1 && doc.spans[0].style is .Bold
+    let off = markdown(source, MarkdownOptions { latex: false })
+    assert off.text == "\\[ then bold and $$x^2$$\r\n\\[\r\ny^2\r\n\\]"
+}
+
+test "a price cannot close its dollar sign in the next table cell" {
+    let table = "|Cost|Formula|\n|---|---|\n|$$5|$$x^2$$|"
+    assert markdown(table).text.contains("│ $$5   │ x²      │")
+    assert markdown(table, MarkdownOptions { latex: false }).text.contains("│ $$5   │ $$x^2$$   │")
+    let more = "$table\n|$$1.50|$$|x|$$|\n|$$2|x|$$|$$\\|v\\|$$|"
+    let text = markdown(more).text
+    assert text.contains("│ $$1.50 │ |x|") && text.contains("│ 2|x|  │ ‖v‖")
+}
+
+test "table cells unescape pipes outside formulas but keep LaTeX norm delimiters" {
+    let table = "| value |\n| --- |\n| a\\|b $$\\|v\\|$$ c\\|d |\n| \\(\\|w\\|\\) |"
+    let doc = markdown(table)
+    assert doc.text.contains("│ a|b ‖v‖ c|d │") && doc.text.contains("│ ‖w‖")
+    let off = markdown(table, MarkdownOptions { latex: false })
+    assert off.text.contains(r"│ a|b $\|v\|$ c|d │") && off.text.contains(r"│ \(\|w\|\)")
+}
+
+test "display math uses stacked layout on its own lines and survives reflow" {
+    let formula = "\\[\nE = \\frac{0.1\\ \\text{lux}}{100\\ \\text{lm/W}}\n\\]"
+    let doc = markdown(formula)
+    assert doc.text == "    0.1 lux\r\nE = ────────\r\n    100 lm/W"
+    assert doc.art.len() == 1 && doc.art[0].width == 12
+    assert markdown(r"$$\frac{1}{2}$$").text == "1\r\n─\r\n2"
+    assert markdown(formula, MarkdownOptions { latex: false }).text == plain(formula)
+    let log = Transcript.new()
+    log.push_markdown("", "before\n$formula\nafter")
+    let wide = log.render(12, 30)
+    assert wide.contains("E = ────────") && !wide.contains("\\[")
+    let wrapped = log.render(10, 30)
+    assert wrapped.contains("= ────────") && !wrapped.contains("\\[")
+    let narrow = log.render(9, 30)
+    assert narrow.contains("\\[") && narrow.contains("\\]") && !narrow.contains("──")
+    assert wide == log.render(12, 30) && wide.starts_with("before\r\n") && wide.ends_with("after")
+}
+
+test "a difference quotient wraps as two intact expressions and restores the original layout on resize" {
+    let body = r"\left|\frac{F(x_0+h)-F(x_0)}{h}-f(x_0)\right|=\left|\frac{1}{h}\int_{x_0}^{x_0+h}(f(t)-f(x_0))\,dt\right|\le\varepsilon."
+    let source = "  \\[\n$body\n\\] "
+    let log = Transcript.new()
+    log.append_preview("bd", source)
+    let preview = log.render(40, 20)
+    assert preview.contains("= │ ─  ∫") && !preview.contains("\\frac")
+    log.push_markdown("bd", "before\n$source\nafter")
+    let wide = log.render(80, 20)
+    assert wide.contains("│ = │") && wide.contains("≤ ε.")
+    let widths: Vec<u64> = [36, 40, 48]
+    for cols in widths {
+        let small = log.render(cols, 20)
+        assert small.contains("│ ───────────── - f(x₀) │") && small.contains("= │ ─  ∫")
+        assert !small.contains("\\frac") && small.contains("before") && small.ends_with("after")
+        assert log.narrow.len() == 6
+    }
+    let _ = log.render_scrollable(40, 4)
+    log.page(true)
+    let _ = log.render(1, 5)
+    log.follow()
+    assert log.render(80, 20) == wide
+    let prompt = Transcript.new()
+    prompt.push_prompt("$$$$${body}$$$$")
+    let view = prompt.render(40, 20)
+    assert view.contains("▌ │") && view.contains("  = │ ─  ∫") && !view.contains("\\frac")
+}
+
+test "inline formulas wrap as units in replies, formatted text and the live tail" {
+    let log = Transcript.new()
+    log.append_preview("bd", "中文 $$x^")
+    log.append_preview("bd", "2+y$$。")
+    assert log.render(10, 10).contains("\r\n${COMMAND}x²+y。")
+    log.push_markdown("", r"中文 $x^2+y$。")
+    assert log.live_math.is_empty()
+    assert log.render(10, 10) == "中文 \r\nx²+y。"
+    assert log.render(11, 10) == "中文 x²+y。"
+    assert log.render(7, 10) == "中文 \r\nx²+y。"
+    let list = Transcript.new()
+    list.push_markdown("", r"- ab $x^2+y$")
+    assert list.render(7, 10) == "• ab \r\n  x²+y"
+    let bold = Transcript.new()
+    bold.push_markdown("", r"abc **$x^2+y$**")
+    assert bold.render(7, 10) == "abc \r\n${sgr(.Bold)}x²+y$RESET"
+    let prompt = Transcript.new()
+    prompt.push_prompt("hi\n中文 $$x^2+y$$。")
+    assert prompt.render(9, 10).contains("\r\n   ${sgr(.Primary)}x²+y。")
+    let tiny = Transcript.new()
+    tiny.push_markdown("", r"文$x^2+y$")
+    let _ = tiny.render(2, 15)
+    assert tiny.starts.len() == 3
+}
+
+test "Mermaid detects the fence language and metadata but never turns nested code into art" {
+    let source = "Before\n  ~~~MERMAID extra\n---\ntitle: \"入口\"\n---\n%% note\nflowchart LR\nA[開始] --> B[Done]\n  ~~~~\nAfter"
+    let doc = markdown(source)
+    assert doc.text.starts_with("Before\r\n入口\r\n┌") && doc.text.contains("│ 開始 ├───▶│ Done │") && doc.text.ends_with("\r\nAfter")
+    let outer = markdown("````markdown\n$SAMPLE_FLOW\n````")
+    assert outer.text.contains(plain(SAMPLE_FLOW)) && outer.art.is_empty()
+    assert markdown("```mermaid\njourney\n title unsupported\n```").text.contains("journey")
+    assert markdown("```mermaid\nflowchart LR\nA-->B").text.starts_with("```mermaid")
+}
+
+test "Mermaid styles and HTTP links apply only to diagram labels and never pass through terminal commands" {
+    let source = "```mermaid\nflowchart LR\nA[Docs]:::hot --> B[Done]\nclassDef hot fill:#f96,stroke:#333,color:#000,font-weight:bold\nclick A \"https://example.com/docs\"\n```"
+    let log = Transcript.new()
+    log.push_markdown("bd", source)
+    let plain_view = log.render(80, 8)
+    assert !plain_view.contains("\x1b]8;") && !plain_view.contains("https://")
+    assert plain_view.contains("\x1b[1;38;2;51;51;51;48;2;255;153;102m")
+    assert plain_view.contains("\x1b[1;38;2;0;0;0;48;2;255;153;102mDocs")
+    log.diagram_links(true)
+    let linked = log.render(80, 8)
+    assert linked.split("\x1b]8;;https://").len() == 2
+    assert linked.contains("\x1b]8;;https://example.com/docs\x1b\\Docs\x1b]8;;\x1b\\")
+    assert !log.text.contains("\x1b") && !log.render(10, 40).contains("\x1b]8;")
+    for url in ["file:///tmp/test", "javascript:abc", "https://host/\x1b[31m", "https://a/\u{9b}31m", "https://a/b c"] {
+        let other = Transcript.new()
+        other.diagram_links(true)
+        other.push_markdown("", source.replace("https://example.com/docs", url))
+        assert !other.render(80, 10).contains("\x1b]8;")
+    }
+}
+
+test "Mermaid class colors accept CSS names and numeric channels, not arbitrary terminal parameters" {
+    let ink = palette("fill:rgb(0, 16, 32), stroke:LightSkyBlue, font-weight:bolder")
+    assert ink.bold && ink.fill == ";48;2;0;16;32" && ink.stroke == "38;2;135;206;250" && ink.text == "38;2;255;255;255"
+    let invalid = palette("color:1;7;48;5;0, stroke:#xyz, fill:rgb(1,2,3m)")
+    assert invalid.text.is_empty() && invalid.stroke.is_empty() && invalid.fill.is_empty()
+}
+
+test "classes on class diagrams and mind maps use a readable default text color" {
+    for src in [
+        "classDiagram\nclass Example:::hot {\n +int id\n}\nclassDef hot fill:#fff",
+        "mindmap\n  root((Example)):::hot\n    Child\nclassDef hot fill:#fff"
+    ] {
+        let log = Transcript.new()
+        log.push_markdown("", "```mermaid\n$src\n```")
+        assert log.render(80, 18).contains("\x1b[38;2;0;0;0;48;2;255;255;255mExample")
+    }
+}
+
+test "plain code previews stay incremental; a renderer may start at a split delimiter" {
+    let log = Transcript.new()
+    log.append_preview("bd", "Use `single` and\n```sh\n")
+    log.append_preview("bd", "echo $$HOME\n```\n")
+    assert log.live_source.is_empty() && log.contains("echo $$HOME")
+    log.append_preview("bd", "```MERMAI")
+    log.append_preview("bd", "D\nflowchart LR\nA-->B")
+    assert log.contains("───▶")
+    log.append_preview("bd", std.text.repeat("z", 65536))
+    assert log.live_source.is_empty() && log.live_art.is_empty() && log.contains("A-->B")
+}
+
+test "Mermaid streaming, final and off select the right representation without touching tools" {
+    for mode in [MermaidMode.Streaming, .Final, .Off] {
+        let options = MarkdownOptions { mermaid: mode }
+        let log = Transcript.new()
+        log.append_preview("bd", "```MER", options)
+        let _ = log.render(40, 10)
+        log.append_preview("bd", "MAID\nflowchart LR\nA[Start] --> B[Done]", options)
+        let partial = log.render(40, 10)
+        assert partial.contains("───▶") == (mode is .Streaming)
+        assert partial.contains("flowchart") == !(mode is .Streaming)
+        assert !log.render(12, 40).contains("not rendered")
+        assert log.render(40, 10) == partial
+        log.append_preview("bd", "\n```", options)
+        assert log.render(40, 12).contains("───▶") == (mode is .Streaming)
+        log.push_markdown("bd", SAMPLE_FLOW, options)
+        assert log.live.is_empty() && log.live_art.is_empty()
+        assert log.render(40, 10).contains("───▶") == !(mode is .Off)
+        log.push_tool("tool", SAMPLE_FLOW)
+        log.toggle_tools()
+        assert log.render(40, 6).contains("A[Start] --> B[Done]")
+    }
+}
+
+test "Mermaid warnings take precedence over width; partial renders never warn" {
+    let bad = "```mermaid\nflowchart LR\nA[Start] --> B[Done]\nbroken !\nother ?\n```"
+    let doc = markdown(bad)
+    assert doc.text.starts_with(plain(bad)) && doc.text.ends_with("dropped, expected a link: \"!\" (+1 more)")
+    assert !doc.text.contains("columns") && doc.art.is_empty()
+    let live = markdown(bad, MarkdownOptions {}, .Preview)
+    assert live.text.contains("▶│ Done │") && live.text.contains("│ broken │") && !live.text.contains("not rendered")
+}
+
+test "diagram width uses available cells on every resize and preserves surrounding entries" {
+    let log = Transcript.new()
+    log.push_markdown("", "before\n$SAMPLE_FLOW\nafter")
+    log.push("", "next")
+    let full = log.render(21, 30)
+    assert full.contains("───▶") && !full.contains("mermaid")
+    let small = log.render(20, 30)
+    assert small.contains("flowchart LR") && !small.contains("───▶") && small.contains("needs 21") && small.contains("20 available")
+    assert small.ends_with("after\r\nnext") && small.starts_with("before\r\n")
+    let page = log.render_scrollable(21, 4)
+    assert page.contains("available") && page.contains("┃")
+    log.page(true)
+    let _ = log.render(1, 2)
+    let _ = log.render(21, 3)
+    log.follow()
+    assert log.render(21, 30) == full
+}
+
+test "preview closes math across chunks and restores literal input when dismissed" {
+    let log = Transcript.new()
+    log.push_prompt("**literal**\n$SAMPLE_FLOW\n$$x_1$$")
+    let wide = log.render(40, 20)
+    assert wide.contains("**literal**") && wide.contains("───▶") && wide.contains("x₁")
+    assert log.render(22, 30).contains("flowchart LR")
+    log.append_preview("bd", "$$x^")
+    assert log.render(40, 20).contains("$$x^")
+    log.append_preview("bd", "2$$\n$$$$\n\\frac{1}{2}")
+    assert log.render(40, 20).contains("x²") && log.render(40, 20).contains("\\frac")
+    log.append_preview("bd", "\n$$$$")
+    assert !log.render(40, 20).contains("\\frac")
+    log.append_preview("bd", "\n$SAMPLE_FLOW")
+    let _ = log.render_scrollable(8, 4)
+    log.dismiss_preview()
+    assert log.render(40, 20) == wide && log.live_source.is_empty() && log.art.len() == 1
+}

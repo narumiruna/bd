@@ -1,0 +1,286 @@
+namespace tui
+
+priv struct SeqLane {
+    name: str
+    left: u64 = 0
+    right: u64 = 0
+    x: u64 = 0
+    active: u64 = 0
+}
+
+@derive(Copy)
+priv enum SeqKind { Message, Over, Left, Right, Activate, Deactivate, Divider }
+
+priv struct SeqEvent {
+    kind: SeqKind
+    a: u64 = 0
+    b: u64 = 0
+    text: str = ""
+    arrow: str = ""
+    activate: bool = false
+    deactivate: bool = false
+}
+
+priv struct Sequence {
+    ids: Map<str, u64> = Map.new()
+    lanes: Vec<SeqLane> = []
+    events: Vec<SeqEvent> = []
+    blocks: Vec<str> = []
+    numbered: bool = false
+    number: u64 = 1
+    step: u64 = 1
+    width: u64 = 0
+    title: str = ""
+}
+
+priv fn Sequence.participant(mut s: Sequence, name: str) -> Option<u64> {
+    if name.is_empty() || name.contains(" ") || name.contains(",") || name.contains(">") ||
+        name.contains("<") || name.starts_with("-") || name.starts_with("+") { return .None }
+    if s.ids.lookup(name) is .Some(index) { return .Some(index) }
+    let index = s.lanes.len()
+    if index >= 64 { return .None }
+    s.ids.insert(name.clone(), index)
+    s.lanes.push(SeqLane { name: name.clone() })
+    .Some(index)
+}
+
+priv fn Sequence.note(mut s: Sequence, line: str) -> bool {
+    let pair = std.text.split_once(line, ":") ?? return false
+    let lower = std.text.ascii_lower_str(pair.before)
+    let kind = if lower.starts_with("note over ") { SeqKind.Over }
+        else if lower.starts_with("note left of ") { SeqKind.Left }
+        else if lower.starts_with("note right of ") { SeqKind.Right }
+        else { return false }
+    let at: u64 = if kind is .Over { 10 } else if kind is .Left { 13 } else { 14 }
+    let names = pair.before[at..].clone().split(",")
+    if names.len() > 2 || names.len() == 2 && !(kind is .Over) { return false }
+    let .Some(a) = s.participant(names[0].trim()) else { return false }
+    let .Some(b) = s.participant(names[names.len()-1].trim()) else { return false }
+    let text = pair.after.trim()
+    if text.is_empty() { return false }
+    s.events.push(SeqEvent { kind, a: std.num.min(a,b), b: std.num.max(a,b), text: move text })
+    true
+}
+
+priv fn Sequence.message(mut s: Sequence, line: str) -> bool {
+    let pair = std.text.split_once(line, ":") ?? return false
+    for arrow in ["<<-->>", "<<->>", "-->>", "->>", "-->", "->", "--)", "-)", "--x", "-x"] {
+        let at = pair.before.find(arrow) ?? continue
+        let sender = pair.before[..at].trim()
+        let target = pair.before[at+arrow.len()..].trim()
+        let activate = target.starts_with("+")
+        let deactivate = target.starts_with("-")
+        if activate || deactivate { target = target[1..].trim() }
+        let .Some(a) = s.participant(sender) else { return false }
+        let .Some(b) = s.participant(target) else { return false }
+        let text = pair.after.trim()
+        if text.is_empty() { return false }
+        if s.numbered {
+            text = "${s.number}. $text"
+            s.number += s.step
+        }
+        s.events.push(SeqEvent { kind: .Message, a, b, text: move text, arrow: arrow.clone(), activate, deactivate })
+        return true
+    }
+    false
+}
+
+priv fn Sequence.parse(mut s: Sequence, line: str) -> bool {
+    let split = line.find(" ") ?? line.len()
+    let head = std.text.ascii_lower_str(line[..split].clone())
+    let tail = line[split..].trim()
+    if head == "participant" || head == "actor" {
+        let at = std.text.ascii_lower_str(tail).find(" as ") ?? tail.len()
+        let name = tail[..at].trim()
+        let .Some(i) = s.participant(name) else { return false }
+        if at < tail.len() {
+            let alias = chart_unquote(tail[at+4..].trim())
+            if alias.is_empty() { return false }
+            s.lanes[i].name = move alias
+        }
+        return true
+    }
+    if head == "title" || head == "title:" { s.title = tail.clone(); return !tail.is_empty() }
+    if head == "note" { return s.note(line) }
+    if head == "autonumber" {
+        let words = std.text.split_whitespace(tail)
+        if words.len() > 2 { return false }
+        if !words.is_empty() { s.number = std.num.parse_u64(words[0]) ?? return false }
+        if words.len() == 2 { s.step = std.num.parse_u64(words[1]) ?? return false }
+        s.numbered = true
+        return s.number <= 1000000000 && s.step <= 1000000000
+    }
+    if head == "activate" || head == "deactivate" {
+        let .Some(a) = s.participant(tail) else { return false }
+        s.events.push(SeqEvent { kind: if head == "activate" { .Activate } else { .Deactivate }, a })
+        return true
+    }
+    if head == "loop" || head == "alt" || head == "opt" || head == "par" ||
+        head == "critical" || head == "break" || head == "rect" || head == "box" {
+        if s.blocks.len() >= 32 { return false }
+        s.blocks.push(head.clone())
+    } else if head == "end" {
+        if !tail.is_empty() || s.blocks.is_empty() { return false }
+        let _ = s.blocks.pop() ?? return false
+    } else if head == "else" || head == "and" || head == "option" {
+        if s.blocks.is_empty() { return false }
+        let top = s.blocks[s.blocks.len()-1]
+        if head == "else" && top != "alt" || head == "and" && top != "par" || head == "option" && top != "critical" { return false }
+    } else { return s.message(line) }
+    s.events.push(SeqEvent { kind: .Divider, text: line.clone() })
+    true
+}
+
+// Reserve a margin on each side of a lifeline. Then solve message lengths
+// from left to right. A long message need not widen every lane it crosses.
+priv fn Sequence.measure(mut s: Sequence) -> bool {
+    for lane in mut s.lanes {
+        let width = std.text.str_width(lane.name) + 4
+        lane.left = width / 2
+        lane.right = width - lane.left
+    }
+    for e in s.events {
+        let w = std.text.str_width(e.text)
+        if e.kind is .Left || e.kind is .Over {
+            let margin = if e.kind is .Left { w+6 } else { (w+4)/2 }
+            s.lanes[e.a].left = std.num.max(s.lanes[e.a].left, margin)
+        }
+        if e.kind is .Right || e.kind is .Over || e.kind is .Message && e.a == e.b {
+            let margin = if e.kind is .Over { (w+5)/2 } else { w+6 }
+            s.lanes[e.b].right = std.num.max(s.lanes[e.b].right, margin)
+        }
+        if e.kind is .Divider { s.width = std.num.max(s.width, w+6) }
+    }
+    let x: u64 = 0
+    for i in 0..s.lanes.len() {
+        x += s.lanes[i].left
+        for e in s.events {
+            if !(e.kind is .Message) || e.a == e.b || std.num.max(e.a,e.b) != i { continue }
+            let start = s.lanes[std.num.min(e.a,e.b)].x
+            x = std.num.max(x, start + 3 + std.text.str_width(e.text))
+        }
+        s.lanes[i].x = x
+        s.width = std.num.max(s.width, x + s.lanes[i].right)
+        if s.width > 1024 { return false }
+        x += s.lanes[i].right + 3
+    }
+    true
+}
+
+priv fn seq_put(mut row: str, mut col: u64, at: u64, value: str) {
+    if at < col { return }
+    row.push(std.text.repeat(" ", at-col))
+    row.push(value)
+    col = at + std.text.str_width(value)
+}
+
+priv fn Sequence.headings(s: Sequence, mut out: str, top: bool) {
+    for i in 0..3 {
+        let col: u64 = 0
+        for lane in s.lanes {
+            let n = std.text.str_width(lane.name) + 2
+            let line = if i == 1 { "│ ${lane.name} │" }
+                else {
+                    let middle = if top && i == 2 { "┬" } else if !top && i == 0 { "┴" } else { "─" }
+                    let bar = "${std.text.repeat("─", n/2)}$middle${std.text.repeat("─", n-n/2-1)}"
+                    if i == 0 { "┌$bar┐" } else { "└$bar┘" }
+                }
+            seq_put(mut out, mut col, lane.x - n/2 - 1, line)
+        }
+        if top || i < 2 { out.push("\r\n") }
+    }
+}
+
+priv fn SeqLane.stroke(lane: SeqLane) -> str { if lane.active > 0 { "║" } else { "│" } }
+
+// Paint a span over the lifelines. Skip those covered by the text; all
+// coordinates count display cells, never bytes or Unicode scalar values.
+priv fn Sequence.row(s: Sequence, mut out: str, at: u64, value: str) {
+    let col: u64 = 0
+    let inserted = false
+    for lane in s.lanes {
+        if !inserted && lane.x >= at {
+            seq_put(mut out, mut col, at, value)
+            inserted = true
+        }
+        seq_put(mut out, mut col, lane.x, lane.stroke())
+    }
+    if !inserted { seq_put(mut out, mut col, at, value) }
+    out.push("\r\n")
+}
+
+priv fn Sequence.draw_message(s: Sequence, mut out: str, e: SeqEvent) {
+    let left = std.num.min(e.a,e.b)
+    let right = std.num.max(e.a,e.b)
+    let x = s.lanes[left].x
+    let fill = if e.arrow.contains("--") { "┄" } else { "─" }
+    let backward = e.a >= e.b
+    let head = if e.arrow.ends_with("x") { "×" }
+        else if e.arrow.ends_with(")") { if backward { "◁" } else { "▷" } }
+        else if !e.arrow.ends_with(">>") { if backward { "‹" } else { "›" } }
+        else if backward { "◀" } else { "▶" }
+    let start = if s.lanes[left].active > 0 { "╟" } else { "├" }
+    if left == right {
+        s.row(mut out, x, "$start$fill$fill╮")
+        s.row(mut out, x+3, "│ ${e.text}")
+        s.row(mut out, x+1, "$head$fill╯")
+        return
+    }
+    let span = s.lanes[right].x - x
+    s.row(mut out, x + (span - std.text.str_width(e.text) + 1) / 2, e.text)
+    let both = e.arrow.starts_with("<<")
+    let line = if both || backward { s.lanes[left].stroke() } else { start.clone() }
+    if both || backward { line.push(if both { "◀" } else { head }) }
+    for i in left+1..=right {
+        let n = s.lanes[i].x - s.lanes[i-1].x - 1
+        if i == left+1 && (both || backward) { n -= 1 }
+        if i == right && (both || !backward) { n -= 1 }
+        line.push(std.text.repeat(fill, n))
+        if i < right { line.push(if s.lanes[i].active > 0 { "╫" } else { "┼" }) }
+    }
+    if both || !backward { line.push(if both { "▶" } else { head }) }
+    line.push(if !both && backward { if s.lanes[right].active > 0 { "╢" } else { "┤" } } else { s.lanes[right].stroke() })
+    s.row(mut out, x, line)
+}
+
+priv fn Sequence.draw(mut s: Sequence, e: SeqEvent, mut out: str) -> bool {
+    if e.kind is .Activate { s.lanes[e.a].active += 1 }
+    if e.activate { s.lanes[e.b].active += 1 }
+    if e.kind is .Message { s.draw_message(mut out, e) }
+    else if e.kind is .Divider {
+        let n = s.width - std.text.str_width(e.text) - 4
+        out.push("── ${e.text} ${std.text.repeat("─", n)}\r\n")
+    } else if e.kind is .Over | .Right | .Left {
+        let w = std.text.str_width(e.text) + 4
+        let x = s.lanes[e.a].x
+        let at = if e.kind is .Left { x-w-2 } else if e.kind is .Right { x+2 }
+            else { (x + s.lanes[e.b].x)/2 - w/2 }
+        let bar = std.text.repeat("─", w-2)
+        s.row(mut out, at, "┌$bar┐")
+        s.row(mut out, at, "│ ${e.text} │")
+        s.row(mut out, at, "└$bar┘")
+    } else { s.row(mut out, 0, "") }
+    if e.deactivate || e.kind is .Deactivate {
+        if s.lanes[e.a].active == 0 { return false }
+        s.lanes[e.a].active -= 1
+    }
+    out.len() <= 65536
+}
+
+priv fn sequence_chart(lines: Vec<str>) -> Option<str> {
+    let s = Sequence {}
+    for i in 1..lines.len() {
+        let line = lines[i].replace("<br/>", " ↵ ").replace("<br />", " ↵ ").replace("<br>", " ↵ ")
+        if !s.parse(line) { return .None }
+    }
+    if s.lanes.is_empty() || !s.blocks.is_empty() || !s.measure() { return .None }
+    let out = if s.title.is_empty() { "" } else { "${s.title}\r\n" }
+    s.headings(mut out, true)
+    let events = std.mem.take(mut s.events)
+    for e in events {
+        if !s.draw(e, mut out) { return .None }
+    }
+    s.headings(mut out, false)
+    if out.len() > 65536 { return .None }
+    .Some(move out)
+}

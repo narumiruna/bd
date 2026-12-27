@@ -1,23 +1,50 @@
 namespace tui
 
 @derive(Copy, Eq)
-priv enum Style { Tag, Prompt, Primary, Command, Error, Heading, Bold, Italic, Code, Muted, Link }
+priv enum Style { Tag, Prompt, Primary, Command, Error, Heading, Bold, Italic, Code, Muted, Link, Node }
 
 @derive(Copy, Eq)
 priv struct Span { start: u64, end: u64, style: Style }
 
+// Prompts and in-progress replies only interpret explicit math and diagrams.
+@derive(Copy)
+priv enum Surface { Reply, Preview, Prompt }
+
+@derive(Copy)
+priv enum IllustrationKind { Math, Diagram, DiagramPreview }
+
+priv struct Illustration { start: u64, end: u64, width: u64, height: u64, source: str, kind: IllustrationKind, margin: str = "" }
+
+@derive(Copy)
+priv struct InlineMath { start: u64, bytes: u64 }
+
 priv struct Markdown {
+    surface: Surface = .Reply
+    options: MarkdownOptions = MarkdownOptions {}
     text: str = ""
     spans: Vec<Span> = []
+    art: Vec<Illustration> = []
+    math: Vec<InlineMath> = []
+    nodes: Map<u64, NodeStyle> = Map.new()
     lists: Map<u64, u64> = Map.new()
     prose: Vec<u64> = []
 }
 
-priv fn Markdown.styled(mut doc: Markdown, text: str, style: Style) {
+priv fn styled(mut doc: Markdown, text: str, style: Style) {
     if text.is_empty() { return }
     let start = doc.text.len()
     doc.text.push(text)
     doc.spans.push(Span { start, end: doc.text.len(), style })
+}
+
+priv fn illustration(mut doc: Markdown, start: u64, move source: str, kind: IllustrationKind) {
+    let width: u64 = 0
+    let body = doc.text[start..doc.text.len()].clone()
+    let rows = body.split_views("\r\n")
+    for row in rows {
+        width = std.num.max(width, std.text.str_width(row))
+    }
+    doc.art.push(Illustration { start, end: doc.text.len(), width, height: rows.len(), source, kind })
 }
 
 priv fn web(target: str) -> bool {
@@ -26,7 +53,7 @@ priv fn web(target: str) -> bool {
 
 priv fn Markdown.link(mut doc: Markdown, name: str, target: str, literal: str) {
     if !name.is_empty() && web(target) && !target.contains(" ") && !target.contains("(") {
-        doc.styled(name, .Link)
+        styled_math(mut doc, name, .Link)
         doc.text.push(" ($target)")
     } else if !name.is_empty() && name == target && !name.starts_with("/") &&
         !name.contains(":") && !name.contains("(") && !name.starts_with("#") {
@@ -34,16 +61,40 @@ priv fn Markdown.link(mut doc: Markdown, name: str, target: str, literal: str) {
     } else { doc.text.push(literal) }
 }
 
-// Only ASCII delimiters are sliced. Consume runs and unmatched markers once;
-// never search beyond the current line or recurse into a styled range.
-priv fn Markdown.inline_text(mut doc: Markdown, line: str) {
+// Only ASCII delimiters are sliced. Inline math takes priority over emphasis,
+// and code takes priority over both. No delimiter search crosses a newline.
+priv fn inline_text(mut doc: Markdown, line: str) {
     let at: u64 = 0
     let plain_start: u64 = 0
+    let next_link: u64 = 0
     while at < line.len() {
         let c = line.byte(at)
-        if c == 91 {
-            let close = line.find_from("]", at + 1) ?? break
-            if close + 1 >= line.len() || line.byte(close + 1) != 40 { at = close + 1; continue }
+        if c == 36 || c == 92 {
+            if c == 92 && at + 1 < line.len() && (line.byte(at + 1) == 36 || line.byte(at + 1) == 92) {
+                if line.byte(at + 1) == 36 && doc.surface is .Reply {
+                    doc.text.push(line[plain_start..at])
+                    plain_start = at + 1
+                }
+                at += 2
+                continue
+            }
+            if inline_formula(line, at) is .Some(f) {
+                doc.text.push(line[plain_start..at])
+                if doc.options.latex && latex(line[f.body..f.close], false) is .Some(formula) && !formula.contains("\n") {
+                    doc.math.push(InlineMath { start: doc.text.len(), bytes: formula.len() })
+                    doc.text.push(formula)
+                } else { doc.text.push(line[at..f.end]) }
+                at = f.end
+                plain_start = at
+                continue
+            }
+            let rest = line[at..]
+            if rest.starts_with(r"\(") || rest.starts_with(r"\[") || rest.starts_with(r"$$") { at += 2; continue }
+        }
+        if c == 91 && at >= next_link && doc.surface is .Reply {
+            let close = line.find_from("]", at + 1) ?? line.len()
+            next_link = close + 1
+            if close + 1 >= line.len() || line.byte(close + 1) != 40 { at += 1; continue }
             let end = line.find_from(")", close + 2) ?? break
             if at == 0 || line.byte(at - 1) != 33 {
                 doc.text.push(line[plain_start..at])
@@ -53,22 +104,35 @@ priv fn Markdown.inline_text(mut doc: Markdown, line: str) {
             at = end + 1
             continue
         }
-        if c != 42 && c != 96 { at += 1; continue }
+        if c != 96 && (c != 42 || !(doc.surface is .Reply)) { at += 1; continue }
         let start = at
         while at < line.len() && line.byte(at) == c { at += 1 }
         let n = at - start
-        if n > 2 || (c == 96 && n != 1) { continue }
+        if n > 2 && c == 42 { continue }
         let end = at
-        while end < line.len() && line.byte(end) != c && line.byte(end) != 96 { end += 1 }
-        if end == line.len() { break }
-        at = end
+        if c == 96 {
+            while end < line.len() {
+                end = line.find_from("`", end) ?? line.len()
+                let after = end
+                while after < line.len() && line.byte(after) == 96 { after += 1 }
+                if after - end == n { break }
+                end = after
+            }
+        }
+        while end < line.len() && line.byte(end) != c && line.byte(end) != 96 {
+            if (line.byte(end) == 36 || line.byte(end) == 92) && inline_formula(line, end) is .Some(f) { end = f.end }
+            else { end += 1 }
+        }
+        if end == line.len() { if c == 96 { break }; continue }
         if line.byte(end) != c { continue }
+        at = end
         while at < line.len() && line.byte(at) == c { at += 1 }
-        if at - end != n { continue }
+        if at - end != n || !(doc.surface is .Reply) || (c == 96 && n > 1) { continue }
         let body = line[start + n..end]
         if c == 42 && (body.starts_with(" ") || body.ends_with(" ")) { continue }
         doc.text.push(line[plain_start..start])
-        doc.styled(body, if c == 96 { .Code } else if n == 2 { .Bold } else { .Italic })
+        if c == 96 { styled(mut doc, body, .Code) }
+        else { styled_math(mut doc, body, if n == 2 { .Bold } else { .Italic }) }
         plain_start = at
     }
     doc.text.push(line[plain_start..line.len()])
@@ -77,18 +141,18 @@ priv fn Markdown.inline_text(mut doc: Markdown, line: str) {
 priv fn Markdown.block(mut doc: Markdown, line: str) {
     if !line.is_empty() && !line.contains("://") { doc.prose.push(doc.text.len()) }
     if line.trim() == "---" || line.trim() == "***" || line.trim() == "___" {
-        doc.styled(std.text.repeat("─", 32), .Muted)
+        styled(mut doc, std.text.repeat("─", 32), .Muted)
         return
     }
     let n: u64 = 0
     while n < line.len() && line.byte(n) == 35 { n += 1 }
     if n > 0 && n <= 6 && n < line.len() && line.byte(n) == 32 {
-        doc.styled(line[n + 1..line.len()], .Heading)
+        styled_math(mut doc, line[n + 1..line.len()], .Heading)
         return
     }
     let offset: u64 = 0
     if line.starts_with("> ") {
-        doc.styled("│ ", .Muted)
+        styled(mut doc, "│ ", .Muted)
         offset = 2
     } else if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
         doc.lists.insert(doc.text.len(), 2)
@@ -101,75 +165,112 @@ priv fn Markdown.block(mut doc: Markdown, line: str) {
             doc.lists.insert(doc.text.len(), digits + 2)
         }
     }
-    doc.inline_text(line[offset..line.len()])
+    inline_text(mut doc, line[offset..line.len()])
 }
 
-priv fn markdown(text: str) -> Markdown {
-    let doc = Markdown {}
+priv fn join_rows(lines: Vec<view str>, start: u64, end: u64) -> str {
+    let source = ""
+    for i in start..end {
+        if i > start { source.push("\r\n") }
+        source.push(lines[i])
+    }
+    source
+}
+
+priv fn fence_run(line: str) -> u64 {
+    if !line.starts_with("```") && !line.starts_with("~~~") { return 0 }
+    let n: u64 = 3
+    while n < line.len() && line.byte(n) == line.byte(0) { n += 1 }
+    n
+}
+
+priv fn Markdown.fence(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u64 {
+    let line = std.text.trim_start_view(lines[start])
+    let n = fence_run(line)
+    if n == 0 || lines[start].len() - line.len() > 3 { return start }
+    let info = line[n..line.len()].trim()
+    if line.byte(0) == 96 && info.contains("`") { return start }
+    let end = start + 1
+    while end < lines.len() {
+        let row = std.text.trim_start_view(lines[end])
+        let size = fence_run(row)
+        if size >= n && row.byte(0) == line.byte(0) && lines[end].len() - row.len() <= 3 &&
+            row[size..row.len()].trim().is_empty() { break }
+        end += 1
+    }
+    let closed = end < lines.len()
+    let next = if closed { end + 1 } else { end }
+    let preview = doc.surface is .Preview
+    let mode = doc.options.mermaid
+    let lang = info[0..info.find(" ") ?? info.len()].clone()
+    if (preview || closed) && !(mode is .Off) && (!preview || mode is .Streaming) &&
+        std.text.ascii_lower_str(lang) == "mermaid" && render_diagram(mut doc, lines, start, end, next) { return next }
+    if !closed || !(doc.surface is .Reply) { doc.text.push(join_rows(lines, start, next)); return next }
+    if !info.is_empty() { styled(mut doc, info, .Muted) }
+    for i in start + 1..end {
+        if i > start + 1 || !info.is_empty() { doc.text.push("\r\n") }
+        styled(mut doc, lines[i], .Code)
+    }
+    next
+}
+
+priv fn markdown(text: str, options: MarkdownOptions = MarkdownOptions {}, surface: Surface = .Reply) -> Markdown {
+    let doc = Markdown { options, surface }
     let clean = plain(text)
     let lines = clean.split_views("\r\n")
     let i: u64 = 0
-    let emitted = false
     while i < lines.len() {
-        let line = lines[i]
-        if line.starts_with("```") && !line[3..line.len()].contains("`") {
-            let end = i + 1
-            while end < lines.len() && lines[end] != "```" { end += 1 }
-            if end == lines.len() {
-                for j in i..end {
-                    if emitted { doc.text.push("\r\n") }
-                    doc.text.push(lines[j])
-                    emitted = true
-                }
-                break
-            }
-            if line[3..line.len()].trim() == "mermaid" && flow_diagram(lines, i + 1, end) is .Some(diagram) {
-                if emitted { doc.text.push("\r\n") }
-                doc.styled(diagram, .Code)
-                emitted = true
-                i = end + 1
-                continue
-            }
-            for j in i..end {
-                if j == i && line.len() == 3 { continue }
-                if emitted { doc.text.push("\r\n") }
-                if j == i { doc.styled(line[3..line.len()], .Muted) }
-                else { doc.styled(lines[j], .Code) }
-                emitted = true
-            }
-            i = end + 1
-        } else {
-            if emitted { doc.text.push("\r\n") }
-            let end = doc.table(lines, i)
-            if end == i { doc.block(line); i += 1 }
-            else { i = end }
-            emitted = true
-        }
+        if i > 0 { doc.text.push("\r\n") }
+        let next = doc.fence(lines, i)
+        if next == i { next = display_formula(mut doc, lines, i) }
+        if next == i && surface is .Reply { next = doc.table(lines, i) }
+        if next > i { i = next; continue }
+        if surface is .Reply { doc.block(lines[i]) } else { inline_text(mut doc, lines[i]) }
+        i += 1
     }
-    doc
+    move doc
 }
 
 @derive(Copy)
 priv enum Alignment { Left, Center, Right }
 
 // Outer pipes are optional. Escaped pipes and pipes in inline code are data.
-priv fn table_cells(line: str) -> Vec<str> {
+priv fn table_cells(line: str, prices: bool = false) -> Vec<str> {
     let row = line.trim()
     let cells: Vec<str> = []
     let at: u64 = if row.starts_with("|") { 1 } else { 0 }
     let start = at
+    let cell = ""
     let code = false
     while at < row.len() {
         let c = row.byte(at)
-        if c == 92 && at + 1 < row.len() { at += 2; continue }
+        if !code && (c == 36 || c == 92) && inline_formula(row, at) is .Some(f) {
+            if prices && c == 36 && std.text.is_ascii_digit(row.byte(at + 1)) && row[f.body..f.close].contains("|") {
+                at += 1
+            } else { at = f.end }
+            continue
+        }
+        if c == 92 && at + 1 < row.len() {
+            if row.byte(at + 1) == 124 {
+                cell.push(row[start..at])
+                start = at + 1
+            }
+            at += 2
+            continue
+        }
         if c == 96 { code = !code }
         if c == 124 && !code {
-            cells.push(row[start..at].trim().replace("\\|", "|"))
+            cell.push(row[start..at])
+            cells.push(cell.trim())
+            cell = ""
             start = at + 1
         }
         at += 1
     }
-    if start < row.len() { cells.push(row[start..row.len()].trim().replace("\\|", "|")) }
+    if start < row.len() {
+        cell.push(row[start..])
+        cells.push(cell.trim())
+    }
     cells
 }
 
@@ -180,7 +281,7 @@ priv fn Markdown.border(mut doc: Markdown, widths: Vec<u64>, left: str, joint: s
         rule.push(std.text.repeat("─", widths[j] + 2))
     }
     rule.push(right)
-    doc.styled(rule, .Muted)
+    styled(mut doc, rule, .Muted)
 }
 
 priv fn Markdown.table(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u64 {
@@ -204,10 +305,13 @@ priv fn Markdown.table(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u
     let width = 1 + 4 * count
     while end < lines.len() && lines[end].contains("|") && !lines[end].starts_with("```") {
         let row = table_cells(lines[end])
+        // Prefer math such as $2|x|$. If the columns don't match the rule,
+        // retry without pairing prices with a dollar in another cell.
+        if row.len() != count && lines[end].contains("$") { row = table_cells(lines[end], true) }
         if row.len() != count { break }
         for col in 0..count {
-            let cell = Markdown {}
-            cell.inline_text(row[col])
+            let cell = Markdown { options: doc.options }
+            inline_text(mut cell, row[col])
             let w = std.text.str_width(cell.text)
             if w > widths[col] {
                 width += w - widths[col]
@@ -223,18 +327,19 @@ priv fn Markdown.table(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u
     doc.text.push("\r\n")
     for i in 0..cells.len() {
         let col = i % count
-        if col == 0 { doc.styled("│", .Muted) }
+        if col == 0 { styled(mut doc, "│", .Muted) }
         let pad = widths[col] - std.text.str_width(cells[i].text)
         let before = match align[col] { .Left => 0, .Center => pad / 2, .Right => pad }
         doc.text.push(std.text.repeat(" ", before + 1))
         let base = doc.text.len()
-        if i < count && cells[i].spans.is_empty() { doc.styled(cells[i].text, .Bold) }
+        if i < count && cells[i].spans.is_empty() { styled(mut doc, cells[i].text, .Bold) }
         else { doc.text.push(cells[i].text) }
+        for item in cells[i].math { doc.math.push(InlineMath { start: base + item.start, bytes: item.bytes }) }
         for span in cells[i].spans {
             doc.spans.push(Span { start: base + span.start, end: base + span.end, style: span.style })
         }
         doc.text.push(std.text.repeat(" ", pad - before + 1))
-        doc.styled("│", .Muted)
+        styled(mut doc, "│", .Muted)
         if i + 1 == count && cells.len() > count {
             doc.text.push("\r\n")
             doc.border(widths, "├", "┼", "┤")
@@ -244,13 +349,4 @@ priv fn Markdown.table(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u
     doc.text.push("\r\n")
     doc.border(widths, "╰", "┴", "╯")
     end
-}
-
-priv fn flow_diagram(lines: Vec<view str>, start: u64, end: u64) -> Option<str> {
-    let source = ""
-    for j in start..end {
-        source.push(lines[j])
-        source.push("\r\n")
-    }
-    mermaid(source)
 }

@@ -94,7 +94,7 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 2. Enter `/login`. Move with ↑ and ↓, confirm with Enter, or cancel with Esc.
    - **Sign in with an account** uses Codex OAuth. Open the displayed URL, sign in with OpenAI, then paste the **full localhost redirect URL** into the hidden field in `bd`. Copy it from the address bar even if the page fails to load. There is no local callback server. If a delayed paste cancels the hidden field, `bd` discards the paste. Open `/login` and try again.
    - **Sign in with an API key** uses the OpenAI API. Enter your key in the hidden field. Saving a key checks its format, not account access. Requests can incur charges.
-3. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. Use `/thinking` to choose a reasoning effort. The footer shows the active level when space permits. `default` leaves effort up to the provider. bd remembers your choice and uses the default when a model lacks that level. `/settings` shows the sign-in method, model, Bash approval mode and debug mode. It opens the same model picker.
+3. Use `/model` to choose a model from the active provider's catalog. The catalog does not guarantee account access. Use `/thinking` to choose a reasoning effort. The footer shows the active level when space permits. `default` leaves effort up to the provider. bd remembers your choice and uses the default when a model lacks that level. `/settings` shows the sign-in method, model, auto compact threshold, [math and diagram settings](#math-and-diagrams), Bash approval mode and debug mode. It opens the same model picker.
 4. Ask for a change, for example: “Read the project instructions and find where the login menu is defined. Explain how to change the wording.” Only start `bd` in a project whose files you can share with the provider.
 
 | Key | Behavior |
@@ -155,9 +155,41 @@ If space permits, the header shows the current Git branch. bd checks it again wh
 
 Both modes start in the original project directory, with your permissions, no standard input, a 600-second timeout and a 2,000-line / 50 KiB output limit. Esc stops the process group. The command can still modify files outside the project or leave external logs. These confirmations do not change the Auto or YOLO policy for **model** tool calls.
 
+### Math and diagrams
+
+`bd` draws LaTeX math and Mermaid diagrams with Unicode characters in the terminal. You do not need Pi, Node.js, a browser or a TeX installation. Rendering changes only the display of submitted prompts and assistant replies. The editor, input history, saved messages and model requests keep the original text. Tool output stays literal.
+
+- **LaTeX** is on by default. Use `$x^2$` or `\(x^2\)` for inline math, including in lists and tables. For display math, put `$$…$$` or `\[…\]` on its own line or across lines. Display math can stack fractions and operator limits, stretch paired delimiters around tall expressions, and align matrices, cases and equations. `bd` keeps unmatched `\(` and `\[` visible and continues formatting later text and formulas. Use backticks to show literal delimiters. This is a math renderer, not a full TeX engine.
+- **Mermaid** accepts a fenced code block with the language `mermaid`. Supported families are `flowchart` (also `graph`), `stateDiagram` (also `stateDiagram-v2`), `classDiagram`, `erDiagram`, `sequenceDiagram`, `pie`, `mindmap`, `timeline`, `gitGraph` and `gantt`. Use `classDef` for node colors and bold text. On recognized terminals, `click` and `link` can make node labels in replies into HTTP or HTTPS links. `bd` does not run callbacks or fetch the links.
+
+For example, paste this prompt into `bd`:
+
+````markdown
+Explain why $x^2$ appears in this formula:
+
+$$
+f(x) = \frac{x^2}{2}
+$$
+
+```mermaid
+flowchart LR
+  A[Input] --> B[Square] --> C[Divide by two]
+```
+````
+
+Inside a table, use `$\|v\|$` for `‖v‖`. Outside math, `\|` inserts a literal pipe in the cell. A price such as `$5` can appear next to a cell with `$x^2$`.
+
+`bd` adds spaces between adjacent inline fractions and between equation pairs in aligned rows. It shows `$\frac{2}{3}^2$` as `(2/3)²` and `$\frac{2}{3^2}$` as `2/3²`.
+
+If an inline formula fits on the next line, `bd` moves it there instead of splitting it. For wide display formulas, `bd` first tries to break before a relation such as `=` or `≤`, then before `+` or `-`. It keeps fractions and grouped expressions together. If a formula or diagram still does not fit, `bd` shows the source. Widen the terminal to restore the layout.
+
+Unsupported syntax can also show as source. For a partially parsed flowchart or state diagram, the completed reply shows the source and a warning. Dense graphs can have overlapping paths. Class and entity diagrams use top-down layouts. Gantt supports day durations relative to one start date or a preceding task.
+
+In `/settings`, select **LaTeX** → **On** or **Off**, or **Mermaid** → **Streaming** (default), **Final** or **Off**. Streaming previews diagrams as the reply arrives. Final waits for a completed reply. Off shows the source. Previews longer than 64 KiB use literal text until completion. A setting applies to new messages and to conversations you reopen with `/resume`.
+
 ### Activity and results
 
-`bd` shows assistant text as it arrives, then formats the completed reply as Markdown. You can keep typing, scroll back, or press End to follow live output. Before a retry, `bd` clears the failed preview. If you stop a reply or the last attempt fails, any partial text stays on screen marked **Interrupted response**. Partial text is never saved or sent back to the model. Tools run only after the entire response passes validation.
+`bd` previews assistant text, math and diagrams as they arrive, then formats the completed reply as Markdown. You can keep typing, scroll back, or press End to follow live output. Before a retry, `bd` clears the failed preview. If you stop a reply or the last attempt fails, any partial text stays on screen marked **Interrupted response**. Partial text is never saved or sent back to the model. Tools run only after the entire response passes validation.
 
 In terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), such as Rex, you can check `bd` from another tab. `bd` automatically sends OSC 7501 when its status changes. It stays `working` across retries, tools, steering and queued follow-ups. Waiting for sign-in input is `blocked` with `kind=auth`. Completion reports `done`, failure that stops the task reports `error`, and cancellation returns to `idle`. A manual `/compact` reports its own result unless you start other work. Background auto compaction does not replace the task status. Reports contain only `app=bd`, the state and, when blocked, the kind. They never include prompts, commands or credentials. Terminals without support should ignore them.
 
@@ -220,6 +252,8 @@ After a successful handoff, new requests use the fixed instructions, one summary
 ## Settings and saved conversations
 
 `~/.bd/settings.json` remembers the provider, model, `approval` (`"yolo"` or `"auto"`) and `debug` (`true` or `false`). A missing `approval` defaults to `"yolo"`. An invalid value stops startup. You can set approval before signing in. If a save fails, the current approval mode stays active. If `bd` warns that a **model** change could not sync the directory, the new model is active but a crash may undo that change.
+
+The optional `markdown` object in `~/.bd/settings.json` controls [math and diagrams](#math-and-diagrams). Its defaults are `{"mermaid":"streaming","latex":true}`. `mermaid` accepts `"streaming"`, `"final"` or `"off"`. `latex` accepts `true` or `false`. Use `/reload` after editing the file.
 
 `~/.bd/auth.json` stores **plaintext secrets** separately for each provider. Keep the directory at mode `0700` and its files at `0600`. If a token refresh fails or you cancel it after it starts, `bd` can sign you out. It keeps your model preference. Use `/login` again. A failed refresh may already have consumed its token, so `bd` does not retry it. Never paste a key or callback URL into chat.
 

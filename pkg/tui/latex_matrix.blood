@@ -1,0 +1,68 @@
+namespace tui
+
+priv fn latex_condition(value: str) -> str {
+    let lower = std.text.ascii_lower_str(value)
+    for word in ["if", "when", "for", "otherwise"] {
+        if !lower.starts_with(word) { continue }
+        if lower == word { return " " }
+        let next = lower.byte(word.len())
+        if next != '_' && !std.text.is_ascii_alnum(next) { return " " }
+    }
+    " if "
+}
+
+priv fn latex_matrix(env: str, move rows: Vec<Vec<str>>) -> LatexBox fails { BadLatex } {
+    if rows.is_empty() { fail BadLatex {} }
+    let cases = env == "cases" || env == "cases*"
+    let edges: Vec<str> = match env {
+        "pmatrix" => ["⎛", "⎞", "⎜", "⎟", "⎝", "⎠"],
+        "bmatrix" => ["⎡", "⎤", "⎢", "⎥", "⎣", "⎦"],
+        "Bmatrix" => ["⎧", "⎫", "⎨", "⎬", "⎩", "⎭"],
+        "vmatrix" => ["│", "│", "│", "│", "│", "│"],
+        "Vmatrix" => ["║", "║", "║", "║", "║", "║"],
+        _ => [],
+    }
+    let widths: Vec<u64> = []
+    for row in mut rows {
+        if cases {
+            if row.len() > 2 { fail BadLatex {} }
+            if row[0].ends_with(",") { row[0] = row[0][0..row[0].len()-1].clone() }
+        }
+        for i in 0..row.len() {
+            if i == widths.len() { widths.push(0) }
+            widths[i] = std.num.max(widths[i], std.text.str_width(row[i]))
+        }
+    }
+    // Bound padding before expanding ragged rows to the full column count.
+    let width = widths.len() * 3 + 4
+    for w in widths { width += w }
+    if width * rows.len() > LATEX_LIMIT { fail BadLatex {} }
+    let result = LatexBox { matrix: true, base: if cases { rows.len() / 2 } else { 0 } }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let line = ""
+        if cases {
+            if rows.len() % 2 == 0 && i == result.base { result.lines.push("⎨") }
+            line.push(if i == 0 { "⎧ " } else if i + 1 == rows.len() { "⎩ " } else { "⎨ " })
+            if row.len() > 1 && !row[1].is_empty() {
+                line.push(latex_pad(row[0], widths[0]))
+                line.push(latex_condition(row[1]))
+                line.push(row[1])
+            } else { line.push(row[0]) }
+        } else {
+            let side: u64 = if i == 0 { 0 } else if i + 1 == rows.len() { 4 } else { 2 }
+            if !edges.is_empty() { line.push("${edges[side]} ") }
+            for j in 0..widths.len() {
+                if j > 0 { line.push(" │ ") }
+                if j < row.len() { line.push(latex_pad(row[j], widths[j])) }
+                else { line.push(std.text.repeat(" ", widths[j])) }
+            }
+            if !edges.is_empty() { line.push(" ${edges[side+1]}") }
+            // Protect the outer columns of unframed arrays from layout trimming.
+            else { line = line.replace(" ", "\u{a0}") }
+        }
+        result.width = std.num.max(result.width, std.text.str_width(line))
+        result.lines.push(move line)
+    }
+    result
+}

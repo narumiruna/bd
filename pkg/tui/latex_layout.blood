@@ -1,0 +1,184 @@
+namespace tui
+
+// A box occupies width terminal cells on every line. Its baseline is the row
+// that shares a line with neighboring text, not necessarily the middle row.
+priv struct LatexBox {
+    lines: Vec<str> = []
+    width: u64 = 0
+    base: u64 = 0
+    matrix: bool = false
+    operator: bool = false
+    cut: LatexBreak = .Never
+}
+
+// Resolve operator and fraction boundaries (\x03 and \x04) after scripts and
+// negative space have been parsed. Explicit row breaks survive normalization.
+priv fn latex_normalize(raw: str) -> str {
+    let out = ""
+    let prev: std.text.Char = 0
+    let space = false
+    let named = false
+    for c in raw.chars() {
+        if c == 3 {
+            if std.text.is_alphanumeric(prev) || prev == ')' || prev == ']' || prev == '}' || prev == 2 { space = true }
+            continue
+        }
+        if c == 4 { named = true; continue }
+        if c == 10 {
+            out.push("\n")
+            space = false
+            named = false
+            prev = c
+            continue
+        }
+        if std.text.is_whitespace(c) { space = true; continue }
+        if named && (std.text.is_alphanumeric(c) || c == 0x221a || c == 1) { space = true }
+        if space && prev != 0 && prev != 10 { out.push(" ") }
+        std.text.push_char(mut out, c)
+        space = false
+        named = false
+        prev = c
+    }
+    out.trim()
+}
+
+priv fn latex_pad(value: str, width: u64, center: bool = false) -> str {
+    let size = std.text.str_width(value)
+    let pad = width - std.num.min(size, width)
+    let left = if center { pad / 2 } else { 0 }
+    "${std.text.repeat(" ", left)}$value${std.text.repeat(" ", pad - left)}"
+}
+
+// Read the already laid-out children exactly once, from left to right. Text
+// next to a fraction or limit uses that box's own padding. Matrices keep the
+// caller's spaces, and sentence-final periods attach to their bottom line.
+priv fn latex_parts(line: str, boxes: Vec<LatexBox>, display: bool) -> Vec<LatexBox> fails { BadLatex } {
+    let parts: Vec<LatexBox> = []
+    let fences: Vec<u64> = []
+    let at: u64 = 0
+    let matrix = false
+    while at < line.len() {
+        let start = line.find_from("\x01", at) ?? line.len()
+        let part = LatexBox {}
+        let end = start
+        if start < line.len() {
+            end = line.find_from("\x02", start + 1) ?? fail BadLatex {}
+            let id = std.num.parse_u64(line[start + 1..end]) ?? fail BadLatex {}
+            if id >= boxes.len() { fail BadLatex {} }
+            part = boxes[id].clone()
+            end += 1
+            if part.matrix && end < line.len() && line.byte(end) == '.' {
+                let last = part.lines.len() - 1
+                part.lines[last].push(".")
+                part.width = std.num.max(part.width, std.text.str_width(part.lines[last]))
+                end += 1
+            }
+        }
+        if start > at {
+            let slice = line[at..start]
+            let left = matrix && slice.starts_with(" ")
+            let right = (part.matrix || part.operator) && slice.ends_with(" ")
+            let text = if left { " " } else { "" }
+            text.push(slice.trim())
+            if right && text != " " { text.push(" ") }
+            if display {
+                latex_row_text(text, mut parts, mut fences)?
+            } else { latex_chunk(mut parts, move text) }
+        }
+        matrix = part.matrix
+        if start < line.len() { parts.push(move part) }
+        at = end
+    }
+    parts
+}
+
+priv fn latex_layout(raw: str, boxes: Vec<LatexBox>, display: bool = false, cols: u64 = std.u64.MAX) -> LatexBox fails { BadLatex } {
+    let text = latex_normalize(raw)
+    let result = LatexBox {}
+    let bytes: u64 = 0
+    for line in text.split_views("\n") {
+        let parts = latex_parts(line, boxes, display)?
+        let start: u64 = 0
+        while true {
+            let end = latex_row_end(parts, start, cols)
+            latex_row(mut result, parts.view_of()[start..end], mut bytes)?
+            if end == parts.len() { break }
+            start = end
+        }
+    }
+    result
+}
+
+priv fn latex_row(mut result: LatexBox, parts: [LatexBox], mut bytes: u64) fails { BadLatex } {
+    let base: u64 = 0
+    let below: u64 = 0
+    let width: u64 = 0
+    for part in parts {
+        base = std.num.max(base, part.base)
+        below = std.num.max(below, part.lines.len() - part.base - 1)
+        width += part.width
+    }
+    let height = base + 1 + below
+    if result.lines.len() + height > LATEX_LINES || width * height > LATEX_LIMIT { fail BadLatex {} }
+    if result.lines.is_empty() { result.base = base }
+    for row in 0..height {
+        let out = ""
+        for part in parts {
+            let y = row + part.base
+            if y >= base && y - base < part.lines.len() {
+                out.push(latex_pad(part.lines[y - base], part.width))
+            } else { out.push(std.text.repeat(" ", part.width)) }
+        }
+        bytes += out.len()
+        if bytes > LATEX_LIMIT { fail BadLatex {} }
+        let trimmed = std.text.trim_end(out)
+        result.width = std.num.max(result.width, std.text.str_width(trimmed))
+        result.lines.push(move trimmed)
+    }
+}
+
+// The center row is a rule, an operator, or blank space for a script pair.
+priv fn latex_stack(upper: str, lower: str, op: str, fraction: bool, boxes: Vec<LatexBox>) -> LatexBox fails { BadLatex } {
+    if op.contains("\x01") || op.contains("\n") { fail BadLatex {} }
+    let above = if fraction || !upper.is_empty() { latex_layout(upper, boxes)? } else { LatexBox {} }
+    let below = if fraction || !lower.is_empty() { latex_layout(lower, boxes)? } else { LatexBox {} }
+    let width = std.num.max(above.width, below.width)
+    width = std.num.max(width, std.text.str_width(op))
+    let center = fraction || !op.is_empty()
+    let middle = ""
+    if fraction {
+        width = std.num.max(width, 1) + 2
+        if width > LATEX_LIMIT { fail BadLatex {} }
+        middle = " ${std.text.repeat("─", width - 2)} "
+    } else if center {
+        middle = latex_pad(op, width, true)
+        width += 1
+    }
+    if width * (above.lines.len() + below.lines.len() + 1) > LATEX_LIMIT { fail BadLatex {} }
+    let result = LatexBox { width, base: above.lines.len(), operator: !op.is_empty() }
+    let content = if center && !fraction { width - 1 } else { width }
+    for line in above.lines { result.lines.push(latex_pad(line, content, center)) }
+    result.lines.push(move middle)
+    for line in below.lines { result.lines.push(latex_pad(line, content, center)) }
+    result
+}
+
+priv fn latex_finish(raw: str, boxes: Vec<LatexBox>, display: bool, cols: u64) -> str fails { BadLatex } {
+    if boxes.is_empty() && cols == std.u64.MAX { return latex_normalize(raw).replace("\n", "\r\n") }
+    let result = latex_layout(raw, boxes, display, cols)?
+    let indent = std.u64.MAX
+    for line in result.lines {
+        if line.is_empty() { continue }
+        let n: u64 = 0
+        while n < line.len() && line.byte(n) == ' ' { n += 1 }
+        indent = std.num.min(indent, n)
+    }
+    if result.width > cols && result.width - cols > indent { fail BadLatex {} }
+    let out = ""
+    for i in 0..result.lines.len() {
+        if i > 0 { out.push("\r\n") }
+        let line = result.lines[i]
+        if indent < line.len() { out.push(line[indent..line.len()]) }
+    }
+    std.text.trim_end(out).replace("\u{a0}", " ")
+}
