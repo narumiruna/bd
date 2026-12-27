@@ -2,8 +2,9 @@ This Blood workspace (`workspace.blood`) keeps libraries in `pkg/` and executabl
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood pkg fetch` from the workspace root on a fresh checkout or after `package.lock` changes.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
+Build executables under `bin/` with `-o`, for example `blood build bd.main -o bin/bd`.
 
-- Before `blood test`, run `blood build cli.main -o codemode-worker` and `blood build host.main` from the workspace root because integration tests launch both binaries.
+- Before `blood test`, run `blood build cli.main -o bin/codemode-worker` and `blood build host.main -o bin/host` from the workspace root because integration tests launch both binaries.
 
 ## Changenote
 

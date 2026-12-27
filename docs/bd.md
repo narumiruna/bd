@@ -8,15 +8,15 @@ From the repository root:
 
 ```sh
 blood pkg fetch
-blood build bd.main
-./bd
+blood build bd.main -o bin/bd
+./bin/bd
 ```
 
 To run `bd` from another repository, first check that `command -v bd` does not name another program. Install the binary in a directory on your `PATH`:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-install -m 755 ./bd "$HOME/.local/bin/bd"
+install -m 755 ./bin/bd "$HOME/.local/bin/bd"
 export PATH="$HOME/.local/bin:$PATH"
 bd
 ```
@@ -231,7 +231,7 @@ When you exit a saved conversation, `bd` restores the terminal and prints a comm
 bd -r 017f22e2-79b0-7cc3-98c4-dc0c0c07398f
 ```
 
-Run the command from the project directory. If you built `bd` here but did not install it on your `PATH`, use `./bd -r <session-id>`. The long form is `bd --resume <session-id>`. Use the full ID without `.jsonl`.
+Run the command from the project directory. If you built `bd` here but did not install it on your `PATH`, use `./bin/bd -r <session-id>`. The long form is `bd --resume <session-id>`. Use the full ID without `.jsonl`.
 
 To send a new prompt immediately, add `-p "next task"` after the ID. If `bd` cannot restore the session, it exits without sending the prompt.
 
@@ -294,4 +294,4 @@ Choose **Off** to stop writing. Other running instances keep their current setti
 
 ## Offline terminal check
 
-After building `bd.main`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live OpenAI access.
+After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, both sign-in methods, model selection, the queue, all four tools, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live OpenAI access.

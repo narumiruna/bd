@@ -6,7 +6,7 @@
 
 On Linux, install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and Clang 16 or later. `bd` also needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`.
 
-The CodeMode host and workspace integration tests also require `prlimit` from util-linux. For `./codemode-worker` and `./host`, see [Build the CodeMode worker and example host](#development).
+The CodeMode host and workspace integration tests also require `prlimit` from util-linux. For `./bin/codemode-worker` and `./bin/host`, see [Build the CodeMode worker and example host](#development).
 
 > [!WARNING]
 > `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Only use `bd` in projects you can share with your model provider. Read [what `bd` can access](docs/bd.md#what-bd-can-access) before signing in.
@@ -15,8 +15,8 @@ Build and start `bd` from the repository root:
 
 ```sh
 blood pkg fetch
-blood build bd.main
-./bd
+blood build bd.main -o bin/bd
+./bin/bd
 ```
 
 1. If **Trust project skills?** appears, press **Enter** to skip. If you trust the listed [Agent Skills](docs/bd.md#agent-skills) sources, choose **Trust (this run only)** or **Trust (remember)**. Use `/trust` to change a saved decision.
@@ -40,7 +40,7 @@ blood build bd.main
 | Stop the current task | Press **Esc** after closing suggestions or menus. Pending messages become drafts. Completed actions are not undone. |
 | Find commands and shortcuts | Enter `/help` while idle. Press **Esc** to return to chat. |
 | Clear the input or exit | **Ctrl+C** clears the input. At an empty idle prompt, type `/exit` or press **Ctrl+D**. Resolve pending drafts and shell output first. |
-| Continue a previous conversation | Run `bd -r <session-id>` with the ID printed on exit (`./bd -r <session-id>` for a local build), or enter `/resume` while idle. |
+| Continue a previous conversation | Run `bd -r <session-id>` with the ID printed on exit (`./bin/bd -r <session-id>` for a local build), or enter `/resume` while idle. |
 | Start a fresh conversation | Enter `/new` while idle. |
 
 Type `/` to find commands and skills. Skills can steer or queue work. Local commands such as `/reload` require an idle prompt. In chat, `!` and `!!` start a **Bash confirmation**, not a message. Type `\!` for a literal leading `!`. See the [bd guide](docs/bd.md) for keyboard shortcuts, settings, and [debug logging](docs/bd.md#debug-logging).
@@ -59,9 +59,9 @@ Install `prlimit` from util-linux in addition to Blood and Clang. From the repos
 
 ```sh
 blood pkg fetch
-blood build cli.main -o codemode-worker
-blood build host.main
-./host lookup
+blood build cli.main -o bin/codemode-worker
+blood build host.main -o bin/host
+./bin/host lookup
 ```
 
 The worker runs a subset of Blood with Promise support. The host decides which tools the script can call and runs them. In the [lookup example](docs/codemode.md#how-lookup-gets-44), the host replaces the worker during the second call. The new worker restores the first result from a snapshot and returns `44`.

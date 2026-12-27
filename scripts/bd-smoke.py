@@ -35,6 +35,7 @@ done
 /usr/bin/cat ${prefix}reply
 /usr/bin/rm ${prefix}reply
 """
+BD = "./bin/bd"
 UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 FOLLOW, TAKE, DELETE = b"\x1b\r", b"\x1b[1;3A", b"\x1b[3~"
 CLEAR, CTRL_D, CTRL_Q, ALT_Q = b"\x03", b"\x04", b"\x11", b"\x1bq"
@@ -2055,7 +2056,7 @@ def smoke(scenario):
         (root / "parent/project").mkdir(parents=True)
         bindir = root / "home" / ".local" / "bin"
         bindir.mkdir(parents=True)
-        subprocess.run(["install", "-m", "755", "./bd", bindir / "bd"], check=True)
+        subprocess.run(["install", "-m", "755", BD, bindir / "bd"], check=True)
         (root / "curl").write_text(CURL)
         (root / "curl").chmod(0o700)
         terminal = Terminal(root)
@@ -2068,7 +2069,7 @@ def smoke(scenario):
 if __name__ == "__main__":
     for args, code, text in [(["--help"], 0, b"Usage: bd"), (["--bad"], 2, b"Usage: bd"),
                              ([], 1, b"bd requires an interactive terminal.")]:
-        run_cli = subprocess.run(["./bd", *args], stdin=subprocess.DEVNULL, capture_output=True)
+        run_cli = subprocess.run([BD, *args], stdin=subprocess.DEVNULL, capture_output=True)
         assert run_cli.returncode == code and text in (run_cli.stderr if code else run_cli.stdout)
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(run)

@@ -9,11 +9,11 @@ A **worker** runs the script. The **host** authorizes and runs tools, saves the 
 
 ## Examples
 
-Build `./codemode-worker` and `./host` as shown in [Development](../README.md#development). Run these commands from the repository root:
+Build `./bin/codemode-worker` and `./bin/host` as shown in [Development](../README.md#development). Run these commands from the repository root:
 
 ```sh
-./host lookup  # 44
-./host filter  # 2
+./bin/host lookup  # 44
+./bin/host filter  # 2
 ```
 
 Both examples replace the worker while a call is pending. The host prints only the final number.
@@ -72,7 +72,7 @@ Promise.allSettled(paths.map(path => Tools.read(path)))
 Try it with two paths. Reply to the second read first:
 
 ```sh
-./codemode-worker <<'JSON'
+./bin/codemode-worker <<'JSON'
 {"op":"start","source":"let paths = await Tools.list(); Promise.allSettled(paths.map(path => Tools.read(path)))","allow":["list","read"]}
 {"op":"resume","id":1,"value":["a","b"]}
 {"op":"resume","id":3,"error":true}
@@ -104,7 +104,7 @@ For a reply of `{"items":[{"id":7,"open":true,"score":2},{"id":8,"open":false,"s
 
 ## Connect a host
 
-- **From any language:** run [`./codemode-worker`](../cmd/codemode/) as a child process and exchange JSON over standard input and output.
+- **From any language:** run [`./bin/codemode-worker`](../cmd/codemode/) as a child process and exchange JSON over standard input and output.
 - **From Blood:** embed [`pkg/codemode`](../pkg/codemode/) directly. The library requires no capabilities.
 
 [`examples/host`](../examples/host/) is a working example of the first approach. It supplies the tools and manages the worker processes.
@@ -114,7 +114,7 @@ For a reply of `{"items":[{"id":7,"open":true,"score":2},{"id":8,"open":false,"s
 Send one UTF-8 JSON object per line. Here the second line supplies the tool result that a host would normally compute after receiving the first response:
 
 ```sh
-./codemode-worker <<'JSON'
+./bin/codemode-worker <<'JSON'
 {"op":"start","source":"1 + Tools.lookup(7)","allow":["lookup"]}
 {"op":"resume","id":1,"value":14}
 JSON
@@ -165,7 +165,7 @@ See the [library tests](../pkg/codemode/run_tests.blood) for a complete round tr
 
 ### Keep state between turns
 
-A worker holds **one** ordinary run or one session. Use separate workers for independent sessions. The host assigns a unique `session` ID and consecutive `turn` numbers (unsigned integers). Sessions always use the extended interpreter. For example, send these lines to `./codemode-worker`:
+A worker holds **one** ordinary run or one session. Use separate workers for independent sessions. The host assigns a unique `session` ID and consecutive `turn` numbers (unsigned integers). Sessions always use the extended interpreter. For example, send these lines to `./bin/codemode-worker`:
 
 ```jsonl
 {"op":"open","session":7,"allow":["lookup"]}
@@ -201,7 +201,7 @@ In Blood, use [`open_session` or `load_session`](../pkg/codemode/session.blood),
 
 Use `run.dump_compact()?` or send `"compact":true` on each `start` or `resume` that should return a smaller snapshot. Restore accepts plain snapshots or `Z1:<raw byte count>:<unpadded Base64 of raw DEFLATE>`. Both the envelope and the decoded snapshot must fit 16,384 bytes. The worker keeps the original if the envelope does not reduce both storage and JSON wire bytes. Compression does not change logical limits, restore checks, or the trust model.
 
-Run `./host snapshots` for the median of 11 warm-worker trials per mode. Save includes compilation, execution to first pause, serialization and local JSON Lines I/O. Restore includes compilation in a fresh, warmed worker. Wire bytes include JSON quotes and escaping around the snapshot. Peak managed bytes are the cumulative counter at completion, not RSS. Compression trades CPU for size.
+Run `./bin/host snapshots` for the median of 11 warm-worker trials per mode. Save includes compilation, execution to first pause, serialization and local JSON Lines I/O. Restore includes compilation in a fresh, warmed worker. Wire bytes include JSON quotes and escaping around the snapshot. Peak managed bytes are the cumulative counter at completion, not RSS. Compression trades CPU for size.
 
 ### What the host must protect
 
@@ -307,13 +307,11 @@ Blood builds the same entry point for WASI Preview 1. The Linux host is not part
 
 ```sh
 blood pkg fetch
-blood build cli.main -o codemode-worker
-out=$(mktemp -d)
-trap 'rm -rf -- "$out"' EXIT
-blood build cli.main --target wasm32-wasip1 -o "$out/cli.wasm"
-node scripts/wasi-smoke.mjs ./codemode-worker "$out/cli.wasm"
+blood build cli.main -o bin/codemode-worker
+blood build cli.main --target wasm32-wasip1 -o bin/cli.wasm
+node scripts/wasi-smoke.mjs ./bin/codemode-worker bin/cli.wasm
 ```
 
-Deploy `cli.wasm` with stdin and stdout connected to the same private JSON Lines channel. Give each run or session its own instance and allow only `fd_read`, `fd_write` and `proc_exit` from `wasi_snapshot_preview1`. Do not provide directories, environment variables, sockets or threads. The [test runner](../scripts/wasi-smoke.mjs) caps linear memory at 1,024 pages (64 MiB) in the in-memory module before instantiation. A parent process kills each worker after 10 seconds. These are host controls, not guarantees provided by the artifact. Set equivalent limits in your runtime and separately limit the host process. Node's experimental WASI API alone is not a security boundary.
+Deploy `bin/cli.wasm` with stdin and stdout connected to the same private JSON Lines channel. Give each run or session its own instance and allow only `fd_read`, `fd_write` and `proc_exit` from `wasi_snapshot_preview1`. Do not provide directories, environment variables, sockets or threads. The [test runner](../scripts/wasi-smoke.mjs) caps linear memory at 1,024 pages (64 MiB) in the in-memory module before instantiation. A parent process kills each worker after 10 seconds. These are host controls, not guarantees provided by the artifact. Set equivalent limits in your runtime and separately limit the host process. Node's experimental WASI API alone is not a security boundary.
 
 CI runs the same transcripts on native and WASI workers, including restoring plain and compressed waits, partial Promise batches and sessions in fresh instances in both directions. Interchange requires the same build, source, ordered signatures and snapshot format. Do not assume compatibility across builds.

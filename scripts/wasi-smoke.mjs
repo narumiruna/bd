@@ -1,4 +1,4 @@
-// Test-only host: node scripts/wasi-smoke.mjs ./codemode-worker /path/to/cli.wasm
+// Test-only host: node scripts/wasi-smoke.mjs ./bin/codemode-worker bin/cli.wasm
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -62,7 +62,7 @@ if (process.argv[2] === '--wasi') {
   assert.throws(() => memory.grow(maxPages + 1 - pages), RangeError);
   assert.equal(wasi.start(instance), 0);
 } else {
-  assert.equal(process.argv.length, 4, 'usage: node scripts/wasi-smoke.mjs ./codemode-worker /path/to/cli.wasm');
+  assert.equal(process.argv.length, 4, 'usage: node scripts/wasi-smoke.mjs ./bin/codemode-worker bin/cli.wasm');
   smoke([[process.argv[2]], [process.execPath, import.meta.filename, '--wasi', process.argv[3]]]);
   console.log('Native/WASI parity, replacement, isolation and snapshot interchange passed.');
 }

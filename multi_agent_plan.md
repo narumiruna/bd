@@ -65,4 +65,4 @@ bd  ~/Projects/bloody                               Ready
 - [ ] `pkg/bd/app_tests.blood`：切換後送出的文字只給目前成員，切回時草稿、游標和捲動位置不變。背景回覆與取消後的遲到回覆不串到其他對話。
 - [ ] `pkg/agent/loop_tests.blood` 與 bd 整合測試：Bob 執行工具期間收到 Alice 的訊息，原工具結果不遺失，訊息只交付一次，Bob 可以直接回覆。廣播不送回自己。
 - [ ] 使用模擬回覆驗證停止、團隊預算耗盡與唯讀權限。閒置時不發送模型請求，停止 Bob 不影響 Alice。
-- [ ] 依 [工作區指引](AGENTS.md) 執行 `blood check`、`blood build cli.main -o codemode-worker`、`blood build host.main`、`blood test`，再於支援滑鼠的終端機手動驗證兩個分頁。
+- [ ] 依 [工作區指引](AGENTS.md) 執行 `blood check`、`blood build cli.main -o bin/codemode-worker`、`blood build host.main -o bin/host`、`blood test`，再於支援滑鼠的終端機手動驗證兩個分頁。

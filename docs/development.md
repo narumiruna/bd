@@ -6,19 +6,19 @@
 
 ## Check the workspace
 
-Install the [quick start prerequisites](../README.md#quick-start). Run these commands from the repository root on Linux:
+Install the [quick start prerequisites](../README.md#quick-start). Run these commands from the repository root on Linux. Use `-o` to put the binaries in `bin/` instead of the repository root:
 
 ```sh
 blood pkg fetch
 blood check
-blood build cli.main -o codemode-worker
-blood build host.main
-blood build bd.main
+blood build cli.main -o bin/codemode-worker
+blood build host.main -o bin/host
+blood build bd.main -o bin/bd
 BLOOD_NO_VERDICT_CACHE=1 blood test
 blood lint
 ```
 
-The integration tests launch `./codemode-worker` and `./host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
+The integration tests launch `./bin/codemode-worker` and `./bin/host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
 
 For core tests only, run `blood test pkg/codemode --engine vm`. This does not require either executable.
 
@@ -28,7 +28,7 @@ If Blood warns that it ignores the workspace's `.blood/` directory, move that le
 
 ## Measure startup, restart, and reply latency
 
-Run `./host measure` after building. These are example medians of 21 runs on Linux x86-64 with a Ryzen 9 7950X3D, Blood 0.0.22, Clang 21.1.8, and util-linux 2.41.3.
+Run `./bin/host measure` after building. These are example medians of 21 runs on Linux x86-64 with a Ryzen 9 7950X3D, Blood 0.0.22, Clang 21.1.8, and util-linux 2.41.3.
 
 | Script / pause ID | Cold check | First call | Restart to ready | Reply to next event | Total tool time | Snapshot |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

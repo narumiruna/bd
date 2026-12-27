@@ -52,8 +52,8 @@
 
 ```sh
 blood check
-blood build cli.main -o codemode-worker
-blood build host.main
+blood build cli.main -o bin/codemode-worker
+blood build host.main -o bin/host
 blood test
 ```
 

@@ -2,4 +2,4 @@
 codemode: minor
 ---
 
-The example host now runs `./codemode-worker` instead of `./cli`. Build it with `blood build cli.main -o codemode-worker`, rebuild the example host with `blood build host.main`, and update scripts to run `./codemode-worker`.
+Local builds now use `bin/`. Build bd with `blood build bd.main -o bin/bd` and run `./bin/bd`. For CodeMode, run `blood build cli.main -o bin/codemode-worker` and `blood build host.main -o bin/host`. Update scripts to use `./bin/codemode-worker` and `./bin/host` instead of `./cli` and `./host`.
