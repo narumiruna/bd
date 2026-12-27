@@ -308,10 +308,10 @@ Blood builds the same entry point for WASI Preview 1. The Linux host is not part
 ```sh
 blood pkg fetch
 blood build cli.main -o bin/codemode-worker
-blood build cli.main --target wasm32-wasip1 -o bin/cli.wasm
-node scripts/wasi-smoke.mjs ./bin/codemode-worker bin/cli.wasm
+blood build cli.main --target wasm32-wasip1 -o bin/codemode-worker.wasm
+node scripts/wasi-smoke.mjs ./bin/codemode-worker bin/codemode-worker.wasm
 ```
 
-Deploy `bin/cli.wasm` with stdin and stdout connected to the same private JSON Lines channel. Give each run or session its own instance and allow only `fd_read`, `fd_write` and `proc_exit` from `wasi_snapshot_preview1`. Do not provide directories, environment variables, sockets or threads. The [test runner](../scripts/wasi-smoke.mjs) caps linear memory at 1,024 pages (64 MiB) in the in-memory module before instantiation. A parent process kills each worker after 10 seconds. These are host controls, not guarantees provided by the artifact. Set equivalent limits in your runtime and separately limit the host process. Node's experimental WASI API alone is not a security boundary.
+Deploy `bin/codemode-worker.wasm` with stdin and stdout connected to the same private JSON Lines channel. Give each run or session its own instance and allow only `fd_read`, `fd_write` and `proc_exit` from `wasi_snapshot_preview1`. Do not provide directories, environment variables, sockets or threads. The [test runner](../scripts/wasi-smoke.mjs) caps linear memory at 1,024 pages (64 MiB) in the in-memory module before instantiation. A parent process kills each worker after 10 seconds. These are host controls, not guarantees provided by the artifact. Set equivalent limits in your runtime and separately limit the host process. Node's experimental WASI API alone is not a security boundary.
 
 CI runs the same transcripts on native and WASI workers, including restoring plain and compressed waits, partial Promise batches and sessions in fresh instances in both directions. Interchange requires the same build, source, ordered signatures and snapshot format. Do not assume compatibility across builds.
