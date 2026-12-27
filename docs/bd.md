@@ -159,7 +159,7 @@ Both modes start in the original project directory, with your permissions, no st
 
 `bd` draws LaTeX math and Mermaid diagrams with Unicode characters in the terminal. You do not need Pi, Node.js, a browser or a TeX installation. Rendering changes only the display of submitted prompts and assistant replies. The editor, input history, saved messages and model requests keep the original text. Tool output stays literal.
 
-- **LaTeX** is on by default. Use `$x^2$` or `\(x^2\)` for inline math, including in lists and tables. For display math, put `$$…$$` or `\[…\]` on its own line or across lines. Display math can stack fractions and operator limits, stretch paired delimiters around tall expressions, and align matrices, cases and equations. An unmatched `\(` or `\[` stays visible and does not stop later Markdown or math on the same line. Use backticks to show literal delimiters. This is a math renderer, not a full TeX engine.
+- **LaTeX** is on by default. Use `$x^2$` or `\(x^2\)` for inline math, including in lists and tables. For display math, put `$$…$$` or `\[…\]` on its own line or across lines. Display math can stack fractions and operator limits, stretch paired delimiters around tall expressions, and align matrices, cases and equations. `bd` keeps unmatched `\(` and `\[` visible and continues formatting later text and formulas. Use backticks to show literal delimiters. This is a math renderer, not a full TeX engine.
 - **Mermaid** accepts a fenced code block with the language `mermaid`. Supported families are `flowchart` (also `graph`), `stateDiagram` (also `stateDiagram-v2`), `classDiagram`, `erDiagram`, `sequenceDiagram`, `pie`, `mindmap`, `timeline`, `gitGraph` and `gantt`. Use `classDef` for node colors and bold text. On recognized terminals, `click` and `link` can make node labels in replies into HTTP or HTTPS links. `bd` does not run callbacks or fetch the links.
 
 For example, paste this prompt into `bd`:
@@ -176,6 +176,8 @@ flowchart LR
   A[Input] --> B[Square] --> C[Divide by two]
 ```
 ````
+
+Inside a table, use `$\|v\|$` for `‖v‖`. Outside math, `\|` inserts a literal pipe in the cell. `bd` adds spaces between adjacent inline fractions and between equation pairs in aligned rows.
 
 If an inline formula fits on the next line, `bd` moves it there instead of splitting it. For wide display formulas, `bd` first tries to break before a relation such as `=` or `≤`, then before `+` or `-`. It keeps fractions and grouped expressions together. If a formula or diagram still does not fit, `bd` shows the source. Widen the terminal to restore the layout.
 
