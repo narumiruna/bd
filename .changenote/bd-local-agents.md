@@ -2,4 +2,4 @@
 codemode: minor
 ---
 
-Run multiple agents at once in bd. Main can start read-only teammates with `agent_spawn(name, message)`, cancel work with `agent_cancel` and close idle tabs with `agent_close`. `agent_list` and `agent_spawn` return agent IDs. Use numeric ID arrays instead of names for `agent_send`, and `message` instead of `task` for `agent_spawn`. In chat, use `/agent add Bob` and `@Bob` as before. Only Main can edit files or run Bash.
+Run multiple agents at once in bd. Main can start read-only teammates with `agent_spawn(name, message)`, cancel work without closing the conversation with `agent_cancel`, and close idle tabs with `agent_close`. Use `agent_list` to get the numeric IDs for `agent_send`. In chat, use `/agent add Bob` and `@Bob`. Only Main can edit files or run Bash. The team limit of 64 model requests stays in effect until your next prompt, even if you close the last teammate.

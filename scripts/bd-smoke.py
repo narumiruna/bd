@@ -1154,6 +1154,8 @@ def agent_control_round(t):
     for name in ("agent1", "agent3"):
         request = json.loads(t.request(name + "-")[1])
         assert letters(request["input"])[-1] == {"id": 4, "sender_id": 1, "sender": "Main", "message": "Try again"}
+        notices = [item["content"][0]["text"] for item in request["input"][1:] if item.get("role") == "developer"]
+        assert len(notices) == 1 and "cancelled" in notices[0] and "Wait for a new user" not in notices[0], notices
         t.respond(result(message(f"{name} finished")), prefix=name + "-")
     t.chat_frame("○ agent1", "○ agent3", "Uninterrupted reply", "❯ keep this draft")
     closed = agent_call(t, "agent_close", "close", to=[2, 4])

@@ -78,7 +78,7 @@ test "invalidating a shared model clears a peer's summary without accepting the 
         let app = compaction_app(home.path())?
         add_agent(mut app, "Bob")
         let bob = app.chat.id
-        submit(mut app, std.text.repeat("long request ", 100), false)
+        submit(mut app, std.text.repeat("long request ", 4000), false)
         receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
         schedule(mut app)
         manual_compact(mut app)
@@ -92,6 +92,8 @@ test "invalidating a shared model clears a peer's summary without accepting the 
         assert app.chat.id == MAIN_ID && app.chat.session.generation() == 0
         let .Some(peer) = agent_by_id(app, bob) else { assert false; return }
         assert peer.foreground is .Idle && peer.compact.active.is_none() && peer.session.generation() == 0
+        focus_agent(mut app, bob)
+        assert app.chat.compact.percent > 0
     }
 }
 
@@ -133,6 +135,43 @@ test "addressed user prompts keep focus and drafts and cannot run commands or tr
 
 priv fn agent_control(name: str, ids: Vec<u64>) -> ai.Call {
     ai.Call { name: name.clone(), call_id: "ctl", arguments: "{\"to\":${std.json.encode(ids)}}" }
+}
+
+test "the team budget counts the first request and survives closing the last teammate" {
+    provide { std.sys.Host, std.os.Libc } {
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let app = sample_app()
+        submit(mut app, "start a team", false)
+        assert reserve_request(mut app)
+        assert communicate(mut app, spawn_call("Bob", "go")).status == .Ok
+        assert app.requests == 1
+        let slots = lanes.view_linear()
+        assert control_agents(mut app, agent_control("agent_cancel", [2]), slots)?.status == .Ok
+        for _ in 1..MAX_REQUESTS { assert reserve_request(mut app) }
+        assert control_agents(mut app, agent_control("agent_close", [2]), slots)?.status == .Ok
+        assert app.peers.is_empty() && !reserve_request(mut app)
+        assert app.chat.paused && app.chat.transcript.contains("Team request limit")
+        submit(mut app, "work alone", false)
+        for _ in 0..(MAX_REQUESTS + 1) { assert reserve_request(mut app) }
+    }
+}
+
+test "closing a teammate exposes its saved journal on the empty Main welcome screen" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        add_agent(mut app, "Bob")
+        submit(mut app, "question", false)
+        receive(mut app, .Model(ai.Completion { text: "answer", usage: .None }))
+        schedule(mut app)
+        save_session(mut app)
+        assert !has_saved_chat(app) && !app.resume_hint
+        submit(mut app, "/agent close", false)
+        assert app.chat.id == MAIN_ID && has_saved_chat(app)
+        assert frame(mut app, 88, 24).contains("Resume a session")
+    }
 }
 
 test "only Main can cancel or close; invalid ID sets and busy tabs leave the entire team intact" {
@@ -237,6 +276,11 @@ test "agent_cancel withdraws queued input and journals interrupted tools; agent_
         assert app.chat.drafts.len() == 1 && app.chat.drafts[0].text == "later"
         assert app.chat.session.history[3] is .Output { call_id: "r", output } && output == agent.INTERRUPTED
         assert !app.chat.journal.failed && app.chat.journal.saved == app.chat.session.history.len()
+        let journal = app.chat.journal.name.strip_suffix(".jsonl")?
+        let resumed = compaction_app(home.path())?
+        resume_by_id(mut resumed, journal)?
+        let .Message(notice) = resumed.chat.session.history[4] else { assert false; return }
+        assert notice.role == .Developer && notice.content.contains("cancelled") && !notice.content.contains("Wait for a new user")
         let _ = app.chat.editor.take()
         focus_agent(mut app, MAIN_ID)
         assert control_agents(mut app, close, slots)?.status == .Error && app.peers.len() == 2

@@ -60,6 +60,7 @@ priv fn focus_agent(mut app: App, id: u64) {
     dismiss_completion(mut app)
     swap_chat(mut app, i)
     app.chat.repeat_delete = false
+    if app.chat.compact.percent == 0 { update_percent(mut app) }
 }
 
 priv fn valid_agent_name(name: str) -> bool {
@@ -91,6 +92,7 @@ priv fn create_agent(mut app: App, name: str) -> Result<u64, str> {
     let chat = Chat { id, name: name.clone(), lane, session: agent.Session.new(app.skills.prompt()) }
     if app.detailed_ui { chat.transcript.toggle_tools() }
     app.peers.push(move chat)
+    app.team_turn = true
     .Ok(id)
 }
 
@@ -115,12 +117,13 @@ priv fn close_blocker(chat: Chat) -> str {
     ""
 }
 
-priv fn remove_peer(mut app: App, id: u64) {
+priv fn remove_peer(mut app: App, id: u64) needs { std.sys.Fs } {
     let i = peer_index(app, id) ?? return
-    let _ = app.peers.swap_remove(i) ?? return
+    let peer = app.peers.swap_remove(i) ?? return
+    if !app.resume_hint && !peer.journal.name.is_empty() { app.resume_hint = has_saved_chat(app) }
 }
 
-priv fn close_agent(mut app: App) {
+priv fn close_agent(mut app: App) needs { std.sys.Fs } {
     if app.chat.id == MAIN_ID { return line(mut app, "  ! ", "Keep Main open. Switch to a teammate to close it.") }
     app.chat.notice = close_blocker(app.chat)
     if !app.chat.notice.is_empty() { return }
@@ -139,12 +142,8 @@ priv fn cancel_peer(mut app: App, lane: Lane)
         if app.chat.compact.wait_trace.take() is .Some(trace) { log_event(mut app, .Finish { trace, outcome: .Cancelled }) }
         invalidate_compaction(mut app)
     }
-    let paused = app.chat.paused
-    let screen = app.chat.screen
     withdraw(mut app)
-    stop(mut app, "Cancelled by Main. Already completed actions are not undone.", .Cancelled)
-    app.chat.paused = paused
-    app.chat.screen = screen
+    stop(mut app, "Cancelled by Main. Already completed actions are not undone.", .CancelledByMain)
     save_session(mut app)
 }
 
@@ -212,7 +211,7 @@ priv fn agent_list(app: App) -> str {
 
 priv fn agent_command(text: str) -> bool { text == "/agent" || text.starts_with("/agent ") }
 
-priv fn manage_agents(mut app: App, text: str) {
+priv fn manage_agents(mut app: App, text: str) needs { std.sys.Fs } {
     let args = text[6..].trim()
     if args.starts_with("add ") { return add_agent(mut app, args[4..].trim()) }
     if args == "close" { return close_agent(mut app) }
