@@ -177,7 +177,9 @@ flowchart LR
 ```
 ````
 
-Inside a table, use `$\|v\|$` for `‖v‖`. Outside math, `\|` inserts a literal pipe in the cell. `bd` adds spaces between adjacent inline fractions and between equation pairs in aligned rows.
+Inside a table, use `$\|v\|$` for `‖v‖`. Outside math, `\|` inserts a literal pipe in the cell. A price such as `$5` can appear next to a cell with `$x^2$`.
+
+`bd` adds spaces between adjacent inline fractions and between equation pairs in aligned rows. It shows `$\frac{2}{3}^2$` as `(2/3)²` and `$\frac{2}{3^2}$` as `2/3²`.
 
 If an inline formula fits on the next line, `bd` moves it there instead of splitting it. For wide display formulas, `bd` first tries to break before a relation such as `=` or `≤`, then before `+` or `-`. It keeps fractions and grouped expressions together. If a formula or diagram still does not fit, `bd` shows the source. Widen the terminal to restore the layout.
 
