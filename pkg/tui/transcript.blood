@@ -214,9 +214,17 @@ priv fn Transcript.tag(mut t: Transcript, tag: str) {
     t.spans.push(Span { start, end: t.text.len(), style })
 }
 
+// A final empty row inside a prompt or code panel still has a background.
+priv fn Transcript.needs_gap(t: Transcript) -> bool {
+    if t.text.is_empty() { return false }
+    if !t.text.ends_with("\r\n\r\n") || t.prompts.contains(t.latest) || t.tools.contains(t.latest) { return true }
+    if t.spans.is_empty() { return false }
+    let last = t.spans[t.spans.len() - 1]
+    last.style is .Fence && last.end == t.text.len()
+}
+
 priv fn Transcript.gap(mut t: Transcript) {
-    if t.text.is_empty() { return }
-    if t.text.ends_with("\r\n\r\n") && !t.tools.contains(t.latest) { return }
+    if !t.needs_gap() { return }
     let _ = t.gaps.insert(t.text.len())
     t.text.push("\r\n")
 }
@@ -530,7 +538,8 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
         let limit = if hard && narrow.is_none() { stop - 2 } else { stop }
         let indent = t.indents.lookup(start) ?? 0
         if indent > 0 { out.push(std.text.repeat(" ", indent)) }
-        if t.prompt_rows.lookup(i) is .Some(pad) {
+        let prompt = t.prompt_rows.lookup(i)
+        if prompt is .Some(pad) {
             out.push(std.text.repeat(" ", pad))
             out.push("$PROMPT\x1b[K")
             if cols >= 4 { out.push("▌ ") }
@@ -552,12 +561,13 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
             else if !part.is_empty() { out.push("$COMMAND${label(part, cols)}$RESET") }
         } else if cols == 1 && std.text.str_width_range(t.text, start, limit) > 1 { out.push("…") }
         else { t.draw(mut out, start, limit, mut index) }
-        // Full rows soft-wrap naturally so a long sign-in URL stays copyable.
+        // URLs soft-wrap for copying. Advance prompts explicitly before CSI K
+        // can erase the last cell of a row still waiting for auto-wrap.
         if scrollbar {
             let mark = if i - first >= offset && i - first < offset + thumb { "${ACCENT}┃" } else { "${MUTED}│" }
             out.push("\x1b[${cols + 1}G$mark$RESET")
             if i + 1 < end { out.push("\r\n") }
-        } else if i + 1 < end && (hard || live || indent + std.text.str_width_range(t.text, start, limit) < cols) {
+        } else if i + 1 < end && (hard || live || prompt.is_some() || indent + std.text.str_width_range(t.text, start, limit) < cols) {
             out.push("\r\n")
         }
     }
@@ -612,7 +622,7 @@ priv fn Transcript.begin_live(mut t: Transcript, message: bool) {
     t.dismiss_preview()
     t.preview = .Some(t.latest)
     let base = t.text.len()
-    if base > 0 && (message || base == t.message_end) && !t.text.ends_with("\r\n\r\n") {
+    if (message || base == t.message_end) && t.needs_gap() {
         let _ = t.gaps.insert(base)
         t.live = "\r\n"
     }
