@@ -54,10 +54,12 @@ pub fn Transcript.diagram_links(mut t: Transcript, enabled: bool) { t.web_links 
 // Display math has a pair of two-byte delimiters.
 priv fn narrow_text(block: Illustration, cols: u64) -> str {
     let source = block.source.clone()
-    if block.kind is .Math {
+    let margin = std.text.str_width(block.tag)
+    if block.kind is .Math && cols > margin {
         let raw = std.text.trim_view(block.source)
-        if latex(raw[2..raw.len() - 2], true, cols) is .Some(wrapped) { source = move wrapped }
+        if latex(raw[2..raw.len() - 2], true, cols - margin) is .Some(wrapped) { source = move wrapped }
     }
+    if !block.tag.is_empty() { source = "${block.tag}$source" }
     if block.kind is .Diagram { source.push("\r\nMermaid diagram not rendered: needs ${block.width} columns, $cols available") }
     source
 }
@@ -234,10 +236,11 @@ pub fn Transcript.push_prompt(mut t: Transcript, text: str, tag: str = "", optio
     let start = t.text.len()
     t.gap()
     let label = t.text.len()
-    if !tag.is_empty() { t.text.push(single_line(tag)) }
+    let prefix = single_line(tag)
+    t.text.push(prefix)
     let base = t.text.len()
     let doc = markdown(text, options, .Prompt)
-    t.add_art(move doc.art, base, false)
+    t.add_art(move doc.art, base, false, prefix)
     for item in doc.math { t.math.insert(base + item.start, item.bytes) }
     t.text.push(doc.text)
     t.prompts.insert(label, t.text.len() + 2) // Include finish_entry's CRLF.
@@ -272,10 +275,16 @@ pub fn Transcript.push_tool(mut t: Transcript, header: str, body: str) {
     t.finish_entry(start)
 }
 
-priv fn Transcript.add_art(mut t: Transcript, move blocks: Vec<Illustration>, base: u64, live: bool) {
+priv fn Transcript.add_art(mut t: Transcript, move blocks: Vec<Illustration>, base: u64, live: bool, tag: str = "") {
     for block in move blocks {
         block.start += base
         block.end += base + 2 // the CRLF after the last row
+        // Reflow only looks up artwork at row starts, before any prompt tag.
+        if block.start == base && !tag.is_empty() {
+            block.start -= tag.len()
+            block.width += std.text.str_width(tag)
+            block.tag = tag.clone()
+        }
         if live {
             block.end = std.num.min(block.end, t.text.len() + t.live.len())
             t.live_art.push(block.start)
@@ -512,14 +521,17 @@ pub fn Transcript.render_scrollable(mut t: Transcript, cols: u64, height: u64) -
         t.reflow(cols - 1)
         t.full_width_rows = rows
     }
-    t.viewport(cols - 1, height, t.starts.len() > height)
+    t.viewport(cols - 1, height, true)
 }
 
-priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar: bool) -> str {
+priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: bool) -> str {
     t.height = height
     if cols == 0 || height == 0 || t.is_empty() { return "" }
     t.reflow(cols)
     let last = t.last_top()
+    // A narrower layout can fit after a breakpoint change. The reserved
+    // column still prevents natural autowrap even if the bar is hidden.
+    let scrollbar = gutter && last > 0
     // A resize or fold can temporarily put the anchor below the last
     // possible viewport top. Clamp the view, not the user's follow mode.
     let first = std.num.min(t.top ?? last, last)
@@ -567,7 +579,7 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
             let mark = if i - first >= offset && i - first < offset + thumb { "${ACCENT}┃" } else { "${MUTED}│" }
             out.push("\x1b[${cols + 1}G$mark$RESET")
             if i + 1 < end { out.push("\r\n") }
-        } else if i + 1 < end && (hard || live || prompt.is_some() || indent + std.text.str_width_range(t.text, start, limit) < cols) {
+        } else if i + 1 < end && (gutter || hard || live || prompt.is_some() || indent + std.text.str_width_range(t.text, start, limit) < cols) {
             out.push("\r\n")
         }
     }
