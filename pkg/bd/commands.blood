@@ -63,7 +63,7 @@ priv fn local_command(text: str) -> bool {
 }
 
 priv fn blocked_command(app: App, text: str) -> bool {
-    if !local_command(text) || agent_command(text) { return false }
+    if literal_draft(app) || !local_command(text) || agent_command(text) { return false }
     if chat_busy(app.chat) { return true }
     peers_busy(app) && text != "/help" && text != "/new" && text != "/compact" && text != "/resume" && text != "/exit"
 }
@@ -143,12 +143,16 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
             .Err(error) => return line(mut app, "  ! ", error)
         }
     } else { text.clone() }
-    submit_content(mut app, text, move content, follow, manual, true)
+    submit_content(mut app, text, move content, follow, if manual { .Skill } else { .Chat })
 }
 
-priv fn submit_content(mut app: App, text: str, move content: str, follow: bool, manual: bool, attach: bool) needs { std.sys.Clock } {
+@derive(Copy)
+priv enum InputKind { Chat, Skill, Addressed }
+
+priv fn submit_content(mut app: App, text: str, move content: str, follow: bool, kind: InputKind) needs { std.sys.Clock } {
     let index = app.chat.session.history.len()
-    if attach && !app.chat.attachment.is_empty() && !app.chat.session.busy() {
+    let manual = kind is .Skill
+    if !(kind is .Addressed) && !app.chat.attachment.is_empty() && !app.chat.session.busy() {
         // Restore the typed prompt, never the attached output, on history recall.
         if !manual { app.chat.journal.attachments.insert(index, content.len()) }
         content.push("\n\n")
@@ -160,8 +164,11 @@ priv fn submit_content(mut app: App, text: str, move content: str, follow: bool,
     app.team_turn = !app.peers.is_empty()
     app.requests = 0
     app.messages = 0
-    let command: Option<str> = if manual { .Some(text.clone()) } else { .None }
-    let delivery = app.chat.session.submit_named(move content, follow, move command)
+    let delivery = match kind {
+        .Addressed => app.chat.session.submit_literal(move content, follow)
+        .Skill => app.chat.session.submit_named(move content, follow, .Some(text.clone()))
+        .Chat => app.chat.session.submit(move content, follow)
+    }
     if delivery == .Start {
         if manual { app.chat.skill_commands.insert(index, text.clone()) }
         app.chat.foreground = .Idle
@@ -258,6 +265,17 @@ priv fn stops_work(app: App, key: tui.Key) -> bool {
 priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let prompt = prompt_text(app.chat.editor.text)
     if prompt.is_empty() { return }
+    let queued = follow || app.chat.editing_follow == .Some(true)
+    if literal_draft(app) {
+        if app.binding.is_none() { app.chat.notice = "Use /login to sign in first."; return }
+        if skill_credentials(prompt) {
+            app.chat.notice = CREDENTIAL_WARNING.clone()
+            let _ = app.chat.editor.take()
+            return
+        }
+        submit_content(mut app, prompt, prompt.clone(), queued, .Addressed)
+        return finish_draft(mut app, true)
+    }
     if app.chat.editing_follow.is_some() && local_command(prompt) {
         app.chat.notice = DRAFT_COMMAND.clone()
         return
@@ -279,7 +297,6 @@ priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Clock,
         reset_recall(mut app)
     }
     let before = app.chat.sent.len()
-    let queued = follow || app.chat.editing_follow == .Some(true)
     if prompt.starts_with("\\") && bang_prefix(prompt) { submit(mut app, prompt[1..].clone(), queued) }
     else { submit(mut app, prompt, queued) }
     if app.chat.editing_follow.is_some() && !agent_command(prompt) {

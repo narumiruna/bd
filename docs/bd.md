@@ -38,7 +38,7 @@ To open a teammate manually:
 
 Use unique names of up to 24 display columns and 64 UTF-8 bytes. Letters, digits, `-` and `_` are allowed. Names are case-insensitive; `all` is reserved.
 
-**Addressing.** Plain text goes to the selected agent. At the start of a prompt, `@Bob message` goes only to Bob and `@all message` goes to every agent, including the selected one. For example, `@all Review README.md for outdated commands` starts independent requests. Addressed text does not run slash commands, expand skills or attach shell output. Only a matching name or `@all` selects a recipient. Other `@` references keep the usual file completion and go to the current tab if sent. Use a path such as `./Bob` to refer to a file instead.
+**Addressing.** Plain text goes to the selected agent. At the start of a prompt, `@Bob message` goes only to Bob and `@all message` goes to every agent, including the selected one. For example, `@all Review README.md for outdated commands` starts independent requests. Addressed text does not run slash commands, expand skills or attach shell output. If you retrieve it as a draft, it stays in the recipient’s tab. In a **Text only** draft, even a leading `@all` is literal text. Only a matching name or `@all` selects a recipient. Other `@` references keep the usual file completion and go to the current tab if sent. Use a path such as `./Bob` to refer to a file instead.
 
 **Tools for agents.** Main has all five tools from the first request. Teammates can list agents and send messages. Each agent’s prompt lists only its available tools in `<tools>`, followed by `<rules>` and, when applicable, `<skills>`.
 

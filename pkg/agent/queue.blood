@@ -8,12 +8,14 @@ pub const CANCEL_NOTICE: str = "The previous task was cancelled. Completed actio
 pub struct QueuedInput {
     pub text: str
     pub follow: bool
+    pub literal: bool = false
 }
 
 priv struct PendingInput {
     message: ai.Message
     command: Option<str>
     follow: bool
+    literal: bool
 }
 
 pub fn Session.submit(mut s: Session, move text: str, follow_up: bool) -> Submission {
@@ -25,18 +27,23 @@ pub fn Session.submit_named(mut s: Session, move content: str, follow: bool, mov
     submit_message(mut s, ai.Message { role: .User, content }, follow, move command)
 }
 
+/// Keep the text literal if the user retrieves and resubmits a queued message.
+pub fn Session.submit_literal(mut s: Session, move text: str, follow: bool) -> Submission {
+    submit_message(mut s, ai.Message { role: .User, content: move text }, follow, .None, true)
+}
+
 pub fn Session.submit_images(mut s: Session, move text: str, move images: Vec<ai.Image>, follow_up: bool) -> Submission {
     submit_message(mut s, ai.Message { role: .User, content: move text, images }, follow_up, .None)
 }
 
-priv fn submit_message(mut s: Session, move msg: ai.Message, follow: bool, move command: Option<str>) -> Submission {
+priv fn submit_message(mut s: Session, move msg: ai.Message, follow: bool, move command: Option<str>, literal: bool = false) -> Submission {
     if !s.running {
         s.history.push(.Message(move msg))
         s.running = true
         s.needs_reply = true
         return .Start
     }
-    s.inputs.push_back(PendingInput { message: move msg, command, follow })
+    s.inputs.push_back(PendingInput { message: move msg, command, follow, literal })
     if follow { return .FollowUp }
     s.steering += 1
     .Steer
@@ -52,7 +59,7 @@ pub fn Session.queued(s: Session) -> u64 { s.inputs.len() }
 pub fn Session.queued_input(s: Session, index: u64) -> Option<QueuedInput> {
     let .Some(input) = s.inputs.get(index) else { return .None }
     let text = if input.command is .Some(command) { command.clone() } else { input.message.content.clone() }
-    .Some(QueuedInput { text, follow: input.follow })
+    .Some(QueuedInput { text, follow: input.follow, literal: input.literal })
 }
 
 priv fn label(move input: PendingInput) -> str {
@@ -65,7 +72,8 @@ pub fn Session.take_queued(mut s: Session) -> Vec<QueuedInput> {
     let taken: Vec<QueuedInput> = []
     while s.inputs.pop_front() is .Some(input) {
         let follow = input.follow
-        taken.push(QueuedInput { text: label(move input), follow })
+        let literal = input.literal
+        taken.push(QueuedInput { text: label(move input), follow, literal })
     }
     s.steering = 0
     move taken

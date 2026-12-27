@@ -177,6 +177,48 @@ test "the router validates the sender and recipient, wakes idle peers and never 
     }
 }
 
+test "retrieved addressed messages stay literal and private to the receiving tab" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        submit(mut app, "busy", false)
+        for body in ["@all private", "/skill:check private", "/agent close", "!echo private"] {
+            focus_agent(mut app, MAIN_ID)
+            submit(mut app, "@Bob $body", true)
+            focus_agent(mut app, bob)
+            on_key(mut app, .TakeQueue)
+            on_key(mut app, .Enter)
+            on_key(mut app, .Enter)
+            assert !peers_busy(app) && app.chat.id == bob && app.chat.drafts.is_empty()
+            assert app.chat.session.queued_input(0) is .Some(item) && item.text == body && item.follow
+            let _ = app.chat.session.take_queued()
+        }
+    }
+}
+
+test "steering appears before a peer message in both the model history and the live transcript" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        submit(mut app, "request", false)
+        submit(mut app, "user-correction", false)
+        focus_agent(mut app, MAIN_ID)
+        assert communicate(mut app, direct(bob, "peer-update")).status == .Ok
+        focus_agent(mut app, bob)
+        receive(mut app, .Model(ai.Completion { text: "answer", usage: .None }))
+        schedule(mut app)
+        let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
+        assert input[3] is .Message(m) && m.role == .User && m.content == "user-correction"
+        assert input[4] is .Message(m) && m.role == .Assistant && m.content.contains("peer-update")
+        let transcript = app.chat.transcript.render_scrollable(100, 20)
+        assert transcript.find("user-correction")? < transcript.find("peer-update")?
+    }
+}
+
 test "only a user prompt releases a stopped agent, even after a new or restored conversation" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
