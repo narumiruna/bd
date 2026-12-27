@@ -33,8 +33,21 @@ To open a teammate manually:
 
 1. Enter `/agent add Bob`. This opens Bob's tab. It does not send a model request.
 2. Enter `@Main Read the parser and ask Bob to check edge cases. Compare his reply with your findings.` You can keep typing in Bob's tab while Main works. Main can ask Bob directly, and Bob can reply without you forwarding either message.
-3. Click a tab, press **Alt+1** for Main or **Alt+2** for Bob, or enter `/agent switch Main`. The underline marks the selected tab. `●` means working, `○` idle or stopped, and `!` an error. Switching preserves each draft, cursor, input history and scroll position. Background replies do not change the selection.
+3. Click a tab, press **Alt+1** for Main or **Alt+2** for Bob, or enter `/agent switch Main`. The purple underline marks the selected tab. The top right shows its status. Switching preserves each draft, cursor, input history and scroll position. Background replies do not change the selection.
 4. Enter `/agent list` to check IDs, names, permissions and status. To remove Bob, switch to Bob, finish or stop his work, resolve drafts and enter `/agent close`. Main stays open. The tab row disappears when only Main remains.
+
+**Tab symbols.** Each tab shows the state of its current or most recent turn.
+
+| Symbol | Status | Meaning |
+| --- | --- | --- |
+| ○ | Idle | The agent is ready for work. |
+| ● | Working | The agent has work in progress. |
+| ✓ | Answered here | The answer is in this tab. For a teammate, Main has not received a message from this turn. |
+| ↙ | Delivered to Main | Main received a message the teammate sent with `agent_send` this turn. This does not forward the final answer. |
+| ■ | Stopped | The agent waits for a new user prompt. |
+| ! | Failed | The task ended with an error. |
+
+A queued message alone does not count as delivery. If Main receives a message while the sender is still working, the sender keeps `●` until it finishes.
 
 Use unique names of up to 24 display columns and 64 UTF-8 bytes. Letters, digits, `-` and `_` are allowed. Names are case-insensitive; `all` is reserved.
 

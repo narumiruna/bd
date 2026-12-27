@@ -1018,7 +1018,7 @@ def agents_round(t):
     t.send(ESC + b"2")
     t.chat_frame("❯ draft for Bob", "Esc stop")
     t.respond(result(message("Main-only answer")))
-    frame = t.chat_frame("○ Main", "● Bob", "❯ draft for Bob", "Esc stop")
+    frame = t.chat_frame("✓ Main", "● Bob", "❯ draft for Bob", "Esc stop")
     assert "Main-only answer" not in frame and "smoke-private-Main" not in frame
     t.send(b"\x1b[<0;4;2M")
     t.chat_frame("Main-only answer", "❯ draft for Main")
@@ -1028,7 +1028,7 @@ def agents_round(t):
     assert denied["call_id"] == "denied" and denied["output"].startswith("Error:")
     assert not (t.root / "project/peer-write").exists()
     t.respond(result(message("Bob-only answer")), prefix="bob-")
-    frame = t.chat_frame("○ Main", "○ Bob", "Main-only answer", "❯ draft for Main")
+    frame = t.chat_frame("✓ Main  ✓ Bob", "✓ Answered here", "Main-only answer", "❯ draft for Main")
     assert "Bob-only answer" not in frame and "smoke-private-Bob" not in frame
     t.send(b"\x1b[<0;13;2M")
     t.chat_frame("Bob-only answer", "❯ draft for Bob")
@@ -1038,7 +1038,7 @@ def agents_round(t):
     assert users(t) == ["smoke-private-Main", "draft for Main"]
     direct(1, "Main", "Bob", "Check sample 42", "smoke-private-Main", "Main-only answer", "draft for Main", "draft for Bob")
     t.respond(result(message("Request sent")))
-    t.chat_frame("○ Main", "● Bob", "↗ Bob", "Request sent", "Ask bd to work")
+    t.chat_frame("✓ Main", "● Bob", "↗ Bob", "Request sent", "Ask bd to work")
     direct(2, "Bob", "Main", "Sample 42 passed", "smoke-private-Bob", "Bob-only answer", "peer-write", "draft for Bob")
     t.chat_frame("● Main", "● Bob", "↙ Bob", "Sample 42 passed", "Esc stop")
 
@@ -1048,7 +1048,7 @@ def agents_round(t):
     curl = Path("/proc") / (t.root / "bob-pid").read_text().strip()
     assert curl.exists()
     t.send(ESC)
-    t.chat_frame("● Main", "○ Bob", "Stopped.", "❯ draft for Bob")
+    t.chat_frame("● Main  ■ Bob", "■ Stopped", "Stopped.", "❯ draft for Bob")
     t.send(ESC + b"1")
     t.chat_frame("Sample 42 passed", "Esc stop")
     t.respond(result(message("Main still running")))
@@ -1057,7 +1057,7 @@ def agents_round(t):
     t.send(ESC + b"2")
     t.chat_frame("Stopped.", "❯ draft for Bob")
     t.send(CLEAR + b"/agent close\r")
-    assert "○ Bob" not in t.chat_frame("Main still running", "Ask bd to work")
+    assert "■ Bob" not in t.chat_frame("Main still running", "Ask bd to work")
     t.send("solo again\r")
     assert [tool["name"] for tool in json.loads(t.request()[1])["tools"]] == MAIN_TOOLS
     t.respond(result(message("Solo confirmed")))
@@ -1116,13 +1116,15 @@ def spawn_round(t):
         pair = {"id": 4, "sender_id": 1, "sender": "Main", "message": "Only these two"}
         assert letters(following["input"])[1:] == ([pair] if n + 1 in selected else [])
         t.respond(result(message("Sent")), prefix=prefix)
-    t.chat_frame("● Main", "○ agent1", "○ agent2", "○ agent3", "↗ agent1, agent3")
+    t.chat_frame("● Main  ✓ agent1  ✓ agent2  ✓ agent3", "↗ agent1, agent3")
     t.respond(result(message("Checking replies")))
     answers = letters(json.loads(t.request()[1])["input"])
     assert answers == [{"id": n + 4, "sender_id": n + 1, "sender": name, "message": f"Hello {n}!"}
                        for n, name in enumerate(peers, 1)]
     t.respond(result(message("Three replies received")))
-    t.chat_frame("○ Main", "Three replies received", "Ask bd to work")
+    t.chat_frame("✓ Main  ↙ agent1  ↙ agent2  ↙ agent3", "Three replies received", "Ask bd to work")
+    t.send(ESC + b"2")
+    t.chat_frame("↙ Delivered to Main", "Say hello 1", "Sent")
     t.close()
 
 
@@ -1144,7 +1146,7 @@ def agent_control_round(t):
     check_main_roster(agent_call(t, "agent_list", "cancelled"),
                       (2, "agent1", "idle"), (3, "agent2", "working"), (4, "agent3", "idle"))
     t.respond(result(message("Uninterrupted reply")), prefix="agent2-")
-    t.chat_frame("● Main", "○ agent1", "○ agent2", "○ agent3", "Uninterrupted reply", "Ask bd to work")
+    t.chat_frame("● Main  ○ agent1  ✓ agent2  ○ agent3", "Uninterrupted reply", "Ask bd to work")
     t.send("keep this draft")
     t.chat_frame("❯ keep this draft")
     assert agent_call(t, "agent_close", "draft", to=[3]).startswith("Error:")
@@ -1157,12 +1159,12 @@ def agent_control_round(t):
         notices = [item["content"][0]["text"] for item in request["input"][1:] if item.get("role") == "developer"]
         assert len(notices) == 1 and "cancelled" in notices[0] and "Wait for a new user" not in notices[0], notices
         t.respond(result(message(f"{name} finished")), prefix=name + "-")
-    t.chat_frame("○ agent1", "○ agent3", "Uninterrupted reply", "❯ keep this draft")
+    t.chat_frame("✓ agent1  ✓ agent2  ✓ agent3", "Uninterrupted reply", "❯ keep this draft")
     closed = agent_call(t, "agent_close", "close", to=[2, 4])
     assert "Closed" in closed and "2" in closed and "4" in closed, closed
     t.send("!")  # Fence the redraw after both neighbors of the selected tab disappear.
-    frame = t.chat_frame("● Main", "○ agent2", "Uninterrupted reply", "❯ keep this draft!")
-    assert "○ agent1" not in frame and "○ agent3" not in frame
+    frame = t.chat_frame("● Main  ✓ agent2", "Uninterrupted reply", "❯ keep this draft!")
+    assert "✓ agent1" not in frame and "✓ agent3" not in frame
     t.send(CLEAR)
 
     # Reusing a name and worker slot must not revive an old agent ID.
@@ -1174,11 +1176,11 @@ def agent_control_round(t):
     assert agent_call(t, "agent_send", "stale", to=[2], message="Expired address").startswith("Error:")
     check_main_roster(agent_call(t, "agent_list", "remaining"), (3, "agent2", "idle"), (5, "agent1", "working"))
     t.respond(result(message("Fresh reply")), prefix="agent1-")
-    t.chat_frame("○ agent1", "○ agent2", "Uninterrupted reply", "Ask bd to work")
+    t.chat_frame("✓ agent2  ✓ agent1", "Uninterrupted reply", "Ask bd to work")
     # Closing the selected tab from a background Main returns focus to Main.
     assert "Closed" in agent_call(t, "agent_close", "selected", to=[3])
     t.respond(result(message("Agent controls checked")))
-    t.chat_frame("○ Main", "Agent controls checked", "Ask bd to work")
+    t.chat_frame("✓ Main", "Agent controls checked", "Ask bd to work")
     t.close()
 
 
