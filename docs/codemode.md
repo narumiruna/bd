@@ -104,7 +104,7 @@ For a reply of `{"items":[{"id":7,"open":true,"score":2},{"id":8,"open":false,"s
 
 ## Connect a host
 
-- **From any language:** run [`./codemode-worker`](../cli/codemode/) as a child process and exchange JSON over standard input and output.
+- **From any language:** run [`./codemode-worker`](../cmd/codemode/) as a child process and exchange JSON over standard input and output.
 - **From Blood:** embed [`pkg/codemode`](../pkg/codemode/) directly. The library requires no capabilities.
 
 [`examples/host`](../examples/host/) is a working example of the first approach. It supplies the tools and manages the worker processes.
@@ -146,7 +146,7 @@ A tool request reaches the host only if the worker pauses. If the final result i
 
 A pending promise does not require a pending tool. For example, `Promise.race([])` stays `waiting` with both lists empty. Cancel that run instead of polling it. After `done`, cancellation, or a terminal failure, stop delivering replies. Cancel any external work separately.
 
-The [CLI tool table](../cli/codemode/input.blood) recognizes `lookup(i32) → i32`, `list() → Vec<str>`, and `read(str) → str`. Include only authorized names in `allow`. Keep this channel private: snapshots can contain intermediate tool results.
+The [CLI tool table](../cmd/codemode/input.blood) recognizes `lookup(i32) → i32`, `list() → Vec<str>`, and `read(str) → str`. Include only authorized names in `allow`. Keep this channel private: snapshots can contain intermediate tool results.
 
 ### Host-defined tools
 

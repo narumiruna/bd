@@ -1,8 +1,8 @@
 # Development
 
-[`cli/bd`](../cli/bd/) sets up the runtime and passes the command-line arguments to `bd_app.run` in [`pkg/bd`](../pkg/bd/). Keep `bd` behavior and its tests in `pkg/bd`.
+[`cmd/bd`](../cmd/bd/) sets up the runtime and passes the command-line arguments to `bd_app.run` in [`pkg/bd`](../pkg/bd/). Keep `bd` behavior and its tests in `pkg/bd`.
 
-[`cli/codemode`](../cli/codemode/) implements the worker’s JSON Lines protocol. The interpreter lives in [`pkg/codemode`](../pkg/codemode/).
+[`cmd/codemode`](../cmd/codemode/) implements the worker’s JSON Lines protocol. The interpreter lives in [`pkg/codemode`](../pkg/codemode/).
 
 ## Check the workspace
 
