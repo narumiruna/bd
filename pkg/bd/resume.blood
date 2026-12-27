@@ -219,7 +219,11 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             while recovery.steers.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
             while recovery.followups.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
         }
-        .Message { role, content, images, skill_command, attachment_at, peer } => {
+        .Message { role, content, images, skill_command, attachment_at, peer, literal } => {
+            if literal == .Some(true) {
+                if role != .User || skill_command.is_some() || attachment_at.is_some() || !images.is_empty() { fail .StorageUnavailable }
+                let _ = session.literal_inputs.insert(session.history.len())
+            }
             if peer == .Some(true) {
                 if role != .Assistant || !images.is_empty() { fail .StorageUnavailable }
                 let _ = decode_letter(content)?
@@ -309,6 +313,7 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
     let (session, saved) = load_chat(app, chat, mut recovery)?
     let transcript = tui.Transcript.new()
     let sent: Vec<str> = []
+    let literal_sent: Set<u64> = Set.new()
     let tools: std.VecDeque<Activity> = std.VecDeque.new()
     for index in 0..session.history.len() {
         match session.history[index] {
@@ -316,6 +321,7 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
                 if msg.role == .User {
                     let display = display_prompt(msg.content, recovery.skill_commands.lookup(index), recovery.attachments.lookup(index))
                     transcript.push_prompt(display, "", rendering(app.settings))
+                    if session.literal_inputs.contains(index) { let _ = literal_sent.insert(sent.len()) }
                     sent.push(move display)
                 } else if recovery.received.contains(index) {
                     let letter = decode_letter(msg.content)?
@@ -353,6 +359,7 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
     }
     reset_drafts(mut app)
     app.chat.sent = move sent
+    app.chat.literal_sent = move literal_sent
     app.chat.skill_commands = move recovery.skill_commands
     if app.detailed_ui { transcript.toggle_tools() }
     app.chat.transcript = move transcript

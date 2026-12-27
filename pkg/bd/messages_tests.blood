@@ -199,6 +199,44 @@ test "retrieved addressed messages stay literal and private to the receiving tab
     }
 }
 
+test "live and resumed recall keep addressed prompts literal, including queued deliveries" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        for body in ["@all private", "/agent close", "/skill:check private", "!echo private"] {
+            let app = compaction_app(home.path())?
+            add_agent(mut app, "Bob")
+            let bob = app.chat.id
+            focus_agent(mut app, MAIN_ID)
+            submit(mut app, "@Bob $body", false)
+            submit(mut app, "@Bob $body", true)
+            focus_agent(mut app, bob)
+            receive(mut app, .Model(ai.Completion { text: "one", usage: .None }))
+            schedule(mut app)
+            let _ = app.chat.job.take()
+            receive(mut app, .Model(ai.Completion { text: "two", usage: .None }))
+            schedule(mut app)
+            save_session(mut app)
+            let id = app.chat.journal.name.strip_suffix(".jsonl")?.clone()
+            for restored in [false, true] {
+                if restored {
+                    submit(mut app, "/new", false)
+                    resume_by_id(mut app, id)?
+                }
+                on_key(mut app, .Up)
+                assert app.chat.editor.text == body && !suggesting(app)
+                if restored { on_key(mut app, .Up) }
+                on_key(mut app, .Enter)
+                assert app.chat.id == bob && app.chat.screen == .Chat && !peers_busy(app)
+                assert app.chat.session.busy() && app.chat.editor.text.is_empty() && app.chat.history_offset == 0
+                assert app.chat.session.history[5] is .Message(m) && m.content == body
+                receive(mut app, .Model(ai.Completion { text: "ok", usage: .None }))
+                schedule(mut app)
+            }
+        }
+    }
+}
+
 test "steering appears before a peer message in both the model history and the live transcript" {
     provide { std.sys.Host, std.os.Libc } {
         let app = sample_app()
