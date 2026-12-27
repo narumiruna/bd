@@ -2,7 +2,7 @@ namespace tui
 
 // Math bodies only. The caller owns delimiters, Markdown and literal fallback.
 // See latex_symbols.blood for the Pi TUI attribution and license.
-priv fn latex(source: str, display: bool) -> Option<str> {
+priv fn latex(source: str, display: bool, cols: u64 = std.u64.MAX) -> Option<str> {
     if source.len() > 16384 { return .None }
     // Reserve C0 markers for box references and operator boundaries. They can
     // neither be supplied by the input nor survive the final layout pass.
@@ -12,7 +12,7 @@ priv fn latex(source: str, display: bool) -> Option<str> {
     let p = Latex { source: source.replace("\r\n", "\n"), display }
     let raw = p.sequence(0) ?? return .None
     if p.fences != 0 { return .None }
-    let result = latex_finish(raw, p.boxes) ?? return .None
+    let result = latex_finish(raw, p.boxes, display, cols) ?? return .None
     if result.is_empty() || result.len() > LATEX_LIMIT { return .None }
     let lines: u64 = 1
     for c in result.chars() {
@@ -98,7 +98,8 @@ priv fn Latex.sequence(mut p: Latex, stop: u8) -> str fails { BadLatex } {
         } else if std.text.is_ascii_space(c) {
             p.space()
             out.push(" ")
-        } else if c == '=' || c == '<' || c == '>' {
+        } else if c == '=' || c == '<' || c == '>' ||
+            ((c == '+' || c == '-') && p.display && p.depth == 1 && latex_binary_sign(out, p.boxes)) {
             out.push(" ${p.take_char()?} ")
         } else if c == '&' || c == '~' {
             if c == '~' { out.push(" ") }
@@ -112,6 +113,16 @@ priv fn Latex.sequence(mut p: Latex, stop: u8) -> str fails { BadLatex } {
     }
     p.depth -= 1
     out
+}
+
+// Keep unary signs and exponents compact. Only space arithmetic in the
+// display row, not in indices, text, or a fraction's numerator/denominator.
+priv fn latex_binary_sign(out: str, boxes: Vec<LatexBox>) -> bool {
+    let s = std.text.trim_end_view(out)
+    if s.is_empty() || out.ends_with("\n") { return false }
+    let last = std.text.decode_char(s, s.floor_char_boundary(s.len() - 1)).c
+    if last == 2 { return !boxes.is_empty() && !boxes[boxes.len() - 1].operator }
+    std.text.is_alphanumeric(last) || last == ')' || last == ']' || last == '}'
 }
 
 priv fn Latex.argument(mut p: Latex, linear: bool = false) -> str fails { BadLatex } {
@@ -369,6 +380,7 @@ priv fn Latex.command(mut p: Latex, cmd: str) -> str fails { BadLatex } {
             else if p.fences == 0 { fail BadLatex {} }
             else if cmd == "right" { p.fences -= 1 }
             if p.peek() == '.' { p.at += 1 }
+            else if p.display && cmd == "middle" && p.peek() == '|' { p.at += 1; return "∣" }
             ""
         },
         "{" | "}" | "$$" | "%" | "#" | "_" | "&" => cmd.clone(),

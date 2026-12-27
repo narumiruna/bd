@@ -1,0 +1,109 @@
+namespace tui
+
+@derive(Copy)
+priv enum LatexBreak { Never, Relation, Sum }
+
+priv fn latex_chunk(mut parts: Vec<LatexBox>, move text: str, cut: LatexBreak = .Never) {
+    if text.is_empty() { return }
+    let width = std.text.str_width(text)
+    parts.push(LatexBox { lines: [move text], width, cut })
+}
+
+// A fence spans its own contents, not the tallest box elsewhere on the line.
+priv fn latex_edge(mark: str, above: u64, below: u64) -> LatexBox {
+    let (top, middle, bottom) = match mark {
+        "(" => ("⎛", "⎜", "⎝"), ")" => ("⎞", "⎟", "⎠"),
+        "[" => ("⎡", "⎢", "⎣"), "]" => ("⎤", "⎥", "⎦"),
+        "{" => ("⎧", "⎪", "⎩"), "}" => ("⎫", "⎪", "⎭"),
+        "‖" => ("║", "║", "║"),
+        _ => ("│", "│", "│"),
+    }
+    let edge = LatexBox { width: 1, base: above }
+    for i in 0..=above + below {
+        let glyph = if i == 0 { top } else if i == above + below { bottom }
+            else if i == above && mark == "{" { "⎨" } else if i == above && mark == "}" { "⎬" }
+            else { middle }
+        edge.lines.push(glyph.clone())
+    }
+    edge
+}
+
+priv fn latex_close(mut parts: Vec<LatexBox>, start: u64, right: str) {
+    let above: u64 = 0
+    let below: u64 = 0
+    for i in start + 1..parts.len() {
+        let part = parts[i]
+        above = std.num.max(above, part.base)
+        below = std.num.max(below, part.lines.len() - part.base - 1)
+    }
+    if above + below == 0 { latex_chunk(mut parts, right.clone()); return }
+    let left = latex_edge(parts[start].lines[0], above, below)
+    // A stacked fraction already has a space on each side of its rule.
+    let first = parts[start + 1]
+    if !first.lines[first.base].starts_with(" ") { left.width += 1 }
+    let last = parts.len() - 1
+    if !parts[last].operator && !parts[last].lines[parts[last].base].ends_with(" ") { parts[last].width += 1 }
+    parts[start] = move left
+    parts.push(latex_edge(right, above, below))
+}
+
+// Box references have already been resolved. Split only at the outer level:
+// indices, numerators, limits and parenthesized expressions stay together.
+priv fn latex_row_text(text: str, mut parts: Vec<LatexBox>, mut fences: Vec<u64>) fails { BadLatex } {
+    let at: u64 = 0
+    let start: u64 = 0
+    let cut = LatexBreak.Never
+    while at < text.len() {
+        let glyph = std.text.cluster_in(text, at, text.len())
+        let mark = text[at..glyph.end].clone()
+        let bar = mark == "|" || mark == "‖"
+        let close = bar && !fences.is_empty() && parts[fences[fences.len() - 1]].lines[0] == mark
+        if (bar && !close) || mark == "(" || mark == "[" || mark == "{" {
+            if fences.len() >= LATEX_DEPTH { fail BadLatex {} }
+            latex_chunk(mut parts, text[start..at].clone(), cut)
+            fences.push(parts.len())
+            latex_chunk(mut parts, move mark)
+            start = glyph.end
+            cut = .Never
+        } else if close || (!fences.is_empty() && (mark == ")" || mark == "]" || mark == "}")) {
+            latex_chunk(mut parts, text[start..at].clone(), cut)
+            latex_close(mut parts, fences.pop() ?? fail BadLatex {}, mark)
+            start = glyph.end
+            cut = .Never
+        } else if fences.is_empty() {
+            let before: LatexBreak = match mark {
+                "=" | "<" | ">" | "≤" | "≥" | "≠" | "≈" | "≡" | "⇒" | "⇔" | "→" => LatexBreak.Relation,
+                "+" | "-" | "±" if (at == start && !parts.is_empty() && !parts[parts.len() - 1].operator) ||
+                    latex_binary_sign(text[0..at], parts) => .Sum,
+                _ => .Never,
+            }
+            if !(before is .Never) {
+                latex_chunk(mut parts, text[start..at].clone(), cut)
+                start = at
+                cut = before
+            }
+        }
+        at = glyph.end
+    }
+    latex_chunk(mut parts, text[start..text.len()].clone(), cut)
+}
+
+// Prefer a new line at a relation. If a single side is too long, use its
+// last fitting additive term. A continuation starts with its operator.
+priv fn latex_row_end(parts: Vec<LatexBox>, start: u64, cols: u64) -> u64 {
+    if cols == std.u64.MAX { return parts.len() }
+    let relation = start
+    let sum = start
+    let width: u64 = 0
+    for i in start..parts.len() {
+        let part = parts[i]
+        if part.cut is .Relation { relation = i }
+        if part.cut is .Sum { sum = i }
+        width += part.width
+        if width <= cols || (width == cols + 1 && part.lines[part.base].ends_with(" ")) { continue }
+        if relation > start { return relation }
+        if sum > start { return sum }
+        break
+    }
+    parts.len()
+}

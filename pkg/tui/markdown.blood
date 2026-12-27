@@ -10,7 +10,13 @@ priv struct Span { start: u64, end: u64, style: Style }
 @derive(Copy)
 priv enum Surface { Reply, Preview, Prompt }
 
-priv struct Illustration { start: u64, end: u64, width: u64, height: u64, source: str, diagram: bool }
+@derive(Copy)
+priv enum IllustrationKind { Math, Diagram, DiagramPreview }
+
+priv struct Illustration { start: u64, end: u64, width: u64, height: u64, source: str, kind: IllustrationKind, margin: str = "" }
+
+@derive(Copy)
+priv struct InlineMath { start: u64, bytes: u64 }
 
 priv struct Markdown {
     surface: Surface = .Reply
@@ -18,6 +24,7 @@ priv struct Markdown {
     text: str = ""
     spans: Vec<Span> = []
     art: Vec<Illustration> = []
+    math: Vec<InlineMath> = []
     nodes: Map<u64, NodeStyle> = Map.new()
     lists: Map<u64, u64> = Map.new()
     prose: Vec<u64> = []
@@ -30,14 +37,14 @@ priv fn styled(mut doc: Markdown, text: str, style: Style) {
     doc.spans.push(Span { start, end: doc.text.len(), style })
 }
 
-priv fn illustration(mut doc: Markdown, start: u64, move source: str, diagram: bool) {
+priv fn illustration(mut doc: Markdown, start: u64, move source: str, kind: IllustrationKind) {
     let width: u64 = 0
     let body = doc.text[start..doc.text.len()].clone()
     let rows = body.split_views("\r\n")
     for row in rows {
         width = std.num.max(width, std.text.str_width(row))
     }
-    doc.art.push(Illustration { start, end: doc.text.len(), width, height: rows.len(), source, diagram })
+    doc.art.push(Illustration { start, end: doc.text.len(), width, height: rows.len(), source, kind })
 }
 
 priv fn web(target: str) -> bool {
@@ -46,7 +53,7 @@ priv fn web(target: str) -> bool {
 
 priv fn Markdown.link(mut doc: Markdown, name: str, target: str, literal: str) {
     if !name.is_empty() && web(target) && !target.contains(" ") && !target.contains("(") {
-        styled(mut doc, math_text(name, doc.options.latex), .Link)
+        styled_math(mut doc, name, .Link)
         doc.text.push(" ($target)")
     } else if !name.is_empty() && name == target && !name.starts_with("/") &&
         !name.contains(":") && !name.contains("(") && !name.starts_with("#") {
@@ -74,6 +81,7 @@ priv fn inline_text(mut doc: Markdown, line: str) {
             if inline_formula(line, at) is .Some(f) {
                 doc.text.push(line[plain_start..at])
                 if doc.options.latex && latex(line[f.body..f.close], false) is .Some(formula) && !formula.contains("\n") {
+                    doc.math.push(InlineMath { start: doc.text.len(), bytes: formula.len() })
                     doc.text.push(formula)
                 } else { doc.text.push(line[at..f.end]) }
                 at = f.end
@@ -124,7 +132,7 @@ priv fn inline_text(mut doc: Markdown, line: str) {
         if c == 42 && (body.starts_with(" ") || body.ends_with(" ")) { continue }
         doc.text.push(line[plain_start..start])
         if c == 96 { styled(mut doc, body, .Code) }
-        else { styled(mut doc, math_text(body, doc.options.latex), if n == 2 { .Bold } else { .Italic }) }
+        else { styled_math(mut doc, body, if n == 2 { .Bold } else { .Italic }) }
         plain_start = at
     }
     doc.text.push(line[plain_start..line.len()])
@@ -139,7 +147,7 @@ priv fn Markdown.block(mut doc: Markdown, line: str) {
     let n: u64 = 0
     while n < line.len() && line.byte(n) == 35 { n += 1 }
     if n > 0 && n <= 6 && n < line.len() && line.byte(n) == 32 {
-        styled(mut doc, math_text(line[n + 1..line.len()], doc.options.latex), .Heading)
+        styled_math(mut doc, line[n + 1..line.len()], .Heading)
         return
     }
     let offset: u64 = 0
@@ -305,6 +313,7 @@ priv fn Markdown.table(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u
         let base = doc.text.len()
         if i < count && cells[i].spans.is_empty() { styled(mut doc, cells[i].text, .Bold) }
         else { doc.text.push(cells[i].text) }
+        for item in cells[i].math { doc.math.push(InlineMath { start: base + item.start, bytes: item.bytes }) }
         for span in cells[i].spans {
             doc.spans.push(Span { start: base + span.start, end: base + span.end, style: span.style })
         }

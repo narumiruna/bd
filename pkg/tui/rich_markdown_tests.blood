@@ -41,9 +41,64 @@ test "display math uses stacked layout on its own lines and survives reflow" {
     log.push_markdown("", "before\n$formula\nafter")
     let wide = log.render(12, 30)
     assert wide.contains("E = ────────") && !wide.contains("\\[")
-    let narrow = log.render(11, 30)
+    let wrapped = log.render(10, 30)
+    assert wrapped.contains("= ────────") && !wrapped.contains("\\[")
+    let narrow = log.render(9, 30)
     assert narrow.contains("\\[") && narrow.contains("\\]") && !narrow.contains("──")
     assert wide == log.render(12, 30) && wide.starts_with("before\r\n") && wide.ends_with("after")
+}
+
+test "a difference quotient wraps as two intact expressions and restores the original layout on resize" {
+    let body = r"\left|\frac{F(x_0+h)-F(x_0)}{h}-f(x_0)\right|=\left|\frac{1}{h}\int_{x_0}^{x_0+h}(f(t)-f(x_0))\,dt\right|\le\varepsilon."
+    let source = "  \\[\n$body\n\\] "
+    let log = Transcript.new()
+    log.append_preview("bd", source)
+    let preview = log.render(40, 20)
+    assert preview.contains("= │ ─  ∫") && !preview.contains("\\frac")
+    log.push_markdown("bd", "before\n$source\nafter")
+    let wide = log.render(80, 20)
+    assert wide.contains("│ = │") && wide.contains("≤ ε.")
+    let widths: Vec<u64> = [36, 40, 48]
+    for cols in widths {
+        let small = log.render(cols, 20)
+        assert small.contains("│ ───────────── - f(x₀) │") && small.contains("= │ ─  ∫")
+        assert !small.contains("\\frac") && small.contains("before") && small.ends_with("after")
+        assert log.narrow.len() == 6
+    }
+    let _ = log.render_scrollable(40, 4)
+    log.page(true)
+    let _ = log.render(1, 5)
+    log.follow()
+    assert log.render(80, 20) == wide
+    let prompt = Transcript.new()
+    prompt.push_prompt("$$$$${body}$$$$")
+    let view = prompt.render(40, 20)
+    assert view.contains("▌ │") && view.contains("  = │ ─  ∫") && !view.contains("\\frac")
+}
+
+test "inline formulas wrap as units in replies, formatted text and the live tail" {
+    let log = Transcript.new()
+    log.append_preview("bd", "中文 $$x^")
+    log.append_preview("bd", "2+y$$。")
+    assert log.render(10, 10).contains("\r\n${COMMAND}x²+y。")
+    log.push_markdown("", r"中文 $x^2+y$。")
+    assert log.live_math.is_empty()
+    assert log.render(10, 10) == "中文 \r\nx²+y。"
+    assert log.render(11, 10) == "中文 x²+y。"
+    assert log.render(7, 10) == "中文 \r\nx²+y。"
+    let list = Transcript.new()
+    list.push_markdown("", r"- ab $x^2+y$")
+    assert list.render(7, 10) == "• ab \r\n  x²+y"
+    let bold = Transcript.new()
+    bold.push_markdown("", r"abc **$x^2+y$**")
+    assert bold.render(7, 10) == "abc \r\n${sgr(.Bold)}x²+y$RESET"
+    let prompt = Transcript.new()
+    prompt.push_prompt("hi\n中文 $$x^2+y$$。")
+    assert prompt.render(9, 10).contains("\r\n   ${sgr(.Primary)}x²+y。")
+    let tiny = Transcript.new()
+    tiny.push_markdown("", r"文$x^2+y$")
+    let _ = tiny.render(2, 15)
+    assert tiny.starts.len() == 3
 }
 
 test "Mermaid detects the fence language and metadata but never turns nested code into art" {

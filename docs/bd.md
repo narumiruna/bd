@@ -159,7 +159,7 @@ Both modes start in the original project directory, with your permissions, no st
 
 `bd` draws LaTeX math and Mermaid diagrams with Unicode characters in the terminal. You do not need Pi, Node.js, a browser or a TeX installation. Rendering changes only the display of submitted prompts and assistant replies. The editor, input history, saved messages and model requests keep the original text. Tool output stays literal.
 
-- **LaTeX** is on by default. Use `$x^2$` or `\(x^2\)` for inline math, including in lists and tables. For display math, put `$$…$$` or `\[…\]` on its own line or across lines. Display math can stack fractions and operator limits, and align matrices, cases and equations. Use backticks to show literal delimiters. This is a math renderer, not a full TeX engine.
+- **LaTeX** is on by default. Use `$x^2$` or `\(x^2\)` for inline math, including in lists and tables. For display math, put `$$…$$` or `\[…\]` on its own line or across lines. Display math can stack fractions and operator limits, stretch paired delimiters around tall expressions, and align matrices, cases and equations. Use backticks to show literal delimiters. This is a math renderer, not a full TeX engine.
 - **Mermaid** accepts a fenced code block with the language `mermaid`. Supported families are `flowchart` (also `graph`), `stateDiagram` (also `stateDiagram-v2`), `classDiagram`, `erDiagram`, `sequenceDiagram`, `pie`, `mindmap`, `timeline`, `gitGraph` and `gantt`. Use `classDef` for node colors and bold text. On recognized terminals, `click` and `link` can make node labels in replies into HTTP or HTTPS links. `bd` does not run callbacks or fetch the links.
 
 For example, paste this prompt into `bd`:
@@ -177,7 +177,9 @@ flowchart LR
 ```
 ````
 
-If a display formula or diagram is too wide, `bd` shows the source. Widen the terminal to see the layout again. Unsupported syntax can also show as source. For a partially parsed flowchart or state diagram, the completed reply shows the source and a warning. Dense graphs can have overlapping paths. Class and entity diagrams use top-down layouts. Gantt supports day durations relative to one start date or a preceding task.
+If an inline formula fits on the next line, `bd` moves it there instead of splitting it. For wide display formulas, `bd` first tries to break before a relation such as `=` or `≤`, then before `+` or `-`. It keeps fractions and grouped expressions together. If a formula or diagram still does not fit, `bd` shows the source. Widen the terminal to restore the layout.
+
+Unsupported syntax can also show as source. For a partially parsed flowchart or state diagram, the completed reply shows the source and a warning. Dense graphs can have overlapping paths. Class and entity diagrams use top-down layouts. Gantt supports day durations relative to one start date or a preceding task.
 
 In `/settings`, select **LaTeX** → **On** or **Off**, or **Mermaid** → **Streaming** (default), **Final** or **Off**. Streaming previews diagrams as the reply arrives. Final waits for a completed reply. Off shows the source. Previews longer than 64 KiB use literal text until completion. A setting applies to new messages and to conversations you reopen with `/resume`.
 

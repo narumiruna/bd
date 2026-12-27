@@ -7,6 +7,8 @@ priv struct LatexBox {
     width: u64 = 0
     base: u64 = 0
     matrix: bool = false
+    operator: bool = false
+    cut: LatexBreak = .Never
 }
 
 // Resolve named-operator boundaries (\x03 and \x04) only after scripts and
@@ -50,8 +52,9 @@ priv fn latex_pad(value: str, width: u64, center: bool = false) -> str {
 // Read the already laid-out children exactly once, from left to right. Text
 // next to a fraction or limit uses that box's own padding. Matrices keep the
 // caller's spaces, and sentence-final periods attach to their bottom line.
-priv fn latex_parts(line: str, boxes: Vec<LatexBox>) -> Vec<LatexBox> fails { BadLatex } {
+priv fn latex_parts(line: str, boxes: Vec<LatexBox>, display: bool) -> Vec<LatexBox> fails { BadLatex } {
     let parts: Vec<LatexBox> = []
+    let fences: Vec<u64> = []
     let at: u64 = 0
     let matrix = false
     while at < line.len() {
@@ -74,14 +77,13 @@ priv fn latex_parts(line: str, boxes: Vec<LatexBox>) -> Vec<LatexBox> fails { Ba
         if start > at {
             let slice = line[at..start]
             let left = matrix && slice.starts_with(" ")
-            let right = part.matrix && slice.ends_with(" ")
+            let right = (part.matrix || part.operator) && slice.ends_with(" ")
             let text = if left { " " } else { "" }
             text.push(slice.trim())
             if right && text != " " { text.push(" ") }
-            if !text.is_empty() {
-                let width = std.text.str_width(text)
-                parts.push(LatexBox { lines: [move text], width })
-            }
+            if display {
+                latex_row_text(text, mut parts, mut fences)?
+            } else { latex_chunk(mut parts, move text) }
         }
         matrix = part.matrix
         if start < line.len() { parts.push(move part) }
@@ -90,39 +92,49 @@ priv fn latex_parts(line: str, boxes: Vec<LatexBox>) -> Vec<LatexBox> fails { Ba
     parts
 }
 
-priv fn latex_layout(raw: str, boxes: Vec<LatexBox>) -> LatexBox fails { BadLatex } {
+priv fn latex_layout(raw: str, boxes: Vec<LatexBox>, display: bool = false, cols: u64 = std.u64.MAX) -> LatexBox fails { BadLatex } {
     let text = latex_normalize(raw)
     let result = LatexBox {}
     let bytes: u64 = 0
     for line in text.split_views("\n") {
-        let parts = latex_parts(line, boxes)?
-        let base: u64 = 0
-        let below: u64 = 0
-        let width: u64 = 0
-        for part in parts {
-            base = std.num.max(base, part.base)
-            below = std.num.max(below, part.lines.len() - part.base - 1)
-            width += part.width
-        }
-        let height = base + 1 + below
-        if result.lines.len() + height > LATEX_LINES || width * height > LATEX_LIMIT { fail BadLatex {} }
-        if result.lines.is_empty() { result.base = base }
-        for row in 0..height {
-            let out = ""
-            for part in parts {
-                let y = row + part.base
-                if y >= base && y - base < part.lines.len() {
-                    out.push(latex_pad(part.lines[y - base], part.width))
-                } else { out.push(std.text.repeat(" ", part.width)) }
-            }
-            bytes += out.len()
-            if bytes > LATEX_LIMIT { fail BadLatex {} }
-            let trimmed = std.text.trim_end(out)
-            result.width = std.num.max(result.width, std.text.str_width(trimmed))
-            result.lines.push(move trimmed)
+        let parts = latex_parts(line, boxes, display)?
+        let start: u64 = 0
+        while true {
+            let end = latex_row_end(parts, start, cols)
+            latex_row(mut result, parts.view_of()[start..end], mut bytes)?
+            if end == parts.len() { break }
+            start = end
         }
     }
     result
+}
+
+priv fn latex_row(mut result: LatexBox, parts: [LatexBox], mut bytes: u64) fails { BadLatex } {
+    let base: u64 = 0
+    let below: u64 = 0
+    let width: u64 = 0
+    for part in parts {
+        base = std.num.max(base, part.base)
+        below = std.num.max(below, part.lines.len() - part.base - 1)
+        width += part.width
+    }
+    let height = base + 1 + below
+    if result.lines.len() + height > LATEX_LINES || width * height > LATEX_LIMIT { fail BadLatex {} }
+    if result.lines.is_empty() { result.base = base }
+    for row in 0..height {
+        let out = ""
+        for part in parts {
+            let y = row + part.base
+            if y >= base && y - base < part.lines.len() {
+                out.push(latex_pad(part.lines[y - base], part.width))
+            } else { out.push(std.text.repeat(" ", part.width)) }
+        }
+        bytes += out.len()
+        if bytes > LATEX_LIMIT { fail BadLatex {} }
+        let trimmed = std.text.trim_end(out)
+        result.width = std.num.max(result.width, std.text.str_width(trimmed))
+        result.lines.push(move trimmed)
+    }
 }
 
 // The center row is a rule, an operator, or blank space for a script pair.
@@ -143,7 +155,7 @@ priv fn latex_stack(upper: str, lower: str, op: str, fraction: bool, boxes: Vec<
         width += 1
     }
     if width * (above.lines.len() + below.lines.len() + 1) > LATEX_LIMIT { fail BadLatex {} }
-    let result = LatexBox { width, base: above.lines.len() }
+    let result = LatexBox { width, base: above.lines.len(), operator: !op.is_empty() }
     let content = if center && !fraction { width - 1 } else { width }
     for line in above.lines { result.lines.push(latex_pad(line, content, center)) }
     result.lines.push(move middle)
@@ -151,9 +163,9 @@ priv fn latex_stack(upper: str, lower: str, op: str, fraction: bool, boxes: Vec<
     result
 }
 
-priv fn latex_finish(raw: str, boxes: Vec<LatexBox>) -> str fails { BadLatex } {
-    if boxes.is_empty() { return latex_normalize(raw).replace("\n", "\r\n") }
-    let result = latex_layout(raw, boxes)?
+priv fn latex_finish(raw: str, boxes: Vec<LatexBox>, display: bool, cols: u64) -> str fails { BadLatex } {
+    if boxes.is_empty() && cols == std.u64.MAX { return latex_normalize(raw).replace("\n", "\r\n") }
+    let result = latex_layout(raw, boxes, display, cols)?
     let indent = std.u64.MAX
     for line in result.lines {
         if line.is_empty() { continue }
@@ -161,6 +173,7 @@ priv fn latex_finish(raw: str, boxes: Vec<LatexBox>) -> str fails { BadLatex } {
         while n < line.len() && line.byte(n) == ' ' { n += 1 }
         indent = std.num.min(indent, n)
     }
+    if result.width > cols && result.width - cols > indent { fail BadLatex {} }
     let out = ""
     for i in 0..result.lines.len() {
         if i > 0 { out.push("\r\n") }

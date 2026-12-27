@@ -10,6 +10,7 @@ pub struct Transcript {
     priv nodes: Map<u64, NodeStyle> = Map.new()
     priv web_links: bool = false
     priv art: Map<u64, Illustration> = Map.new()
+    priv math: Map<u64, u64> = Map.new()
     priv narrow: Map<u64, str> = Map.new()
     priv tools: Map<u64, u64> = Map.new()
     priv activities: Map<u64, ToolRow> = Map.new()
@@ -28,6 +29,7 @@ pub struct Transcript {
     priv live: str = ""
     priv live_source: str = ""
     priv live_art: Vec<u64> = []
+    priv live_math: Map<u64, u64> = Map.new()
     priv message_end: u64 = 0
     priv starts: Vec<u64> = []
     priv latest: u64 = 0
@@ -48,12 +50,25 @@ pub fn Transcript.pending(t: Transcript) -> u64 { t.updates }
 pub fn Transcript.file_links(mut t: Transcript, root: str) { t.link_root = root.clone() }
 pub fn Transcript.diagram_links(mut t: Transcript, enabled: bool) { t.web_links = enabled }
 
-// The canonical bytes always contain the wide layout. Index rows of the
-// alternate source separately so resizes do not rewrite later byte anchors.
+// A display block always has a pair of two-byte delimiters. Re-layout the
+// body without a prompt prefix and put the prefix back on the finished rows.
+priv fn narrow_text(block: Illustration, cols: u64) -> str {
+    let margin = std.text.str_width(block.margin)
+    let source = block.source.clone()
+    if block.kind is .Math && cols > margin {
+        let raw = std.text.trim_view(block.source)
+        if latex(raw[2..raw.len() - 2], true, cols - margin) is .Some(wrapped) { source = move wrapped }
+    }
+    if !block.margin.is_empty() { source = "${block.margin}${source.replace("\r\n", "\r\n  ")}" }
+    if block.kind is .Diagram { source.push("\r\nMermaid diagram not rendered: needs ${block.width} columns, $cols available") }
+    source
+}
+
+// The canonical bytes always contain the wide layout. Index alternate rows
+// separately so resizes do not rewrite later byte anchors.
 priv fn narrow_block(block: Illustration, cols: u64, mut starts: Vec<u64>, mut narrow: Map<u64, str>) {
     let at = block.start
-    let source = block.source.clone()
-    if block.diagram { source.push("\r\nMermaid diagram not rendered: needs ${block.width} columns, $cols available") }
+    let source = narrow_text(block, cols)
     source.push("\r\n")
     let pos: u64 = 0
     while pos < source.len() {
@@ -70,6 +85,19 @@ priv fn narrow_block(block: Illustration, cols: u64, mut starts: Vec<u64>, mut n
         starts.push(at + start * (block.end - at) / source.len())
         if pos < source.len() && source.byte(pos) == 13 { pos += 2 }
     }
+}
+
+// Keep a short formula with its punctuation when both fit the next row.
+// An expression wider than a whole row still wraps by grapheme.
+priv fn wrap_math(text: str, math: Map<u64, u64>, at: u64, left: u64, cols: u64) -> bool {
+    if math.is_empty() || left >= cols { return false }
+    let end = at + (math.lookup(at) ?? return false)
+    let width = std.text.str_width_range(text, at, end)
+    if width > left { return width <= cols }
+    if left - width >= 2 || end == text.len() { return false }
+    let next = std.text.cluster_in(text, end, text.len())
+    if width + next.width <= left || width + next.width > cols { return false }
+    ".,;:!?。，、：；？！".contains(text[end..next.end])
 }
 
 priv fn Transcript.wrap(mut t: Transcript, start: u64) {
@@ -103,6 +131,7 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
         if !t.expanded && t.tools.lookup(at) is .Some(stop) { at = stop; continue }
         let margin: u64 = if (prose || at < art_margin_end) && t.cols >= 60 { 2 } else { 0 }
         let left = if prose { std.num.min(112, t.cols - margin) } else { t.cols - margin }
+        let line_width = left
         if margin > 0 { t.indents.insert(at, margin) }
         if indent > 0 && !url && indent < left && std.text.cluster_in(t.text, at, t.text.len()).width <= left - indent {
             t.indents.insert(at, margin + indent)
@@ -118,6 +147,7 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
                 url = false
                 break
             }
+            if at != row && line_width > indent && wrap_math(t.text, t.math, at, left, line_width - indent) { break }
             let glyph = std.text.cluster_in(t.text, at, t.text.len())
             if glyph.width > left && at != row { break }
             if indent > 0 {
@@ -163,6 +193,7 @@ priv fn Transcript.wrap_tail(mut t: Transcript, offset: u64) {
         let left = t.cols
         while at < t.live.len() {
             if t.live.byte(at) == 13 { at += 2; break }
+            if at != row && wrap_math(t.live, t.live_math, at, left, t.cols) { break }
             let glyph = std.text.cluster_in(t.live, at, t.live.len())
             if glyph.width > left && at != row { break }
             left -= std.num.min(left, glyph.width)
@@ -207,6 +238,7 @@ pub fn Transcript.push_prompt(mut t: Transcript, text: str, tag: str = "", optio
     let doc = markdown(text, options, .Prompt)
     let offset: u64 = 0
     let index: u64 = 0
+    let math: u64 = 0
     for line in doc.text.split_views("\r\n") {
         if offset > 0 {
             t.text.push("\r\n")
@@ -219,9 +251,12 @@ pub fn Transcript.push_prompt(mut t: Transcript, text: str, tag: str = "", optio
             let margin = t.text[pos..t.text.len()].clone()
             let body = doc.text[offset..block.end]
             let stop = t.text.len() + body.len() + block.height * 2
-            let source = "${margin}${block.source.replace("\r\n", "\r\n  ")}"
-            t.art.insert(pos, Illustration { start: pos, end: stop, width: block.width + std.text.str_width(margin), height: block.height, source, diagram: block.diagram })
+            t.art.insert(pos, Illustration { start: pos, end: stop, width: block.width + std.text.str_width(margin), margin, ..block.clone() })
             index += 1
+        }
+        while math < doc.math.len() && doc.math[math].start < offset + line.len() {
+            t.math.insert(t.text.len() + doc.math[math].start - offset, doc.math[math].bytes)
+            math += 1
         }
         t.text.push(line)
         offset += line.len() + 2
@@ -287,6 +322,7 @@ pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str, options:
     while end > begin && (text.byte(end - 1) == 10 || text.byte(end - 1) == 13) { end -= 1 }
     let doc = markdown(text[begin..end], options)
     t.add_art(move doc.art, base, false)
+    for item in doc.math { t.math.insert(base + item.start, item.bytes) }
     doc.nodes.for_each { pos, node => t.nodes.insert(base + pos, node.clone()) }
     t.text.push(doc.text)
     for span in doc.spans {
@@ -594,6 +630,7 @@ priv fn Transcript.begin_live(mut t: Transcript, message: bool) {
 priv fn Transcript.clear_live_art(mut t: Transcript) {
     for pos in t.live_art { let _ = t.art.remove(pos) }
     t.live_art.clear()
+    t.live_math.clear()
 }
 
 // A fence language may be divided between arbitrary deltas. Do not switch
@@ -635,6 +672,7 @@ pub fn Transcript.append_preview(mut t: Transcript, tag: str, delta: str, option
                 t.live_source = ""
             }
             t.add_art(move doc.art, base + body, true)
+            for item in doc.math { t.live_math.insert(body + item.start, item.bytes) }
         } else {
             t.live.push(t.live_source)
             t.live_source = ""
