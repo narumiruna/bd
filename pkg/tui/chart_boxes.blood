@@ -1,0 +1,197 @@
+namespace tui
+
+// Build a forest in declaration order. Repeated vertices (including back
+// edges) get a compact, labelled reference instead of a second subtree.
+priv struct BoxTree {
+    node: u64
+    reference: bool
+    frame: u64
+    width: u64
+    children: Vec<BoxTree> = []
+}
+
+priv fn box_tree(g: BoxGraph, node: u64, mut seen: Set<u64>, depth: u64) -> Option<BoxTree> {
+    if depth > 32 { return .None }
+    let b = g.nodes[node]
+    let reference = !seen.insert(node)
+    let frame = std.text.str_width(b.name) + 4
+    if reference { frame += 2 }
+    else {
+        frame = std.num.max(frame, std.text.str_width(b.annotation)+4)
+        for field in b.fields { frame = std.num.max(frame, std.text.str_width(field)+4) }
+        for method in b.methods { frame = std.num.max(frame, std.text.str_width(method)+4) }
+    }
+    let tree = BoxTree { node, reference, frame, width: frame }
+    if !reference {
+        let total: u64 = 0
+        for edge in b.edges {
+            let .Some(child) = box_tree(g, edge.to, mut seen, depth+1) else { return .None }
+            let label = std.num.max(std.text.str_width(edge.label),
+                std.num.max(std.text.str_width(edge.from_card), std.text.str_width(edge.to_card)))
+            child.width = std.num.max(child.width, label*2+3)
+            if total > 0 { total += 3 }
+            total += child.width
+            tree.children.push(move child)
+        }
+        tree.width = std.num.max(tree.width,total)
+    }
+    if tree.width > 1024 { return .None }
+    .Some(move tree)
+}
+
+// Subtrees occupy disjoint column intervals. Append in x order to each
+// row, so a multi-cell grapheme never needs to be cut or overwritten.
+priv struct BoxRow { text: str = "", cells: u64 = 0, spans: Vec<FlowRegion> = [] }
+priv struct BoxCanvas { rows: Vec<BoxRow> = [], size: u64 = 0, full: bool = false }
+
+priv fn BoxCanvas.put(mut c: BoxCanvas, y: u64, x: u64, text: str, id: str = "", border: bool = true) {
+    if c.full { return }
+    if c.rows.len() <= y {
+        c.rows.reserve(y+1-c.rows.len())
+        while c.rows.len() <= y { c.rows.push(BoxRow {}) }
+    }
+    let start = c.rows[y].cells
+    if x < start || c.size + text.len() + x-start > 65536 { c.full = true; return }
+    c.size += text.len() + x-start
+    c.rows[y].text.push(std.text.repeat(" ", x-start))
+    let at = c.rows[y].text.len()
+    c.rows[y].text.push(text)
+    c.rows[y].cells = x + std.text.str_width(text)
+    if !id.is_empty() {
+        c.rows[y].spans.push(FlowRegion { id: id.clone(), start: at, end: at+text.len(), border })
+    }
+}
+
+priv fn BoxCanvas.content(mut c: BoxCanvas, y: u64, x: u64, frame: u64, id: str, value: str, center: bool) {
+    let width = std.text.str_width(value)
+    let pad = if center { (frame-width)/2 } else { 2 }
+    c.put(y,x,"│",id)
+    c.put(y,x+pad,value,id,false)
+    c.put(y,x+frame-1,"│",id)
+}
+
+priv fn box_border(frame: u64, joint: str) -> str {
+    "${std.text.repeat("─", frame/2-1)}$joint${std.text.repeat("─", frame-frame/2-2)}"
+}
+
+priv fn BoxCanvas.frame(mut c: BoxCanvas, tree: BoxTree, b: ChartBox, center: u64, top: u64, root: bool) -> u64 {
+    let w = tree.frame
+    let x = center - w/2
+    let y = top
+    c.put(y,x,"┌${box_border(w,if root { "─" } else { "┴" })}┐",b.id)
+    y += 1
+    if !tree.reference && !b.annotation.is_empty() {
+        c.content(y,x,w,b.id,b.annotation,true)
+        y += 1
+    }
+    let name = if tree.reference { "↩ ${b.name}" } else { b.name.clone() }
+    c.content(y,x,w,b.id,name,true)
+    y += 1
+    if !tree.reference {
+        for methods in [false,true] {
+            let members = if methods { b.methods } else { b.fields }
+            if members.is_empty() { continue }
+            c.put(y,x,"├${std.text.repeat("─",w-2)}┤",b.id)
+            y += 1
+            for member in members {
+                c.content(y,x,w,b.id,member,false)
+                y += 1
+            }
+        }
+    }
+    c.put(y,x,"└${box_border(w,if tree.children.is_empty() { "─" } else { "┬" })}┘",b.id)
+    y+1
+}
+
+priv fn box_branch(center: u64, xs: Vec<u64>) -> str {
+    let branch = ""
+    let i: u64 = 0
+    for x in xs[0]..=xs[xs.len()-1] {
+        if x == xs[i] {
+            branch.push(if i == 0 { "┌" } else if i+1 == xs.len() { "┐" } else if x == center { "┼" } else { "┬" })
+            i += 1
+        } else { branch.push(if x == center { "┴" } else { "─" }) }
+    }
+    branch
+}
+
+priv fn BoxCanvas.paint(mut c: BoxCanvas, g: BoxGraph, tree: BoxTree, center: u64, top: u64, root: bool) {
+    if c.full { return }
+    let b = g.nodes[tree.node]
+    let y = c.frame(tree,b,center,top,root)
+    if tree.children.is_empty() { return }
+    let xs: Vec<u64> = []
+    let width: u64 = 0
+    for child in tree.children {
+        if width > 0 { width += 3 }
+        width += child.width
+    }
+    let x = center-width/2
+    let labels = false
+    let bottom = false
+    for i in 0..tree.children.len() {
+        let child = tree.children[i]
+        xs.push(x+child.width/2)
+        x += child.width+3
+        let edge = b.edges[i]
+        if !edge.label.is_empty() || !edge.top.is_empty() { labels = true }
+        if !edge.to_card.is_empty() || !edge.bottom.is_empty() { bottom = true }
+    }
+    if xs.len() > 1 {
+        c.put(y,xs[0],box_branch(center,xs))
+        y += 1
+    }
+    for i in 0..tree.children.len() {
+        let at = xs[i]
+        let edge = b.edges[i]
+        let stroke = if edge.dashed { "╎" } else { "│" }
+        let first = if edge.top.is_empty() { stroke.clone() } else { edge.top.clone() }
+        c.put(y,at,first)
+        if !edge.from_card.is_empty() { c.put(y,at+2,edge.from_card) }
+        let row = y+1
+        if labels {
+            c.put(row,at,stroke)
+            if !edge.label.is_empty() { c.put(row,at+2,edge.label) }
+            row += 1
+        }
+        if bottom {
+            c.put(row,at,if edge.bottom.is_empty() { stroke } else { edge.bottom })
+            if !edge.to_card.is_empty() { c.put(row,at+2,edge.to_card) }
+            row += 1
+        }
+        c.paint(g,tree.children[i],at,row,false)
+    }
+}
+
+priv fn chart_box_art(g: BoxGraph, mut labels: Vec<FlowRegion>) -> Option<str> {
+    let seen: Set<u64> = Set.new()
+    let canvas = BoxCanvas {}
+    for cycles in [false,true] {
+        for i in 0..g.nodes.len() {
+            if seen.contains(i) || !cycles && g.nodes[i].targeted { continue }
+            let .Some(tree) = box_tree(g,i,mut seen,0) else { return .None }
+            let top = if canvas.rows.is_empty() { 0 } else { canvas.rows.len()+1 }
+            canvas.paint(g,tree,tree.width/2,top,true)
+            if canvas.full || canvas.size + canvas.rows.len()*2 > 65536 { return .None }
+        }
+    }
+    // Edge labels reserve symmetric space around a stem. Drop any
+    // common left margin before committing the final byte ranges.
+    let margin = canvas.size
+    for row in canvas.rows {
+        if !row.text.is_empty() { margin = std.num.min(margin, row.text.len()-row.text.trim_start_view().len()) }
+    }
+    let out = ""
+    for row in move canvas.rows {
+        if !out.is_empty() { out.push("\r\n") }
+        if row.text.is_empty() { continue }
+        let base = out.len()
+        out.push(row.text[margin..])
+        for span in move row.spans {
+            span.start = span.start-margin+base
+            span.end = span.end-margin+base
+            labels.push(move span)
+        }
+    }
+    .Some(move out)
+}

@@ -1,0 +1,290 @@
+namespace tui
+
+// A label occupies one atom, even if it contains combining characters or
+// double-width glyphs. Wire cells accumulate left/right/up/down bits. This
+// lets branches merge without drawing over a node or splitting a grapheme.
+priv struct FlowCell {
+    text: str = ""
+    columns: u64 = 1
+    mask: u64 = 0
+    stroke: FlowStroke = .Solid
+    node: u64 = 0
+    label: bool = false
+}
+
+priv struct FlowCanvas { width: u64, height: u64, cells: Vec<FlowCell>, failed: bool = false }
+
+priv fn FlowCanvas.put(mut c: FlowCanvas, x: u64, y: u64, text: str, node: u64, label: bool) {
+    if text.is_empty() { return }
+    let columns = std.text.str_width(text)
+    if columns == 0 || x+columns > c.width || x >= c.width || y >= c.height { c.failed = true; return }
+    let at = y*c.width+x
+    if node == 0 && c.cells[at].node != 0 { return }
+    c.cells[at] = FlowCell { text: text.clone(), columns, node, label }
+}
+
+priv fn FlowCanvas.wire(mut c: FlowCanvas, horizontal: bool, a: u64, b: u64, cross: u64, stroke: FlowStroke, node: u64) {
+    let start = std.num.min(a, b)
+    let end = std.num.max(a, b)
+    if start == end { return }
+    if (horizontal && (end >= c.width || cross >= c.height)) ||
+        (!horizontal && (end >= c.height || cross >= c.width)) { c.failed = true; return }
+    let prev: u64 = if horizontal { 1 } else { 4 }
+    let next: u64 = prev * 2
+    for i in start..=end {
+        let at = if horizontal { cross*c.width+i } else { i*c.width+cross }
+        let bits = if i == start { next } else if i == end { prev } else { prev + next }
+        c.cells[at].mask = c.cells[at].mask | bits
+        if node != 0 { c.cells[at].node = node }
+        if c.cells[at].node == 0 { c.cells[at].stroke = stroke }
+    }
+}
+
+priv fn FlowCanvas.box_node(mut c: FlowCanvas, n: FlowNode, id: u64, rect: FlowRect) {
+    let x = rect.x
+    let y = rect.y
+    if n.shape is .Dot { c.put(x, y, n.text, id, true); return }
+    let right = x+rect.w-1
+    let bottom = y+rect.h-1
+    c.wire(true, x, right, y, .Solid, id)
+    c.wire(true, x, right, bottom, .Solid, id)
+    c.wire(false, y, bottom, x, .Solid, id)
+    c.wire(false, y, bottom, right, .Solid, id)
+    if n.shape is .Subroutine | .DoubleCircle {
+        c.wire(false, y, bottom, x+1, .Solid, id)
+        c.wire(false, y, bottom, right-1, .Solid, id)
+    }
+    if n.shape is .Frame && rect.h > 3 { c.wire(true, x, right, y+2, .Solid, id) }
+    let line_y = y+1
+    if n.shape is .Cylinder {
+        c.wire(true, x, right, y+1, .Solid, id)
+        line_y += 1
+    }
+    for line in n.text.split("\n") {
+        let width = std.text.str_width(line)
+        if width > rect.w { c.failed = true; return }
+        c.put(x+(rect.w-width)/2, line_y, line, id, true)
+        line_y += 1
+    }
+}
+
+priv fn flow_glyph(mask: u64, shape: FlowShape, stroke: FlowStroke) -> str {
+    if shape is .Decision | .DoubleCircle {
+        return match mask {
+            3 => "═", 12 => "║", 10 => "╔", 9 => "╗", 6 => "╚", 5 => "╝",
+            7 => "╧", 11 => "╤", 13 => "╢", 14 => "╟", _ => "╬",
+        }
+    }
+    if shape is .Bar || stroke is .Thick {
+        return match mask {
+            1 | 2 | 3 => "━", 4 | 8 | 12 => "┃", 10 => "┏", 9 => "┓", 6 => "┗", 5 => "┛",
+            7 => "┻", 11 => "┳", 13 => "┫", 14 => "┣", _ => "╋",
+        }
+    }
+    if shape is .Rounded | .Pill | .Circle | .Cylinder | .Frame {
+        if mask == 10 { return "╭" }
+        if mask == 9 { return "╮" }
+        if mask == 6 { return "╰" }
+        if mask == 5 { return "╯" }
+    }
+    if shape is .Slant | .BackSlant | .Trapezoid | .Inverted | .Hexagon | .Flag {
+        if mask == 10 { return if shape is .BackSlant | .Inverted | .Flag { "╲" } else { "╱" } }
+        if mask == 9 && !(shape is .Flag) { return if shape is .Slant | .Inverted { "╱" } else { "╲" } }
+        if mask == 6 { return if shape is .Slant | .Trapezoid | .Flag { "╱" } else { "╲" } }
+        if mask == 5 && !(shape is .Flag) { return if shape is .BackSlant | .Trapezoid { "╲" } else { "╱" } }
+    }
+    match mask {
+        0 => " ", 1 | 2 | 3 => if stroke is .Dotted { "┄" } else { "─" },
+        4 | 8 | 12 => if stroke is .Dotted { "┆" } else { "│" },
+        10 => "┌", 9 => "┐", 6 => "└", 5 => "┘", 7 => "┴", 11 => "┬", 13 => "┤", 14 => "├", _ => "┼",
+    }
+}
+
+// Endpoint coordinates are expressed in the local flow axes until paint.
+@derive(Copy)
+priv struct FlowPort { along: u64, across: u64 }
+
+priv fn flow_port(rect: FlowRect, horizontal: bool, high: bool, side: bool) -> FlowPort {
+    let a = if horizontal { rect.x } else { rect.y }
+    let b = if horizontal { rect.y } else { rect.x }
+    let length = if horizontal { rect.w } else { rect.h }
+    let width = if horizontal { rect.h } else { rect.w }
+    if side { return FlowPort { along: a+length/2, across: b+width-1 } }
+    FlowPort { along: if high { a+length-1 } else { a }, across: b+width/2 }
+}
+
+priv fn flow_step(i: u64, high: bool, distance: u64) -> u64 {
+    if high { i+distance } else { i-std.num.min(i, distance) }
+}
+
+priv fn FlowCanvas.head(mut c: FlowCanvas, mut p: FlowPort, tip: str, horizontal: bool, high: bool, side: bool) {
+    if tip.is_empty() { return }
+    if side { p.across += 1 }
+    else { p.along = flow_step(p.along, high, 1) }
+    let low = side || high
+    let glyph = if tip == "o" { "○" } else if tip == "x" { "×" }
+        else if horizontal != side { if low { "◀" } else { "▶" } }
+        else { if low { "▲" } else { "▼" } }
+    if horizontal { c.put(p.along, p.across, glyph, 0, false) }
+    else { c.put(p.across, p.along, glyph, 0, false) }
+}
+
+priv fn FlowCanvas.inline_label(mut c: FlowCanvas, a: u64, b: u64, y: u64, label: str, outside: bool) {
+    if label.is_empty() { return }
+    let width = std.text.str_width(label)
+    let left = std.num.min(a, b)
+    let right = std.num.max(a, b)
+    if outside && right-left < width+4 {
+        if width > c.width { c.failed = true; return }
+        let center = (left+right)/2
+        c.put(std.num.min(center-std.num.min(center, width/2), c.width-width), y+1, label, 0, true)
+        return
+    }
+    if right-left < width+2 { c.failed = true; return }
+    let at = left+(right-left-width)/2
+    c.put(at, y, " $label ", 0, true)
+}
+
+priv fn FlowCanvas.outside(mut c: FlowCanvas, r: FlowRoute, src: FlowPort, dst: FlowPort, track: u64, link: FlowLink) {
+    let a = src.along
+    let b = dst.along
+    if !r.src_side {
+        a = flow_step(a, !r.reverse, if link.tail.is_empty() { 2 } else { 1 })
+        c.wire(r.horizontal, src.along, a, src.across, link.stroke, 0)
+    }
+    if !r.dst_side {
+        b = flow_step(b, r.reverse, if link.head.is_empty() { 2 } else { 1 })
+        c.wire(r.horizontal, dst.along, b, dst.across, link.stroke, 0)
+    }
+    c.wire(!r.horizontal, src.across, track, a, link.stroke, 0)
+    c.wire(!r.horizontal, dst.across, track, b, link.stroke, 0)
+    c.wire(r.horizontal, a, b, track, link.stroke, 0)
+    if r.horizontal { c.inline_label(a, b, track, link.label, true) }
+    else { c.put(track+1, (a+b)/2, link.label, 0, true) }
+}
+
+// A link naming a member of a subgraph continues through the frame to
+// that node if the port faces open space. Keep the frame as the endpoint
+// when another box would otherwise be crossed.
+priv fn flow_exposed(g: FlowGraph, plan: FlowPlan, frame: u64, member: u64, p: FlowPort, horizontal: bool, high: bool) -> bool {
+    for n in 1..g.nodes.len() {
+        if n == member || flow_child(g, frame, n) == 0 || flow_child(g, n, member) != 0 { continue }
+        let box = plan.rects[n]
+        let from = if horizontal { box.y } else { box.x }
+        let to = from + if horizontal { box.h } else { box.w }
+        if p.across < from || p.across >= to { continue }
+        let at = if horizontal { box.x } else { box.y }
+        if high && at > p.along || !high && at < p.along { return false }
+    }
+    true
+}
+
+priv fn FlowCanvas.endpoint(mut c: FlowCanvas, g: FlowGraph, plan: FlowPlan, r: FlowRoute, target: bool) -> FlowPort {
+    let edge = g.edges[r.edge]
+    let outer = if target { r.dst } else { r.src }
+    let inner = if target { edge.dst } else { edge.src }
+    let tip = if target { edge.link.head } else { edge.link.tail }
+    let high = target == r.reverse
+    let side = if target { r.dst_side } else { r.src_side }
+    let box = plan.rects[outer]
+    let top = !r.horizontal && !high
+    if !r.outside && outer != inner && (!top || g.nodes[inner].parent == outer) {
+        let p = flow_port(plan.rects[inner], r.horizontal, high, false)
+        if flow_exposed(g, plan, outer, inner, p, r.horizontal, high) {
+            c.head(mut p, tip, r.horizontal, high, false)
+            if !top { return p }
+            // The title is centered with two columns of padding. Enter at
+            // its left margin and turn immediately below the title rule.
+            let lane = box.x+1
+            let turn = box.y+3
+            c.wire(false, box.y, turn, lane, edge.link.stroke, 0)
+            c.wire(true, lane, p.across, turn, edge.link.stroke, 0)
+            c.wire(false, turn, p.along, p.across, edge.link.stroke, 0)
+            return FlowPort { along: box.y, across: lane }
+        }
+    }
+    let p = flow_port(box, r.horizontal, high, side)
+    c.head(mut p, tip, r.horizontal, high, side)
+    p
+}
+
+priv fn FlowCanvas.route(mut c: FlowCanvas, g: FlowGraph, plan: FlowPlan, r: FlowRoute) {
+    let group = plan.rects[r.group]
+    let link = g.edges[r.edge].link
+    let src = c.endpoint(g, plan, r, false)
+    let dst = c.endpoint(g, plan, r, true)
+    if r.outside {
+        let track = r.track + if r.horizontal { group.y } else { group.x }
+        c.outside(r, src, dst, track, link)
+        return
+    }
+    let turn = r.turn + if r.horizontal { group.x } else { group.y }
+    c.wire(r.horizontal, src.along, turn, src.across, link.stroke, 0)
+    c.wire(!r.horizontal, src.across, dst.across, turn, link.stroke, 0)
+    c.wire(r.horizontal, turn, dst.along, dst.across, link.stroke, 0)
+    if !link.label.is_empty() {
+        let p = if r.before { src } else { dst }
+        let node = if r.before { r.src } else { r.dst }
+        let high = r.before != r.reverse
+        let boundary = flow_port(plan.rects[node], r.horizontal, high, false)
+        let at = flow_step(boundary.along, high, 1)
+        if r.horizontal { c.inline_label(at, turn, p.across, link.label, false) }
+        else { c.put(p.across+1, at, link.label, 0, true) }
+    }
+}
+
+priv fn FlowCanvas.output(c: FlowCanvas, g: FlowGraph, plan: FlowPlan) -> Option<FlowArt> {
+    let art = FlowArt { text: "" }
+    let previous: u64 = 0
+    for y in 0..c.height {
+        let base = y*c.width
+        let end = c.width
+        while end > 0 && c.cells[base+end-1].text.is_empty() && c.cells[base+end-1].mask == 0 { end -= 1 }
+        if end == 0 { continue }
+        if !art.text.is_empty() { art.text.push(std.text.repeat("\r\n", y-previous)) }
+        previous = y
+        let x: u64 = 0
+        let last: u64 = 0
+        while x < end {
+            let cell = c.cells[base+x]
+            let start = art.text.len()
+            if cell.text.is_empty() {
+                let shape = if cell.node == 0 { FlowShape.Box } else { g.nodes[cell.node].shape }
+                if shape is .Circle && cell.mask == 12 {
+                    art.text.push(if x == plan.rects[cell.node].x { "(" } else { ")" })
+                } else { art.text.push(flow_glyph(cell.mask, shape, cell.stroke)) }
+            } else { art.text.push(cell.text) }
+            if art.text.len() > 65536 || art.nodes.len() > 8192 { return .None }
+            if cell.node == 0 && cell.label {
+                art.nodes.push(FlowRegion { start, end: art.text.len(), id: "", border: false })
+            } else if cell.node != 0 {
+                let count = art.nodes.len()
+                if last == cell.node && count > 0 && art.nodes[count-1].border != cell.label {
+                    art.nodes[count-1].end = art.text.len()
+                } else {
+                    art.nodes.push(FlowRegion { start, end: art.text.len(), id: g.nodes[cell.node].id.clone(), border: !cell.label })
+                }
+            }
+            if cell.columns == 0 { art.text.push(" ") }
+            last = if cell.columns == 0 { 0 } else { cell.node }
+            x += std.num.max(1, cell.columns)
+        }
+    }
+    .Some(move art)
+}
+
+priv fn flow_draw(g: FlowGraph) -> Option<FlowArt> {
+    let .Some(plan) = flow_layout(g) else { return .None }
+    let width = plan.rects[0].w
+    let height = plan.rects[0].h
+    let c = FlowCanvas { width, height, cells: Vec.filled<FlowCell>(width*height, FlowCell {}) }
+    for n in 1..g.nodes.len() { c.box_node(g.nodes[n], n, plan.rects[n]) }
+    for rule in plan.rules {
+        let box = plan.rects[rule.group]
+        if rule.horizontal { c.wire(false, box.y, box.y+box.h-1, box.x+rule.at, .Dotted, 0) }
+        else { c.wire(true, box.x, box.x+box.w-1, box.y+rule.at, .Dotted, 0) }
+    }
+    for route in plan.routes { c.route(g, plan, route) }
+    if c.failed { return .None }
+    c.output(g, plan)
+}

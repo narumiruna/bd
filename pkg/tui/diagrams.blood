@@ -1,0 +1,126 @@
+namespace tui
+
+// The layout engines return unstyled text and byte ranges. Only this module
+// interprets Mermaid's declarative styles; callbacks and raw ANSI are not data
+// that a diagram may supply to the terminal.
+priv struct NodeStyle { color: str, link: str = "" }
+
+priv fn diagram_url(s: str) -> Option<str> {
+    if !s.starts_with("\"") && !s.starts_with("href \"") { return .None }
+    let open = s.find("\"") ?? return .None
+    let close = s.find_from("\"", open + 1) ?? return .None
+    let url = s[open + 1..close]
+    if url.len() > 2048 || !web(url) { return .None }
+    let host: u64 = if url.starts_with("https://") { 8 } else { 7 }
+    if !std.text.is_ascii_alnum(url.byte(host)) { return .None }
+    for i in 0..url.len() { let b = url.byte(i); if b < 33 || b > 126 || b == 92 || b == 64 { return .None } }
+    .Some(url.clone())
+}
+
+priv fn diagram_styles(mut doc: Markdown, move art: FlowArt) {
+    let definitions: Map<str, Palette> = Map.new()
+    let styles: Map<str, Palette> = Map.new()
+    let links: Map<str, str> = Map.new()
+    for line in art.directives {
+        let cmd = std.text.split_once(line, " ") ?? continue
+        let pair = std.text.split_once(cmd.after.trim(), " ") ?? continue
+        let id = pair.before.trim()
+        let value = pair.after.trim()
+        match cmd.before {
+            "classDef" => definitions.insert(id.clone(), palette(value))
+            "style" => styles.insert(id.clone(), palette(value))
+            "class" | "cssClass" => {
+                let name = flow_unquote(value)
+                if name.len() > 128 { continue }
+                for node in flow_unquote(id).split_views(",") { art.classes.insert(node.trim(), name.clone()) }
+            }
+            "click" | "link" => {
+                if diagram_url(value) is .Some(url) { links.insert(id.clone(), url.clone()) }
+            }
+            _ => {}
+        }
+    }
+    let base = doc.text.len()
+    doc.text.push(art.text)
+    let last: u64 = 0
+    for r in art.nodes {
+        if r.start < last || r.start >= r.end || r.end > art.text.len() { continue }
+        if r.start > last { doc.spans.push(Span { start: base + last, end: base + r.start, style: .Code }) }
+        if r.id.is_empty() {
+            doc.spans.push(Span { start: base + r.start, end: base + r.end, style: .Muted })
+            last = r.end
+            continue
+        }
+        let name = art.classes.get_view(r.id) ?? "default"
+        let style: Style = if r.border { .Muted } else { .Command }
+        let link = if r.border { "" } else { links.get(r.id) ?? "" }
+        let p = styles.get_view(r.id)
+        if p.is_none() { p = definitions.get_view(name) }
+        if p.is_some() || !link.is_empty() {
+            let color = sgr(style)
+            if p is .Some(ink) {
+                let fg = if r.border { ink.stroke.clone() } else { ink.text.clone() }
+                if fg.is_empty() { fg = if r.border { "38;2;160;165;182" } else { "39" } }
+                let weight = if ink.bold { "1;" } else { "" }
+                color = "\x1b[$weight$fg${ink.fill}m"
+            }
+            doc.nodes.insert(base + r.start, NodeStyle { color, link })
+            style = .Node
+        }
+        doc.spans.push(Span { start: base + r.start, end: base + r.end, style })
+        last = r.end
+    }
+    if last < art.text.len() { doc.spans.push(Span { start: base + last, end: doc.text.len(), style: .Code }) }
+}
+
+priv fn diagram_art(source: str, preview: bool) -> Option<FlowArt> {
+    if source.starts_with("graph ") || source.starts_with("flowchart") || source.starts_with("stateDiagram") {
+        return flow_art(source, preview)
+    }
+    let art = chart_art(source)
+    if !preview || art.is_some() { return move art }
+    // A streaming message may stop partway through the last statement.
+    let cut = source.rfind("\r\n") ?? return .None
+    chart_art(source[0..cut])
+}
+
+priv fn render_diagram(mut doc: Markdown, rows: Vec<view str>, start: u64, end: u64, next: u64) -> bool {
+    if end - start > 1024 { return false }
+    let size: u64 = 0
+    for j in start..end {
+        size += rows[j].len() + 2
+        if size > 65536 { return false }
+    }
+    let i = start + 1
+    let title = ""
+    while i < end && rows[i].trim().is_empty() { i += 1 }
+    if i < end && rows[i].trim() == "---" {
+        i += 1
+        while i < end && rows[i].trim() != "---" {
+            let row = rows[i].trim()
+            if row.starts_with("title:") { title = flow_unquote(row[6..row.len()].trim()) }
+            i += 1
+        }
+        i += 1
+    }
+    while i < end && (rows[i].trim().is_empty() || rows[i].trim().starts_with("%%")) { i += 1 }
+    if i >= end { return false }
+    let preview = doc.surface is .Preview
+    let body = join_rows(rows, i, end)
+    let .Some(art) = diagram_art(body.trim(), preview) else { return false }
+    if art.text.is_empty() || art.text.len() > 131072 { return false }
+    let source = join_rows(rows, start, next)
+    if !preview && !art.warnings.is_empty() {
+        let reason = art.warnings[0].clone()
+        if art.warnings.len() > 1 { reason.push(" (+${art.warnings.len() - 1} more)") }
+        styled(mut doc, source, .Code)
+        doc.text.push("\r\n")
+        styled(mut doc, "Mermaid diagram not rendered: $reason", .Muted)
+        return true
+    }
+    let offset = doc.text.len()
+    if !title.is_empty() { styled(mut doc, title, .Heading); doc.text.push("\r\n") }
+    diagram_styles(mut doc, move art)
+    illustration(mut doc, offset, move source, !preview)
+    true
+}

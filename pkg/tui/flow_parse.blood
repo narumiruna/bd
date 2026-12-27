@@ -1,0 +1,324 @@
+namespace tui
+
+priv fn flow_warn(mut g: FlowGraph, message: str) {
+    if g.warnings.len() < 128 { g.warnings.push(message.clone()) }
+}
+
+priv fn flow_stop(mut g: FlowGraph, reason: str) {
+    if !g.stopped { flow_warn(mut g, "diagram truncated: $reason") }
+    g.stopped = true
+}
+
+priv fn flow_node(mut g: FlowGraph, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    if id.len() > 192 { flow_stop(mut g, "node id too long"); return .None }
+    if g.ids.lookup(id) is .Some(index) {
+        // A bare reference can precede the first subgraph containing it.
+        if g.group != 0 && g.nodes[index].parent == 0 && !(g.nodes[index].shape is .Frame) {
+            let section = g.nodes[g.group].sections - 1
+            g.nodes[index].parent = g.group
+            g.nodes[index].section = section
+        }
+        return .Some(index)
+    }
+    let index = g.nodes.len()
+    if index > 128 { flow_stop(mut g, "128 node limit"); return .None }
+    let section = g.nodes[g.group].sections - 1
+    g.nodes.push(FlowNode { id: id.clone(), text: id.clone(), parent: g.group, section })
+    g.ids.insert(id.clone(), index)
+    .Some(index)
+}
+
+priv fn flow_open_group(mut g: FlowGraph, id: str, title: str) {
+    if id.is_empty() { flow_warn(mut g, "missing subgraph name"); return }
+    if g.depth >= 8 { flow_stop(mut g, "subgraph depth limit"); return }
+    let .Some(n) = flow_node(mut g, id) else { return }
+    if g.nodes[n].shape is .Frame { flow_stop(mut g, "duplicate group"); return }
+    let dir = g.nodes[g.group].direction.clone()
+    let section = g.nodes[g.group].sections - 1
+    g.nodes[n] = FlowNode { id: id.clone(), text: title.clone(), parent: g.group,
+        section, shape: .Frame, direction: move dir }
+    g.group = n
+    g.depth += 1
+}
+
+priv fn flow_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+    i
+}
+
+priv fn flow_id_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 45 && i+1 < s.len() && (s.byte(i+1) == 45 || s.byte(i+1) == 46) { break }
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 ||
+            c == 95 || c == 45 || c == 46 || c >= 128) { break }
+        i += 1
+    }
+    i
+}
+
+priv fn flow_unquote(s: str) -> str {
+    if s.len() >= 2 && (s.starts_with("\"") && s.ends_with("\"") || s.starts_with("'") && s.ends_with("'")) {
+        let body = s[1..s.len()-1].clone()
+        if body.len() >= 2 && body.starts_with("`") && body.ends_with("`") { return body[1..body.len()-1].clone() }
+        return body.replace("\\\"", "\"")
+    }
+    s.clone()
+}
+
+// Return a byte boundary, even for a missing delimiter. The delimiters are
+// ASCII, but a label or id between them may contain arbitrary Unicode.
+priv fn flow_find(s: str, at: u64, delimiter: str) -> u64 {
+    let quoted = false
+    for i in at..s.len() {
+        let c = s.byte(i)
+        if c == 34 && (i == 0 || s.byte(i-1) != 92) { quoted = !quoted }
+        if !quoted && c == delimiter.byte(0) && s[i..s.len()].starts_with(delimiter) { return i }
+    }
+    s.len()
+}
+
+priv fn flow_shape(s: str) -> Option<(str, str, FlowShape)> {
+    if s.starts_with("@{") { return .Some(("@{", "}", .Box)) }
+    if s.starts_with("[[") { return .Some(("[[", "]]", .Subroutine)) }
+    if s.starts_with("[(") { return .Some(("[(", ")]", .Cylinder)) }
+    if s.starts_with("[/") {
+        let end = flow_find(s, 2, "]")
+        if end < s.len() && s.byte(end-1) == 92 { return .Some(("[/", "\\]", .Trapezoid)) }
+        return .Some(("[/", "/]", .Slant))
+    }
+    if s.starts_with("[\\") {
+        let end = flow_find(s, 2, "]")
+        if end < s.len() && s.byte(end-1) == 47 { return .Some(("[\\", "/]", .Inverted)) }
+        return .Some(("[\\", "\\]", .BackSlant))
+    }
+    if s.starts_with("[") { return .Some(("[", "]", .Box)) }
+    if s.starts_with("(((") { return .Some(("(((", ")))", .DoubleCircle)) }
+    if s.starts_with("((") { return .Some(("((", "))", .Circle)) }
+    if s.starts_with("([") { return .Some(("([", "])", .Pill)) }
+    if s.starts_with("(") { return .Some(("(", ")", .Rounded)) }
+    if s.starts_with("{{") { return .Some(("{{", "}}", .Hexagon)) }
+    if s.starts_with("{") { return .Some(("{", "}", .Decision)) }
+    if s.starts_with(">") { return .Some((">", "]", .Flag)) }
+    .None
+}
+
+priv fn flow_named_shape(s: str) -> Option<FlowShape> {
+    if s == "rect" || s == "rectangle" || s == "process" || s == "square" { return .Some(.Box) }
+    if s == "round" || s == "rounded" || s == "event" { return .Some(.Rounded) }
+    if s == "diam" || s == "diamond" || s == "decision" || s == "question" { return .Some(.Decision) }
+    if s == "cyl" || s == "cylinder" || s == "database" || s == "db" { return .Some(.Cylinder) }
+    if s == "stadium" || s == "terminal" || s == "pill" { return .Some(.Pill) }
+    if s == "circle" || s == "circ" { return .Some(.Circle) }
+    if s == "dbl-circ" || s == "double-circle" { return .Some(.DoubleCircle) }
+    if s == "subproc" || s == "subprocess" || s == "subroutine" || s == "fr-rect" { return .Some(.Subroutine) }
+    if s == "hex" || s == "hexagon" || s == "prepare" { return .Some(.Hexagon) }
+    if s == "lean-r" || s == "in-out" || s == "lean-right" { return .Some(.Slant) }
+    if s == "lean-l" || s == "out-in" || s == "lean-left" { return .Some(.BackSlant) }
+    if s == "trap-b" || s == "trapezoid" { return .Some(.Trapezoid) }
+    if s == "trap-t" || s == "inv-trapezoid" { return .Some(.Inverted) }
+    if s == "odd" { return .Some(.Flag) }
+    if s == "fork" || s == "join" { return .Some(.Bar) }
+    .None
+}
+
+priv fn flow_record(mut g: FlowGraph, n: u64, s: str) {
+    let at: u64 = 0
+    while at < s.len() {
+        let end = flow_find(s, at, ",")
+        let part = s[at..end].trim()
+        at = end + 1
+        let field = std.text.split_once(part, ":") ?? { flow_warn(mut g, "dropped, expected shape property"); continue }
+        let name = field.before.trim()
+        let value = flow_unquote(field.after.trim())
+        if name == "label" { g.nodes[n].text = move value }
+        else if name == "shape" {
+            if flow_named_shape(value) is .Some(shape) { g.nodes[n].shape = shape }
+            else { flow_warn(mut g, "unsupported node shape: $value") }
+        }
+    }
+}
+
+priv fn flow_classes(mut g: FlowGraph, id: str, s: str, mut at: u64) {
+    while at < s.len() && s[at..s.len()].starts_with(":::") {
+        at += 3
+        let end = flow_id_end(s, at)
+        if end == at { flow_warn(mut g, "missing class name"); return }
+        g.classes.insert(id.clone(), s[at..end].clone())
+        at = end
+    }
+}
+
+priv fn flow_endpoint(mut g: FlowGraph, s: str, mut at: u64, target: bool) -> Option<u64> {
+    at = flow_space(s, at)
+    if g.state && s[at..s.len()].starts_with("[*]") {
+        at += 3
+        let dot = if target { "◎" } else { "●" }
+        let id = "[*]${g.group}:${g.nodes[g.group].sections}:$dot"
+        let .Some(n) = flow_node(mut g, id) else { return .None }
+        g.nodes[n].shape = .Dot
+        g.nodes[n].text = move dot
+        return .Some(n)
+    }
+    let end = flow_id_end(s, at)
+    if end == at { return .None }
+    let id = s[at..end].clone()
+    let .Some(n) = flow_node(mut g, id) else { return .None }
+    at = end
+    if !g.state && flow_shape(s[at..s.len()]) is .Some(pair) {
+        let (open, close, shape) = pair
+        at += open.len()
+        let stop = flow_find(s, at, close)
+        let body = s[at..stop].trim()
+        at = stop
+        if at == s.len() { flow_warn(mut g, "node \"$id\": label is missing its closing `$close`") }
+        else { at += close.len() }
+        if !(g.nodes[n].shape is .Frame) {
+            if open == "@{" { flow_record(mut g, n, body) }
+            else {
+                g.nodes[n].shape = shape
+                if !body.is_empty() { g.nodes[n].text = flow_unquote(body) }
+            }
+        }
+    }
+    flow_classes(mut g, id, s, mut at)
+    .Some(n)
+}
+
+priv fn flow_endpoints(mut g: FlowGraph, s: str, mut at: u64, target: bool) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    while !g.stopped {
+        let .Some(n) = flow_endpoint(mut g, s, mut at, target) else {
+            if !ids.is_empty() { flow_warn(mut g, "dropped, missing node after &") }
+            break
+        }
+        if !ids.contains(n) { ids.push(n) }
+        at = flow_space(s, at)
+        if at == s.len() || s.byte(at) != 38 { break }
+        at += 1
+    }
+    move ids
+}
+
+priv fn flow_link(mut g: FlowGraph, s: str, mut at: u64) -> Option<FlowLink> {
+    let link = FlowLink {}
+    if s.byte(at) == 60 || s.byte(at) == 111 || s.byte(at) == 120 {
+        link.tail = s[at..at+1].clone()
+        at += 1
+    }
+    let rest = s[at..s.len()]
+    let close = "--"
+    if rest.starts_with("-.") { link.stroke = .Dotted; close = ".-" }
+    else if rest.starts_with("==") { link.stroke = .Thick; close = "==" }
+    else if rest.starts_with("~~~") { link.stroke = .Invisible; close = "~~" }
+    else if !rest.starts_with("--") { return .None }
+    at += 2
+    let mark = if link.stroke is .Dotted { 45 } else { close.byte(0) }
+    if link.stroke is .Dotted {
+        while at < s.len() && s.byte(at) == 46 { at += 1 }
+    }
+    if at < s.len() && s.byte(at) != mark && s.byte(at) != 62 && s.byte(at) != 111 && s.byte(at) != 120 {
+        let stop = flow_find(s, at, close)
+        if stop == s.len() { return .None }
+        link.label = flow_unquote(s[at..stop].trim())
+        at = stop + close.len()
+    }
+    while at < s.len() && s.byte(at) == mark { at += 1 }
+    if at < s.len() && (s.byte(at) == 62 || s.byte(at) == 111 || s.byte(at) == 120) {
+        link.head = s[at..at+1].clone()
+        at += 1
+    }
+    at = flow_space(s, at)
+    if at < s.len() && s.byte(at) == 124 {
+        at += 1
+        let end = flow_find(s, at, "|")
+        link.label = flow_unquote(s[at..end].trim())
+        at = end
+        if end < s.len() { at += 1 }
+        else { flow_warn(mut g, "edge label is missing its closing `|`") }
+    }
+    .Some(move link)
+}
+
+priv fn flow_path(mut g: FlowGraph, s: str) {
+    let at: u64 = 0
+    let src = flow_endpoints(mut g, s, mut at, false)
+    if src.is_empty() {
+        if !g.stopped { flow_warn(mut g, "dropped, unreadable statement: \"$s\"") }
+        return
+    }
+    while at < s.len() && !g.stopped {
+        let start = at
+        let .Some(link) = flow_link(mut g, s, mut at) else {
+            if g.state { flow_warn(mut g, "dropped, unreadable statement: \"$s\"") }
+            else { flow_warn(mut g, "dropped, expected a link: \"${s[start..s.len()]}\"") }
+            return
+        }
+        let dst = flow_endpoints(mut g, s, mut at, true)
+        if dst.is_empty() {
+            if !g.stopped { flow_warn(mut g, "dropped, link has no target") }
+            return
+        }
+        if g.state && at < s.len() && s.byte(at) == 58 {
+            link.label = flow_unquote(s[at+1..s.len()].trim())
+            at = s.len()
+        }
+        for a in src {
+            for b in dst {
+                if g.edges.len() >= 512 { flow_stop(mut g, "512 edge limit"); return }
+                g.edges.push(FlowEdge { src: a, dst: b, link: link.clone() })
+            }
+        }
+        src = move dst
+    }
+}
+
+// State declarations and descriptions share the same node index as paths;
+// aliases declared after a transition therefore update the original box.
+priv fn flow_state_statement(mut g: FlowGraph, s: str) -> bool {
+    if s == "--" || s == "||" {
+        if g.nodes[g.group].sections >= 32 { flow_stop(mut g, "too many state regions") }
+        else { g.nodes[g.group].sections += 1 }
+        return true
+    }
+    if s.starts_with("state ") {
+        let group = s.ends_with("{")
+        let body = s[6..if group { s.len()-1 } else { s.len() }].trim()
+        let at: u64 = 0
+        let title = ""
+        if body.starts_with("\"") {
+            let end = body.find_from("\"", 1) ?? body.len()
+            if end == body.len() { flow_warn(mut g, "missing closing quote in state name"); return true }
+            title = body[1..end].clone()
+            at = flow_space(body, end+1)
+            if body[at..body.len()].starts_with("as ") { at = flow_space(body, at+3) }
+        }
+        let end = flow_id_end(body, at)
+        let id = body[at..end].clone()
+        if id.is_empty() { flow_warn(mut g, "dropped, missing state identifier"); return true }
+        if title.is_empty() { title = id.clone() }
+        let next = end
+        flow_classes(mut g, id, body, mut next)
+        let kind = body[next..body.len()].trim()
+        if group { flow_open_group(mut g, id, title); return true }
+        let .Some(n) = flow_node(mut g, id) else { return true }
+        if g.nodes[n].shape is .Frame { return true }
+        g.nodes[n].text = move title
+        if kind == "<<choice>>" { g.nodes[n].shape = .Decision }
+        else if kind == "<<fork>>" || kind == "<<join>>" { g.nodes[n].shape = .Bar }
+        else if !kind.is_empty() { flow_warn(mut g, "dropped, unsupported state annotation: $kind") }
+        return true
+    }
+    let end = flow_id_end(s, 0)
+    let at = flow_space(s, end)
+    if end > 0 && at < s.len() && s.byte(at) == 58 && !s[at..s.len()].starts_with(":::") {
+        let .Some(n) = flow_node(mut g, s[0..end].clone()) else { return true }
+        let text = flow_unquote(s[at+1..s.len()].trim())
+        if !text.is_empty() { g.nodes[n].text.push("\n$text") }
+        return true
+    }
+    false
+}

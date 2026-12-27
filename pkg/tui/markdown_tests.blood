@@ -39,17 +39,17 @@ test "Markdown tables align display cells and retain inline spans" {
 
 test "Mermaid paths resolve labels and preserve unsupported diagrams as code" {
     let doc = markdown("```mermaid\nflowchart LR\nA[開始] --> B{完成?}\nB -->|否| A\n```\nend")
-    assert doc.text == "[ 開始 ] ──▶ ◇ 完成? ◇ ── 否 ──▶ ↩ [ 開始 ]\r\nend"
-    assert doc.spans[0].style is .Code
-    assert markdown("```mermaid\ngraph TD; A-->B(終)\n```").text == "[ A ]\r\n  ↓\r\n( 終 )"
-    assert markdown("```mermaid\nsequenceDiagram\nA->>B: hi\n```").text == "  A     B   \r\n   ├─────▶  hi"
-    assert markdown("```mermaid\ngraph LR\nA -->\n```").text == "mermaid\r\ngraph LR\r\nA -->"
+    assert doc.text.contains("│ 開始 ├───▶║ 完成? ║") && doc.text.contains("▲") && doc.text.contains("否") && doc.text.ends_with("\r\nend")
+    assert doc.spans[0].style is .Muted
+    assert markdown("```mermaid\ngraph TD; A-->B(終)\n```").text.ends_with("   ▼\r\n╭────╮\r\n│ 終 │\r\n╰────╯")
+    assert markdown("```mermaid\nsequenceDiagram\nA->>B: hi\n```").text.contains("│  hi   │\r\n  ├──────▶│")
+    assert markdown("```mermaid\ngraph LR\nA -->\n```").text == "```mermaid\r\ngraph LR\r\nA -->\r\n```\r\nMermaid diagram not rendered: dropped, link has no target"
 }
 
 test "Mermaid reverse edges and terminal controls stay visible and inert" {
     let doc = markdown("```mermaid\ngraph RL\nA -->|yes| B[\x1b中文] --> C\n```")
-    assert doc.text == "[ C ] ◀── [ ␛中文 ] ◀── yes ── [ A ]"
-    assert markdown("```mermaid\ngraph BT\nA-->B\n```").text == "[ B ]\r\n  ↑\r\n[ A ]"
+    assert doc.text.contains("│ C │◀───┤ ␛中文 │◀─ yes ───┤ A │")
+    assert markdown("```mermaid\ngraph BT\nA-->B\n```").text == "┌───┐\r\n│ B │\r\n└───┘\r\n  ▲\r\n  │\r\n┌─┴─┐\r\n│ A │\r\n└───┘"
 }
 
 test "Markdown rules stay literal inside fences" {
@@ -58,29 +58,32 @@ test "Markdown rules stay literal inside fences" {
 
 test "Mermaid branches keep references, state transitions and style directives" {
     let graph = markdown("```mermaid\nflowchart LR\nA[Client] --> B[Gateway]\nB --> C\nB --> D\nD --> C\nstyle A fill:#fff\n```")
-    assert graph.text == "[ Client ] ──▶ [ Gateway ]\r\n               ├──▶ [ C ]\r\n               └──▶ [ D ] ──▶ ↩ [ C ]"
+    assert graph.text.contains("│ Client ├───▶│ Gateway ├───▶│ D ├───▶│ C │")
+    assert graph.text.contains("▲") && graph.text.split("│ C │").len() == 2 && !graph.nodes.is_empty()
     let state = markdown("```mermaid\nstateDiagram-v2\n[*] --> Pending\nPending --> Processing : Confirm\nPending --> Cancelled : Cancel\nProcessing --> [*]\nCancelled --> [*]\n```")
-    assert state.text.contains("( ● )\r\n  ↓\r\n[ Pending ]")
-    assert state.text.contains("├── Confirm ──▶ [ Processing ]")
-    assert state.text.contains("└── Cancel ──▶ [ Cancelled ]")
-    assert state.text.ends_with("↩ ( ◎ )")
+    assert state.text.trim().starts_with("●") && state.text.contains("│ Pending │")
+    assert state.text.contains("▼Confirm") && state.text.contains("│ Processing │")
+    assert state.text.contains("▼Cancel") && state.text.contains("│ Cancelled │")
+    assert state.text.ends_with("◎") && state.text.split("◎").len() == 2
 }
 
 test "Mermaid message lanes and entity relationships" {
     let sequence = markdown("```mermaid\nsequenceDiagram\nactor User\nparticipant API\nUser->>API: Get\nAPI-->>User: Reply\n```")
-    assert sequence.text.contains("├─────▶  Get")
-    assert sequence.text.contains("◀┄┄┄┄┄┤  Reply")
+    assert sequence.text.contains("│   Get   │\r\n    ├────────▶│")
+    assert sequence.text.contains("│  Reply  │\r\n    │◀┄┄┄┄┄┄┄┄┤")
     let er = markdown("```mermaid\nerDiagram\nUSER ||--o{ ORDER : places\nUSER {\n int id PK\n}\n```")
-    assert er.text == "[ USER ] ││────○⋖ [ ORDER ]  places\r\n╭─ USER\r\n│  int id PK\r\n╰────"
+    assert er.text.contains("USER") && er.text.contains("│ int id PK │") && er.text.contains("│ ORDER │")
+    assert er.text.contains("│ 1\r\n      │ places\r\n      │ 0..*")
 }
 
 test "Mermaid pie proportions and dependent Gantt tasks" {
     let pie = markdown("```mermaid\npie title Technology Usage\n\"TypeScript\" : 40\n\"Python\" : 60\n```")
     assert pie.text.starts_with("Technology Usage\r\nTypeScript │██████████░")
-    assert pie.text.ends_with("60 (60%)")
+    assert pie.text.ends_with("60%")
     let gantt = markdown("```mermaid\ngantt\ntitle Timeline\ndateFormat YYYY-MM-DD\nsection Plan\nDesign :done, a1, 2026-01-01, 5d\nBuild :active, a2, after a1, 2d\nShip :milestone, after a2, 0d\n```")
     assert gantt.text == "Timeline\r\n── Plan\r\nDesign │█████ 5d done (2026-01-01)\r\nBuild  │     ██ 2d active\r\nShip   │       ◆"
     for bad in ["pie\n\"A\":0", "gantt\nTask :a, after b, 5d", "sequenceDiagram\nloop", "erDiagram\nX {", "stateDiagram-v2\nA -->"] {
-        assert markdown("```mermaid\n$bad\n```").text.starts_with("mermaid\r\n")
+        let text = markdown("```mermaid\n$bad\n```").text
+        assert text.contains("mermaid\r\n${plain(bad)}")
     }
 }

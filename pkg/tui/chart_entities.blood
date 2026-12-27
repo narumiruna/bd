@@ -1,0 +1,238 @@
+namespace tui
+
+priv struct BoxEdge {
+    to: u64
+    dashed: bool
+    top: str = ""
+    bottom: str = ""
+    from_card: str = ""
+    to_card: str = ""
+    label: str = ""
+}
+
+priv struct ChartBox {
+    id: str
+    name: str
+    annotation: str = ""
+    fields: Vec<str> = []
+    methods: Vec<str> = []
+    edges: Vec<BoxEdge> = []
+    targeted: bool = false
+}
+
+priv struct BoxGraph {
+    er: bool
+    ids: Map<str, u64> = Map.new()
+    nodes: Vec<ChartBox> = []
+    open: Option<u64> = .None
+    classes: Map<str, str> = Map.new()
+    directives: Vec<str> = []
+}
+
+priv fn box_generics(text: str) -> str {
+    if !text.contains("~") { return text.clone() }
+    let out = if text.starts_with("~") { "~" } else { "" }
+    let parts = text[out.len()..].clone().split("~")
+    if parts.len() % 2 == 0 { return text.clone() }
+    out.push(parts[0])
+    let depth: u64 = 0
+    for i in 1..parts.len() {
+        // In List~List~T~~, a type name after the second tilde opens
+        // the nested argument. Reserve enough delimiters to close both.
+        let more = parts.len()-i > depth && !parts[i].is_empty()
+        if depth == 0 || more && (std.text.is_ascii_alpha(parts[i].byte(0)) || parts[i].byte(0) >= 128) {
+            depth += 1
+            out.push("<")
+        } else {
+            depth -= 1
+            out.push(">")
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn BoxGraph.node(mut g: BoxGraph, raw: str) -> Option<u64> {
+    let tag = chart_find(raw, ":::")
+    let text = raw[..tag].trim()
+    let alias = chart_find(text, "[")
+    let generic = chart_find(text, "~")
+    let at = std.num.min(alias,generic)
+    let key = text[..at].trim()
+    let id = chart_unquote(key)
+    if id.is_empty() || id.len() > 256 { return .None }
+    if key == id {
+        for i in 0..key.len() {
+            let b = key.byte(i)
+            if b < 128 && !std.text.is_ascii_alnum(b) && b != 95 && b != 45 && b != 46 && b != 36 { return .None }
+        }
+    }
+    if tag < raw.len() { g.classes.insert(id.clone(), raw[tag+3..].trim()) }
+    let name = id.clone()
+    if alias < text.len() {
+        if !text.ends_with("]") || alias + 2 >= text.len() { return .None }
+        name = chart_unquote(text[alias+1..text.len()-1].trim())
+    } else if generic < text.len() {
+        if g.er || !text.ends_with("~") || generic + 2 >= text.len() { return .None }
+        name = box_generics(text)
+    }
+    if name.is_empty() { return .None }
+    if g.ids.lookup(id) is .Some(i) {
+        if at < text.len() { g.nodes[i].name = move name }
+        return .Some(i)
+    }
+    let i = g.nodes.len()
+    if i >= 128 { return .None }
+    g.ids.insert(id.clone(), i)
+    g.nodes.push(ChartBox { id: move id, name: move name })
+    .Some(i)
+}
+
+priv fn BoxGraph.member(mut g: BoxGraph, i: u64, text: str) -> bool {
+    if text.is_empty() || text.contains("{") || text.contains("}") { return false }
+    if g.er {
+        if std.text.split_whitespace(text).len() < 2 { return false }
+        g.nodes[i].fields.push(text.clone())
+    } else if text.starts_with("<<") {
+        if text.len() <= 4 || !text.ends_with(">>") { return false }
+        g.nodes[i].annotation = "«${text[2..text.len()-2].trim()}»"
+    } else if text.contains("(") {
+        if !text.contains(")") { return false }
+        g.nodes[i].methods.push(box_generics(text))
+    } else { g.nodes[i].fields.push(box_generics(text)) }
+    true
+}
+
+priv fn BoxGraph.body(mut g: BoxGraph, i: u64, text: str) -> bool {
+    let end = if text.ends_with("}") { text.len()-1 } else { text.len() }
+    for part in text[..end].clone().split(";") {
+        let item = part.trim()
+        if !item.is_empty() && !g.member(i,item) { return false }
+    }
+    g.open = if end < text.len() { .None } else { .Some(i) }
+    true
+}
+
+priv fn er_card(mark: str, left: bool) -> Option<str> {
+    if mark == "||" { return .Some("1") }
+    if mark == (if left { "|o" } else { "o|" }) { return .Some("0..1") }
+    if mark == (if left { "}|" } else { "|{" }) { return .Some("1..*") }
+    if mark == (if left { "}o" } else { "o{" }) { return .Some("0..*") }
+    .None
+}
+
+// Read from the middle of the connector outwards so each cardinality
+// stays with its own end, even when both ends have arrowheads.
+priv fn BoxGraph.relation(mut g: BoxGraph, text: str, mid: u64, label: str) -> bool {
+    let a = text[..mid].trim()
+    let b = text[mid+2..].trim()
+    let edge = BoxEdge { to: 0, dashed: text.byte(mid) == 46, label: chart_unquote(label) }
+    if g.er {
+        if a.len() <= 2 || b.len() <= 2 || !a.is_char_boundary(a.len()-2) || !b.is_char_boundary(2) { return false }
+        let .Some(first) = er_card(a[a.len()-2..], true) else { return false }
+        let .Some(second) = er_card(b[..2], false) else { return false }
+        edge.from_card = move first
+        edge.to_card = move second
+        a = a[..a.len()-2].trim()
+        b = b[2..].trim()
+    } else {
+        for (syntax, symbol) in [("<|","△"), ("<","▲"), ("*","◆"), ("o","◇")] {
+            if a.ends_with(syntax) && (syntax != "o" || a.ends_with(" o")) {
+                edge.top = symbol.clone()
+                a = a[..a.len()-syntax.len()].trim()
+                break
+            }
+        }
+        for (syntax, symbol) in [("|>","▽"), (">","▼"), ("*","◆"), ("o","◇")] {
+            if b.starts_with(syntax) && (syntax != "o" || b.starts_with("o ")) {
+                edge.bottom = symbol.clone()
+                b = b[syntax.len()..].trim()
+                break
+            }
+        }
+        if a.ends_with("\"") && !a.starts_with("\"") {
+            let open = a.find("\"") ?? return false
+            if open + 2 >= a.len() { return false }
+            edge.from_card = a[open+1..a.len()-1].trim()
+            a = a[..open].trim()
+        }
+        if b.starts_with("\"") {
+            let close = b.find_from("\"",1) ?? return false
+            if close + 1 < b.len() {
+                edge.to_card = b[1..close].trim()
+                b = b[close+1..].trim()
+            }
+        }
+    }
+    let .Some(from) = g.node(a) else { return false }
+    let .Some(to) = g.node(b) else { return false }
+    g.nodes[to].targeted = true
+    edge.to = to
+    g.nodes[from].edges.push(move edge)
+    true
+}
+
+priv fn BoxGraph.declare(mut g: BoxGraph, line: str) -> bool {
+    let open = chart_find(line, "{")
+    let declaration = line[..open].trim()
+    let annotation = chart_find(declaration, "<<")
+    let name = declaration[..annotation].trim()
+    let .Some(i) = g.node(name) else { return false }
+    if annotation < declaration.len() && !g.member(i, declaration[annotation..].clone()) { return false }
+    if open < line.len() { return g.body(i, line[open+1..].trim()) }
+    true
+}
+
+priv fn BoxGraph.statement(mut g: BoxGraph, line: str) -> bool {
+    if g.open is .Some(i) { return g.body(i, line) }
+    if line.starts_with("classDef ") || line.starts_with("style ") || line.starts_with("cssClass ") {
+        g.directives.push(line.clone())
+        return std.text.split_whitespace(line).len() >= 3
+    }
+    if line.starts_with("direction ") {
+        let dir = line[10..].trim()
+        return dir == "LR" || dir == "RL" || dir == "TB" || dir == "BT" || dir == "TD"
+    }
+    if line.starts_with("link ") {
+        g.directives.push(line.clone())
+        let link = std.text.split_once(line[5..].trim(), " ") ?? return false
+        let href = link.after.trim()
+        return href.starts_with("\"") && href.ends_with("\"") && href.len() > 2
+    }
+    if line.starts_with("class ") {
+        let text = line[6..].trim()
+        let words = std.text.split_whitespace(text)
+        if words.len() == 2 && !text.contains("{") && !text.contains("[") &&
+            !text.contains("<<") && !text.contains("\x60") && !text.contains("\"") {
+            // class A,B highlight is a style assignment, not a class name.
+            g.directives.push(line.clone())
+            return true
+        }
+        return g.declare(text)
+    }
+    if !g.er && line.starts_with("<<") {
+        let close = line.find(">>") ?? return false
+        let .Some(i) = g.node(line[close+2..]) else { return false }
+        return g.member(i, line[..close+2].clone())
+    }
+    let colon = chart_find(line, ":")
+    let text = line[..colon].trim()
+    let label = if colon < line.len() { line[colon+1..].trim() } else { "" }
+    let mid = std.num.min(chart_find(text, "--"), chart_find(text, ".."))
+    if mid < text.len() { return g.relation(text, mid, label) }
+    if g.er { return g.declare(line) }
+    let .Some(i) = g.node(text) else { return false }
+    g.member(i, label)
+}
+
+priv fn chart_boxes(lines: Vec<str>, mut art: FlowArt) -> Option<str> {
+    let graph = BoxGraph { er: lines[0] == "erDiagram" }
+    for i in 1..lines.len() {
+        if !graph.statement(lines[i]) { return .None }
+    }
+    if graph.open.is_some() || graph.nodes.is_empty() { return .None }
+    let text = chart_box_art(graph, mut art.nodes)
+    art.classes = move graph.classes
+    art.directives = move graph.directives
+    move text
+}

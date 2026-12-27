@@ -1,0 +1,130 @@
+namespace tui
+
+// Commit numbers are one-based. An empty branch points to its fork until
+// the first commit. Keep lanes stable even when merges cross other branches.
+priv struct GitLane { name: str, fork: u64, head: u64, top: u64 = 0 }
+priv struct GitMark { lane: u64, text: str, merge: Option<u64> = .None }
+
+priv fn git_word(mut tail: str) -> Option<str> {
+    if tail.is_empty() { return .None }
+    if tail.starts_with("\"") {
+        let end = tail.find_from("\"", 1) ?? return .None
+        if end == 1 { return .None }
+        let word = tail[1..end].clone()
+        tail = tail[end+1..].trim()
+        return .Some(move word)
+    }
+    let end = tail.find(" ") ?? tail.len()
+    let word = tail[0..end].clone()
+    tail = tail[end..].trim()
+    .Some(move word)
+}
+
+priv fn git_row(lanes: Vec<GitLane>, index: u64, lane: u64, connect: Option<u64>, dot: str) -> str {
+    let row = ""
+    let other = connect ?? lane
+    let lo = std.num.min(lane, other)
+    let hi = std.num.max(lane, other)
+    for i in 0..lanes.len() {
+        let pending = connect.is_some() && lanes[other].fork == index && i > other && lanes[i].fork == index
+        let live = index <= lanes[i].top && (index > lanes[i].fork || pending)
+        if i == lane && connect.is_none() { row.push(dot) }
+        else if i == lane { row.push(if lane < other { "├" } else { "┤" }) }
+        else if i == other {
+            let fork = lanes[i].fork == index
+            if live { row.push(if i == hi { "┤" } else { "├" }) }
+            else { row.push(if i == hi { if fork { "┘" } else { "┐" } } else if fork { "└" } else { "┌" }) }
+        } else if i > lo && i < hi { row.push(if live { "┼" } else { "─" }) }
+        else { row.push(if live { "│" } else { " " }) }
+        row.push(if i >= lo && i < hi { "─" } else { " " })
+    }
+    row
+}
+
+priv fn chart_git(lines: Vec<str>) -> Option<str> {
+    let direction = lines[0][8..].trim()
+    if direction != "" && direction != ":" && direction != "LR:" && direction != "TB:" && direction != "BT:" { return .None }
+    let lanes: Vec<GitLane> = [GitLane { name: "main", fork: 0, head: 0 }]
+    let ids: Map<str, u64> = Map.new()
+    ids.insert("main", 0)
+    let commits: Vec<GitMark> = []
+    let names: Set<str> = Set.new()
+    let lane: u64 = 0
+    for i in 1..lines.len() {
+        let tail = lines[i].clone()
+        let .Some(command) = git_word(mut tail) else { return .None }
+        let merge: Option<u64> = .None
+        if command == "branch" || command == "checkout" || command == "switch" || command == "merge" {
+            let .Some(name) = git_word(mut tail) else { return .None }
+            if command == "branch" {
+                if ids.contains(name) || lanes.len() >= 32 || lanes[lane].head == 0 { return .None }
+                if !tail.is_empty() {
+                    let order = tail.strip_prefix("order:") ?? return .None
+                    let _ = std.num.parse_u64(order.trim()) ?? return .None
+                }
+                let fork = lanes[lane].head
+                lane = lanes.len()
+                ids.insert(name.clone(), lane)
+                lanes.push(GitLane { name: move name, fork, head: fork })
+                continue
+            }
+            let target = ids.get(name) ?? return .None
+            if command != "merge" {
+                if !tail.is_empty() { return .None }
+                lane = target
+                continue
+            }
+            if target == lane || lanes[target].head == lanes[lane].head { return .None }
+            merge = .Some(target)
+        } else if command != "commit" && command != "cherry-pick" { return .None }
+        let id = ""
+        let tags = ""
+        let kind = ""
+        while !tail.is_empty() {
+            let opt = std.text.split_once(tail, ":") ?? return .None
+            tail = opt.after.trim()
+            let .Some(value) = git_word(mut tail) else { return .None }
+            if opt.before == "id" && id.is_empty() { id = move value }
+            else if opt.before == "tag" { tags.push(" [$value]") }
+            else if opt.before == "type" && (value == "REVERSE" || value == "HIGHLIGHT" || value == "NORMAL") {
+                kind = if value == "REVERSE" { " ⊗" } else if value == "HIGHLIGHT" { " ◆" } else { "" }
+            } else if command != "cherry-pick" || opt.before != "parent" { return .None }
+        }
+        if command == "cherry-pick" {
+            if !names.contains(id) { return .None }
+            id = "↪ $id"
+        }
+        if id.is_empty() { id = "c${commits.len()}" }
+        if !names.insert(id.clone()) { return .None }
+        if merge is .Some(target) {
+            id.push(" ⇐ ${lanes[target].name}")
+            lanes[target].top = commits.len()
+        }
+        commits.push(GitMark { lane, text: "$id$tags$kind", merge })
+        lanes[lane].head = commits.len()
+        lanes[lane].top = commits.len()
+    }
+    if commits.is_empty() { return .None }
+    let out = ""
+    for n in 0..commits.len() {
+        let index = commits.len() - n
+        let mark = commits[index-1]
+        for j in 0..lanes.len() {
+            if lanes[j].fork != index || lanes[j].top == 0 { continue }
+            let row = git_row(lanes, index, mark.lane, .Some(j), "")
+            out.push("${row.trim_end()}\r\n")
+        }
+        let row = git_row(lanes, index, mark.lane, .None, if mark.merge.is_some() { "◉" } else { "●" })
+        out.push("$row${mark.text}")
+        for branch in lanes {
+            if branch.head == index { out.push(" (${branch.name})") }
+        }
+        if index > 1 { out.push("\r\n") }
+        if mark.merge.is_some() {
+            let link = git_row(lanes, index, mark.lane, mark.merge, "")
+            out.push("${link.trim_end()}\r\n")
+        }
+        if out.len() > 65536 { return .None }
+    }
+    .Some(move out)
+}

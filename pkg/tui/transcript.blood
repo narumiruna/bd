@@ -7,6 +7,10 @@ pub struct Transcript {
     priv link_root: str = ""
     priv updates: u64 = 0
     priv spans: Vec<Span> = []
+    priv nodes: Map<u64, NodeStyle> = Map.new()
+    priv web_links: bool = false
+    priv art: Map<u64, Illustration> = Map.new()
+    priv narrow: Map<u64, str> = Map.new()
     priv tools: Map<u64, u64> = Map.new()
     priv activities: Map<u64, ToolRow> = Map.new()
     priv groups: Map<u64, Group> = Map.new()
@@ -22,6 +26,8 @@ pub struct Transcript {
     // A live activity is a virtual tail of the same row index. Replacing it
     // must not copy the entire transcript (including all earlier results).
     priv live: str = ""
+    priv live_source: str = ""
+    priv live_art: Vec<u64> = []
     priv message_end: u64 = 0
     priv starts: Vec<u64> = []
     priv latest: u64 = 0
@@ -40,6 +46,31 @@ pub fn Transcript.scrolled(t: Transcript) -> bool { t.top.is_some() }
 pub fn Transcript.follow(mut t: Transcript) { t.top = .None; t.anchor = .None; t.updates = 0 }
 pub fn Transcript.pending(t: Transcript) -> u64 { t.updates }
 pub fn Transcript.file_links(mut t: Transcript, root: str) { t.link_root = root.clone() }
+pub fn Transcript.diagram_links(mut t: Transcript, enabled: bool) { t.web_links = enabled }
+
+// The canonical bytes always contain the wide layout. Index rows of the
+// alternate source separately so resizes do not rewrite later byte anchors.
+priv fn narrow_block(block: Illustration, cols: u64, mut starts: Vec<u64>, mut narrow: Map<u64, str>) {
+    let at = block.start
+    let source = block.source.clone()
+    if block.diagram { source.push("\r\nMermaid diagram not rendered: needs ${block.width} columns, $cols available") }
+    source.push("\r\n")
+    let pos: u64 = 0
+    while pos < source.len() {
+        let start = pos
+        let left = cols
+        while pos < source.len() && source.byte(pos) != 13 {
+            let glyph = std.text.cluster_in(source, pos, source.len())
+            if glyph.width > left && pos != start { break }
+            left -= std.num.min(left, glyph.width)
+            pos = glyph.end
+        }
+        narrow.insert(starts.len(), source[start..pos].clone())
+        // Only used for ordering and page anchors; never slice art at this offset.
+        starts.push(at + start * (block.end - at) / source.len())
+        if pos < source.len() && source.byte(pos) == 13 { pos += 2 }
+    }
+}
 
 priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     let at = start
@@ -49,6 +80,7 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     let prompt_end: u64 = 0
     let prompt_first: u64 = 0
     let padding: u64 = 0
+    let art_margin_end: u64 = 0
     while at < t.text.len() {
         if t.tight && t.gaps.contains(at) { at += 2; continue }
         if t.prompts.lookup(at) is .Some(stop) {
@@ -56,12 +88,21 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
             prompt_first = t.starts.len()
             padding = t.cols
         }
+        if !t.art.is_empty() && t.art.get_view(at) is .Some(block) {
+            if block.width > t.cols {
+                narrow_block(block, t.cols, mut t.starts, mut t.narrow)
+                at = block.end
+                padding = 0
+                continue
+            }
+            if at >= prompt_end && block.width + 2 <= t.cols { art_margin_end = block.end }
+        }
         if t.prose.contains(at) { prose = true }
         t.starts.push(at)
         if !t.expanded && t.groups.lookup(at) is .Some(group) { at = group.stop; continue }
         if !t.expanded && t.tools.lookup(at) is .Some(stop) { at = stop; continue }
-        let margin: u64 = if prose && t.cols >= 60 { 2 } else { 0 }
-        let left = if prose { std.num.min(112, t.cols - margin) } else { t.cols }
+        let margin: u64 = if (prose || at < art_margin_end) && t.cols >= 60 { 2 } else { 0 }
+        let left = if prose { std.num.min(112, t.cols - margin) } else { t.cols - margin }
         if margin > 0 { t.indents.insert(at, margin) }
         if indent > 0 && !url && indent < left && std.text.cluster_in(t.text, at, t.text.len()).width <= left - indent {
             t.indents.insert(at, margin + indent)
@@ -112,6 +153,11 @@ priv fn Transcript.wrap_tail(mut t: Transcript, offset: u64) {
     let base = t.text.len()
     let at = offset
     while at < t.live.len() {
+        if !t.live_art.is_empty() && t.art.get_view(base + at) is .Some(block) && block.width > t.cols {
+            narrow_block(block, t.cols, mut t.starts, mut t.narrow)
+            at = block.end - base
+            continue
+        }
         t.starts.push(base + at)
         let row = at
         let left = t.cols
@@ -148,7 +194,7 @@ priv fn Transcript.gap(mut t: Transcript) {
     t.text.push("\r\n")
 }
 
-pub fn Transcript.push_prompt(mut t: Transcript, text: str, tag: str = "") {
+pub fn Transcript.push_prompt(mut t: Transcript, text: str, tag: str = "", options: MarkdownOptions = MarkdownOptions {}) {
     t.dismiss_preview()
     let start = t.text.len()
     t.gap()
@@ -158,16 +204,27 @@ pub fn Transcript.push_prompt(mut t: Transcript, text: str, tag: str = "") {
     if !tag.is_empty() { t.text.push(single_line(tag)) }
     t.spans.push(Span { start: label, end: t.text.len(), style: .Prompt })
     let base = t.text.len()
-    let clean = plain(text)
-    let first = true
-    for line in clean.split_views("\r\n") {
-        if !first {
+    let doc = markdown(text, options, .Prompt)
+    let offset: u64 = 0
+    let index: u64 = 0
+    for line in doc.text.split_views("\r\n") {
+        if offset > 0 {
             t.text.push("\r\n")
             t.lists.insert(t.text.len(), 2)
             t.text.push("  ")
         }
+        if index < doc.art.len() && doc.art[index].start == offset {
+            let block = doc.art[index]
+            let pos = if offset == 0 { label } else { t.text.len() - 2 }
+            let margin = t.text[pos..t.text.len()].clone()
+            let body = doc.text[offset..block.end]
+            let stop = t.text.len() + body.len() + block.height * 2
+            let source = "${margin}${block.source.replace("\r\n", "\r\n  ")}"
+            t.art.insert(pos, Illustration { start: pos, end: stop, width: block.width + std.text.str_width(margin), height: block.height, source, diagram: block.diagram })
+            index += 1
+        }
         t.text.push(line)
-        first = false
+        offset += line.len() + 2
     }
     t.spans.push(Span { start: base, end: t.text.len(), style: .Primary })
     t.prompts.insert(label, t.text.len() + 2) // Include finish_entry's CRLF.
@@ -202,7 +259,19 @@ pub fn Transcript.push_tool(mut t: Transcript, header: str, body: str) {
     t.finish_entry(start)
 }
 
-pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str) {
+priv fn Transcript.add_art(mut t: Transcript, move blocks: Vec<Illustration>, base: u64, live: bool) {
+    for block in move blocks {
+        block.start += base
+        block.end += base + 2 // the CRLF after the last row
+        if live {
+            block.end = std.num.min(block.end, t.text.len() + t.live.len())
+            t.live_art.push(block.start)
+        }
+        t.art.insert(block.start, move block)
+    }
+}
+
+pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str, options: MarkdownOptions = MarkdownOptions {}) {
     let anchor = t.anchor
     let replacing = !t.live.is_empty() && !t.activities.contains(t.latest)
     t.dismiss_preview()
@@ -216,7 +285,9 @@ pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str) {
     let end = text.len()
     while begin < end && (text.byte(begin) == 10 || text.byte(begin) == 13) { begin += 1 }
     while end > begin && (text.byte(end - 1) == 10 || text.byte(end - 1) == 13) { end -= 1 }
-    let doc = markdown(text[begin..end])
+    let doc = markdown(text[begin..end], options)
+    t.add_art(move doc.art, base, false)
+    doc.nodes.for_each { pos, node => t.nodes.insert(base + pos, node.clone()) }
     t.text.push(doc.text)
     for span in doc.spans {
         t.spans.push(Span { start: base + span.start, end: base + span.end, style: span.style })
@@ -248,6 +319,8 @@ pub fn Transcript.dismiss_preview(mut t: Transcript) {
         let _ = t.activities.remove(t.latest)
         let _ = t.gaps.remove(t.text.len())
         t.live = ""
+        t.live_source = ""
+        t.clear_live_art()
         t.latest = t.text.len()
     } else {
         t.spans.truncate(t.spans.len() - 1)
@@ -255,6 +328,7 @@ pub fn Transcript.dismiss_preview(mut t: Transcript) {
     }
     while !t.starts.is_empty() && t.starts[t.starts.len() - 1] >= t.latest {
         t.starts.truncate(t.starts.len() - 1)
+        let _ = t.narrow.remove(t.starts.len())
         // A narrower scrollbar viewport removes at least as many preview
         // rows as the full-width layout. Keep the remaining lower bound.
         if t.full_width_rows > 0 { t.full_width_rows -= 1 }
@@ -303,6 +377,7 @@ priv fn Transcript.reindex(mut t: Transcript, cols: u64) {
     t.cols = cols
     t.starts.clear()
     t.indents.clear()
+    t.narrow.clear()
     t.wrap(0)
     if t.scrolled() {
         let i: u64 = 0
@@ -325,7 +400,7 @@ priv fn sgr(style: Style) -> str {
     match style {
         .Prompt => PROMPT
         .Primary => "\x1b[48;2;39;36;55m$PRIMARY"
-        .Command => COMMAND
+        .Command | .Node => COMMAND
         .Error => ERROR
         .Tag => LAVENDER
         .Heading => "${LAVENDER}\x1b[1m"
@@ -351,20 +426,32 @@ priv fn Transcript.first_span(t: Transcript, start: u64) -> u64 {
 priv fn Transcript.draw(t: Transcript, mut out: str, start: u64, limit: u64, mut index: u64) {
     let at = start
     let active = false
+    let linked = false
     let run = start
     while at < limit {
         while index < t.spans.len() && t.spans[index].end <= at { index += 1 }
         let styled = index < t.spans.len() && t.spans[index].start <= at
         if active != styled || (styled && t.spans[index].start == at) {
             out.push(t.text[run..at])
+            if linked { out.push("\x1b]8;;\x1b\\"); linked = false }
             if active { out.push(RESET) }
-            if styled { out.push(sgr(t.spans[index].style)) }
+            if styled {
+                let span = t.spans[index]
+                if span.style is .Node && t.nodes.get_view(span.start) is .Some(node) {
+                    out.push(node.color)
+                    if t.web_links && !node.link.is_empty() {
+                        out.push("\x1b]8;;${node.link}\x1b\\")
+                        linked = true
+                    }
+                } else { out.push(sgr(span.style)) }
+            }
             active = styled
             run = at
         }
         at = std.text.cluster_in(t.text, at, limit).end
     }
     out.push(t.text[run..limit])
+    if linked { out.push("\x1b]8;;\x1b\\") }
     if active { out.push(RESET) }
 }
 
@@ -408,11 +495,13 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, scrollbar
         let stop = t.starts.get_cloned(i + 1) ?? (t.text.len() + t.live.len())
         if t.tight && stop >= 2 && t.gaps.contains(stop - 2) { stop -= 2 }
         let live = start >= t.text.len()
-        let hard = if live { t.live.byte(stop - t.text.len() - 1) == 10 } else { t.text.byte(stop - 1) == 10 }
-        let limit = if hard { stop - 2 } else { stop }
+        let narrow = t.narrow.get_view(i)
+        let hard = if narrow.is_some() { true } else if live { t.live.byte(stop - t.text.len() - 1) == 10 } else { t.text.byte(stop - 1) == 10 }
+        let limit = if hard && narrow.is_none() { stop - 2 } else { stop }
         let indent = t.indents.lookup(start) ?? 0
         if indent > 0 { out.push(std.text.repeat(" ", indent)) }
-        if !t.expanded && t.activities.get_view(start) is .Some(row) {
+        if narrow is .Some(raw) { out.push("${sgr(.Code)}${label(raw, cols)}$RESET") }
+        else if !t.expanded && t.activities.get_view(start) is .Some(row) {
             let color = match row.status {
                 .Success => SUCCESS
                 .Running => COMMAND
@@ -502,24 +591,71 @@ priv fn Transcript.begin_live(mut t: Transcript, message: bool) {
     t.latest = base + t.live.len()
 }
 
-/// Render unfinished Markdown literally. Only the last soft-wrapped row can
-/// change when the next delta extends a grapheme or completes a line.
-pub fn Transcript.append_preview(mut t: Transcript, tag: str, delta: str) {
+priv fn Transcript.clear_live_art(mut t: Transcript) {
+    for pos in t.live_art { let _ = t.art.remove(pos) }
+    t.live_art.clear()
+}
+
+// A fence language may be divided between arbitrary deltas. Do not switch
+// ordinary inline code, shell commands or other fences to full reparsing.
+priv fn mermaid_delta(previous: str, delta: str) -> bool {
+    if !delta.contains("d") && !delta.contains("D") { return false }
+    let at = previous.floor_char_boundary(previous.len() - std.num.min(6, previous.len()))
+    let tail = "${previous[at..]}$delta"
+    std.text.ascii_lower_str(tail).contains("mermaid") &&
+        (previous.contains("```") || previous.contains("~~~") || tail.contains("```") || tail.contains("~~~"))
+}
+
+/// Ordinary deltas only rewrap the final grapheme row. While an explicit
+/// formula or diagram is arriving, reparse the bounded live tail, not history.
+pub fn Transcript.append_preview(mut t: Transcript, tag: str, delta: str, options: MarkdownOptions = MarkdownOptions {}) {
     if delta.is_empty() { return }
-    if t.live.is_empty() || t.activities.contains(t.latest) {
+    let first = t.live.is_empty() || t.activities.contains(t.latest)
+    if first {
         t.begin_live(true)
         t.live.push(single_line(tag))
         t.live.push("\r\n")
-        t.live.push(plain(delta))
+    }
+    let base = t.text.len()
+    let clean = plain(delta)
+    let bounded = t.live.len() + clean.len() <= 65536
+    let math = options.latex && (clean.contains("$") || clean.contains("\\)") || clean.contains("\\]") ||
+        (t.live.ends_with("\\") && (clean.starts_with(")") || clean.starts_with("]"))))
+    let fence = bounded && options.mermaid is .Streaming && mermaid_delta(t.live, clean)
+    if !t.live_source.is_empty() || (bounded && (math || fence)) {
+        let body = (t.live.find_from("\r\n", t.latest - base) ?? return) + 2
+        if t.live_source.is_empty() { t.live_source = t.live[body..t.live.len()].clone() }
+        t.live_source.push(clean)
+        t.live = t.live[0..body].clone()
+        t.clear_live_art()
+        if t.live_source.len() <= 65536 {
+            let doc = markdown(t.live_source, options, .Preview)
+            t.live.push(doc.text)
+            if !fence && doc.text == t.live_source && !std.text.ascii_lower_str(t.live_source).contains("mermaid") {
+                t.live_source = ""
+            }
+            t.add_art(move doc.art, base + body, true)
+        } else {
+            t.live.push(t.live_source)
+            t.live_source = ""
+        }
+        while !t.starts.is_empty() && t.starts[t.starts.len() - 1] >= base {
+            t.starts.truncate(t.starts.len() - 1)
+            let _ = t.narrow.remove(t.starts.len())
+            if t.full_width_rows > 0 { t.full_width_rows -= 1 }
+        }
         if t.cols > 0 { t.wrap_live() }
+        if t.top is .Some(top) && top >= t.starts.len() { t.top = .Some(t.last_top()) }
         return
     }
     let at = t.live.len()
-    if t.cols > 0 && !t.live.ends_with("\r\n") {
-        at = (t.starts.pop() ?? t.latest) - t.text.len()
+    if !first && t.cols > 0 && !t.live.ends_with("\r\n") {
+        at = (t.starts.pop() ?? t.latest) - base
     }
-    t.live.push(plain(delta))
-    if t.cols > 0 { t.wrap_tail(at) }
+    t.live.push(clean)
+    if t.cols > 0 {
+        if first { t.wrap_live() } else { t.wrap_tail(at) }
+    }
 }
 
 pub fn Transcript.preview_activity(mut t: Transcript, move row: ToolRow, literal: str) {
