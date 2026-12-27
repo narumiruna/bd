@@ -177,6 +177,43 @@ test "the router validates the sender and recipient, wakes idle peers and never 
     }
 }
 
+test "only a user prompt releases a stopped agent, even after a new or restored conversation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        submit(mut app, "old", false)
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        save_session(mut app)
+        let old = app.chat.journal.name.strip_suffix(".jsonl")?.clone()
+        submit(mut app, "/new", false)
+        submit(mut app, "stop me", false)
+        on_key(mut app, .Escape)
+        save_session(mut app)
+        let stopped = app.chat.journal.name.strip_suffix(".jsonl")?.clone()
+        submit(mut app, "/new", false)
+        focus_agent(mut app, MAIN_ID)
+        assert communicate(mut app, direct(bob, "new chat")).status == .Error
+        focus_agent(mut app, bob)
+        resume_by_id(mut app, old)?
+        focus_agent(mut app, MAIN_ID)
+        assert communicate(mut app, direct(bob, "old chat")).status == .Error
+        focus_agent(mut app, bob)
+        submit(mut app, "continue", false)
+        assert !app.chat.paused
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        resume_by_id(mut app, stopped)?
+        focus_agent(mut app, MAIN_ID)
+        assert communicate(mut app, direct(bob, "stopped journal")).status == .Error
+        submit(mut app, "@Bob restart", false)
+        assert communicate(mut app, direct(bob, "after user prompt")).status == .Ok
+    }
+}
+
 test "a peer message that arrived in the resume picker cannot be discarded by switching journals" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
