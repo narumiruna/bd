@@ -1,0 +1,309 @@
+namespace ai
+
+priv const GEMINI_UNSIGNED: str = "skip_thought_signature_validator"
+
+priv struct GeminiTurn {
+    message: Message
+    calls: Vec<Call> = []
+}
+
+priv struct GeminiOutput { text: str, image: Option<Image> = .None }
+
+priv struct GeminiHistory {
+    system: str = ""
+    turns: Vec<GeminiTurn> = []
+    outputs: Map<str, GeminiOutput> = Map.new()
+}
+
+priv fn gemini_history(input: [Item]) -> GeminiHistory {
+    let history = GeminiHistory {}
+    for i in 0..input.len() {
+        let item = input[i].clone()
+        match move item {
+            .Message(msg) => {
+                if i == 0 && msg.role == .Developer { history.system = msg.content.clone() }
+                else { history.turns.push(GeminiTurn { message: move msg }) }
+            }
+            .Call(call) => {
+                let n = history.turns.len()
+                if n == 0 || history.turns[n - 1].message.role != .Assistant {
+                    history.turns.push(GeminiTurn { message: Message { role: .Assistant, content: "" } })
+                }
+                let last = history.turns.len() - 1
+                history.turns[last].calls.push(move call)
+            }
+            .Output { call_id, output } => history.outputs.insert(move call_id, GeminiOutput { text: move output })
+            .ImageOutput { call_id, output, image } => history.outputs.insert(move call_id, GeminiOutput {
+                text: move output, image: .Some(move image)
+            })
+        }
+    }
+    history
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GeminiCompat {
+    thinking_config: str = ""
+    requires_tool_call_id: bool = false
+    supports_strict_mode: bool = false
+    thinking_level_map: Map<str, Option<str>> = Map.new()
+}
+
+priv fn gemini_level(compat: GeminiCompat, effort: Option<Effort>) -> str {
+    let requested: u64 = match effort {
+        .None => 0
+        .Some(.Low) => 1
+        .Some(.Medium) => 2
+        .Some(.High) => 3
+        .Some(.Xhigh) => 4
+    }
+    let levels = ["minimal", "low", "medium", "high", "xhigh"]
+    let fallback = "high"
+    for i in 0..levels.len() {
+        if compat.thinking_level_map.lookup(levels[i]) is .Some(.Some(level)) {
+            fallback = std.text.ascii_lower_str(level)
+            if i >= requested { break }
+        }
+    }
+    fallback
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GeminiThinking {
+    @std.Json(omit_empty)
+    thinking_level: str = ""
+    @std.Json(omit_empty)
+    thinking_budget: Option<i64> = .None
+}
+
+priv fn gemini_thinking(model: Model, compat: GeminiCompat, effort: Option<Effort>) -> Option<GeminiThinking> {
+    if !model.reasoning { return .None }
+    if compat.thinking_config == "level" {
+        return .Some(GeminiThinking { thinking_level: std.text.ascii_upper_str(gemini_level(compat, effort)) })
+    }
+    let budget: i64 = match effort {
+        .None => 0
+        _ if !model.id.contains("2.5-") => -1
+        .Some(.Low) => 2048
+        .Some(.Medium) => 8192
+        _ => if model.id.contains("2.5-pro") { 32768 } else { 24576 }
+    }
+    .Some(GeminiThinking { thinking_budget: .Some(budget) })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GeminiImage { mime_type: str, data: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GeminiImagePart { inline_data: GeminiImage }
+
+priv fn gemini_image(image: Image) -> GeminiImage {
+    GeminiImage { mime_type: image.format.mime(), data: image_data(image) }
+}
+
+@derive(std.Json)
+priv struct GeminiCall {
+    name: str
+    @std.Json(omit_empty)
+    id: str
+    @std.Json(raw: true)
+    args: str
+}
+
+@derive(std.Json)
+priv struct GeminiResponse {
+    name: str
+    @std.Json(omit_empty)
+    id: str
+    response: GeminiResult
+    @std.Json(omit_empty)
+    parts: Vec<GeminiImagePart> = []
+}
+
+@derive(std.Json)
+priv struct GeminiResult { output: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GeminiPart {
+    @std.Json(omit_empty)
+    text: Option<str> = .None
+    @std.Json(omit_empty)
+    inline_data: Option<GeminiImage> = .None
+    @std.Json(omit_empty)
+    function_call: Option<GeminiCall> = .None
+    @std.Json(omit_empty)
+    thought_signature: str = ""
+    @std.Json(omit_empty)
+    function_response: Option<GeminiResponse> = .None
+}
+
+@derive(std.Json)
+priv struct GeminiContent {
+    @std.Json(omit_empty)
+    role: str = ""
+    parts: Vec<GeminiPart> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GeminiFunction { name: str, description: str, parameters_json_schema: Parameters }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GeminiTools { function_declarations: Vec<GeminiFunction> = [] }
+
+@derive(std.Json)
+priv struct GeminiCalling { mode: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GeminiToolConfig { function_calling_config: GeminiCalling }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GeminiConfig {
+    max_output_tokens: u64
+    @std.Json(omit_empty)
+    thinking_config: Option<GeminiThinking>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GeminiBody {
+    @std.Json(omit_empty)
+    system_instruction: Option<GeminiContent> = .None
+    contents: Vec<GeminiContent> = []
+    generation_config: GeminiConfig
+    @std.Json(omit_empty)
+    tools: Vec<GeminiTools> = []
+    @std.Json(omit_empty)
+    tool_config: Option<GeminiToolConfig> = .None
+}
+
+priv fn gemini_id(id: str) -> str {
+    let result = ""
+    for c in id.chars() {
+        if result.len() == 64 { break }
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') {
+            result.push(std.text.from_scalar(c))
+        } else { result.push("_") }
+    }
+    result
+}
+
+priv fn gemini_body(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode) -> str fails { Error } {
+    let compat = std.json.decode<GeminiCompat>(model.compat) ?? fail .InvalidResponse
+    let body = GeminiBody { generation_config: GeminiConfig {
+        max_output_tokens: model.max_tokens, thinking_config: gemini_thinking(model, compat, effort)
+    } }
+    if !tools.is_empty() {
+        let declarations = GeminiTools {}
+        for tool in tools {
+            declarations.function_declarations.push(GeminiFunction {
+                name: tool.name.clone(), description: tool.description.clone(), parameters_json_schema: function(tool).parameters
+            })
+        }
+        body.tools.push(move declarations)
+        let choice = if mode == .Disabled { "NONE" } else if compat.supports_strict_mode { "VALIDATED" } else { "AUTO" }
+        body.tool_config = .Some(GeminiToolConfig { function_calling_config: GeminiCalling { mode: move choice } })
+    }
+    let history = gemini_history(input)
+    if !history.system.is_empty() {
+        body.system_instruction = .Some(GeminiContent { parts: [GeminiPart { text: .Some(history.system.clone()) }] })
+    }
+    for turn in history.turns {
+        let content = GeminiContent { role: if turn.message.role == .Assistant { "model" } else { "user" } }
+        if !turn.message.content.is_empty() {
+            content.parts.push(GeminiPart { text: .Some(turn.message.content.clone()) })
+        }
+        for image in turn.message.images { content.parts.push(GeminiPart { inline_data: .Some(gemini_image(image)) }) }
+        let results = GeminiContent { role: "user" }
+        let images = GeminiContent { role: "user" }
+        for call in turn.calls {
+            let id = if compat.requires_tool_call_id { gemini_id(call.call_id) } else { "" }
+            let signature = if results.parts.is_empty() && compat.requires_tool_call_id { GEMINI_UNSIGNED } else { "" }
+            content.parts.push(GeminiPart {
+                function_call: .Some(GeminiCall { name: call.name.clone(), id: id.clone(), args: arguments(call)? })
+                thought_signature: move signature
+            })
+            let .Some(output) = history.outputs.remove(call.call_id) else { fail .InvalidResponse }
+            let response = GeminiResponse { id, name: call.name.clone(), response: GeminiResult { output: output.text.clone() } }
+            if output.image is .Some(image) {
+                if response.response.output.is_empty() { response.response.output = "(see attached image)" }
+                if model.id.starts_with("gemini-2.") {
+                    images.parts.push(GeminiPart { text: .Some("Tool result image:") })
+                    images.parts.push(GeminiPart { inline_data: .Some(gemini_image(image)) })
+                } else { response.parts.push(GeminiImagePart { inline_data: gemini_image(image) }) }
+            }
+            results.parts.push(GeminiPart { function_response: .Some(move response) })
+        }
+        if !content.parts.is_empty() { body.contents.push(move content) }
+        if !results.parts.is_empty() { body.contents.push(move results) }
+        if !images.parts.is_empty() { body.contents.push(move images) }
+    }
+    std.json.encode(body)
+}
+
+priv fn gemini_usage(input: u64, output: u64, thought: u64, cached: Option<u64>, total: Option<u64>) -> Usage fails { Error } {
+    let generated = output.checked_add(thought) ?? fail .InvalidResponse
+    let usage = Usage { input_tokens: input, output_tokens: generated, total_tokens: total }
+    if cached.is_some() { usage.input_tokens_details = .Some(InputDetails { cached_tokens: cached }) }
+    usage
+}
+
+priv fn gemini_part(mut s: Stream, part: std.json.Cursor) fails { Error, std.json.Bad } {
+    if !part.bool_or("thought", false)? && part.opt_str("text")? is .Some(text) { append_text(mut s, text) }
+    let .Some(call) = part.get_field("functionCall")? else { return }
+    s.stage = .ToolCall
+    if call.bool_or("willContinue", false)? || call.opt_field("partialArgs")?.is_some() { fail .Incomplete }
+    let index = s.calls.len()
+    let id = call.opt_str("id")? ?? "gemini_${s.prior_calls + index}"
+    let .Some(obj) = call.get_field("args")? else { fail .Incomplete }
+    if obj.kind()? != .Object { fail .InvalidResponse }
+    s.calls.insert(index, PendingCall {
+        call_id: move id, name: call.field("name")?.as_str()?, arguments: Part { text: raw_json(obj)?, complete: true }
+    })
+}
+
+priv fn gemini_event(mut s: Stream, name: str, data: str) fails { Error, std.json.Bad } {
+    s.stage = .Event
+    if name == "error" { fail .ResponseFailed }
+    let doc = document(data)?
+    if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
+    if doc.opt_field("promptFeedback")? is .Some(feedback) && feedback.opt_str("blockReason")?.is_some() {
+        s.stage = .Refusal
+        fail .Refused
+    }
+    if s.result.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
+    if doc.opt_field("usageMetadata")? is .Some(usage) {
+        s.stage = .Usage
+        s.usage = .Some(gemini_usage(usage.u64_or("promptTokenCount", 0)?, usage.u64_or("candidatesTokenCount", 0)?,
+            usage.u64_or("thoughtsTokenCount", 0)?, usage.opt_u64("cachedContentTokenCount")?, usage.opt_u64("totalTokenCount")?)?)
+    }
+    s.stage = .OutputItem
+    let .Some(candidates) = doc.opt_field("candidates")? else { return }
+    let items = candidates
+    let .Some(candidate) = items.next_elem()? else { return }
+    if items.next_elem()?.is_some() || candidate.u64_or("index", 0)? != 0 { fail .InvalidResponse }
+    let reason = candidate.str_or("finishReason", "")?
+    match reason {
+        "" | "STOP" => {}
+        "MAX_TOKENS" | "CONTINUATION" => { s.stage = .ProviderIncomplete; fail .Incomplete }
+        "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "SAFETY" | "RECITATION" | "IMAGE_SAFETY" |
+        "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" | "MODEL_ARMOR" | "LANGUAGE" => { s.stage = .Refusal; fail .Refused }
+        _ => fail .ResponseFailed
+    }
+    if candidate.opt_field("content")? is .Some(content) && content.opt_field("parts")? is .Some(parts) {
+        let blocks = parts
+        while blocks.next_elem()? is .Some(part) { gemini_part(mut s, part)? }
+    }
+    if reason == "STOP" {
+        s.calls.for_each_mut { _, mut call => call.complete = true }
+        finish_chat(mut s)?
+    }
+}

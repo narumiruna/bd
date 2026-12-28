@@ -1,0 +1,181 @@
+namespace ai
+
+pub struct ImageOptions {
+    pub images: Vec<Image> = []
+    pub aspect_ratio: str = ""
+    pub size: str = ""
+}
+
+@derive(std.Json)
+priv struct ImageLink { url: str }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum ImageInput {
+    Text { text: str }
+    ImageUrl { image_url: ImageLink }
+    Image { data: str, @std.Json(rename: "mimeType") mime_type: str }
+}
+
+@derive(std.Json)
+priv struct RouterImages {
+    model: str
+    @std.Json(omit_empty)
+    prompt: str
+    response_format: str = "b64_json"
+    @std.Json(omit_empty)
+    aspect_ratio: str
+    @std.Json(omit_empty)
+    resolution: str
+    @std.Json(omit_empty)
+    input_references: Vec<ImageInput>
+}
+
+@derive(std.Json)
+priv struct ImageMessage { role: str = "user", content: Vec<ImageInput> }
+
+@derive(std.Json)
+priv struct RouterChatImages {
+    model: str
+    messages: Vec<ImageMessage>
+    stream: bool = false
+    modalities: Vec<str>
+    @std.Json(omit_empty)
+    image_config: Map<str, str>
+}
+
+@derive(std.Json)
+priv struct ImageContext { input: Vec<ImageInput> }
+
+@derive(std.Json)
+priv struct PiImages {
+    model: str
+    context: ImageContext
+    @std.Json(omit_empty)
+    options: Map<str, str>
+}
+
+priv fn prepare_images(mut req: Request, model: Model, prompt: str, options: ImageOptions) fails { Error } {
+    if prompt.len() > LIMIT || options.size.len() > LIMIT || options.aspect_ratio.len() > LIMIT { fail .RequestTooLarge }
+    let direct = model.api == "openrouter-images"
+    let pi = model.api == "pi-image"
+    let text = prompt.trim()
+    if text.is_empty() && (options.images.is_empty() || (direct && model.text_input)) { fail .InvalidImage }
+    if !model.text_input && !text.is_empty() { fail .InvalidImage }
+    let input: Vec<ImageInput> = []
+    if !direct && !text.is_empty() { input.push(.Text { text: prompt.clone() }) }
+    let remaining = LIMIT
+    for image in options.images {
+        if !model.images || image.data.is_empty() { fail .InvalidImage }
+        if image.data.len() > remaining / 4 * 3 { fail .RequestTooLarge }
+        remaining -= (image.data.len() + 2) / 3 * 4
+        if pi { input.push(.Image { data: image_data(image), mime_type: image.format.mime() }) }
+        else { input.push(.ImageUrl { image_url: ImageLink { url: image_url(image) } }) }
+    }
+    if direct {
+        req.url.push("/images")
+        req.body = std.json.encode(RouterImages {
+            model: model.id.clone(), prompt: move text, input_references: move input,
+            aspect_ratio: options.aspect_ratio.clone(), resolution: options.size.clone()
+        })
+        return
+    }
+    let config: Map<str, str> = Map.new()
+    if !options.aspect_ratio.is_empty() { config.insert(if pi { "aspectRatio" } else { "aspect_ratio" }, options.aspect_ratio.clone()) }
+    if !options.size.is_empty() { config.insert(if pi { "size" } else { "image_size" }, options.size.clone()) }
+    if pi {
+        req.url.push("/image")
+        req.body = std.json.encode(PiImages {
+            model: model.id.clone(), context: ImageContext { input }, options: move config
+        })
+    } else if model.api == "openrouter-chat-images" {
+        req.url.push("/chat/completions")
+        req.body = std.json.encode(RouterChatImages {
+            model: model.id.clone(), messages: [ImageMessage { content: move input }],
+            modalities: if model.text_output { ["image", "text"] } else { ["image"] }, image_config: move config
+        })
+    } else { fail .UnknownModel }
+}
+
+priv fn decoded_image(mime: str, payload: str) -> Image fails { Error } {
+    let format: ImageFormat = match mime.trim() {
+        "image/png" => .Png
+        "image/jpeg" => .Jpeg
+        "image/webp" => .Webp
+        "image/gif" => .Gif
+        _ => fail .InvalidResponse
+    }
+    if payload.is_empty() { fail .InvalidResponse }
+    let data = std.enc.base64_decode_vec(payload, .Standard) ?? fail .InvalidResponse
+    Image { format, data }
+}
+
+priv fn inline_image(url: str) -> Image fails { Error } {
+    if !url.starts_with("data:") { fail .InvalidResponse }
+    let marker = ";base64,"
+    let end = url.find(marker) ?? fail .InvalidResponse
+    decoded_image(url[5..end], url[end + marker.len()..url.len()])?
+}
+
+priv fn generated_images(api: str, doc: std.json.Cursor) -> Vec<Image> fails { Error, std.json.Bad } {
+    if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
+    let images: Vec<Image> = []
+    match api {
+        "openrouter-images" => {
+            let data = doc.field("data")?
+            while data.next_elem()? is .Some(item) {
+                let payload = item.field("b64_json")?.as_str()?
+                if payload.starts_with("data:") { images.push(inline_image(payload)?) }
+                else { images.push(decoded_image(item.field("media_type")?.as_str()?, payload)?) }
+            }
+        }
+        "openrouter-chat-images" => {
+            let choice = doc.field("choices")?.index(0)?
+            if choice.opt_field("error")?.is_some() { fail .ResponseFailed }
+            match choice.opt_str("finish_reason")? ?? "stop" {
+                "stop" | "end" => {}
+                "content_filter" => fail .Refused
+                "length" => fail .Incomplete
+                _ => fail .ResponseFailed
+            }
+            let items = choice.field("message")?.field("images")?
+            while items.next_elem()? is .Some(item) {
+                let link = item.field("image_url")?
+                let url = if link.kind()? is .Str { link.as_str()? } else { link.field("url")?.as_str()? }
+                images.push(inline_image(url)?)
+            }
+        }
+        "pi-image" => {
+            let output = doc.field("output")?
+            while output.next_elem()? is .Some(item) {
+                match item.field("type")?.as_str()? {
+                    "image" => images.push(decoded_image(item.field("mimeType")?.as_str()?, item.field("data")?.as_str()?)?)
+                    "text" => { let _ = item.field("text")?.as_str()? }
+                    _ => fail .InvalidResponse
+                }
+            }
+        }
+        _ => fail .UnknownModel
+    }
+    if images.is_empty() { fail .InvalidResponse }
+    images
+}
+
+priv fn generate_images_with(model: Model, credential: Credential, prompt: str, options: ImageOptions = ImageOptions {}) -> Vec<Image>
+    needs { Transport } fails { Error } {
+    if model.kind != .Image { fail .UnknownModel }
+    let canonical = model.provider.image_model(model.id)?
+    let req = api_request(canonical, credential, false)?
+    prepare_images(mut req, canonical, prompt, options)?
+    let _ = checked_config(req)?
+    let raw = post_text(req)?
+    try { generated_images(canonical.api, document(raw)?)? } catch {
+        std.json.Bad { .. } => fail .InvalidResponse
+        _ => ?
+    }
+}
+
+pub fn generate_images(model: Model, credential: Credential, prompt: str, options: ImageOptions = ImageOptions {}) -> Vec<Image>
+    needs { std.sys.Process } fails { Error } {
+    provide { Curl } { generate_images_with(model, credential, prompt, options)? }
+}

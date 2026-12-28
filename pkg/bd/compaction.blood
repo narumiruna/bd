@@ -97,7 +97,7 @@ priv fn queue_summary(mut app: App, model: ai.Model, move frozen: Vec<ai.Item>, 
     frozen.push(prompt.clone())
     let tools = available_tools(app)
     ai.check_fit(model, frozen, tools, effort, .Disabled, credential)?
-    if tokens + agent.estimate([prompt]) + 8192 > model.context_window { return }
+    if tokens + agent.estimate([prompt]) + std.num.min(8192, model.context_window / 8) > model.context_window { return }
     app.chat.compact.serial += 1
     let ticket = Ticket { owner: app.chat.id, epoch: app.chat.compact.epoch, generation: app.chat.session.generation(), manual,
         id: app.chat.compact.serial, boundary: app.chat.session.history.len(), binding: app.binding }
@@ -153,6 +153,10 @@ priv fn manual_compact(mut app: App) needs { std.sys.Fs } {
     }
 }
 
+priv fn reply_reserve(model: ai.Model) -> u64 {
+    std.num.min(model.max_tokens, std.num.min(16384, model.context_window / 4))
+}
+
 priv fn plan_request(mut app: App, model: ai.Model) {
     let input = agent_context(app, app.chat.session)
     let tools = available_tools(app)
@@ -166,7 +170,7 @@ priv fn plan_request(mut app: App, model: ai.Model) {
     app.chat.compact.percent = committed * 100 / window
     // Keep more headroom for a normal turn than for a bounded handoff.
     let fit = try ai.check_fit(model, input, tools, effort, .Parallel)
-    let safe = fit.is_ok() && tokens + std.num.min(model.max_tokens, 16384) <= window
+    let safe = fit.is_ok() && tokens + reply_reserve(model) <= window
     let enabled = threshold > 0 && app.chat.session.history.len() > compact_start(app.chat.session) &&
         app.chat.compact.failures < 3 && app.chat.compact.now >= app.chat.compact.retry_at
     if fit.is_ok() && enabled && !app.chat.compact.waiting && app.chat.compact.active.is_none() && (!safe || tokens * 100 >= window * threshold) {

@@ -1,0 +1,147 @@
+namespace ai
+
+test "bedrock groups assistant calls and user results, preserving images and system messages" {
+    let model = provider("amazon-bedrock")?.model("anthropic.claude-sonnet-4-6")?
+    let image = Image { format: .Png, data: [1, 2, 3] }
+    let input: Vec<Item> = [
+        .Message(Message { role: .Developer, content: "first" }),
+        .Message(Message { role: .User, content: "describe", images: [image.clone()] }),
+        .Message(Message { role: .Developer, content: "second" }),
+        .Message(Message { role: .Assistant, content: "checking" }),
+        .Call(Call { call_id: "a:1", name: "find", arguments: r#"{"q":"a"}"# }),
+        .Output { call_id: "a:1", output: "found" },
+        .Call(Call { call_id: "b", name: "find", arguments: r#"{"q":"b"}"# }),
+        .ImageOutput { call_id: "b", output: "attached", image }
+    ]
+    let tools = [Tool { name: "find", description: "Find", parameters: ["q"] }]
+    let body = bedrock_body(model, input, tools, .Some(.Xhigh), .Parallel)?
+    let doc = document(body)?
+    assert doc.field("system")?.index(1)?.field("text")?.as_str()? == "second"
+    let messages = doc.field("messages")?
+    assert messages.index(0)?.field("content")?.index(1)?.field("image")?.field("format")?.as_str()? == "png"
+    let assistant = messages.index(1)?
+    assert assistant.field("role")?.as_str()? == "assistant"
+    let blocks = assistant.field("content")?
+    assert blocks.index(0)?.field("text")?.as_str()? == "checking"
+    assert blocks.index(1)?.field("toolUse")?.field("toolUseId")?.as_str()? == "a_1"
+    assert blocks.index(2)?.field("toolUse")?.field("input")?.field("q")?.as_str()? == "b"
+    let results = messages.index(2)?.field("content")?
+    assert results.index(0)?.field("toolResult")?.field("toolUseId")?.as_str()? == "a_1"
+    let data = results.index(1)?.field("toolResult")?.field("content")?.index(1)?.field("image")?
+    assert data.field("source")?.field("bytes")?.as_str()? == "AQID"
+    let spec = doc.field("toolConfig")?.field("tools")?.index(0)?.field("toolSpec")?
+    assert spec.field("inputSchema")?.field("json")?.field("type")?.as_str()? == "object"
+    assert spec.field("strict")?.as_bool()?
+    let fields = doc.field("additionalModelRequestFields")?
+    assert fields.field("thinking")?.field("type")?.as_str()? == "adaptive"
+    assert fields.field("output_config")?.field("effort")?.as_str()? == "high"
+    let disabled = bedrock_body(model, input, tools, .None, .Disabled)?
+    assert document(disabled)?.opt_field("toolConfig")?.is_none()
+    let transcript = document(disabled)?.field("messages")?.index(2)?.field("content")?
+    assert transcript.index(0)?.field("text")?.as_str()?.contains("found")
+    assert transcript.index(2)?.field("image")?.field("source")?.field("bytes")?.as_str()? == "AQID"
+}
+
+test "bedrock uses the model family's reasoning fields" {
+    let p = provider("amazon-bedrock")?
+    let oss = bedrock_body(p.model("openai.gpt-oss-120b")?, [], [], .Some(.Xhigh), .Single)?
+    assert document(oss)?.field("additionalModelRequestFields")?.field("reasoning_effort")?.as_str()? == "high"
+    let gpt = bedrock_body(p.model("us.openai.gpt-5.4")?, [], [], .Some(.Medium), .Single)?
+    assert document(gpt)?.field("additionalModelRequestFields")?.field("reasoning")?.field("effort")?.as_str()? == "medium"
+    let kimi = bedrock_body(p.model("us.moonshotai.kimi-k3.1")?, [], [], .None, .Single)?
+    assert document(kimi)?.field("additionalModelRequestFields")?.field("reasoning_effort")?.as_str()? == "none"
+}
+
+priv fn bedrock_frame(mut wire: std.bytes.Bytes, name: str, data: str, kind: str = "event") {
+    let headers = std.bytes.Bytes.new()
+    for (key, value) in [(":event-type", name.clone()), (":content-type", "application/json"), (":message-type", kind.clone())] {
+        headers.push_byte(key.len().to_u8())
+        headers.push_str(key)
+        headers.push_byte(7)
+        headers.push_u16_be(value.len().to_u16())
+        headers.push_str(value)
+    }
+    let start = wire.len()
+    wire.push_u32_be((16 + headers.len() + data.len()).to_u32())
+    wire.push_u32_be(headers.len().to_u32())
+    let prelude = std.hash.crc32(wire.view_of()[start..])
+    wire.push_u32_be(prelude)
+    wire.push_bytes(headers)
+    wire.push_str(data)
+    let checksum = std.hash.crc32(wire.view_of()[start..])
+    wire.push_u32_be(checksum)
+}
+
+test "bedrock reads fragmented binary messages, tool arguments and trailing usage" {
+    let wire = std.bytes.Bytes.new()
+    bedrock_frame(mut wire, "messageStart", r#"{"role":"assistant"}"#)
+    bedrock_frame(mut wire, "contentBlockDelta", r#"{"contentBlockIndex":0,"delta":{"text":"hi🌏"}}"#)
+    bedrock_frame(mut wire, "contentBlockStop", r#"{"contentBlockIndex":0}"#)
+    bedrock_frame(mut wire, "contentBlockStart", r#"{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"abc","name":"find"}}}"#)
+    bedrock_frame(mut wire, "contentBlockDelta", r#"{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{"}}}"#)
+    bedrock_frame(mut wire, "contentBlockDelta", r#"{"contentBlockIndex":1,"delta":{"toolUse":{"input":"}"}}}"#)
+    bedrock_frame(mut wire, "contentBlockStop", r#"{"contentBlockIndex":1}"#)
+    bedrock_frame(mut wire, "messageStop", r#"{"stopReason":"tool_use"}"#)
+    bedrock_frame(mut wire, "metadata", r#"{"usage":{"inputTokens":3,"cacheReadInputTokens":2,"outputTokens":1,"totalTokens":6}}"#)
+    let s = Stream { previewing: true }
+    let offset: u64 = 0
+    for end in 0..=wire.len() { bedrock_feed(mut s, mut offset, wire.view_of()[..end])? }
+    assert offset == wire.len() && s.preview == "hi🌏" && s.result.is_none()
+    bedrock_finish(mut s)?
+    assert s.result is .Some(reply) && reply.text == "hi🌏" && reply.calls == [Call { call_id: "abc", name: "find", arguments: "{}" }]
+    assert s.usage is .Some(usage) && usage.input_tokens == 5 && usage.total_tokens == .Some(6)
+    let late: Option<()> = try bedrock_event(mut s, "messageStop", r#"{"stopReason":"end_turn"}"#)
+    assert late.is_none()
+}
+
+test "bedrock rejects corrupt frames and server exceptions" {
+    let wire = std.bytes.Bytes.new()
+    bedrock_frame(mut wire, "messageStart", r#"{"role":"assistant"}"#)
+    let s = Stream {}
+    let offset: u64 = 0
+    let positions: Vec<u64> = [0, 8, 12, wire.len() - 1]
+    for i in positions {
+        let damaged = wire.view_of().to_vec()
+        damaged[i] ^= 1
+        assert (try bedrock_feed(mut s, mut offset, damaged)) is .Err(.InvalidResponse)
+        assert offset == 0 && !s.started
+    }
+    wire.clear()
+    bedrock_frame(mut wire, "validationException", "{}", "exception")
+    assert (try bedrock_feed(mut s, mut offset, wire)) is .Err(.ResponseFailed)
+}
+
+test "bedrock never releases an unclosed tool or a response with no stop reason" {
+    let s = Stream {}
+    bedrock_event(mut s, "messageStart", r#"{"role":"assistant"}"#)?
+    bedrock_event(mut s, "contentBlockStart", r#"{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"a","name":"find"}}}"#)?
+    bedrock_event(mut s, "contentBlockDelta", r#"{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{}"}}}"#)?
+    assert (try bedrock_finish(mut s)) is .Err(.Incomplete)
+    bedrock_event(mut s, "messageStop", r#"{"stopReason":"tool_use"}"#)?
+    assert (try bedrock_finish(mut s)) is .Err(.Incomplete)
+    assert s.result.is_none()
+}
+
+test "bedrock rejects incomplete argument JSON even after a block stop" {
+    let s = Stream {}
+    bedrock_event(mut s, "messageStart", r#"{"role":"assistant"}"#)?
+    bedrock_event(mut s, "contentBlockStart", r#"{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"a","name":"find"}}}"#)?
+    bedrock_event(mut s, "contentBlockDelta", r#"{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{"}}}"#)?
+    bedrock_event(mut s, "contentBlockStop", r#"{"contentBlockIndex":0}"#)?
+    bedrock_event(mut s, "messageStop", r#"{"stopReason":"tool_use"}"#)?
+    assert (try bedrock_finish(mut s)) is .Err(.InvalidResponse)
+    assert s.result.is_none()
+}
+
+test "bedrock distinguishes refusal and length stops and permits missing metadata" {
+    let s = Stream {}
+    bedrock_event(mut s, "messageStart", r#"{"role":"assistant"}"#)?
+    bedrock_event(mut s, "contentBlockDelta", r#"{"contentBlockIndex":0,"delta":{"text":"ok"}}"#)?
+    let refusal: Option<()> = try bedrock_event(mut s, "messageStop", r#"{"stopReason":"content_filtered"}"#)
+    assert refusal.is_none() && s.stage == .Refusal
+    let limit: Option<()> = try bedrock_event(mut s, "messageStop", r#"{"stopReason":"max_tokens"}"#)
+    assert limit.is_none() && s.stage == .ProviderIncomplete
+    bedrock_event(mut s, "messageStop", r#"{"stopReason":"end_turn"}"#)?
+    bedrock_finish(mut s)?
+    assert s.result is .Some(reply) && reply.text == "ok" && reply.usage.is_none()
+}

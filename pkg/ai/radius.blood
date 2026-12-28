@@ -1,0 +1,229 @@
+namespace ai
+
+@derive(std.Json)
+priv struct RadiusTool { name: str, description: str, parameters: Parameters }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "camelCase", rename_all_fields: "camelCase")
+priv enum RadiusPart {
+    Text { text: str }
+    Image { data: str, mime_type: str }
+    ToolCall { id: str, name: str, @std.Json(raw: true) arguments: str }
+}
+
+@derive(std.Json)
+@std.Json(tag: "role", rename_all: "camelCase", rename_all_fields: "camelCase")
+priv enum RadiusMessage {
+    System {
+        content: str
+        @std.Json(omit_empty)
+        tools_added: Vec<RadiusTool>
+        timestamp: u64
+    }
+    User { content: Vec<RadiusPart>, timestamp: u64 }
+    Assistant {
+        content: Vec<RadiusPart>
+        api: str
+        provider: str
+        model: str
+        stop_reason: str
+        @std.Json(raw: true)
+        usage: str
+        timestamp: u64
+    }
+    ToolResult { tool_call_id: str, tool_name: str, content: Vec<RadiusPart>, is_error: bool, timestamp: u64 }
+}
+
+@derive(std.Json)
+priv struct RadiusContext { messages: Vec<RadiusMessage> = [] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RadiusOptions {
+    @std.Json(omit_empty)
+    reasoning: Option<Effort> = .None
+    @std.Json(omit_empty)
+    tool_choice: str = ""
+}
+
+@derive(std.Json)
+priv struct RadiusBody { model: str, context: RadiusContext, options: RadiusOptions }
+
+priv fn radius_image(image: Image) -> RadiusPart {
+    .Image { data: image_data(image), mime_type: image.format.mime() }
+}
+
+priv fn radius_body(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode) -> str fails { Error } {
+    let options = RadiusOptions {}
+    if model.reasoning { options.reasoning = effort }
+    if mode == .Disabled { options.tool_choice = "none" }
+    else if !tools.is_empty() { options.tool_choice = "auto" }
+    let definitions: Vec<RadiusTool> = []
+    for tool in tools {
+        let f = function(tool)
+        definitions.push(RadiusTool { name: move f.name, description: move f.description, parameters: move f.parameters })
+    }
+    let context = RadiusContext {}
+    let start: u64 = 0
+    let prompt = ""
+    if !input.is_empty() && input[0] is .Message(msg) && msg.role == .Developer {
+        prompt = msg.content.clone()
+        start = 1
+    }
+    if start == 1 || !definitions.is_empty() {
+        context.messages.push(.System { content: move prompt, tools_added: move definitions, timestamp: 0 })
+    }
+    let names: Map<str, str> = Map.new()
+    let assistant: Vec<RadiusPart> = []
+    let results: Vec<RadiusMessage> = []
+    for i in start..=input.len() {
+        if i == input.len() || input[i] is .Message(_) {
+            if !assistant.is_empty() {
+                context.messages.push(.Assistant {
+                    content: std.mem.take(mut assistant), api: model.api.clone(), provider: model.provider.id(), model: model.id.clone()
+                    stop_reason: if results.is_empty() { "stop" } else { "toolUse" }
+                    usage: r#"{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}"#
+                    timestamp: 0
+                })
+            }
+            context.messages.append_move(std.mem.take(mut results))
+            if i == input.len() { break }
+        }
+        match input[i] {
+            .Message(msg) => match msg.role {
+                .Developer => context.messages.push(.System { content: msg.content.clone(), tools_added: [], timestamp: 0 })
+                .Assistant => assistant.push(.Text { text: msg.content.clone() })
+                .User => {
+                    let content: Vec<RadiusPart> = []
+                    if !msg.content.is_empty() || msg.images.is_empty() { content.push(.Text { text: msg.content.clone() }) }
+                    for image in msg.images { content.push(radius_image(image)) }
+                    context.messages.push(.User { content, timestamp: 0 })
+                }
+            }
+            .Call(call) => {
+                names.insert(call.call_id.clone(), call.name.clone())
+                assistant.push(.ToolCall { id: call.call_id.clone(), name: call.name.clone(), arguments: arguments(call)? })
+            }
+            .Output { call_id, output } | .ImageOutput { call_id, output, .. } => {
+                let content: Vec<RadiusPart> = [.Text { text: output.clone() }]
+                if input[i] is .ImageOutput { image, .. } { content.push(radius_image(image)) }
+                results.push(.ToolResult {
+                    tool_call_id: call_id.clone(), tool_name: names.remove(call_id) ?? fail .InvalidResponse
+                    content, is_error: false, timestamp: 0
+                })
+            }
+        }
+    }
+    std.json.encode(RadiusBody { model: model.id.clone(), context, options })
+}
+
+priv fn radius_usage(value: std.json.Cursor) -> Usage fails { Error, std.json.Bad } {
+    let input = value.field("input")?.as_u64()?
+    let read = value.opt_u64("cacheRead")?
+    let write = value.opt_u64("cacheWrite")?
+    for amount in [read ?? 0, write ?? 0] {
+        if amount > std.u64.MAX - input { fail .InvalidResponse }
+        input += amount
+    }
+    let usage = Usage {
+        input_tokens: input, output_tokens: value.field("output")?.as_u64()?, total_tokens: value.opt_u64("totalTokens")?
+    }
+    if read.is_some() { usage.input_tokens_details = .Some(InputDetails { cached_tokens: read }) }
+    usage
+}
+
+priv fn radius_call(mut s: Stream, index: u64, kind: str, doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    s.stage = .ToolCall
+    let call = s.calls.take_or(index, PendingCall {})
+    if kind == "toolcall_start" {
+        call.call_id = doc.field("id")?.as_str()?
+        call.name = doc.field("toolName")?.as_str()?
+        if call.call_id.trim().is_empty() || call.name.trim().is_empty() { fail .InvalidResponse }
+    } else if kind == "toolcall_delta" {
+        call.arguments.text.push(doc.field("delta")?.as_str()?)
+    } else {
+        let final = doc.field("toolCall")?
+        if final.field("type")?.as_str()? != "toolCall" || final.opt_field("argumentsError")?.is_some() { fail .InvalidResponse }
+        reconcile(mut call.call_id, final.field("id")?.as_str()?)?
+        reconcile(mut call.name, final.field("name")?.as_str()?)?
+        let args = final.field("arguments")?
+        if args.kind()? != .Object { fail .InvalidResponse }
+        let raw = raw_json(args)?
+        if !call.arguments.text.is_empty() && std.json.Value.parse(call.arguments.text)? != std.json.Value.parse(raw)? {
+            fail .InvalidResponse
+        }
+        call.arguments = Part { text: move raw, complete: true }
+        call.complete = true
+    }
+    s.calls.insert(index, move call)
+}
+
+priv fn radius_event(mut s: Stream, name: str, data: str) fails { Error, std.json.Bad } {
+    s.stage = .Event
+    if name == "error" { fail .ResponseFailed }
+    if s.done { s.stage = .EventOrder; fail .InvalidResponse }
+    if data.trim() == "[DONE]" {
+        if s.result.is_none() { s.stage = .UnexpectedEnd; fail .Incomplete }
+        s.done = true
+        return
+    }
+    let doc = document(data)?
+    if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
+    let kind = doc.field("type")?.as_str()?
+    if kind == "error" { fail .ResponseFailed }
+    if kind == "refusal" || doc.opt_field("refusal")?.is_some() { fail .Refused }
+    if !name.is_empty() && name != "message" && name != kind { fail .InvalidResponse }
+    if s.result.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
+    if kind == "done" {
+        let reason = doc.field("reason")?.as_str()?
+        match reason {
+            "length" => { s.stage = .ProviderIncomplete; fail .Incomplete }
+            "refusal" | "content_filter" => fail .Refused
+            "stop" => if !s.calls.is_empty() { fail .Incomplete }
+            "toolUse" => if s.calls.is_empty() { fail .InvalidResponse }
+            _ => fail .ResponseFailed
+        }
+        if !s.pending_items.is_empty() { fail .Incomplete }
+        s.stage = .Usage
+        s.usage = .Some(radius_usage(doc.field("usage")?)?)
+        s.text = streamed_text(s)?
+        finish_chat(mut s)?
+        return
+    }
+    if kind == "start" {
+        if s.started || !s.item_types.is_empty() { fail .InvalidResponse }
+        s.started = true
+        return
+    }
+    let index = doc.field("contentIndex")?.as_u64()?
+    let block = match kind {
+        "text_start" | "text_delta" | "text_end" => "text"
+        "thinking_start" | "thinking_delta" | "thinking_end" => "thinking"
+        "toolcall_start" | "toolcall_delta" | "toolcall_end" => "toolcall"
+        _ => fail .InvalidResponse
+    }
+    if kind.ends_with("_start") {
+        if index != s.item_types.len() { fail .InvalidResponse }
+        s.item_types.insert(index, block.clone())
+        let _ = s.pending_items.insert(index)
+    } else {
+        if !s.pending_items.contains(index) || s.item_types.get_view(index) != .Some(block) { fail .InvalidResponse }
+        if kind.ends_with("_end") { let _ = s.pending_items.remove(index) }
+    }
+    if block == "toolcall" { return radius_call(mut s, index, kind, doc)? }
+    if block != "text" || kind == "text_start" { return }
+    s.stage = .Text
+    let pos = Position { output: index, content: 0 }
+    let part = s.parts.take_or(pos, Part {})
+    if kind == "text_delta" {
+        let delta = doc.field("delta")?.as_str()?
+        preview_text(mut s, pos, delta)
+        part.text.push(delta)
+    } else {
+        let text = doc.field("content")?.as_str()?
+        check_snapshot(part, text)?
+        preview_text(mut s, pos, text[part.text.len()..text.len()])
+        part.text = move text
+    }
+    s.parts.insert(pos, move part)
+}

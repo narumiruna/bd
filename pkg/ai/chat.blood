@@ -1,0 +1,117 @@
+namespace ai
+
+priv fn image_data(image: Image) -> str { std.enc.base64_str(image.data, .Standard) }
+
+priv fn image_url(image: Image) -> str { "data:${image.format.mime()};base64,${image_data(image)}" }
+
+priv fn raw_json(doc: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_slice(doc.raw()?) ?? fail std.json.Bad { at: 0, expected: "UTF-8", found: .Other }
+}
+
+priv fn arguments(call: Call) -> str fails { Error } {
+    let doc = document(call.arguments) ?? fail .InvalidResponse
+    if (doc.kind() ?? fail .InvalidResponse) != .Object { fail .InvalidResponse }
+    call.arguments.clone()
+}
+
+priv fn chat_model(model: Model) -> Model fails { Error } {
+    if model.kind != .Chat { fail .UnknownModel }
+    model.provider.model(model.id)?
+}
+
+priv fn validate_history(model: Model, input: [Item]) -> (Set<str>, u64) fails { Error } {
+    let pending: Set<str> = Set.new()
+    let previous: Set<str> = Set.new()
+    let latest: u64 = 0
+    for i in 0..input.len() {
+        match input[i] {
+            .Message(msg) => {
+                if !msg.images.is_empty() && (msg.role != .User || !model.images) { fail .InvalidImage }
+                for image in msg.images { if image.data.is_empty() { fail .InvalidImage } }
+                if msg.role == .User && pending.is_empty() { latest = i }
+            }
+            .Call(call) => {
+                if call.call_id.trim().is_empty() || !previous.insert(call.call_id.clone()) { fail .InvalidResponse }
+                let _ = pending.insert(call.call_id.clone())
+            }
+            .Output { call_id, .. } | .ImageOutput { call_id, .. } => {
+                if !pending.remove(call_id) { fail .InvalidResponse }
+                if input[i] is .ImageOutput { image, .. } && (image.data.is_empty() || !model.images) { fail .InvalidImage }
+            }
+        }
+    }
+    if !pending.is_empty() { fail .InvalidResponse }
+    (move previous, latest)
+}
+
+priv fn responses_api(api: str) -> bool {
+    api == "openai-responses" || api == "openai-codex-responses" || api == "azure-openai-responses"
+}
+
+priv fn chat_body(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode) -> str fails { Error } {
+    let size: u64 = 0
+    for item in input {
+        match item {
+            .Message(m) => {
+                size += m.content.len()
+                for image in m.images { size += (image.data.len() + 2) / 3 * 4 }
+            }
+            .Call(call) => size += call.arguments.len()
+            .Output { output, .. } => size += output.len()
+            .ImageOutput { output, image, .. } => size += output.len() + (image.data.len() + 2) / 3 * 4
+        }
+        if size > LIMIT { fail .RequestTooLarge }
+    }
+    match model.api {
+        "openai-completions" => completions_body(model, input, tools, effort, mode)?
+        "anthropic-messages" => anthropic_body(model, input, tools, effort, mode)?
+        "google-generative-ai" | "google-vertex" => gemini_body(model, input, tools, effort, mode)?
+        "google-interactions" => interactions_body(model, input, tools, effort, mode)?
+        "mistral-conversations" => mistral_body(model, input, tools, effort, mode)?
+        "pi-messages" => radius_body(model, input, tools, effort, mode)?
+        "bedrock-converse-stream" => bedrock_body(model, input, tools, effort, mode)?
+        _ => fail .UnknownModel
+    }
+}
+
+priv fn prepare_chat(mut req: Request, model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode,
+    fit_history: bool, latest: u64) -> bool fails { Error } {
+    let full = try {
+        req.body = chat_body(model, input, tools, effort, mode)?
+        if curl_config(req).len() > LIMIT { fail Error.RequestTooLarge }
+    }
+    if full is .Ok(_) { return false }
+    if full is .Err(error) && error != .RequestTooLarge { fail error }
+    if !fit_history { fail .RequestTooLarge }
+    let shorter: Vec<Item> = []
+    let drop = latest > 1 && (input[0] is .Message(m) && m.role == .Developer)
+    for i in 0..input.len() {
+        if drop && i > 0 && i < latest { continue }
+        match input[i] {
+            .Output { call_id, output } if output.len() > OMITTED.len() => shorter.push(.Output { call_id: call_id.clone(), output: OMITTED.clone() })
+            .ImageOutput { call_id, .. } => shorter.push(.Output { call_id: call_id.clone(), output: OMITTED.clone() })
+            _ => shorter.push(input[i].clone())
+        }
+    }
+    req.body = chat_body(model, shorter, tools, effort, mode)?
+    if curl_config(req).len() > LIMIT { fail .RequestTooLarge }
+    true
+}
+
+priv fn append_text(mut s: Stream, delta: str) {
+    s.text.push(delta)
+    if s.previewing { s.preview.push(delta) }
+}
+
+priv fn finish_chat(mut s: Stream) fails { Error } {
+    if s.result.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
+    s.stage = .ToolCall
+    let calls = finished_calls(mut s)?
+    let ids = Set.new<str>()
+    for call in calls {
+        if call.call_id.trim().is_empty() || call.name.trim().is_empty() || call.arguments.trim().is_empty() ||
+            !ids.insert(call.call_id.clone()) { fail .InvalidResponse }
+    }
+    if s.text.is_empty() && calls.is_empty() { s.stage = .EmptyOutput; fail .InvalidResponse }
+    s.result = .Some(Completion { text: std.mem.take(mut s.text), usage: s.usage, calls })
+}

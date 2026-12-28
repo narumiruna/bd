@@ -1,0 +1,281 @@
+namespace ai
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum MistralPart { Text { text: str }, ImageUrl { image_url: str } }
+
+@derive(std.Json)
+priv struct MistralAction { name: str, arguments: str }
+
+@derive(std.Json)
+priv struct MistralCall {
+    @std.Json(rename: "type")
+    kind: str = "function"
+    id: str
+    function: MistralAction
+    index: u64
+}
+
+@derive(std.Json)
+@std.Json(tag: "role", rename_all: "lowercase")
+priv enum MistralMessage {
+    System { content: str }
+    User { content: Vec<MistralPart> }
+    Assistant {
+        @std.Json(omit_empty)
+        content: Vec<MistralPart>
+        @std.Json(omit_empty)
+        tool_calls: Vec<MistralCall>
+        prefix: bool
+    }
+    Tool { tool_call_id: str, name: str, content: Vec<MistralPart> }
+}
+
+@derive(std.Json)
+priv struct MistralFunction { name: str, description: str, parameters: Parameters, strict: bool = false }
+
+@derive(std.Json)
+priv struct MistralTool {
+    @std.Json(rename: "type")
+    kind: str = "function"
+    function: MistralFunction
+}
+
+@derive(std.Json)
+priv struct MistralBody {
+    model: str
+    stream: bool = true
+    messages: Vec<MistralMessage> = []
+    @std.Json(omit_empty)
+    tools: Vec<MistralTool> = []
+    @std.Json(omit_empty)
+    parallel_tool_calls: Option<bool> = .None
+    @std.Json(omit_empty)
+    tool_choice: str = ""
+    @std.Json(omit_empty)
+    reasoning_effort: str = ""
+    @std.Json(omit_empty)
+    prompt_mode: str = ""
+}
+
+priv fn mistral_reasoning(mut body: MistralBody, model: Model, effort: Option<Effort>) fails { std.json.Bad } {
+    if !model.reasoning { return }
+    let .Some(levels) = std.json.Cursor.new(model.compat).opt_field("thinkingLevelMap")? else {
+        if effort.is_some() { body.prompt_mode = "reasoning" }
+        return
+    }
+    body.reasoning_effort = match effort {
+        .None => levels.opt_str("off")? ?? ""
+        .Some(.Low) => levels.opt_str("low")? ?? levels.opt_str("medium")? ?? "high"
+        .Some(.Medium) => levels.opt_str("medium")? ?? "high"
+        .Some(.High) => levels.opt_str("high")? ?? "high"
+        .Some(.Xhigh) => levels.opt_str("xhigh")? ?? levels.opt_str("max")? ?? "high"
+    }
+}
+
+priv fn mistral_id(id: str, mut used: Set<str>, mut next: u64) -> str {
+    if id.len() == 9 {
+        let valid = for i in 0..id.len() {
+            if !std.text.is_ascii_alnum(id.byte(i)) { break false }
+        } else { true }
+        if valid && used.insert(id.clone()) { return id.clone() }
+    }
+    loop {
+        let padded = "00000000$next"
+        let candidate = padded[padded.len() - 9..padded.len()].clone()
+        next += 1
+        if used.insert(candidate.clone()) { return candidate }
+    }
+}
+
+priv fn mistral_body(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode) -> str fails { Error } {
+    let body = MistralBody { model: model.id.clone() }
+    mistral_reasoning(mut body, model, effort) ?? fail .InvalidResponse
+    if mode == .Disabled { body.tool_choice = "none" }
+    if !tools.is_empty() { body.parallel_tool_calls = .Some(mode == .Parallel) }
+    for tool in tools {
+        let f = function(tool)
+        let action = MistralFunction { name: move f.name, description: move f.description, parameters: move f.parameters }
+        body.tools.push(MistralTool { function: move action })
+    }
+    let prompt: Vec<str> = []
+    for item in input {
+        if item is .Message(msg) && msg.role == .Developer && !msg.content.is_empty() { prompt.push(msg.content.clone()) }
+    }
+    if !prompt.is_empty() { body.messages.push(.System { content: std.text.join(prompt, "\n\n") }) }
+    let ids: Map<str, (str, str)> = Map.new()
+    let used: Set<str> = Set.new()
+    let next: u64 = 0
+    let text: Vec<MistralPart> = []
+    let calls: Vec<MistralCall> = []
+    let results: Vec<MistralMessage> = []
+    for i in 0..=input.len() {
+        if i == input.len() || input[i] is .Message(_) {
+            if !text.is_empty() || !calls.is_empty() {
+                body.messages.push(.Assistant {
+                    content: std.mem.take(mut text), tool_calls: std.mem.take(mut calls), prefix: false
+                })
+            }
+            body.messages.append_move(std.mem.take(mut results))
+            if i == input.len() { break }
+        }
+        match input[i] {
+            .Message(msg) => match msg.role {
+                .Developer => {}
+                .Assistant => if !msg.content.is_empty() { text.push(.Text { text: msg.content.clone() }) }
+                .User => {
+                    let content: Vec<MistralPart> = []
+                    if !msg.content.is_empty() || msg.images.is_empty() { content.push(.Text { text: msg.content.clone() }) }
+                    for image in msg.images { content.push(.ImageUrl { image_url: image_url(image) }) }
+                    body.messages.push(.User { content })
+                }
+            }
+            .Call(call) => {
+                let id = mistral_id(call.call_id, mut used, mut next)
+                ids.insert(call.call_id.clone(), (id.clone(), call.name.clone()))
+                let action = MistralAction { name: call.name.clone(), arguments: arguments(call)? }
+                calls.push(MistralCall { id, function: move action, index: calls.len() })
+            }
+            .Output { call_id, output } | .ImageOutput { call_id, output, .. } => {
+                let (tool_call_id, name) = ids.remove(call_id) ?? fail .InvalidResponse
+                let value = output.trim()
+                if value.is_empty() {
+                    value = if input[i] is .ImageOutput { .. } { "(see attached image)" } else { "(no tool output)" }
+                }
+                let content: Vec<MistralPart> = [.Text { text: move value }]
+                if input[i] is .ImageOutput { image, .. } { content.push(.ImageUrl { image_url: image_url(image) }) }
+                results.push(.Tool { tool_call_id, name, content })
+            }
+        }
+    }
+    std.json.encode(body)
+}
+
+priv fn mistral_usage(value: std.json.Cursor) -> Usage fails { std.json.Bad } {
+    let input = value.field("prompt_tokens")?.as_u64()?
+    let usage = Usage {
+        input_tokens: input, output_tokens: value.field("completion_tokens")?.as_u64()?, total_tokens: value.opt_u64("total_tokens")?
+    }
+    let cached: Option<u64> = .None
+    for field in ["prompt_tokens_details", "prompt_token_details", "promptTokensDetails", "promptTokenDetails"] {
+        if value.opt_field(field)? is .Some(details) {
+            cached = details.opt_u64("cached_tokens")?
+            if cached.is_none() { cached = details.opt_u64("cachedTokens")? }
+            if cached.is_some() { break }
+        }
+    }
+    if cached.is_none() { cached = value.opt_u64("num_cached_tokens")? }
+    if cached.is_none() { cached = value.opt_u64("numCachedTokens")? }
+    if cached is .Some(count) {
+        usage.input_tokens_details = .Some(InputDetails { cached_tokens: .Some(std.num.min(count, input)) })
+    }
+    usage
+}
+
+priv fn mistral_call(mut s: Stream, item: std.json.Cursor) fails { Error, std.json.Bad } {
+    s.stage = .ToolCall
+    if item.str_or("type", "function")? != "function" { fail .InvalidResponse }
+    let id = item.opt_str("id")? ?? ""
+    let named = !id.is_empty() && id != "null"
+    let index = item.opt_u64("index")? ?? {
+        if named { s.call_indexes.lookup(id) ?? s.calls.len() }
+        else if s.calls.len() < 2 { 0 }
+        else { fail .InvalidResponse }
+    }
+    let call = s.calls.take_or(index, PendingCall {})
+    if named {
+        reconcile(mut call.call_id, id)?
+        if s.call_indexes.lookup(id) is .Some(prior) && prior != index { fail .InvalidResponse }
+        s.call_indexes.insert(move id, index)
+    }
+    let action = item.field("function")?
+    if action.opt_str("name")? is .Some(name) && !name.is_empty() { reconcile(mut call.name, name)? }
+    if action.opt_field("arguments")? is .Some(args) {
+        match args.kind()? {
+            .Str => call.arguments.text.push(args.as_str()?)
+            .Object => call.arguments.text.push(raw_json(args)?)
+            _ => fail .InvalidResponse
+        }
+    }
+    s.calls.insert(index, move call)
+}
+
+priv fn mistral_delta(mut s: Stream, delta: std.json.Cursor) fails { Error, std.json.Bad } {
+    if delta.opt_field("error")?.is_some() { fail .ResponseFailed }
+    if delta.opt_field("refusal")?.is_some() { fail .Refused }
+    if delta.opt_field("function_call")?.is_some() { fail .InvalidResponse }
+    if delta.opt_field("content")? is .Some(content) {
+        s.stage = .Text
+        if content.kind()? == .Str { append_text(mut s, content.as_str()?) }
+        else {
+            let parts = content
+            while parts.next_elem()? is .Some(part) {
+                if part.kind()? == .Str { append_text(mut s, part.as_str()?); continue }
+                match part.field("type")?.as_str()? {
+                    "text" => append_text(mut s, part.field("text")?.as_str()?)
+                    "thinking" => {}
+                    "refusal" => fail .Refused
+                    _ => fail .InvalidResponse
+                }
+            }
+        }
+    }
+    if delta.opt_field("tool_calls")? is .Some(items) {
+        let calls = items
+        while calls.next_elem()? is .Some(item) { mistral_call(mut s, item)? }
+    }
+}
+
+priv fn mistral_event(mut s: Stream, name: str, data: str) fails { Error, std.json.Bad } {
+    s.stage = .Event
+    if name == "error" { fail .ResponseFailed }
+    if s.done { s.stage = .EventOrder; fail .InvalidResponse }
+    if data.trim() == "[DONE]" {
+        if s.result.is_none() { s.stage = .UnexpectedEnd; fail .Incomplete }
+        s.done = true
+        return
+    }
+    let doc = document(data)?
+    if doc.opt_field("error")?.is_some() || doc.str_or("type", "")? == "error" { fail .ResponseFailed }
+    if doc.opt_field("refusal")?.is_some() { fail .Refused }
+    let choices = doc.field("choices")?
+    let first = choices.next_elem()?
+    if s.result.is_some() {
+        if first.is_some() || s.usage.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
+        s.stage = .Usage
+        let result = s.result.take() ?? fail .InvalidResponse
+        s.usage = .Some(mistral_usage(doc.field("usage")?)?)
+        result.usage = s.usage
+        s.result = .Some(move result)
+        return
+    }
+    if doc.opt_field("usage")? is .Some(usage) {
+        s.stage = .Usage
+        s.usage = .Some(mistral_usage(usage)?)
+    }
+    let .Some(choice) = first else { return }
+    if choices.next_elem()?.is_some() || (choice.opt_u64("index")? ?? 0) != 0 { fail .InvalidResponse }
+    if choice.opt_field("error")?.is_some() { fail .ResponseFailed }
+    if choice.opt_field("refusal")?.is_some() { fail .Refused }
+    let reason = choice.opt_str("finish_reason")? ?? ""
+    match reason {
+        "length" | "model_length" => { s.stage = .ProviderIncomplete; fail .Incomplete }
+        "refusal" | "content_filter" => fail .Refused
+        "" | "stop" | "tool_calls" => {}
+        _ => fail .ResponseFailed
+    }
+    if choice.opt_field("delta")? is .Some(delta) { mistral_delta(mut s, delta)? }
+    if reason.is_empty() { return }
+    if reason == "tool_calls" {
+        s.stage = .ToolCall
+        if s.calls.is_empty() { fail .Incomplete }
+        for index in 0..s.calls.len() {
+            let call = s.calls.remove(index) ?? fail .Incomplete
+            if call.call_id.is_empty() { call.call_id = "mistral_${s.prior_calls}_$index" }
+            if document(call.arguments.text)?.kind()? != .Object { fail .InvalidResponse }
+            call.complete = true
+            s.calls.insert(index, move call)
+        }
+    } else if !s.calls.is_empty() { fail .Incomplete }
+    finish_chat(mut s)?
+}

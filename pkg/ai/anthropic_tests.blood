@@ -1,0 +1,130 @@
+namespace ai
+
+test "Anthropic Messages groups assistant calls and correlates results with images" {
+    let model = provider("anthropic")?.model("claude-opus-4-8")?
+    let image = Image { format: .Png, data: [1, 2, 3] }
+    let input: Vec<Item> = [
+        .Message(Message { role: .Developer, content: "First" }),
+        .Message(Message { role: .User, content: "Look", images: [image.clone()] }),
+        .Message(Message { role: .Assistant, content: "Checking" }),
+        .Call(read_call()),
+        .Output { call_id: "call_1", output: "a\"b" },
+        .Call(Call { call_id: "other", name: "read", arguments: r#"{"path":"b"}"# }),
+        .ImageOutput { call_id: "other", output: "file", image },
+        .Message(Message { role: .Developer, content: "Update" })
+    ]
+    let raw = anthropic_body(model, input, functions(), .Some(.Xhigh), .Single)?
+    let body = document(raw)?
+    assert body.field("stream")?.as_bool()? && body.field("max_tokens")?.as_u64()? == model.max_tokens
+    assert body.field("system")?.as_str()? == "First\n\nUpdate"
+    assert body.field("thinking")?.field("type")?.as_str()? == "adaptive"
+    assert body.field("output_config")?.field("effort")?.as_str()? == "xhigh"
+    assert body.field("tool_choice")?.field("disable_parallel_tool_use")?.as_bool()?
+    let schema = body.field("tools")?.index(0)?.field("input_schema")?
+    assert schema.field("required")?.decode<Vec<str>>()? == ["path"]
+    let messages = body.field("messages")?
+    let source = messages.index(0)?.field("content")?.index(1)?.field("source")?
+    assert source.field("media_type")?.as_str()? == "image/png" && source.field("data")?.as_str()? == "AQID"
+    let assistant = messages.index(1)?
+    assert assistant.field("role")?.as_str()? == "assistant"
+    assert assistant.field("content")?.index(1)?.field("input")?.field("path")?.as_str()? == "a"
+    assert messages.index(2)?.field("content")?.index(0)?.field("content")?.as_str()? == "a\"b"
+    let result = messages.index(4)?.field("content")?.index(0)?
+    assert result.field("tool_use_id")?.as_str()? == "other"
+    assert result.field("content")?.index(1)?.field("source")?.field("data")?.as_str()? == "AQID"
+}
+
+test "Anthropic Messages selects parallel and disabled tools and budget thinking" {
+    let model = provider("anthropic")?.model("claude-haiku-4-5")?
+    let history: Vec<Item> = [
+        .Call(read_call()), .Call(Call { call_id: "other", name: "read", arguments: "{}" }),
+        .Output { call_id: "call_1", output: "one" }, .Output { call_id: "other", output: "two" }
+    ]
+    let parallel = anthropic_body(model, history, functions(), .Some(.Medium), .Parallel)?
+    let messages = document(parallel)?.field("messages")?
+    assert messages.index(0)?.field("content")?.index(1)?.field("id")?.as_str()? == "other"
+    assert messages.index(1)?.field("content")?.index(1)?.field("tool_use_id")?.as_str()? == "other"
+    assert !document(parallel)?.field("tool_choice")?.field("disable_parallel_tool_use")?.as_bool()?
+    assert document(parallel)?.field("thinking")?.field("budget_tokens")?.as_u64()? == 8192
+    let disabled = anthropic_body(model, [], functions(), .None, .Disabled)?
+    assert document(disabled)?.field("tool_choice")?.field("type")?.as_str()? == "none"
+    assert document(disabled)?.field("thinking")?.field("type")?.as_str()? == "disabled"
+}
+
+priv fn anthropic_feed(mut s: Stream, data: str) fails { Error } {
+    anthropic_event(mut s, "", data) catch { std.json.Bad { .. } => fail .InvalidResponse, _ => ? }
+}
+
+priv const ANTHROPIC_START: str = r#"{"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":12,"output_tokens":1,"cache_read_input_tokens":4,"cache_creation_input_tokens":2}}}"#
+priv const ANTHROPIC_CALL: str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"read","input":{}}}"#
+priv const ANTHROPIC_CLOSE: str = r#"{"type":"content_block_stop","index":0}"#
+priv const ANTHROPIC_DELTA: str = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":null,"output_tokens":9}}"#
+priv const ANTHROPIC_STOP: str = r#"{"type":"message_stop"}"#
+
+test "Anthropic Messages joins tool fragments and cumulative usage only at message_stop" {
+    let s = Stream {}
+    anthropic_event(mut s, "message_start", " $ANTHROPIC_START\n")?
+    anthropic_feed(mut s, ANTHROPIC_CALL)?
+    for part in ["", "{\"path\":", "\"a\"}"] {
+        anthropic_feed(mut s, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(part)}}}")?
+    }
+    anthropic_feed(mut s, ANTHROPIC_CLOSE)?
+    anthropic_feed(mut s, ANTHROPIC_DELTA)?
+    assert s.result.is_none()
+    anthropic_feed(mut s, ANTHROPIC_STOP)?
+    let result = s.result ?? fail Error.InvalidResponse
+    assert result.calls == [read_call()]
+    assert result.usage == .Some(Usage {
+        input_tokens: 18, output_tokens: 9, total_tokens: .Some(27), input_tokens_details: .Some(InputDetails { cached_tokens: .Some(4) })
+    })
+    assert (try anthropic_feed(mut s, ANTHROPIC_CALL)) is .Err(.InvalidResponse)
+}
+
+test "Anthropic Messages retains empty and prefilled tool inputs" {
+    let s = Stream {}
+    for event in [
+        ANTHROPIC_START, ANTHROPIC_CALL, ANTHROPIC_CLOSE,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"other","name":"read","input":{"path":"b"}}}"#,
+        r#"{"type":"content_block_stop","index":1}"#, ANTHROPIC_DELTA, ANTHROPIC_STOP
+    ] { anthropic_feed(mut s, event)? }
+    let result = s.result ?? fail Error.InvalidResponse
+    assert result.calls.len() == 2 && result.calls[0].arguments == "{}"
+    assert result.calls[1].call_id == "other" && result.calls[1].arguments == r#"{"path":"b"}"#
+}
+
+test "Anthropic Messages previews text but not thinking" {
+    let s = Stream { previewing: true }
+    for data in [
+        ANTHROPIC_START,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hidden"}}"#,
+        ANTHROPIC_CLOSE,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"Hi"}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"!"}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#
+    ] { anthropic_feed(mut s, data)? }
+    assert s.preview == "Hi!" && s.result.is_none()
+    anthropic_feed(mut s, ANTHROPIC_STOP)?
+    assert s.result is .Some(result) && result.text == "Hi!" && result.calls.is_empty()
+}
+
+test "Anthropic Messages rejects incomplete and unauthorized tool calls and provider stops" {
+    let s = Stream {}
+    anthropic_feed(mut s, ANTHROPIC_START)?
+    anthropic_feed(mut s, ANTHROPIC_CALL)?
+    let truncated = s.clone()
+    anthropic_feed(mut truncated, r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}"#)?
+    assert (try anthropic_feed(mut truncated, ANTHROPIC_CLOSE)).is_err()
+    let open = s.clone()
+    anthropic_feed(mut open, ANTHROPIC_DELTA)?
+    assert (try anthropic_feed(mut open, ANTHROPIC_STOP)) is .Err(.Incomplete)
+    anthropic_feed(mut s, ANTHROPIC_CLOSE)?
+    assert (try anthropic_feed(mut s, ANTHROPIC_STOP)) is .Err(.Incomplete)
+    assert (try anthropic_feed(mut s, ANTHROPIC_DELTA.replace("tool_use", "refusal"))) is .Err(.Refused)
+    assert (try anthropic_feed(mut s, ANTHROPIC_DELTA.replace("tool_use", "max_tokens"))) is .Err(.Incomplete)
+    assert s.stage == .ProviderIncomplete && s.result.is_none()
+    assert (try anthropic_feed(mut s, r#"{"type":"error","error":{"type":"api_error"}}"#)) is .Err(.ResponseFailed)
+    anthropic_feed(mut s, ANTHROPIC_DELTA.replace("tool_use", "end_turn"))?
+    assert (try anthropic_feed(mut s, ANTHROPIC_STOP)) is .Err(.InvalidResponse)
+}

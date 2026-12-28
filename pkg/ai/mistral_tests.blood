@@ -1,0 +1,94 @@
+namespace ai
+
+priv fn mistral_feed(mut s: Stream, data: str) fails { Error } {
+    mistral_event(mut s, "", data) catch {
+        std.json.Bad { .. } => fail .InvalidResponse
+        _ => ?
+    }
+}
+
+test "Mistral replays assistant calls and image results with matching nine-character IDs" {
+    let model = provider("mistral")?.model("mistral-large-latest")?
+    let image = Image { format: .Png, data: [1, 2] }
+    let input: Vec<Item> = [
+        .Message(Message { role: .Developer, content: "base" }),
+        .Message(Message { role: .User, content: "look", images: [image.clone()] }),
+        .Message(Message { role: .Assistant, content: "checking" }),
+        .Call(read_call()), .Output { call_id: "call_1", output: "ok" },
+        .Call(Call { call_id: "abc123456", name: "read", arguments: "{}" }),
+        .ImageOutput { call_id: "abc123456", output: "image", image },
+        .Message(Message { role: .Developer, content: "update" })
+    ]
+    let raw = mistral_body(model, input, functions(), .Some(.Medium), .Parallel)?
+    let doc = document(raw)?
+    assert doc.field("stream")?.as_bool()? && doc.field("parallel_tool_calls")?.as_bool()?
+    assert doc.str_or("reasoning_effort", "")? == "medium"
+    let tool = doc.field("tools")?.index(0)?.field("function")?
+    assert !tool.field("strict")?.as_bool()? && tool.field("parameters")?.str_or("type", "")? == "object"
+    let msgs = doc.field("messages")?
+    assert msgs.index(0)?.str_or("content", "")? == "base\n\nupdate"
+    let url = "data:image/png;base64,AQI="
+    assert msgs.index(1)?.field("content")?.index(1)?.str_or("image_url", "")? == url
+    let assistant = msgs.index(2)?
+    assert assistant.field("content")?.index(0)?.str_or("text", "")? == "checking"
+    let calls = assistant.field("tool_calls")?
+    let id = calls.index(0)?.field("id")?.as_str()?
+    assert id.len() == 9 && msgs.index(3)?.str_or("tool_call_id", "")? == id
+    assert calls.index(0)?.field("function")?.str_or("arguments", "")? == read_call().arguments
+    assert calls.index(1)?.str_or("id", "")? == "abc123456"
+    assert msgs.index(4)?.str_or("tool_call_id", "")? == "abc123456"
+    assert msgs.index(4)?.field("content")?.index(1)?.str_or("image_url", "")? == url
+}
+
+test "Mistral maps reasoning to each model's supported effort and respects disabled and single tools" {
+    let small = provider("mistral")?.model("mistral-small-latest")?
+    let disabled = mistral_body(small, [], functions(), .None, .Disabled)?
+    assert document(disabled)?.str_or("tool_choice", "")? == "none"
+    assert document(disabled)?.str_or("reasoning_effort", "")? == "none"
+    let single = mistral_body(small, [], functions(), .Some(.Low), .Single)?
+    assert !document(single)?.field("parallel_tool_calls")?.as_bool()?
+    assert document(single)?.str_or("reasoning_effort", "")? == "high"
+    let nano = provider("mistral")?.model("mistral-5-nano")?
+    let max = mistral_body(nano, [], [], .Some(.Xhigh), .Single)?
+    assert document(max)?.str_or("reasoning_effort", "")? == "max"
+}
+
+priv const MISTRAL_OPEN: str = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\"path\":"}}]}}]}"#
+priv const MISTRAL_STOP: str = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#
+
+test "Mistral joins parallel calls, hides thinking and records prompt cache usage" {
+    let s = Stream { previewing: true, prior_calls: 3 }
+    mistral_feed(mut s, r#"{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"text":"hidden"}]},"ok",{"type":"text","text":"!"}]}}]}"#)?
+    mistral_feed(mut s, MISTRAL_OPEN)?
+    mistral_feed(mut s, r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"null","function":{"name":"read","arguments":{"path":"b"}}}]}}]}"#)?
+    assert s.preview == "ok!" && s.result.is_none()
+    mistral_feed(mut s, r#"{"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":3}}}"#)?
+    mistral_feed(mut s, " [DONE]\n")?
+    let result = s.result ?? fail Error.InvalidResponse
+    assert result.text == "ok!" && result.calls.len() == 2 && result.calls[0] == read_call()
+    assert !result.calls[1].call_id.is_empty() && result.calls[1].call_id != "null"
+    assert result.calls[1].arguments == r#"{"path":"b"}"#
+    let usage = result.usage ?? fail Error.InvalidResponse
+    assert usage.input_tokens == 10 && usage.output_tokens == 2 && usage.total_tokens == .Some(12)
+    assert usage.input_tokens_details == .Some(InputDetails { cached_tokens: .Some(3) })
+}
+
+test "Mistral accepts trailing usage but not extra output or unsealed calls" {
+    let s = Stream {}
+    mistral_feed(mut s, r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#)?
+    mistral_feed(mut s, r#"{"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}"#)?
+    let result = s.result ?? fail Error.InvalidResponse
+    assert result.text == "ok" && result.usage.is_some()
+    assert (try mistral_feed(mut s, MISTRAL_STOP)).is_err()
+    for data in [MISTRAL_STOP, MISTRAL_STOP.replace("stop", "tool_calls"), "[DONE]"] {
+        let open = Stream {}
+        mistral_feed(mut open, MISTRAL_OPEN)?
+        assert (try mistral_feed(mut open, data)).is_err()
+        assert open.result.is_none()
+    }
+    let failed = Stream {}
+    assert (try mistral_feed(mut failed, r#"{"error":{"message":"bad"}}"#)) is .Err(.ResponseFailed)
+    assert (try mistral_feed(mut failed, MISTRAL_STOP.replace("stop", "content_filter"))) is .Err(.Refused)
+    assert (try mistral_feed(mut failed, MISTRAL_STOP.replace("stop", "model_length"))) is .Err(.Incomplete)
+    assert failed.stage == .ProviderIncomplete
+}

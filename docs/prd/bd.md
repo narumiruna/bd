@@ -11,7 +11,7 @@ The first use case is improving `bd` itself. A developer should be able to run `
 ## Goals and non-goals
 
 - Make first use possible from the terminal without manually editing configuration files.
-- Support OpenAI account sign-in and API keys. Make the active provider and model visible.
+- Support OpenAI account sign-in and per-provider API keys or tokens. Make the active provider and model visible.
 - Keep the conversation and tool activity in one terminal view that accepts input while work is in progress.
 
 The first version does not need saved conversations, context compaction, extensions, MCP, subagents, themes, or Markdown rendering. Editing its own source does not mean that `bd` replaces its running executable or deploys changes automatically.
@@ -41,16 +41,21 @@ Mark submitted prompts with `›`, assistant replies with `bd` and the current o
 ```text
 Select authentication method:
 
-  Sign in with an account
-→ Sign in with an API key
+  Sign in with an account  ·  openai-codex
+→ Sign in with an API key  ·  openai
+  amazon-bedrock
+  ant-ling
+  anthropic
+  …
 ```
 
 | Requirement | Acceptance check |
 | --- | --- |
-| Use `↑` and `↓` to move, `Enter` to confirm, and `Esc` to cancel. | Move between the two options. The arrow and highlight move together. Cancel either selector and verify the active provider, model, and stored credentials are unchanged. |
+| Use `↑` and `↓` to move, `Enter` to confirm, and `Esc` to cancel. | Move between providers. The arrow and highlight move together. Cancel either selector and verify the active provider, model, and stored credentials are unchanged. |
 | **Sign in with an account** uses OpenAI Codex OAuth (`openai-codex`). | Complete browser authorization and return to `bd`. A request uses the new account. An invalid callback leaves any previous login intact. When the credential expires, refresh it and save the rotated credential before the next request. |
 | **Sign in with an API key** uses the OpenAI API (`openai`). | Enter a key without displaying it. A request uses this provider, not Codex. If authentication fails, the UI explains how to sign in again without printing the key or silently switching providers. |
-| `/model` lists the active provider's models and indicates the current selection. | Select a different model. Verify that the UI and the next request use its ID. If the account cannot use it, show the error and let the user select another model. |
+| Each other [chat provider](../ai-models.md) has a row in `/login`. | Select `anthropic`, enter a key and confirm that the model picker opens. Verify the next request goes to Anthropic and uses only the Anthropic key. |
+| `/model` lists only the active provider's chat models and indicates the current selection. | Type part of an ID to filter the list. Select a different model. Verify that the UI and the next request use its ID. If the account cannot use it, show the error and let the user select another model. |
 
 ### Manage settings
 
@@ -124,7 +129,7 @@ The developer can inspect a focused diff, see the new test and its result, and v
 
 ## Dependencies and implementation choices
 
-The existing [`pkg/ai`](../../pkg/ai) provides [OpenAI credentials and text generation](../ai.md) and [per-provider model catalogs](../../pkg/ai/models.blood). Catalog membership does not guarantee account access. The agent uses the [Responses interface](../../pkg/ai/responses.blood) to exchange tool calls and results. The text-only API remains available.
+The [`ai` library](../ai.md) provides provider credentials, [model catalogs](../ai-models.md) and chat adapters. Catalog membership does not guarantee account access or tool support. The agent uses the [shared chat interface](../../pkg/ai/responses.blood) to exchange tool calls and results. The text-only API remains available.
 
 Package responsibilities: `cmd/bd` starts the application; `pkg/bd` owns commands, settings, and integration; `pkg/tui` owns terminal input, rendering, and selectors; `pkg/agent` owns the conversation, execution loop, and queues; `pkg/coding-agent` supplies the coding instructions and four tools.
 

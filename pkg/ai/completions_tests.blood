@@ -1,0 +1,124 @@
+namespace ai
+
+test "completions groups agent calls before tool results and sends images as user content" {
+    let model = provider("deepseek")?.model("deepseek-flash")?
+    let image = Image { format: .Png, data: [137, 80, 78, 71] }
+    let tool = Tool { name: "look", description: "Look", parameters: ["path"] }
+    let args = r#"{"path":"a\"b"}"#
+    let input: Vec<Item> = [
+        .Message(Message { role: .Developer, content: "System" }),
+        .Message(Message { role: .User, content: "Compare", images: [image.clone()] }),
+        .Message(Message { role: .Assistant, content: "Checking" }),
+        .Call(Call { call_id: "a", name: "look", arguments: args.clone() }),
+        .ImageOutput { call_id: "a", output: "", image },
+        .Call(Call { call_id: "b", name: "look", arguments: args.clone() }),
+        .Output { call_id: "b", output: "result" },
+        .Message(Message { role: .Developer, content: "Now summarize" })
+    ]
+    let raw = completions_body(model, input, [tool], .Some(.Medium), .Parallel)?
+    let doc = document(raw)?
+    assert doc.field("stream")?.as_bool()?
+    assert doc.field("stream_options")?.field("include_usage")?.as_bool()?
+    assert doc.field("parallel_tool_calls")?.as_bool()?
+    assert doc.field("max_tokens")?.as_u64()? == model.max_tokens
+    assert doc.field("thinking")?.field("type")?.as_str()? == "enabled"
+    assert doc.field("reasoning_effort")?.as_str()? == "high"
+    let f = doc.field("tools")?.index(0)?.field("function")?
+    assert f.field("strict")?.as_bool()?
+    assert f.field("parameters")?.field("required")?.index(0)?.as_str()? == "path"
+    let messages = doc.field("messages")?
+    assert messages.index(0)?.field("role")?.as_str()? == "system"
+    let url = "data:image/png;base64,iVBORw=="
+    assert messages.index(1)?.field("content")?.index(1)?.field("image_url")?.field("url")?.as_str()? == url
+    let assistant = messages.index(2)?
+    assert assistant.field("role")?.as_str()? == "assistant"
+    assert assistant.field("content")?.as_str()? == "Checking"
+    assert assistant.field("reasoning_content")?.as_str()? == ""
+    let calls = assistant.field("tool_calls")?
+    assert calls.index(0)?.field("function")?.field("arguments")?.as_str()? == args
+    assert calls.index(1)?.field("id")?.as_str()? == "b"
+    assert messages.index(3)?.field("tool_call_id")?.as_str()? == "a"
+    assert messages.index(4)?.field("content")?.as_str()? == "result"
+    assert messages.index(5)?.field("content")?.index(1)?.field("image_url")?.field("url")?.as_str()? == url
+    assert messages.index(6)?.field("content")?.as_str()? == "Now summarize"
+}
+
+test "completions applies provider thinking fields and tool mode" {
+    let tools = [Tool { name: "ping", description: "Ping", parameters: [] }]
+    let zai = provider("zai")?.model("glm-5.3")?
+    let enabled = completions_body(zai, [], tools, .Some(.Xhigh), .Single)?
+    assert document(enabled)?.field("tool_stream")?.as_bool()?
+    assert !document(enabled)?.field("parallel_tool_calls")?.as_bool()?
+    assert document(enabled)?.field("reasoning_effort")?.as_str()? == "max"
+    let groq = provider("groq")?.model("openai/gpt-oss-120b")?
+    let disabled = completions_body(groq, [], tools, .None, .Disabled)?
+    assert document(disabled)?.field("tool_choice")?.as_str()? == "none"
+    assert document(disabled)?.field("tools")?.index(0)?.field("function")?.get_field("strict")?.is_none()
+    let router = provider("openrouter")?.model("openai/gpt-oss-120b")?
+    let nested = completions_body(router, [], [], .Some(.High), .Single)?
+    assert document(nested)?.field("reasoning")?.field("effort")?.as_str()? == "high"
+    let qwen = provider("qwen-token-plan")?.model("qwen3.6-plus")?
+    let budget = completions_body(qwen, [], [], .Some(.Low), .Single)?
+    assert document(budget)?.field("enable_thinking")?.as_bool()?
+    assert document(budget)?.field("thinking_budget")?.as_u64()? == 2048
+    assert document(budget)?.get_field("reasoning_effort")?.is_none()
+}
+
+test "completions waits for DONE after a tool finish and reads trailing usage" {
+    let s = Stream { previewing: true }
+    completions_event(mut s, "", r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"private","content":null},"finish_reason":null}]}"#)?
+    completions_event(mut s, "", r#"{"choices":[{"delta":{"content":"Hi","tool_calls":[{"index":1,"id":"b","function":{"name":"second","arguments":"{"}},{"index":0,"id":"a","function":{"name":"first","arguments":"{"}}]}}]}"#)?
+    completions_event(mut s, "", r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"k\":1}"}},{"index":1,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#)?
+    assert s.preview == "Hi" && s.result.is_none()
+    assert s.calls.get_view(0) is .Some(call) && !call.complete
+    completions_event(mut s, "", r#"{"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11,"prompt_cache_hit_tokens":4}}"#)?
+    completions_event(mut s, "", " [DONE]\n")?
+    let reply = s.result.take() ?? fail Error.InvalidResponse
+    assert reply.text == "Hi" && reply.calls.len() == 2
+    assert reply.calls[0] == Call { call_id: "a", name: "first", arguments: r#"{"k":1}"# }
+    assert reply.calls[1] == Call { call_id: "b", name: "second", arguments: "{}" }
+    assert reply.usage == .Some(Usage { input_tokens: 8, output_tokens: 3, total_tokens: .Some(11), input_tokens_details: .Some(InputDetails { cached_tokens: .Some(4) }) })
+}
+
+test "completions reads choice usage and rejects late deltas and duplicate DONE" {
+    let s = Stream {}
+    let chunk = r#"{"choices":[{"delta":{"content":"Yes"},"usage":{"prompt_tokens":7,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":5}},"finish_reason":"stop"}]}"#
+    completions_event(mut s, "message", chunk)?
+    completions_event(mut s, "", "[DONE]")?
+    assert s.result is .Some(reply) && reply.text == "Yes"
+    assert s.usage is .Some(usage) && usage.input_tokens_details == .Some(InputDetails { cached_tokens: .Some(5) })
+    assert (try completions_parse(mut s, chunk)) is .Err(.InvalidResponse)
+    assert (try completions_parse(mut s, "[DONE]")) is .Err(.InvalidResponse)
+}
+
+priv fn completions_parse(mut s: Stream, data: str) fails { Error } {
+    try { completions_event(mut s, "", data)? } catch {
+        std.json.Bad { .. } => fail .InvalidResponse
+        _ => ?
+    }
+}
+
+test "completions never authorizes truncated or conflicting tool calls" {
+    let partial = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"first","arguments":"{"}}]}}]}"#
+    for stop in ["", "stop", "tool_calls"] {
+        let s = Stream {}
+        completions_event(mut s, "", partial)?
+        completions_event(mut s, "", "{\"choices\":[{\"finish_reason\":\"$stop\"}]}")?
+        assert (try completions_parse(mut s, "[DONE]")).is_err()
+        assert s.result.is_none()
+    }
+    let s = Stream {}
+    completions_event(mut s, "", partial)?
+    assert (try completions_parse(mut s, r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b"}]}}]}"#)) is .Err(.InvalidResponse)
+}
+
+test "completions distinguishes provider stops from malformed streams" {
+    let s = Stream {}
+    assert (try completions_parse(mut s, r#"{"error":{"message":"error"}}"#)) is .Err(.ResponseFailed)
+    assert (try completions_parse(mut s, r#"{"choices":[{"delta":{"refusal":"no"}}]}"#)) is .Err(.Refused)
+    assert (try completions_parse(mut s, r#"{"choices":[{"finish_reason":"content_filter"}]}"#)) is .Err(.Refused)
+    assert (try completions_parse(mut s, r#"{"choices":[{"finish_reason":"length"}]}"#)) is .Err(.Incomplete)
+    assert s.stage == .ProviderIncomplete
+    assert (try completions_parse(mut s, "[DONE]")) is .Err(.Incomplete)
+    assert s.stage == .UnexpectedEnd && s.result.is_none()
+}

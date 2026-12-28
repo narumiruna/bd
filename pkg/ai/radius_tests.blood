@@ -1,0 +1,79 @@
+namespace ai
+
+test "Radius sends the normalized pi transcript with tool schemas, images and interleaved results" {
+    let model = provider("radius")?.model("claude-fable-5")?
+    let image = Image { format: .Png, data: [1, 2] }
+    let input: Vec<Item> = [
+        .Message(Message { role: .Developer, content: "system" }),
+        .Message(Message { role: .User, content: "what?", images: [image.clone()] }),
+        .Message(Message { role: .Assistant, content: "checking" }),
+        .Call(read_call()), .Output { call_id: "call_1", output: "ok" },
+        .Call(Call { call_id: "next", name: "read", arguments: r#"{"path":"b"}"# }),
+        .ImageOutput { call_id: "next", output: "here", image },
+        .Message(Message { role: .Developer, content: "update" })
+    ]
+    let raw = radius_body(model, input, functions(), .Some(.High), .Parallel)?
+    let doc = document(raw)?
+    assert doc.field("options")?.str_or("reasoning", "")? == "high"
+    assert doc.field("options")?.str_or("toolChoice", "")? == "auto"
+    let msgs = doc.field("context")?.field("messages")?
+    let system = msgs.index(0)?
+    assert system.str_or("role", "")? == "system" && system.str_or("content", "")? == "system"
+    assert system.field("toolsAdded")?.index(0)?.field("parameters")?.field("properties")?.field("path")?.str_or("type", "")? == "string"
+    assert msgs.index(1)?.field("content")?.index(1)?.str_or("mimeType", "")? == "image/png"
+    let assistant = msgs.index(2)?
+    assert assistant.str_or("stopReason", "")? == "toolUse"
+    assert assistant.field("content")?.index(1)?.str_or("type", "")? == "toolCall"
+    assert assistant.field("content")?.index(2)?.field("arguments")?.str_or("path", "")? == "b"
+    assert msgs.index(3)?.str_or("role", "")? == "toolResult"
+    assert msgs.index(4)?.str_or("toolCallId", "")? == "next"
+    assert msgs.index(4)?.field("content")?.index(1)?.str_or("data", "")? == "AQI="
+    assert msgs.index(5)?.str_or("content", "")? == "update"
+    let disabled = radius_body(model, [], functions(), .None, .Disabled)?
+    assert document(disabled)?.field("options")?.str_or("toolChoice", "")? == "none"
+}
+
+priv fn radius_feed(mut s: Stream, data: str) fails { Error } {
+    radius_event(mut s, "", data) catch {
+        std.json.Bad { .. } => fail .InvalidResponse
+        _ => ?
+    }
+}
+
+priv const RADIUS_CALL_START: str = r#"{"type":"toolcall_start","contentIndex":0,"id":"call_1","toolName":"read"}"#
+priv const RADIUS_CALL_END: str = r#"{"type":"toolcall_end","contentIndex":0,"toolCall":{"type":"toolCall","id":"call_1","name":"read","arguments":{"path":"a"}}}"#
+priv const RADIUS_DONE: str = r#"{"type":"done","reason":"toolUse","usage":{"input":2,"output":3,"cacheRead":4,"cacheWrite":5,"totalTokens":14}}"#
+
+test "Radius seals calls at toolcall_end and completes only after done" {
+    let s = Stream { previewing: true }
+    for data in [
+        r#"{"type":"start"}"#, RADIUS_CALL_START,
+        r#"{"type":"toolcall_delta","contentIndex":0,"delta":"{\"path\": "}"#,
+        r#"{"type":"toolcall_delta","contentIndex":0,"delta":"\"a\"}"}"#, RADIUS_CALL_END,
+        r#"{"type":"thinking_start","contentIndex":1}"#, r#"{"type":"thinking_end","contentIndex":1,"content":"private"}"#,
+        r#"{"type":"text_start","contentIndex":2}"#, r#"{"type":"text_delta","contentIndex":2,"delta":"o"}"#,
+        r#"{"type":"text_end","contentIndex":2,"content":"ok"}"#
+    ] { radius_event(mut s, "", data)? }
+    assert s.result.is_none() && s.preview == "ok"
+    radius_event(mut s, "", RADIUS_DONE)?
+    let result = s.result ?? fail Error.InvalidResponse
+    assert result.text == "ok" && result.calls == [read_call()]
+    let usage = result.usage ?? fail Error.InvalidResponse
+    assert usage.input_tokens == 11 && usage.output_tokens == 3 && usage.total_tokens == .Some(14)
+    assert usage.input_tokens_details == .Some(InputDetails { cached_tokens: .Some(4) })
+    assert (try radius_feed(mut s, RADIUS_CALL_START)).is_err()
+}
+
+test "Radius refuses unfinished, inconsistent and failed calls" {
+    for data in [RADIUS_DONE, RADIUS_CALL_START, RADIUS_CALL_END.replace("read", "other"), "[DONE]"] {
+        let s = Stream {}
+        radius_event(mut s, "", RADIUS_CALL_START)?
+        assert (try radius_feed(mut s, data)).is_err()
+        assert s.result.is_none()
+    }
+    let s = Stream {}
+    assert (try radius_feed(mut s, RADIUS_CALL_END)).is_err()
+    assert (try radius_feed(mut s, r#"{"type":"error","reason":"aborted"}"#)) is .Err(.ResponseFailed)
+    assert (try radius_feed(mut s, r#"{"type":"done","reason":"length"}"#)) is .Err(.Incomplete)
+    assert s.stage == .ProviderIncomplete
+}

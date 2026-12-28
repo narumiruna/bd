@@ -13,7 +13,18 @@ priv struct Events {
 }
 
 priv fn parse_event(mut stream: Stream, name: str, data: str) fails { Error } {
-    try { event(mut stream, name, data)? } catch {
+    try {
+        match stream.api {
+            "openai-completions" => completions_event(mut stream, name, data)?
+            "anthropic-messages" => anthropic_event(mut stream, name, data)?
+            "google-generative-ai" | "google-vertex" => gemini_event(mut stream, name, data)?
+            "google-interactions" => interactions_event(mut stream, name, data)?
+            "mistral-conversations" => mistral_event(mut stream, name, data)?
+            "pi-messages" => radius_event(mut stream, name, data)?
+            _ if responses_api(stream.api) => event(mut stream, name, data)?
+            _ => fail .UnknownModel
+        }
+    } catch {
         std.json.Bad { .. } => fail .InvalidResponse
         _ => ?
     }
@@ -33,7 +44,7 @@ priv fn feed_event(mut e: Events) fails { Error } {
     // The reply is already invalid. A provider stop can appear later in this
     // same snapshot or in another event. Isolate the check so no text, calls
     // or completion can reenter the rejected stream.
-    let probe = Stream {}
+    let probe = Stream { api: e.stream.api.clone() }
     let .Err(stop) = try parse_event(mut probe, e.name, e.data) else { return }
     if provider_stop(stop, probe.stage) {
         e.stream.stage = probe.stage
@@ -44,6 +55,7 @@ priv fn feed_event(mut e: Events) fails { Error } {
 }
 
 priv fn feed_events(mut e: Events, raw: [u8]) fails { Error } {
+    if e.stream.api == "bedrock-converse-stream" { return bedrock_feed(mut e.stream, mut e.start, raw)? }
     while e.scanned < raw.len() {
         let lf = std.bytes.find_byte(raw, e.scanned, raw.len(), 10)
         if lf == raw.len() { e.scanned = lf; return }
@@ -73,6 +85,10 @@ priv fn feed_events(mut e: Events, raw: [u8]) fails { Error } {
 priv fn finish_events(mut e: Events, body: [u8]) -> Completion fails { Error } {
     if e.rejected is .Some(error) { fail error }
     e.stream.stage = .UnexpectedEnd
+    if e.stream.api == "bedrock-converse-stream" {
+        if e.start != body.len() { fail .Incomplete }
+        bedrock_finish(mut e.stream)?
+    }
     if e.start != body.len() {
         std.bytes.validate_utf8(body[e.start..body.len()]) ?? { e.stream.stage = .Encoding; fail .InvalidResponse }
         fail .Incomplete
@@ -81,8 +97,8 @@ priv fn finish_events(mut e: Events, body: [u8]) -> Completion fails { Error } {
     e.stream.result.take() ?? fail .Incomplete
 }
 
-priv fn parse_stream(raw: [u8]) -> Completion fails { Error } {
-    let events = Events {}
+priv fn parse_stream(raw: [u8], api: str = "openai-responses", prior_calls: u64 = 0) -> Completion fails { Error } {
+    let events = Events { stream: Stream { api: api.clone(), prior_calls } }
     feed_events(mut events, raw)?
     finish_events(mut events, raw)?
 }
@@ -95,9 +111,9 @@ priv fn stream_failure(error: Error, stage: StreamIssue, position_reason: Option
     StreamDiagnostic { error }
 }
 
-priv fn stream_curl(cmd: std.sys.Command, input: str, preview: str -> ()) -> Completion
+priv fn stream_chat(cmd: std.sys.Command, input: str, api: str, prior_calls: u64, preview: str -> ()) -> Completion
     needs { std.sys.Process } fails { StreamDiagnostic } {
-    let events = Events { stream: Stream { previewing: true } }
+    let events = Events { stream: Stream { api: api.clone(), prior_calls, previewing: true } }
     let failure: Option<Error> = .None
     let body = try read_curl(cmd, input, LIMIT) { raw =>
         // Stop publishing on the first bad event. Drain curl so HTTP and

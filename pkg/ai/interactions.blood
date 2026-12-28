@@ -1,0 +1,194 @@
+namespace ai
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum InteractionsContent {
+    Text { text: str }
+    Image { mime_type: str, data: str }
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum InteractionsStep {
+    UserInput { content: Vec<InteractionsContent> }
+    ModelOutput { content: Vec<InteractionsContent> }
+    Thought { signature: str }
+    FunctionCall {
+        id: str
+        name: str
+        @std.Json(raw: true)
+        arguments: str
+    }
+    FunctionResult {
+        call_id: str
+        name: str
+        @std.Json(raw: true)
+        result: str
+    }
+}
+
+@derive(std.Json)
+priv struct InteractionsTool {
+    @std.Json(rename: "type")
+    kind: str = "function"
+    name: str
+    description: str
+    parameters: Parameters
+}
+
+@derive(std.Json)
+priv struct InteractionsConfig {
+    max_output_tokens: u64
+    @std.Json(omit_empty)
+    tool_choice: str = ""
+    @std.Json(omit_empty)
+    thinking_level: str = ""
+    @std.Json(omit_empty)
+    thinking_summaries: str = ""
+}
+
+@derive(std.Json)
+priv struct InteractionsBody {
+    model: str
+    store: bool = false
+    stream: bool = true
+    @std.Json(omit_empty)
+    system_instruction: str
+    generation_config: InteractionsConfig
+    @std.Json(omit_empty)
+    tools: Vec<InteractionsTool> = []
+    input: Vec<InteractionsStep> = []
+}
+
+priv fn interactions_image(image: Image) -> InteractionsContent {
+    .Image { mime_type: image.format.mime(), data: image_data(image) }
+}
+
+priv fn interactions_result(output: GeminiOutput) -> str {
+    let .Some(image) = output.image else { return std.json.encode(output.text) }
+    let content: Vec<InteractionsContent> = []
+    if !output.text.is_empty() { content.push(.Text { text: output.text.clone() }) }
+    content.push(interactions_image(image))
+    std.json.encode(content)
+}
+
+priv fn interactions_body(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode) -> str fails { Error } {
+    let history = gemini_history(input)
+    let config = InteractionsConfig { max_output_tokens: model.max_tokens }
+    if model.reasoning {
+        let compat = std.json.decode<GeminiCompat>(model.compat) ?? fail .InvalidResponse
+        config.thinking_level = gemini_level(compat, effort)
+        config.thinking_summaries = "auto"
+    }
+    if !tools.is_empty() { config.tool_choice = if mode == .Disabled { "none" } else { "auto" } }
+    let body = InteractionsBody { model: model.id.clone(), system_instruction: history.system.clone(), generation_config: move config }
+    for tool in tools {
+        body.tools.push(InteractionsTool {
+            name: tool.name.clone(), description: tool.description.clone(), parameters: function(tool).parameters
+        })
+    }
+    for turn in history.turns {
+        let content: Vec<InteractionsContent> = []
+        if !turn.message.content.is_empty() { content.push(.Text { text: turn.message.content.clone() }) }
+        for image in turn.message.images { content.push(interactions_image(image)) }
+        if !content.is_empty() {
+            if turn.message.role == .Assistant { body.input.push(.ModelOutput { content }) }
+            else { body.input.push(.UserInput { content }) }
+        }
+        if turn.calls.is_empty() { continue }
+        body.input.push(.Thought { signature: GEMINI_UNSIGNED })
+        for call in turn.calls {
+            body.input.push(.FunctionCall { id: call.call_id.clone(), name: call.name.clone(), arguments: arguments(call)? })
+        }
+        for call in turn.calls {
+            let .Some(output) = history.outputs.remove(call.call_id) else { fail .InvalidResponse }
+            body.input.push(.FunctionResult {
+                call_id: call.call_id.clone(), name: call.name.clone(), result: interactions_result(output)
+            })
+        }
+    }
+    std.json.encode(body)
+}
+
+priv fn interactions_step(mut s: Stream, kind: str, doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    s.stage = .EventOrder
+    let index = doc.field("index")?.as_u64()?
+    if kind == "step.start" {
+        if s.item_types.contains(index) { fail .InvalidResponse }
+        let step = doc.field("step")?
+        let tag = step.field("type")?.as_str()?
+        if tag == "refusal" { s.stage = .Refusal; fail .Refused }
+        if tag == "function_call" {
+            s.stage = .ToolCall
+            s.calls.insert(index, PendingCall { call_id: step.field("id")?.as_str()?, name: step.field("name")?.as_str()? })
+        }
+        s.item_types.insert(index, move tag)
+        let _ = s.pending_items.insert(index)
+        return
+    }
+    if !s.pending_items.contains(index) { fail .InvalidResponse }
+    if kind == "step.stop" {
+        if s.calls.get_view(index) is .Some(call) {
+            s.stage = .ToolCall
+            if call.arguments.text.trim().is_empty() { fail .Incomplete }
+            if document(call.arguments.text)?.kind()? != .Object { fail .InvalidResponse }
+        }
+        let _ = s.pending_items.remove(index)
+        return
+    }
+    let delta = doc.field("delta")?
+    match delta.field("type")?.as_str()? {
+        "text" => {
+            if s.item_types.get_view(index) != .Some("model_output") { fail .InvalidResponse }
+            append_text(mut s, delta.field("text")?.as_str()?)
+        }
+        "arguments_delta" => {
+            s.stage = .ToolCall
+            let part = delta.field("arguments")?.as_str()?
+            let found = s.calls.modify(index) { mut call => call.arguments.text.push(part) }
+            if !found { fail .InvalidResponse }
+        }
+        "refusal" => { s.stage = .Refusal; fail .Refused }
+        _ => {}
+    }
+}
+
+priv fn interactions_event(mut s: Stream, name: str, data: str) fails { Error, std.json.Bad } {
+    s.stage = .Event
+    if name == "error" { fail .ResponseFailed }
+    if s.done { s.stage = .EventOrder; fail .InvalidResponse }
+    if data.trim() == "[DONE]" {
+        if s.result.is_none() { s.stage = .UnexpectedEnd; fail .Incomplete }
+        s.done = true
+        return
+    }
+    let doc = document(data)?
+    if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
+    let kind = doc.field("event_type")?.as_str()?
+    if !name.is_empty() && name != "message" && name != kind { fail .InvalidResponse }
+    if kind == "error" || kind == "interaction.failed" { fail .ResponseFailed }
+    if s.result.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
+    match kind {
+        "step.start" | "step.delta" | "step.stop" => interactions_step(mut s, kind, doc)?
+        "interaction.completed" => {
+            let interaction = doc.field("interaction")?
+            if interaction.opt_field("error")?.is_some() { fail .ResponseFailed }
+            match interaction.field("status")?.as_str()? {
+                "completed" if s.calls.is_empty() => {}
+                "requires_action" if !s.calls.is_empty() => {}
+                "incomplete" => { s.stage = .ProviderIncomplete; fail .Incomplete }
+                "refused" | "blocked" => { s.stage = .Refusal; fail .Refused }
+                _ => fail .ResponseFailed
+            }
+            if !s.pending_items.is_empty() { fail .Incomplete }
+            if interaction.opt_field("usage")? is .Some(usage) {
+                s.stage = .Usage
+                s.usage = .Some(gemini_usage(usage.u64_or("total_input_tokens", 0)?, usage.u64_or("total_output_tokens", 0)?,
+                    usage.u64_or("total_thought_tokens", 0)?, usage.opt_u64("total_cached_tokens")?, usage.opt_u64("total_tokens")?)?)
+            }
+            s.calls.for_each_mut { _, mut call => call.complete = true }
+            finish_chat(mut s)?
+        }
+        _ => {}
+    }
+}
