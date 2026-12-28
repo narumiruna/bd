@@ -79,6 +79,8 @@ priv enum SessionEntry {
         peer: Option<bool> = .None
         @std.Json(omit_empty)
         literal: Option<bool> = .None
+        @std.Json(omit_empty)
+        cwd: Option<str> = .None
     }
     Call { call_id: str, name: str, arguments: str }
     Output { call_id: str, output: str, status: Option<coding_agent.ToolStatus> = .None, truncated: bool = false }
@@ -89,13 +91,19 @@ priv fn image_url(image: ai.Image) -> str {
     "data:${image.format.mime()};base64,${std.enc.base64_str(image.data, .Standard)}"
 }
 
-priv fn session_entry(item: ai.Item, info: Option<ResultInfo>, move skill_command: Option<str>, attachment_at: Option<u64>, peer: bool, literal: bool) -> SessionEntry {
-    match item {
+priv fn session_entry(app: App, index: u64, info: Option<ResultInfo> = .None) -> SessionEntry {
+    let chat: view Chat = app.chat
+    match chat.session.history[index] {
         .Message(msg) => {
             let images: Vec<str> = []
             for image in msg.images { images.push(image_url(image)) }
-            .Message { role: msg.role, content: msg.content.clone(), images, skill_command, attachment_at,
-                peer: if peer { .Some(true) } else { .None }, literal: if literal { .Some(true) } else { .None } }
+            .Message {
+                role: msg.role, content: msg.content.clone(), images
+                skill_command: chat.skill_commands.lookup(index), attachment_at: chat.journal.attachments.lookup(index)
+                peer: if chat.journal.received.contains(index) { .Some(true) } else { .None }
+                literal: if chat.session.literal_inputs.contains(index) { .Some(true) } else { .None }
+                cwd: if index == 0 && msg.role == .Developer && !app.cwd.is_empty() { .Some(app.cwd.clone()) } else { .None }
+            }
         }
         .Call(call) => .Call { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }
         .Output { call_id, output } => .Output {
@@ -144,6 +152,7 @@ priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.
     check_config(app)?
     let fd = journal_writer("${app.dir}/sessions", mut app.session_ids, mut app.chat.journal)?
     defer std.sys.Fs.close_quiet(move fd)
+    if app.chat.journal.saved == 0 { refresh_project_location(mut app) }
     let events = std.mem.take(mut app.chat.journal.unsaved)
     let i: u64 = 0
     while app.chat.journal.saved < app.chat.session.history.len() || i < events.len() {
@@ -154,9 +163,7 @@ priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.
             let info: Option<ResultInfo> = if app.chat.journal.results.front() is .Some(r) && r.at == app.chat.journal.saved {
                 app.chat.journal.results.pop_front()
             } else { .None }
-            let index = app.chat.journal.saved
-            let item = session_entry(app.chat.session.history[index], info, app.chat.skill_commands.lookup(index), app.chat.journal.attachments.lookup(index),
-                app.chat.journal.received.contains(index), app.chat.session.literal_inputs.contains(index))
+            let item = session_entry(app, app.chat.journal.saved, info)
             app.chat.journal.saved += 1
             std.json.encode(item)
         }

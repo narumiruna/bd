@@ -6,6 +6,7 @@ priv struct SavedChat {
     name: str
     stat: std.sys.Stat
     title: str = ""
+    cwd: str = ""
 }
 
 // Both CLI input and filenames from the picker must be safe as a single
@@ -39,14 +40,15 @@ priv fn resume_command(app: App) -> Option<str> needs { std.sys.Fs } {
 }
 
 // Only read a prefix for the picker; tool results can include large images.
-priv fn chat_title(path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } fails { StorageError } {
+priv fn read_chat_preview(path: str, mut chat: SavedChat) needs { std.sys.Fs } fails { StorageError } {
+    let st = chat.stat
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
     defer std.sys.Fs.close_quiet(move fd)
     if (std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable) != st { fail .StorageUnavailable }
     // The catalog and expanded command can each exceed one 16 KiB page.
     let limit = std.num.min(st.len, 512 * 1024)
     let at: u64 = 0
-    let user = false
+    let header = true
     let message = std.bytes.Bytes.new()
     while at < limit {
         let bytes = std.sys.Fs.read_exact_at(fd, at, std.num.min(16384, limit - at)) ?? fail .StorageUnavailable
@@ -54,24 +56,37 @@ priv fn chat_title(path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } fail
         let start: u64 = 0
         for i in 0..bytes.len() {
             if bytes[i] != 10 { continue }
-            if !user { user = true; start = i + 1; continue }
             message.push_bytes(bytes[start..i])
             let text = message.to_str() ?? fail .StorageUnavailable
             let entry = std.json.decode<SessionEntry>(text) ?? fail .StorageUnavailable
-            if entry is .Queued { content, .. } { return tui.label(content, 100) }
-            if entry is .Message { role: .Assistant, content, peer: .Some(true), .. } {
-                let letter = decode_letter(content)?
-                return tui.label("↙ ${letter.sender}  ${letter.message}", 100)
-            }
-            if move entry is .Message { role: .User, content, skill_command, attachment_at, .. } {
-                if attachment_at is .Some(at) && at < content.len() && content.is_char_boundary(at) {
-                    return tui.label(content[..at], 100)
+            if header {
+                if move entry is .Message { role: .Developer, cwd: .Some(dir), .. } && dir.starts_with("/") {
+                    chat.cwd = move dir
                 }
-                return tui.label(skill_command ?? content, 100)
+                message.clear()
+                header = false
+                start = i + 1
+                continue
             }
-            fail .StorageUnavailable
+            chat.title = chat_title(move entry)?
+            return
         }
-        if user { message.push_bytes(bytes[start..bytes.len()]) }
+        message.push_bytes(bytes[start..bytes.len()])
+    }
+    fail .StorageUnavailable
+}
+
+priv fn chat_title(move entry: SessionEntry) -> str fails { StorageError } {
+    if entry is .Queued { content, .. } { return tui.label(content, 100) }
+    if entry is .Message { role: .Assistant, content, peer: .Some(true), .. } {
+        let letter = decode_letter(content)?
+        return tui.label("↙ ${letter.sender}  ${letter.message}", 100)
+    }
+    if move entry is .Message { role: .User, content, skill_command, attachment_at, .. } {
+        if attachment_at is .Some(at) && at < content.len() && content.is_char_boundary(at) {
+            return tui.label(content[..at], 100)
+        }
+        return tui.label(skill_command ?? content, 100)
     }
     fail .StorageUnavailable
 }
@@ -101,13 +116,106 @@ priv fn saved_chats(app: App, first_only: bool = false) -> Vec<SavedChat> needs 
             let st = std.sys.Fs.lstat(path) ?? continue
             if (try check_private(st)).is_err() || st.len == 0 { continue }
             // The welcome hint needs only the first eligible file, not any message text.
-            if first_only { return [SavedChat { name: file.name.clone(), stat: st }] }
-            let title = chat_title(path, st) ?? file.name.clone()
-            chats.push(SavedChat { name: file.name.clone(), stat: st, title })
+            let chat = SavedChat { name: file.name.clone(), stat: st }
+            if first_only { return [move chat] }
+            if (try read_chat_preview(path, mut chat)).is_err() { chat.title = file.name.clone() }
+            chats.push(move chat)
         }
     }
     chats.sort_by(|a, b| b.stat.modified.cmp(a.stat.modified))
     move chats
+}
+
+priv struct ResumePicker {
+    chats: Vec<SavedChat>
+    rows: Vec<u64> = []
+    projects: Map<str, str> = Map.new()
+    project_cells: u64 = 0
+    all: bool = false
+}
+
+priv fn fit_project_label(move label: str, cells: u64) -> str {
+    if std.text.str_width(label) <= cells { return move label }
+    if cells < 3 { return tui.suffix(label, cells) }
+    let tail = tui.suffix(label, std.num.min(6, cells / 2))
+    "${tui.label(label, cells - std.text.str_width(tail))}$tail"
+}
+
+priv fn project_label(path: str, shared_suffix: u64, cells: u64) -> str {
+    let edge = path.floor_char_boundary(path.len() - shared_suffix)
+    let start = leaf_start(path[..edge])
+    if start == path.len() { return "/" }
+    let name = tui.single_line(path[start..])
+    if std.text.str_width(name) > cells {
+        let head = tui.single_line(path[start..edge])
+        let key = tui.suffix(head, cells * 2 / 3)
+        if key.len() < head.len() { name = "…$key${tui.single_line(path[edge..])}" }
+    }
+    if std.text.trim_view(name).len() != name.len() { name = "\"$name\"" }
+    fit_project_label(move name, cells)
+}
+
+priv fn project_labels(chats: [SavedChat], cells: u64) -> Map<str, str> {
+    let labels = Map.new<str, str>()
+    let paths: Vec<(Vec<u8>, u64)> = []
+    for i in 0..chats.len() {
+        let cwd: view str = chats[i].cwd
+        if cwd.is_empty() || labels.contains(cwd) { continue }
+        labels.insert(cwd.to_owned(), "")
+        let suffix = std.bytes.of_str(cwd)
+        suffix.reverse()
+        paths.push((move suffix, i))
+    }
+    paths.sort_by(|a, b| std.bytes.cmp(a.0, b.0))
+    let used = Set.new<str>()
+    let unknown = tui.label("Unknown project", cells)
+    let _ = used.insert(unknown.clone())
+    labels.insert("", move unknown)
+    for i in 0..paths.len() {
+        let path: view str = chats[paths[i].1].cwd
+        let shared: u64 = 0
+        if i > 0 { shared = std.bytes.common_prefix_len(paths[i].0, paths[i - 1].0) }
+        if i + 1 < paths.len() {
+            shared = std.num.max(shared, std.bytes.common_prefix_len(paths[i].0, paths[i + 1].0))
+        }
+        let name = project_label(path, shared, cells)
+        let label = name.clone()
+        let number = i + 1
+        while !used.insert(label.clone()) {
+            let prefix = "$number:"
+            label = if prefix.len() >= cells { "$number" }
+                else { "$prefix${fit_project_label(name.clone(), cells - prefix.len())}" }
+            number += 1
+        }
+        labels.insert(path.to_owned(), move label)
+    }
+    move labels
+}
+
+priv fn show_resumes(mut app: App, move picker: ResumePicker) needs { std.sys.Fs } {
+    refresh_project_location(mut app)
+    let preferred = picker.rows.get_cloned(app.menu.index)
+    picker.rows.clear()
+    let labels: Vec<str> = []
+    let selected: u64 = 0
+    for i in 0..picker.chats.len() {
+        let chat: view SavedChat = picker.chats[i]
+        if !picker.all && (chat.cwd.is_empty() || chat.cwd != app.cwd) { continue }
+        if preferred == .Some(i) { selected = labels.len() }
+        picker.rows.push(i)
+        labels.push(chat.title.clone())
+    }
+    app.resumes = .Some(move picker)
+    choose(mut app, .Resumes, "Resume", move labels, selected)
+}
+
+priv fn resume_key(mut app: App, key: tui.Key) -> bool needs { std.sys.Fs } {
+    if key is .Enter { return app.menu.labels.is_empty() }
+    if !(key is .Tab) { return false }
+    let .Some(picker) = app.resumes.take() else { return false }
+    picker.all = !picker.all
+    show_resumes(mut app, move picker)
+    true
 }
 
 priv fn resume_menu(mut app: App) needs { std.sys.Fs } {
@@ -116,13 +224,7 @@ priv fn resume_menu(mut app: App) needs { std.sys.Fs } {
         e => return line(mut app, "  ! ", "Cannot list saved conversations. ${storage_message(e)}")
     }
     if chats.is_empty() { line(mut app, "  bd  ", "No previous conversations."); return }
-    let labels: Vec<str> = []
-    for chat in chats {
-        let time = std.time.format_rfc3339(chat.stat.modified)
-        labels.push("${time[0..10]} ${time[11..16]}Z  ${chat.title}")
-    }
-    app.resumes = move chats
-    choose(mut app, .Resumes, "Resume conversation", move labels, 0)
+    show_resumes(mut app, ResumePicker { chats })
 }
 
 priv fn decode_image(url: str) -> ai.Image fails { StorageError } {
@@ -260,7 +362,7 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             while recovery.steers.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
             while recovery.followups.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
         }
-        .Message { role, content, images, skill_command, attachment_at, peer, literal } => {
+        .Message { role, content, images, skill_command, attachment_at, peer, literal, .. } => {
             if literal == .Some(true) {
                 if role != .User || skill_command.is_some() || attachment_at.is_some() || !images.is_empty() { fail .StorageUnavailable }
                 let _ = session.literal_inputs.insert(session.history.len())
@@ -339,12 +441,17 @@ priv fn resume_by_id(mut app: App, id: str) needs { std.sys.Fs } fails { Storage
 }
 
 priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
-    let chats = std.mem.take(mut app.resumes)
+    let .Some(picker) = app.resumes.take() else { return }
     if chat_busy(app.chat) {
         return line(mut app, "  ! ", "Message received. Finish this turn before resuming another conversation.")
     }
-    restore_chat(mut app, chats[chat_index]) catch {
-        e => line(mut app, "  ! ", resume_message(e))
+    let chat: view SavedChat = picker.chats[picker.rows[chat_index]]
+    restore_chat(mut app, chat) catch {
+        e => return line(mut app, "  ! ", resume_message(e))
+    }
+    refresh_project_location(mut app)
+    if !chat.cwd.is_empty() && chat.cwd != app.cwd {
+        app.chat.notice = "Resumed · Working directory unchanged"
     }
 }
 

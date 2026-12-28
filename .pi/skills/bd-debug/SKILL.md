@@ -66,12 +66,16 @@ Each line is a separate `bd_debug` call, not a shell command.
 {"action":"resize","cols":42,"rows":12}
 {"action":"screen","waitFor":"Esc back"}
 {"action":"send","keys":["Esc"]}
-{"action":"send","text":"你好","keys":["Enter"],"waitFor":"working"}
+{"action":"send","text":"你好 👩‍💻 test","keys":["Enter"],"waitFor":"working"}
 {"action":"reply","text":"**收到**","waitFor":"收到"}
 {"action":"log"}
+{"action":"send","text":"/new","keys":["Enter"]}
+{"action":"resize","cols":80,"rows":12}
+{"action":"send","text":"/resume","keys":["Enter","Tab"],"waitFor":"→ 你好 👩‍💻 test"}
 {"action":"stop"}
 ```
 
 Check that `↑↓ scroll` and `Esc back` fit on the same footer row at `42x12`.
 After `reply`, check for `done`, the rendered text `收到` and a `model.finish` event in the log.
-To test cancellation instead, send `{"action":"send","keys":["Esc"],"waitFor":"Stopped"}` while `working` and skip `reply`.
+In the 80-column `/resume` screen, check that `test`, `project` and the timestamp follow the joined emoji on the same row.
+To test cancellation instead, send `{"action":"send","keys":["Esc"],"waitFor":"Stopped"}` while `working`, then stop.
