@@ -829,6 +829,62 @@ def capacity_round(t):
     assert not (t.root / "request").exists()
 
 
+def refused_login_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    lock = os.open(log.parent, os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        t.send("/login google\rdummy-locked-tail\r")
+        t.chat_frame("Another bd is using ~/.bd", "Ask bd to work")
+    finally:
+        os.close(lock)
+    t.send("/login google\r")
+    t.expect("google API key (hidden)")
+    t.send("dummy-google-key\r")
+    t.chat_frame("Key saved for google")
+    t.send("/agent add Bob\r")
+    t.chat_frame("Bob · Read-only")
+    t.send("/model google/gemini-2.5-flash\r")
+    t.chat_frame("google · gemini-2.5-flash")
+    t.send("smoke-private-Bob\r")
+    raw, _ = t.request("bob-")
+    assert "generativelanguage.googleapis.com" in raw
+    t.send(ESC + b"1")
+    t.chat_frame("● Bob", "openai · gpt-5.4-mini")
+    t.send("/login google\rdummy-busy-tail\r")
+    t.chat_frame("Run when idle", "Ask bd to work")
+    t.send(b"/login google\r\x1b[200~dummy-paste")
+    t.chat_frame("Run when idle", "Ask bd to work")
+    t.send(b"-tail\x1b[201~")
+    t.respond('data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}\n\n', prefix="bob-")
+    t.chat_frame("✓ Bob")
+    assert (t.root / "curl-count").read_bytes() == b"x"
+    t.send("send only this\r")
+    raw, body = t.request()
+    assert user_texts(json.loads(body)["input"]) == ["send only this"]
+    t.respond(result(message("Confirmed")))
+    t.chat_frame("Confirmed")
+    t.send("/logout\r")
+    t.highlight("openai")
+    t.send(ENTER)
+    t.chat_frame("/login to sign in")
+    t.send("/settings\r")
+    t.expect("Settings")
+    t.highlight("Model  ")
+    t.send(ENTER)
+    t.expect("Select model")
+    t.send("google/gemini-2.5-flash")
+    t.expect("→ google/gemini-2.5-flash")
+    t.send(ENTER)
+    t.chat_frame("google · gemini-2.5-flash")
+    t.close()
+    files = [log.read_bytes(), *(p.read_bytes() for p in (log.parent / "sessions").glob("*.jsonl"))]
+    for tail in (b"dummy-locked-tail", b"dummy-busy-tail", b"dummy-paste-tail"):
+        assert all(tail not in data for data in (t.transcript, raw.encode(), *files))
+
+
 def model_argument_round(t):
     t.start()
     t.expect("/login to sign in")
@@ -3355,6 +3411,7 @@ def default_smoke():
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(run)
     smoke(openrouter_round)
+    smoke(refused_login_round)
     smoke(model_argument_round)
     smoke(llama_router_round)
     smoke(provider_round)
