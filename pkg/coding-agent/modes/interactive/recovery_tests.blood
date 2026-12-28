@@ -1,0 +1,113 @@
+namespace coding_agent
+
+priv fn reopen(dir: str, cwd: str = SAMPLE_CWD) -> App needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    let app = sample_app()
+    app.dir = dir.clone()
+    app.config_path = dir.clone()
+    app.cwd = cwd.clone()
+    submit(mut app, "/resume", false)
+    on_key(mut app, .Enter)
+    move app
+}
+
+test "Ctrl+D leaves a tool running, EOF during or between tools closes only outstanding calls" {
+    provide { std.sys.Host, std.os.Libc } {
+        for between in [false, true] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = sample_app()
+            app.dir = open_dir(home.path())?
+            app.config_path = app.dir.clone()
+            submit(mut app, "start", false)
+            let calls: Vec<ai.Call> = []
+            for id in ["a", "b"] { calls.push(ai.Call { name: "read", call_id: id.clone(), arguments: "{}" }) }
+            app.chat.session.reply(ai.Completion { text: "", calls, usage: .None })
+            schedule(mut app)
+            save_session(mut app)
+            assert app.chat.job.take() is .Some(.Tool { .. })
+            app.chat.working = "Running read"
+            if between {
+                receive(mut app, .Tool(ToolResult { output: "done" }))
+                on_key(mut app, .Eof)
+            } else {
+                let keyboard = tui.Keyboard.new()
+                for key in keyboard.feed("\x04") { on_key(mut app, key) }
+                assert app.lifecycle is .Running && app.chat.session.busy() && app.chat.active.is_some()
+                on_key(mut app, .Eof)
+            }
+            save_session(mut app)
+            assert app.lifecycle is .Quit && !app.chat.session.busy() && app.chat.session.history.len() == 7
+            let resumed = reopen(app.dir)
+            assert resumed.chat.session.next() is .Idle && resumed.chat.journal.saved == 7
+            let first = if between { "done" } else { agent.INTERRUPTED }
+            assert resumed.chat.session.history[4] is .Output { call_id, output } && call_id == "a" && output == first
+            assert resumed.chat.session.history[5] is .Output { call_id, output } && call_id == "b" && output == agent.INTERRUPTED
+            submit(mut resumed, "continue", false)
+            schedule(mut resumed)
+            assert resumed.chat.job.take() is .Some(.Model { .. })
+            resumed.chat.session.reply(ai.Completion { text: "ok", usage: .None })
+            schedule(mut resumed)
+            save_session(mut resumed)
+            let size = resumed.chat.journal.bytes
+            on_key(mut resumed, .Eof)
+            save_session(mut resumed)
+            assert resumed.lifecycle is .Quit && resumed.chat.journal.bytes == size && resumed.chat.journal.saved == 9
+        }
+    }
+}
+
+test "unexpected exit with pending tools recovers interleaved submissions only for review" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, "start", false)
+        let call = ai.Call { name: "read", call_id: "a", arguments: "{}" }
+        app.chat.session.reply(ai.Completion { text: "", calls: [call], usage: .None })
+        save_session(mut app)
+        for text in ["later", "change", "later2", "change2"] {
+            submit(mut app, text, text.starts_with("later"))
+            save_session(mut app)
+        }
+        on_key(mut app, .Text("draft"))
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        assert resumed.chat.sent == ["start"] && resumed.chat.editor.text.is_empty() && !resumed.chat.transcript.contains("draft")
+        assert resumed.chat.session.next() is .Idle && resumed.chat.session.queued() == 0 && resumed.chat.session.history.len() == 5
+        assert resumed.chat.transcript.contains("not sent · follow-up  later\r\n  not sent · steer  change\r\n  not sent · follow-up  later2\r\n  not sent · steer  change2")
+        save_session(mut resumed)
+        submit(mut resumed, "new", false)
+        save_session(mut resumed)
+        let again = reopen(app.dir)
+        assert again.chat.sent == ["start", "new"] && again.chat.journal.saved == 6
+    }
+}
+
+test "dispatch consumes queued records once and Esc withdraws the remainder" {
+    provide { std.sys.Host, std.os.Libc } {
+        for cancel in [false, true] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = sample_app()
+            app.dir = open_dir(home.path())?
+            app.config_path = app.dir.clone()
+            submit(mut app, "start", false)
+            submit(mut app, "same", true)
+            submit(mut app, "same", false)
+            submit(mut app, "last", true)
+            save_session(mut app)
+            assert app.chat.session.next() is .Model
+            app.chat.session.reply(ai.Completion { text: "done", usage: .None })
+            assert app.chat.session.next() is .Model
+            save_session(mut app)
+            on_key(mut app, if cancel { .Escape } else { .Eof })
+            save_session(mut app)
+            let resumed = reopen(app.dir)
+            assert resumed.chat.sent == ["start", "same", "same"] && resumed.chat.session.next() is .Idle
+            assert !resumed.chat.transcript.contains("not sent · steer") && !resumed.chat.transcript.contains("follow-up  same")
+            assert resumed.chat.transcript.contains("not sent · follow-up  last") == !cancel
+        }
+    }
+}

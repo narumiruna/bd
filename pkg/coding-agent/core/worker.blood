@@ -1,0 +1,78 @@
+namespace coding_agent
+
+priv enum Job {
+    Model { model: ai.Model, effort: Option<ai.Effort>, input: Vec<ai.Item>, tools: Vec<ai.Tool>, binding: Option<[u8; 32]>, approval: Approval }
+    Tool { call: ai.Call, approval: Approval }
+    Login { login: ai.Login, callback: str }
+}
+
+priv enum Reply {
+    Model(ai.Completion)
+    Tool(ToolResult)
+    Login(Result<ai.Credential, ai.Error>)
+    Storage(StorageError)
+    Error(ai.StreamDiagnostic)
+}
+
+priv fn buffer_text(pending: std.sync.Mutex<str>, delta: str) {
+    pending.with { mut text => text.push(delta) }
+}
+
+// Serialize only login lookup/rotation. Channel waiters can be cancelled
+// without waiting for another lane's token refresh or stopping its request.
+priv fn login_gate() -> std.sync.Channel<bool> {
+    let gate = std.sync.Channel.new<bool>(1)
+    let _ = gate.try_send(true)
+    move gate
+}
+
+priv fn model_login(gate: std.sync.Channel<bool>, dir: str, provider: ai.Provider, binding: Option<[u8; 32]>, refresh: bool)
+    -> ai.Credential needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { StorageError } {
+    let _ = gate.recv() ?? fail .StorageBusy
+    defer { let _ = gate.try_send(true) }
+    if !refresh { return borrowed_login(dir, provider, binding)? }
+    borrowed_login(dir, provider, binding) ?? current_credential(dir, provider, binding)?
+}
+
+priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, gate: std.sync.Channel<bool>,
+    skill: Option<Skill> = .None, read_only: bool = false) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    match job {
+        .Model { model, effort, input, tools, binding, .. } => {
+            let credential = model_login(gate, dir, model.provider, binding, true) catch {
+                e => return .Storage(e)
+            }
+            let result = try ai.respond_stream_with_diagnostics(model, credential, input, tools, effort, true) { delta =>
+                buffer_text(pending, delta)
+            }
+            match move result {
+                .Ok(reply) => .Model(move reply)
+                .Err(e) => .Error(e)
+            }
+        }
+        .Tool { call, approval } => {
+            if read_only && call.name != "read" { return .Tool(message_error("Read-only agent. Only Main can change files or run Bash.")) }
+            .Tool(approval.run_with_skill(call, project, dir, skill))
+        }
+        .Login { login, callback } => .Login(try ai.finish_login(login, callback))
+    }
+}
+
+// Even an expired login can be measured locally without refreshing it.
+priv fn bound_login(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>) -> ai.Credential
+    needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let auth = read_auth(directory_path(lock)?)?
+    let saved = auth.remove(provider.id()) ?? fail .LoginRequired
+    if binding != .Some(identity(saved)) { fail .LoginChanged }
+    saved
+}
+
+// Background work only borrows an existing login. Only foreground workers
+// may rotate single-use refresh tokens under the exclusive directory lock.
+priv fn borrowed_login(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>) -> ai.Credential
+    needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let saved = bound_login(dir, provider, binding)?
+    if saved.expired() { fail .LoginRequired }
+    saved
+}

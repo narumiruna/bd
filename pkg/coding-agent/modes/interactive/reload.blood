@@ -1,0 +1,89 @@
+namespace coding_agent
+
+priv fn diagram_links() -> bool needs { std.sys.Env } {
+    let term = std.sys.Env.var_non_empty("TERM") ?? ""
+    if term == "dumb" || term.starts_with("screen") || term.starts_with("tmux") || std.sys.Env.var_non_empty("TMUX").is_some() { return false }
+    let program = std.text.ascii_lower_str(std.sys.Env.var_non_empty("TERM_PROGRAM") ?? "")
+    match program {
+        "rex" | "herdr" | "kitty" | "ghostty" | "wezterm" | "iterm.app" | "warpterminal" | "vscode" => true
+        _ => term == "xterm-kitty" || term == "xterm-ghostty" || std.sys.Env.var_non_empty("WT_SESSION").is_some() ||
+            std.sys.Env.var_non_empty("KITTY_WINDOW_ID").is_some() || std.sys.Env.var_non_empty("WEZTERM_PANE").is_some()
+    }
+}
+
+priv fn bootstrap(dir: str, home: str, move settings: Settings, binding: Option<[u8; 32]>) -> App needs { std.sys.Env } {
+    let app = App { dir: dir.clone(), config_path: std.path.join(home, ".bd"), home: home.clone(), settings, binding }
+    app.diagram_links = diagram_links()
+    app.file_links = std.sys.Env.var_non_empty("BD_FILE_LINKS") == .Some("1")
+    let density = std.sys.Env.var_non_empty("BD_DENSITY")
+    app.compact_ui = density == .Some("compact")
+    app.detailed_ui = density == .Some("detailed")
+    let theme = std.sys.Env.var_non_empty("BD_THEME") ?? "auto"
+    app.light = light_theme(theme, std.sys.Env.var_non_empty("COLORFGBG") ?? "")
+    if theme == "mint" { app.accent = "\x1b[38;2;115;217;176m" }
+    app.motion = std.sys.Env.var_non_empty("BD_REDUCED_MOTION").is_none() &&
+        std.sys.Env.var_non_empty("TERM") != .Some("dumb")
+    move app
+}
+
+// Validate before leaving the worker scope. A failed reload must not cancel
+// an in-flight summary or replace the pinned skill directories.
+priv fn request_reload(mut app: App) needs { std.sys.Fs } {
+    if peers_busy(app) || app.chat.session.queued() > 0 || app.chat.session.pending_call(0).is_some() || app.chat.compact.waiting {
+        app.chat.notice = BUSY_COMMAND.clone()
+        return
+    }
+    let next = load_settings(app.dir) catch {
+        StorageError.StorageBusy => return line(mut app, "  ! ", BUSY_MESSAGE)
+        e => return line(mut app, "  ! ", "Cannot reload settings. ${storage_message(e)} Settings unchanged.")
+    }
+    if next.provider != app.settings.provider {
+        return line(mut app, "  ! ", "Provider changed. Settings unchanged. Restart bd to use the new provider.")
+    }
+    let keys = reload_keys(app) catch {
+        StorageError.InvalidSettings => return line(mut app, "  ! ", "Invalid ~/.bd/keybindings.json. Settings unchanged.")
+        e => return line(mut app, "  ! ", "Cannot reload keybindings. ${storage_message(e)} Settings unchanged.")
+    }
+    let binding = saved_identity(app.dir, next.provider) catch {
+        e => return line(mut app, "  ! ", storage_message(e))
+    }
+    if binding != app.binding {
+        app.binding = .None
+        invalidate_compaction(mut app)
+        return line(mut app, "  ! ", storage_message(.LoginChanged))
+    }
+    app.lifecycle = .Reload { settings: move next, keys }
+}
+
+priv fn rebuild(mut app: App, mut pins: SkillPins, move cwd: str, ask: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let .Reload { settings, keys } = std.mem.replace(mut app.lifecycle, .Running) else { return }
+    let next = bootstrap(app.dir, app.home, move settings, app.binding)
+    let old = std.mem.replace(mut app, move next)
+    app.lifecycle = .ReviewingSkills
+    app.chat = move old.chat
+    app.peers = move old.peers
+    app.next_id = old.next_id
+    app.next_message = old.next_message
+    app.team_turn = old.team_turn
+    app.requests = old.requests
+    app.messages = old.messages
+    invalidate_compaction(mut app)
+    for peer in mut app.peers { invalidate_chat(mut peer) }
+    app.project_anchor = move old.project_anchor
+    app.session_ids = move old.session_ids
+    app.skill_sources = move old.skill_sources
+    app.keys = move keys
+    app.reported = old.reported
+    if app.settings.debug && !old.settings.debug { log_event(mut app, .Enabled) }
+    initialize_project(mut app, mut pins, move cwd, false, ask)
+}
+
+priv fn initialize_project(mut app: App, mut pins: SkillPins, move cwd: str, trust: bool, ask: bool)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    app.cwd = move cwd
+    app.codemode = codemode_available()
+    app.branch = branch_name()
+    if ask && (app.chat.transcript.is_empty() || !app.peers.is_empty()) { app.resume_hint = has_saved_chat(app) }
+    refresh_skills(mut app, mut pins, trust, ask)
+}

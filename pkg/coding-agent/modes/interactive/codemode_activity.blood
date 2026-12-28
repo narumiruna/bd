@@ -1,0 +1,40 @@
+namespace coding_agent
+
+priv fn finish_inner(mut app: App, status: ToolStatus, truncated: bool) {
+    let .Some(display) = app.chat.inner.take() else { return }
+    app.chat.transcript.dismiss_preview()
+    let note = match status {
+        .Ok => if truncated { "Output truncated" } else { "" }
+        .Error => "Tool failed"
+        .Skipped => if display.skip { "Skipped by model" } else { agent.SKIP_FAILED.clone() }
+        .Interrupted => agent.INTERRUPTED.clone()
+    }
+    completed(mut app.chat.transcript, display, note, status, truncated)
+    if status == .Ok && (display.tool == "Edit" || display.tool == "Write") && !display.file.is_empty() {
+        let _ = app.chat.changed.insert(display.file.clone())
+    }
+    if display.tool == "Bash" && status != .Skipped { app.chat.refresh_branch = true }
+    app.chat.working = "Running CodeMode"
+    preview_tools(mut app)
+}
+
+priv fn collect_inner(mut app: App, events: std.sync.Channel<CodeModeEvent>) -> bool {
+    let changed = false
+    while events.try_recv() is .Ok(event) {
+        changed = true
+        match move event {
+            .Start { call, approval } => {
+                let display = activity(call, approval)
+                if !display.reason.is_empty() {
+                    let decision = if display.skip { "skip" } else { "approved" }
+                    display.literal.push("  [Auto: $decision · ${display.reason}]")
+                }
+                app.chat.working = "CodeMode · ${display.tool}"
+                app.chat.inner = .Some(move display)
+                preview_tools(mut app)
+            }
+            .Finish { status, truncated } => finish_inner(mut app, status, truncated)
+        }
+    }
+    changed
+}

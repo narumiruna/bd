@@ -1,0 +1,40 @@
+namespace coding_agent
+
+test "/fork records only its own project even if a copied message has cwd metadata" {
+    let session = agent.Session.new("prompt")
+    let first = session_entry(session, Journal {}, Map.new(), "/project", 0)
+    let path: Vec<SessionEntry> = [
+        .Message { role: .User, content: "keep", images: [], cwd: .Some("/not-a-project") }
+    ]
+    let text = fork_prefix(first, mut path)
+    assert text.lines().len() == 2 && !text.contains("/not-a-project")
+    assert std.json.Cursor.new(text.lines()[0]).field("cwd")?.as_str()? == "/project"
+    assert path[0] is .Message { content: "keep", cwd: .None, .. }
+}
+
+test "journal appends queued input in order and replays it once without interactive state" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let ids = std.uuid.Sequence {}
+        let journal = Journal {}
+        let session = agent.Session.new("prompt")
+        let commands: Map<u64, str> = Map.new()
+        let _ = session.submit("first", false)
+        let _ = session.submit_literal("next", false)
+        journal.unsaved.push(QueueEvent { at: session.history.len(), entry: .Queued { content: "next", follow: false } })
+        assert session.next() is .Model
+        let fd = journal_writer(dir, dir, mut ids, mut journal)?
+        defer std.sys.Fs.close_quiet(move fd)
+        append_session(fd, mut journal, session, commands, "/work")?
+        append_session(fd, mut journal, session, commands, "/work")?
+        let text = std.sys.Fs.read_text("$dir/sessions/${journal.name}")?
+        assert journal.bytes == text.len() && journal.saved == 3 && journal.unsaved.is_empty()
+        let entries = decode_journal(text)?
+        assert entries.len() == 4 && entries[2] is .Queued { content: "next", .. }
+        let playback = replay_chat("prompt", session_path(move entries))?
+        assert playback.recovery.inputs[0].resolved && playback.session.history.len() == 3
+        assert playback.session.literal_inputs.contains(2)
+    }
+}

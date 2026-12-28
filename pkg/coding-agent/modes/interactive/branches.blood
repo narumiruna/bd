@@ -1,0 +1,153 @@
+namespace coding_agent
+
+priv struct BranchPicker {
+    source: SavedChat
+    current: u64
+    items: Vec<(u64, str)> = []
+    rows: Vec<u64> = []
+    query: tui.Editor = tui.Editor.new()
+}
+
+priv fn tree_rows(nodes: [TreeNode], tip: u64, mut items: Vec<(u64, str)>) {
+    let stack: Vec<(u64, str, str)> = [(0, "", "")]
+    while !stack.is_empty() {
+        let (i, indent, link) = stack.pop() ?? break
+        if i != 0 {
+            let marker = if i == tip { "● " } else { "  " }
+            items.push((nodes[i].line, "$marker$indent$link${nodes[i].label}"))
+        }
+        let prefix = if link.is_empty() { indent.clone() } else if std.text.str_width(indent) >= 12 { "… " }
+            else if link == "├─ " { "${indent}│  " } else { "$indent   " }
+        let count = nodes[i].children.len()
+        for j in 0..count {
+            let edge = if count == 1 { "" } else if j == 0 { "└─ " } else { "├─ " }
+            stack.push((nodes[i].children[count - 1 - j], prefix.clone(), edge))
+        }
+    }
+}
+
+priv fn matches_branch(label: str, terms: [str]) -> bool {
+    if terms.is_empty() { return true }
+    let text = std.text.lower(label)
+    for term in terms { if !text.contains(term) { return false } }
+    true
+}
+
+priv fn show_branches(mut app: App, screen: Screen, move picker: BranchPicker, preferred: u64) {
+    let labels: Vec<str> = []
+    let selected: u64 = 0
+    let terms = std.text.split_whitespace(std.text.lower(picker.query.text))
+    picker.rows.clear()
+    for (row, label) in picker.items {
+        if !matches_branch(label, terms) { continue }
+        if row == preferred || (preferred == 0 && screen is .Fork) { selected = labels.len() }
+        picker.rows.push(row)
+        labels.push(tui.label(label, 200))
+    }
+    let title = if labels.is_empty() { "No matches · Esc clear · ${picker.query.text}" }
+        else if !picker.query.text.is_empty() { "Search · ${picker.query.text} · Esc clear" }
+        else if screen is .Fork { "Fork session · Type to search prompts" }
+        else if picker.current == 0 { "Session tree · At start · Type to search" }
+        else { "Session tree · ● current · Type to search" }
+    app.branches = .Some(move picker)
+    choose(mut app, screen, title, move labels, selected)
+}
+
+priv fn branch_filter(mut app: App, key: tui.Key) -> bool {
+    if key is .Enter { return app.menu.labels.is_empty() }
+    if !(key is .Text(_) | .Paste(_) | .Backspace | .KillStart | .Escape) { return false }
+    let .Some(picker) = app.branches.take() else { return false }
+    if key is .Escape && picker.query.text.is_empty() { return false }
+    let preferred = picker.rows.get_cloned(app.menu.index) ?? picker.current
+    if key is .Escape { picker.query = tui.Editor.new() }
+    else { picker.query.apply(key) }
+    let screen = app.chat.screen
+    show_branches(mut app, screen, move picker, preferred)
+    true
+}
+
+priv fn branch_source(app: App) -> SavedChat needs { std.sys.Fs } fails { StorageError } {
+    let journal: view Journal = app.chat.journal
+    if journal.failed || journal.file.is_none() || journal.saved != app.chat.session.history.len() { fail .StorageUnavailable }
+    let source = saved_chat(app.dir, app.config_path, journal.name.clone())?
+    if source.stat.file_id() != journal.file || source.stat.len != journal.bytes { fail .StorageUnavailable }
+    move source
+}
+
+priv fn open_branches(mut app: App, screen: Screen) needs { std.sys.Fs } fails { StorageError } {
+    let source = branch_source(app)?
+    let entries = decode_journal(read_journal(app.dir, app.config_path, source)?)?
+    let (nodes, tip) = tree_nodes(entries)?
+    let picker = BranchPicker { source, current: nodes[tip].line }
+    if screen is .Fork {
+        for node in move nodes {
+            if entries[node.line] is .Message { role: .User, .. } {
+                picker.items.push((node.line, move node.label))
+            }
+        }
+        if picker.items.is_empty() { return line(mut app, "  bd  ", "No prompts to fork from.") }
+    } else {
+        if nodes.len() == 1 { return line(mut app, "  bd  ", "No messages in this session.") }
+        tree_rows(nodes, tip, mut picker.items)
+    }
+    let preferred = if screen is .Fork { 0 } else { picker.current }
+    show_branches(mut app, screen, move picker, preferred)
+}
+
+priv fn branch_menu(mut app: App, screen: Screen) needs { std.sys.Fs } {
+    if app.binding.is_none() { return line(mut app, "  ! ", "Use /login to sign in first.") }
+    if !has_session_input(app.chat) { return line(mut app, "  bd  ", "No messages in this session.") }
+    if has_draft(app.chat) { app.chat.notice = "Review drafts and detach shell output first."; return }
+    open_branches(mut app, screen) catch {
+        e => line(mut app, "  ! ", "Cannot open session history. ${storage_message(e)}")
+    }
+}
+
+priv fn fork_by_id(mut app: App, id: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StorageError } {
+    if app.binding.is_none() { fail .LoginRequired }
+    let text = read_journal(app.dir, app.config_path, chat_by_id(app, id)?)?
+    let playback = replay_chat(app.skills.prompt(app.codemode), session_path(decode_journal(text)?))?
+    let journal = write_branch(app.dir, app.config_path, mut app.session_ids, Journal {}, text)?
+    install_chat(mut app, move playback, move journal)?
+    app.chat.startup_notices = true
+}
+
+priv fn switch_branch(mut app: App, move picker: BranchPicker, index: u64, separate: bool)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StorageError } {
+    if app.chat.journal.failed { fail .StorageUnavailable }
+    let entries = decode_journal(read_journal(app.dir, app.config_path, picker.source)?)?
+    let row = picker.rows[index]
+    if row == 0 || row >= entries.len() { fail .StorageUnavailable }
+    let draft: Option<PromptDraft> = if entries[row] is .Message { role: .User, .. } {
+        .Some(branch_prompt(entries[row])?)
+    } else { .None }
+    if draft.is_none() && row == picker.current { app.chat.notice = "Already at this point."; return }
+    let parent = if draft.is_some() { row - 1 } else { row }
+    let marker = SessionEntry.Branch { parent }
+    entries.push(marker.clone())
+    let path = session_path(move entries)
+    let record = if separate {
+        refresh_project_location(mut app)
+        let first = session_entry(app.chat.session, app.chat.journal, app.chat.skill_commands, app.cwd, 0)
+        fork_prefix(first, mut path)
+    } else { journal_record(marker) }
+    let playback = replay_chat(app.skills.prompt(app.codemode), move path)?
+    if playback.saved != playback.session.history.len() { fail .StorageUnavailable }
+    let target = if separate { Journal {} } else { existing_journal(picker.source) }
+    let journal = write_branch(app.dir, app.config_path, mut app.session_ids, move target, record)?
+    install_chat(mut app, move playback, move journal)?
+    if move draft is .Some(input) {
+        app.chat.editor.text = if input.literal { input.text.clone() } else { chat_literal(input.text.clone()) }
+        if input.literal || input.text.starts_with(SKILL_PREFIX) { app.chat.prefill = .Some(move input) }
+    }
+    if separate { app.resume_hint = true }
+    app.chat.notice = if separate { "Forked to a new session." } else { "Switched branch · /tree to return" }
+}
+
+priv fn select_branch(mut app: App, screen: Screen, index: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let .Some(picker) = app.branches.take() else { return }
+    if chat_busy(app.chat) { return line(mut app, "  ! ", "Message received. Finish this turn before switching branches.") }
+    switch_branch(mut app, move picker, index, screen is .Fork) catch {
+        e => line(mut app, "  ! ", "Cannot switch branches. ${storage_message(e)}")
+    }
+}

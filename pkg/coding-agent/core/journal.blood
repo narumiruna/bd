@@ -1,0 +1,212 @@
+namespace coding_agent
+
+// Insert queue records at their original position without counting them as model history.
+priv struct QueueEvent {
+    at: u64
+    entry: SessionEntry
+}
+
+// Local UI metadata only; never sent in the provider's history.
+@derive(Copy)
+priv struct ResultInfo {
+    at: u64
+    status: ToolStatus
+    truncated: bool
+}
+
+priv struct Journal {
+    received: Set<u64> = Set.new()
+    attachments: Map<u64, u64> = Map.new()
+    results: std.VecDeque<ResultInfo> = std.VecDeque.new()
+    name: str = ""
+    file: Option<std.sys.FileId> = .None
+    saved: u64 = 0
+    generation: u64 = 0
+    bytes: u64 = 0
+    failed: bool = false
+    unsaved: Vec<QueueEvent> = []
+}
+
+// Reuse the same prompt for recall and local recovery, never the expanded
+// skill or the shell output attached to the model message.
+priv fn display_prompt(content: str, move command: Option<str>, attachment_at: Option<u64>) -> str {
+    if attachment_at is .Some(at) { return content[..at].clone() }
+    command ?? content.clone()
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum SessionEntry {
+    Branch { parent: u64 }
+    Checkpoint { version: u64, generation: u64, boundary: u64, summary: str, usage: Option<ai.Usage> }
+    Queued {
+        content: str
+        follow: bool
+        @std.Json(omit_empty)
+        skill: Option<bool> = .None
+    }
+    Discard {}
+    Message {
+        role: ai.Role
+        content: str
+        images: Vec<str>
+        @std.Json(omit_empty)
+        skill_command: Option<str> = .None
+        @std.Json(omit_empty)
+        attachment_at: Option<u64> = .None
+        @std.Json(omit_empty)
+        peer: Option<bool> = .None
+        @std.Json(omit_empty)
+        literal: Option<bool> = .None
+        @std.Json(omit_empty)
+        cwd: Option<str> = .None
+    }
+    Call { call_id: str, name: str, arguments: str }
+    Output { call_id: str, output: str, status: Option<ToolStatus> = .None, truncated: bool = false }
+    ImageOutput { call_id: str, output: str, image: str }
+}
+
+priv fn image_url(image: ai.Image) -> str {
+    "data:${image.format.mime()};base64,${std.enc.base64_str(image.data, .Standard)}"
+}
+
+priv fn journal_writer(config_dir: str, config_path: str, mut ids: std.uuid.Sequence, mut journal: Journal) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    check_config_path(config_dir, config_path)?
+    let root = "$config_dir/sessions"
+    if journal.file.is_none() {
+        if (try std.sys.Fs.create_dir_mode(root, 0o700)) is .Err(e) && e.kind != .Exists { fail .StorageUnavailable }
+        let id = ids.next() ?? fail .StorageUnavailable
+        journal.name = "${id.text()}.jsonl"
+    }
+    let dir = std.sys.Fs.open(root, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move dir)
+    check_dir(std.sys.Fs.stat_fd(dir) ?? fail .StorageUnavailable)?
+    let path = "${directory_path(dir)?}/${journal.name}"
+    let pin = if journal.file.is_none() {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) ?? fail .StorageUnavailable
+    } else {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    }
+    defer std.sys.Fs.close_quiet(move pin)
+    let fd = private_append_fd(path, pin)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    // Two processes can resume the same chat. Never interleave their histories.
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail .StorageUnavailable
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    if st.len != journal.bytes { fail .StorageUnavailable }
+    let id = st.file_id() ?? fail .UnsafePermissions
+    if journal.file is .Some(previous) {
+        if previous != id { fail .UnsafePermissions }
+    }
+    journal.file = .Some(id)
+    move fd
+}
+
+priv fn session_entry(session: agent.Session, journal: Journal, skill_commands: Map<u64, str>, cwd: str,
+    index: u64, info: Option<ResultInfo> = .None) -> SessionEntry {
+    match session.history[index] {
+        .Message(msg) => {
+            let images: Vec<str> = []
+            for image in msg.images { images.push(image_url(image)) }
+            .Message {
+                role: msg.role, content: msg.content.clone(), images
+                skill_command: skill_commands.lookup(index), attachment_at: journal.attachments.lookup(index)
+                peer: if journal.received.contains(index) { .Some(true) } else { .None }
+                literal: if session.literal_inputs.contains(index) { .Some(true) } else { .None }
+                cwd: if index == 0 && msg.role == .Developer && !cwd.is_empty() { .Some(cwd.clone()) } else { .None }
+            }
+        }
+        .Call(call) => .Call { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }
+        .Output { call_id, output } => .Output {
+            call_id: call_id.clone(), output: output.clone()
+            status: if info is .Some(i) { .Some(i.status) } else { .None }
+            truncated: if info is .Some(i) { i.truncated } else { false }
+        }
+        .ImageOutput { call_id, output, image } => .ImageOutput {
+            call_id: call_id.clone(), output: output.clone(), image: image_url(image)
+        }
+    }
+}
+
+priv fn journal_record(entry: SessionEntry) -> str {
+    "${std.json.encode(entry)}\n"
+}
+
+priv fn append_session(fd: std.os.Fd, mut journal: Journal, session: agent.Session, skill_commands: Map<u64, str>, cwd: str)
+    needs { std.sys.Fs } fails { StorageError } {
+    let events = std.mem.take(mut journal.unsaved)
+    let i: u64 = 0
+    while journal.saved < session.history.len() || i < events.len() {
+        let record = if i < events.len() && events[i].at == journal.saved {
+            i += 1
+            journal_record(events[i - 1].entry)
+        } else {
+            let info: Option<ResultInfo> = if journal.results.front() is .Some(r) && r.at == journal.saved {
+                journal.results.pop_front()
+            } else { .None }
+            let item = session_entry(session, journal, skill_commands, cwd, journal.saved, info)
+            journal.saved += 1
+            journal_record(item)
+        }
+        std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
+        journal.bytes += record.len()
+    }
+    if session.checkpoint is .Some(cp) && cp.generation > journal.generation {
+        let entry = SessionEntry.Checkpoint {
+            version: 1, generation: cp.generation, boundary: cp.boundary, summary: cp.summary.clone(), usage: cp.usage
+        }
+        let record = journal_record(entry)
+        // A checkpoint must not make a previously readable journal impossible to resume.
+        if journal.bytes + record.len() > SESSION_LIMIT { fail .StorageUnavailable }
+        std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
+        journal.bytes += record.len()
+        journal.generation = cp.generation
+    }
+}
+
+priv const SESSION_LIMIT: u64 = 64 * 1024 * 1024
+
+priv struct SavedChat {
+    name: str
+    stat: std.sys.Stat
+    title: str = ""
+    cwd: str = ""
+}
+
+// Both CLI input and filenames from the picker must be safe as a single
+// path component and as an unquoted shell argument. Older IDs encoded 16 bytes.
+priv fn valid_session_id(id: str) -> bool {
+    if id.len() == 22 { return (try std.enc.base64_decode_vec(id, .UrlNoPad)).is_ok() }
+    (try std.Uuid.parse(id)).is_ok()
+}
+
+priv fn saved_chat(config_dir: str, config_path: str, move name: str) -> SavedChat needs { std.sys.Fs } fails { StorageError } {
+    check_config_path(config_dir, config_path)?
+    let dir = lock_dir("$config_dir/sessions", .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let st = std.sys.Fs.lstat("${directory_path(dir)?}/$name") ?? fail .StorageUnavailable
+    check_private(st)?
+    if st.len == 0 || st.len > SESSION_LIMIT { fail .StorageUnavailable }
+    SavedChat { name, stat: st }
+}
+
+priv fn read_journal(config_dir: str, config_path: str, chat: SavedChat) -> str needs { std.sys.Fs } fails { StorageError } {
+    check_config_path(config_dir, config_path)?
+    let dir = lock_dir("$config_dir/sessions", .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let fd = std.sys.Fs.open("${directory_path(dir)?}/${chat.name}", .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .SharedNonBlocking) ?? fail .StorageUnavailable
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    check_private(st)?
+    if st != chat.stat { fail .StorageUnavailable }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, SESSION_LIMIT) ?? fail .StorageUnavailable
+    let text = bytes.to_str() ?? fail .StorageUnavailable
+    if !text.ends_with("\n") { fail .StorageUnavailable }
+    move text
+}
+
+priv fn existing_journal(chat: SavedChat) -> Journal {
+    Journal { name: chat.name.clone(), file: chat.stat.file_id(), bytes: chat.stat.len }
+}

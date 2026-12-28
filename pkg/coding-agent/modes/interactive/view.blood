@@ -1,0 +1,609 @@
+namespace coding_agent
+
+priv const ACCENT: str = tui.ACCENT
+priv const DIM: str = tui.METADATA
+priv const DIVIDER: str = "\x1b[38;2;82;82;82m"
+priv const CAUTION: str = "\x1b[38;2;235;203;139m"
+priv const RESET: str = "\x1b[0m"
+
+priv fn status(app: App) -> str {
+    if app.chat.screen is .ApiKey { return "${app.key_provider.id()} API key (hidden)  ·  Enter save  ·  Esc cancel" }
+    if app.chat.screen is .Callback { return "Paste redirect URL (hidden)  ·  Enter sign in  ·  Esc cancel" }
+    if app.binding.is_none() { return "/login to sign in  ·  /settings" }
+    let model = tui.single_line(app.settings.model)
+    let label = if app.settings.provider == "openai" || app.settings.provider == "openai-codex" { model }
+        else { "${app.settings.provider} · $model" }
+    "$label  ·  Thinking: ${thinking_name(effective_thinking(app.settings))}"
+}
+
+priv fn bar(left: str, right: str, cells: u64, paint_keys: bool = false) -> str {
+    let width = std.text.str_width(right)
+    if right.is_empty() || cells < width + 3 { return tui.label(left, cells) }
+    let text = tui.label(left, cells - width - 2)
+    let gap = std.text.repeat(" ", cells - std.text.str_width(text) - width)
+    if paint_keys { return "$text$gap${styled_keys(right)}" }
+    "$text$gap$right"
+}
+
+// Keep actions whole. Add model information only after the required hints fit.
+priv fn action_bar(info: str, left: str, choices: [str], cells: u64) -> str {
+    let width = std.text.str_width(left)
+    let gap: u64 = if left.is_empty() { 0 } else { 2 }
+    for keys in choices {
+        let size = std.text.str_width(keys)
+        if cells < width + gap + size { continue }
+        let full = if left.is_empty() { info.clone() } else { "$info  ·  $left" }
+        if cells >= std.text.str_width(full) + size + 2 { return bar(full, keys, cells) }
+        return "$left${std.text.repeat(" ", cells - width - size)}$keys"
+    }
+    ""
+}
+
+priv fn suggestion_footer(app: App, info: str, queue: str, cells: u64) -> str {
+    let arrows = if queue.is_empty() { "↑↓" } else { "$queue  ↑↓" }
+    let enter = key_label(app, .Enter)
+    let esc = key_label(app, .Escape)
+    let action = if app.file_menu { "$enter inserts" }
+        else if fills_command(app) { "$enter fills" }
+        else if !app.chat.session.busy() { "$enter runs" }
+        else if app.chat.editing_follow == .Some(true) { "$enter queue" }
+        else { "$enter steer" }
+    let keys = if app.chat.session.busy() && !app.file_menu && skill_input(app) && app.chat.editing_follow != .Some(true) {
+        let follow = "${key_label(app, .AltEnter)} queue"
+        let full = action_bar(info, arrows, ["$action · $follow · $esc cancel", "$action $follow $esc close"], cells)
+        if !full.is_empty() { return full }
+        action_bar(info, queue, ["$action $follow $esc close", "$action $follow $esc"], cells)
+    } else {
+        action_bar(info, arrows, ["$action · $esc cancel", "$action $esc close"], cells)
+    }
+    if !keys.is_empty() { return keys }
+    let compact = action_bar(info, queue, ["$action $esc", action.clone()], cells)
+    if compact.is_empty() { tui.label(action, cells) } else { move compact }
+}
+
+priv const STEER_PROMPT: str = "Steer the current task…"
+priv const EXIT_HINT: str = "Ctrl+D exit"
+
+// Keep the usual field hint for short drafts. Move it to the action bar when
+// the prompt, frame and three-cell gap would crowd it out.
+priv fn inline_steer(app: App, cells: u64) -> bool {
+    if !app.chat.session.busy() || app.chat.editing_follow == .Some(true) || !app.chat.notice.is_empty() ||
+        app.file_menu || suggesting(app) || blocked_command(app, app.chat.editor.text) { return false }
+    if app.chat.editor.text.len() > cells || app.chat.editor.text.contains("\n") { return false }
+    let width = if app.chat.editor.text.is_empty() { std.text.str_width(STEER_PROMPT) }
+        else { std.text.str_width(tui.single_line(app.chat.editor.text)) }
+    width + (if app.framed { 6 } else { 2 }) + 3 + std.text.str_width("${key_label(app, .Enter)} steer") <= cells
+}
+
+// Only UI-generated hints reach this function, never notices, paths or drafts.
+priv fn styled_keys(text: str) -> str {
+    let words = text.split(" ")
+    for word in mut words {
+        if word == "Enter" || word == "Esc" || word == "Tab" || word == "End" || word == "PgUp/PgDn" ||
+            word == "↑↓" || word.starts_with("Ctrl+") || word.starts_with("Alt+") || word.starts_with("Shift+") ||
+            word.starts_with("/") {
+            word = "${tui.PRIMARY}$word$DIM"
+        }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn footer(app: App, cells: u64, progress_visible: bool = true, queue_visible: bool = false, paint: bool = false) -> str {
+    if app.chat.screen != .Chat {
+        if !app.chat.notice.is_empty() { return tui.label(app.chat.notice, cells) }
+        let text = tui.label(status(app), cells)
+        return if paint { styled_keys(text) } else { move text }
+    }
+    let busy = app.chat.session.busy()
+    let esc = key_label(app, .Escape)
+    let cancel = if suggesting(app) || app.file_menu { "$esc cancel" }
+        else if app.chat.editing_follow.is_some() { "$esc back" }
+        else if busy { "$esc stop" } else { "" }
+    if !app.chat.notice.is_empty() {
+        if cancel.is_empty() && app.chat.editor.text.is_empty() && exit_blocker(app).is_empty() &&
+            cells >= std.text.str_width(tui.single_line(app.chat.notice)) + 2 + std.text.str_width(EXIT_HINT) {
+            return bar(app.chat.notice, EXIT_HINT, cells, paint)
+        }
+        return bar(app.chat.notice, cancel, cells, paint)
+    }
+    let info = status(app)
+    let queue = if !queue_visible && app.chat.session.queued() > 0 { "${app.chat.session.queued()} queued" } else { "" }
+    let line = chat_footer(app, cells, progress_visible, info, queue, cancel)
+    if !paint { return move line }
+    // The model value is a single sanitized span, even if it contains key names.
+    let model = tui.single_line(app.settings.model)
+    if app.binding.is_some() && !model.is_empty() && line.starts_with("$model  ") {
+        if line.starts_with(info) {
+            let thinking = thinking_name(effective_thinking(app.settings))
+            return "${tui.PRIMARY}$model$DIM  ·  Thinking: ${tui.PRIMARY}$thinking$DIM${styled_keys(line[info.len()..].clone())}"
+        }
+        return "${tui.PRIMARY}$model$DIM${styled_keys(line[model.len()..].clone())}"
+    }
+    styled_keys(line)
+}
+
+priv fn chat_footer(app: App, cells: u64, progress_visible: bool, info: str, queue: str, cancel: str) -> str {
+    if suggesting(app) { return suggestion_footer(app, info, queue, cells) }
+    if app.file_menu { return bar("File search", cancel, cells) }
+    if app.chat.editing_follow.is_some() && !literal_input(app) && local_command(app.chat.editor.text) { return bar(DRAFT_COMMAND, cancel, cells) }
+    let toggle_key = key_label(app, .ToggleTools)
+    let toggle = if app.chat.transcript.details() { "$toggle_key collapse" } else { "$toggle_key details" }
+    let n = app.chat.transcript.pending()
+    let latest = if n == 1 { "↓ 1 update · End" } else if n > 0 { "↓ $n updates · End" } else { "End ↓ latest" }
+    if app.chat.session.busy() {
+        let esc = key_label(app, .Escape)
+        let left = if progress_visible { queue.clone() } else if queue.is_empty() { "Busy" } else { "Busy  $queue" }
+        let context = if app.chat.transcript.scrolled() { latest.clone() } else { info.clone() }
+        let follow = "${key_label(app, .AltEnter)} queue"
+        let enter = key_label(app, .Enter)
+        let keys = if !skill_input(app) && blocked_command(app, app.chat.editor.text) {
+            action_bar(context, left, ["$BUSY_COMMAND · $cancel", "$BUSY_COMMAND $cancel"], cells)
+        } else if app.chat.editing_follow == .Some(true) {
+            action_bar(context, left, ["$enter queue · $cancel", "$enter queue $cancel"], cells)
+        } else if inline_steer(app, cells) {
+            action_bar(context, left, ["$toggle · $follow · $cancel", "$follow · $cancel", "$follow $cancel"], cells)
+        } else {
+            action_bar(context, left, [
+                "$toggle · $enter steer · $follow · $cancel"
+                "$enter steer · $follow · $cancel"
+                "$enter steer $follow $cancel"
+                "$follow · $cancel"
+                "$follow $cancel"
+            ], cells)
+        }
+        if !keys.is_empty() { return keys }
+        let compact = action_bar("", left, [cancel.clone(), esc.clone()], cells)
+        if !compact.is_empty() { return compact }
+        if !progress_visible && cells >= std.text.str_width("Busy $esc") { return "Busy $esc" }
+        return tui.label(cancel, cells)
+    }
+    if app.chat.editing_follow.is_some() || literal_input(app) { return bar("${key_label(app, .Enter)} send", cancel, cells) }
+    if shell_input(app.chat.editor.text) {
+        if app.chat.id != MAIN_ID { return bar(MAIN_SHELL_ONLY, cancel, cells) }
+        return bar("${key_label(app, .Enter)} confirm shell", cancel, cells)
+    }
+    return idle_footer(app, cells, info, toggle, latest)
+}
+
+priv fn idle_footer(app: App, cells: u64, info: str, toggle: str, latest: str) -> str {
+    let empty = app.chat.editor.text.is_empty()
+    if empty {
+        let blocked = exit_blocker(app)
+        if !blocked.is_empty() { return tui.label(blocked, cells) }
+    }
+    let action = if empty { EXIT_HINT.clone() } else { "${key_label(app, .Interrupt)} clear" }
+    if cells < std.text.str_width(action) {
+        return if empty && cells >= 5 { "/exit" } else { tui.label(action, cells) }
+    }
+    let keys = if !empty { action.clone() }
+        else if app.binding.is_none() { "/help  $action" }
+        else { "/help · $action" }
+    if cells < std.text.str_width(keys) { keys = action.clone() }
+    let scrolled = app.chat.transcript.scrolled()
+    if !app.chat.transcript.is_empty() && app.binding.is_some() {
+        let extra = if scrolled { latest.clone() } else { toggle.clone() }
+        if cells >= std.text.str_width(extra) + 3 + std.text.str_width(keys) {
+            keys = "$extra · $keys"
+        }
+        let more = if scrolled { "$toggle · $keys" } else { "PgUp/PgDn scroll · $keys" }
+        if cells >= std.text.str_width(info) + std.text.str_width(more) + 2 { keys = move more }
+    }
+    let width = std.text.str_width(keys) + 2
+    if cells <= width { return move keys }
+    let compact = if app.binding.is_some() { tui.single_line(app.settings.model) } else { "/login to sign in" }
+    let left = if cells >= std.text.str_width(info) + width { info.clone() }
+        else if cells >= std.text.str_width(compact) + width { compact.clone() }
+        else if app.binding.is_none() && cells >= width + std.text.str_width("/login") { "/login" }
+        else { "" }
+    bar(left, keys, cells)
+}
+
+priv fn compact_bash_warning(mode: str, cells: u64, max_rows: u64) -> Vec<str> {
+    if cells >= 55 && max_rows >= 2 {
+        return [
+            "Bash approval: $mode. No user prompts. No sandbox."
+            "Bash can act outside the project with your permissions."
+        ]
+    }
+    if cells >= 31 && max_rows >= 3 {
+        return ["Bash $mode: no prompt or sandbox", "Can act outside the project", "with your permissions."]
+    }
+    let full = wrap_words("Bash $mode: no prompt or sandbox. Can act outside the project with your permissions.", cells)
+    if full.len() <= max_rows && cells >= 12 { return full }
+    let compact = wrap_words("Bash $mode: no prompt or sandbox. Runs as you outside the project.", cells)
+    if compact.len() <= max_rows && cells >= 8 { return compact }
+    wrap_words("Bash $mode: resize to see warning", cells)
+}
+
+priv fn wrap_words(text: str, cells: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let row = ""
+    for word in text.split(" ") {
+        if !row.is_empty() && row.len() + 1 + word.len() > cells { rows.push(std.mem.take(mut row)) }
+        if !row.is_empty() { row.push(" ") }
+        row.push(word)
+    }
+    rows.push(move row)
+    rows
+}
+
+// Startup lines are fixed UI copy. Clip and center the plain line first.
+priv fn welcome_style(line: str, mode: str) -> str {
+    if line.starts_with(" ◆") { return "${tui.BADGE}$line" }
+    if line.starts_with("What ") { return "${tui.PRIMARY}$line" }
+    if line.starts_with("/") || line.starts_with("@") {
+        let end = line.find(" ") ?? line.len()
+        return "$ACCENT${line[0..end]}${tui.PRIMARY}${line[end..]}"
+    }
+    if line.starts_with("Bash (") {
+        let marked = line.replace("($mode)", "($CAUTION$mode$DIM)")
+        return "$DIM${marked.replace("without a sandbox.", "${CAUTION}without a sandbox.$DIM")}"
+    }
+    for risk in ["No user prompts. No sandbox.", "no prompt or sandbox", "No sandbox."] {
+        let at = line.find(risk) ?? continue
+        return "$DIM${line[0..at]}$CAUTION$risk$DIM${line[at + risk.len()..]}"
+    }
+    "$DIM$line"
+}
+
+priv fn welcome_shortcuts(app: App) -> Vec<(str, str)> {
+    if app.chat.screen != .Chat || suggesting(app) || app.file_menu { return [] }
+    let items: Vec<(str, str)> = []
+    if app.binding.is_none() { items.push(("/login", "Sign in")) }
+    else {
+        items.push(("@", "Insert a file path"))
+        if app.resume_hint { items.push(("/resume", "Resume a session")) }
+    }
+    items.push(("/", "Browse commands"))
+    items
+}
+
+priv fn welcome(app: App, warning: [str], top: u64, height: u64, cells: u64) -> str {
+    let count = std.num.min(height, warning.len())
+    let room = height - count
+    let lines: Vec<str> = []
+    if room >= 3 { lines.push(ASSISTANT.clone()) }
+    if room >= 2 { lines.push(if app.chat.id == MAIN_ID { "What should we work on?" } else { "What would you like to review?" }) }
+    let items = welcome_shortcuts(app)
+    if !items.is_empty() && cells >= 26 && room >= items.len() + 2 {
+        if room >= items.len() + 4 { lines.push("") }
+        let column = std.num.min(cells - 18, if cells < 55 { 12 } else { 13 })
+        for (command, description) in items {
+            let gap = std.text.repeat(" ", column - std.text.str_width(command))
+            let pad = std.text.repeat(" ", 18 - std.text.str_width(description))
+            lines.push("$command$gap$description$pad")
+        }
+    }
+    if !lines.is_empty() && room > lines.len() { lines.push("") }
+    for i in 0..count { lines.push(warning[i].clone()) }
+    let mode = approval_name(app.settings.approval)
+    let row = top + (height - lines.len()) / 2
+    let out = ""
+    for text in lines {
+        let clipped = tui.label(text, cells)
+        let col = 1 + (cells - std.text.str_width(clipped)) / 2
+        out.push("\x1b[${row};${col}H${welcome_style(clipped, mode)}$RESET")
+        row += 1
+    }
+    out
+}
+
+priv fn command_description(app: App, command: str) -> str {
+    if command.starts_with(SKILL_PREFIX) {
+        let name: view str = command[SKILL_PREFIX.len()..]
+        for skill in app.skills.items {
+            if skill.name == name { return skill.description.clone() }
+        }
+    }
+    match command {
+        "/help" => "Show commands and shortcuts"
+        "/exit" => "Exit bd"
+        "/model" => "Choose model"
+        "/thinking" => "Choose thinking level"
+        "/settings" => "View settings"
+        "/login" => "Sign in"
+        "/reload" => "Restart bd in place and keep this conversation"
+        "/trust" => "Manage project skill trust"
+        "/resume" => "Resume chat · Tab for all"
+        "/tree" => "Switch branches in this session"
+        "/fork" => "Start a new session from a prompt"
+        "/compact" => "Summarize or recover oversized context"
+        "/new" => "Start a new session"
+        "/agent" => "Add, switch, list or close agents"
+        _ => ""
+    }
+}
+
+priv fn startup_warning(app: App, rows: u64, controls: u64 = 2, welcome_notices: bool = false) -> Vec<str> {
+    if !app.chat.transcript.is_empty() && !welcome_notices { return [] }
+    let cols = if app.cols == 0 { 80 } else { app.cols }
+    let cells = cols - 1
+    if app.chat.id != MAIN_ID { return [tui.label("Read-only · Only Main edits or runs Bash", cells)] }
+    let mode = approval_name(app.settings.approval)
+    // Prefer the complete disclosure without shrinking an open suggestion page.
+    let menu = if suggesting(app) { std.num.min(app.chat.suggestions.labels.len(), suggestion_page_size(rows, 0)) } else { 0 }
+    let available = available_rows(rows)
+    let room = available - std.num.min(available, controls + menu)
+    if cells >= 50 && room >= 3 {
+        return [
+            "bd can edit files and run commands without asking."
+            "Bash ($mode) runs as you, without a sandbox."
+            "Commands can change files outside this project."
+        ]
+    }
+    if cells >= 39 && room >= 4 {
+        return [
+            "bd can edit files without asking."
+            "Bash ($mode) runs as you without asking."
+            "No sandbox. Commands can change files"
+            "outside this project."
+        ]
+    }
+    let limit = if app.chat.screen is .Chat { rows - 1 } else { room }
+    let warning = compact_bash_warning(mode, cells, limit)
+    if room <= warning.len() { return move warning }
+    let lines: Vec<str> = ["Auto-edit: on"]
+    for line in warning { lines.push(line.clone()) }
+    lines
+}
+
+priv fn suggestion_page_size(rows: u64, warning_rows: u64) -> u64 {
+    let available = available_rows(rows)
+    let reserved = warning_rows + 2
+    if available <= reserved { return 1 }
+    std.num.min(std.num.clamp(rows / 3, 1, 8), available - reserved)
+}
+
+priv fn suggestion_hint(app: App, count: u64, cells: u64, framed: bool) -> str {
+    let tab = key_label(app, .Tab)
+    let action = if app.file_menu { "$tab insert" } else { "$tab complete" }
+    if count == app.chat.suggestions.labels.len() { return action }
+    let position = "${app.chat.suggestions.index + 1}/${app.chat.suggestions.labels.len()}"
+    // Reserve the prompt, frame and Editor.field's three-cell gap before adding shortcuts.
+    let used = std.text.str_width(app.chat.editor.text) + (if framed { 6 } else { 2 }) + 3
+    for hint in ["$position  ·  PgUp/PgDn  ·  $action", "$position  ·  $action"] {
+        if used + std.text.str_width(hint) <= cells { return hint.clone() }
+    }
+    position
+}
+
+priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
+    let menu = app.chat.suggestions
+    let start = std.num.min(menu.index / count * count, menu.labels.len() - count)
+    let out = ""
+    for i in start..start + count {
+        let name = menu.labels[i]
+        let active = i == menu.index
+        let marker = if active { "→ " } else { "  " }
+        let command = "$marker${tui.single_line(name)}"
+        let text = command.clone()
+        let width = std.text.str_width(command)
+        if !app.file_menu && cells >= 28 && cells > width + 2 {
+            text.push(std.text.repeat(" ", std.num.max(14, width + 2) - width))
+            text.push(command_description(app, name))
+        }
+        let line = tui.label(text, cells)
+        out.push("\x1b[${row + i - start};1H\x1b[K")
+        if active {
+            let pad = if std.text.str_width(line) < cells { " " } else { "" }
+            out.push("${tui.BADGE}$line$pad$RESET")
+        } else if !app.file_menu && line.starts_with("  /") {
+            let end = if line.starts_with(command) { command.len() } else { line.len() }
+            out.push("  $ACCENT/${tui.PRIMARY}${line[3..end]}$DIM${line[end..]}$RESET")
+        } else { out.push("$DIM$line$RESET") }
+    }
+    out
+}
+
+// Reserve one summary row before showing the first few pending inputs. Never
+// read expanded prompts or rely on transcript order to recover the queue.
+priv fn input_rows(app: App, cells: u64, room: u64) -> (Vec<str>, bool) {
+    let lines: Vec<str> = []
+    if room == 0 || app.chat.screen != .Chat { return (move lines, false) }
+    if app.chat.editing_follow is .Some(follow) {
+        let kind = if follow { "Editing Follow-up" } else { "Editing Steering" }
+        lines.push(if literal_input(app) { "$kind · Text only" } else { kind })
+    } else if literal_input(app) { lines.push("Text only · ↓ return to draft") }
+    if lines.len() < room && !app.chat.attachment.is_empty() {
+        let detach = !app.chat.session.busy() && !suggesting(app) && !app.file_menu && app.chat.editing_follow.is_none()
+        lines.push(if detach { "Sharing shell output · ${key_label(app, .Escape)} detach" } else { "Sharing shell output" })
+    }
+    let retrievable = !app.chat.drafts.is_empty() || app.chat.session.has_queued_user()
+    let retrieve = if retrievable && app.chat.editing_follow.is_none() { "${key_label(app, .TakeQueue)} retrieve" } else { "" }
+    if lines.len() < room && !app.chat.drafts.is_empty() && app.chat.editing_follow.is_none() {
+        let count = if app.chat.drafts.len() == 1 { "1 draft" } else { "${app.chat.drafts.len()} drafts" }
+        lines.push(bar(count, retrieve, cells))
+    }
+    let total = app.chat.session.queued()
+    if total == 0 || lines.len() == room || cells < 12 { return (move lines, false) }
+    let steering = app.chat.session.steering_count()
+    let follow = total - steering
+    let shown = std.num.min(total, std.num.min(3, room - lines.len() - 1))
+    for i in 0..shown {
+        let .Some(item) = app.chat.session.queued_input(i) else { break }
+        if item.peer && (try decode_letter(item.text)) is .Ok(letter) {
+            lines.push("Steering · ${letter.sender}  ${letter.message}")
+        } else {
+            let kind = if item.follow { "Follow-up" } else { "Steering" }
+            lines.push("$kind  ${item.text}")
+        }
+        if item.follow { follow -= 1 } else { steering -= 1 }
+    }
+    let more = if shown == 0 { "" } else { "+" }
+    let counts = if steering > 0 { "$more$steering Steering" } else { "" }
+    if follow > 0 {
+        if !counts.is_empty() { counts.push(" · ") }
+        counts.push("$more$follow Follow-up")
+    }
+    // Move the total out of the footer when possible, leaving room for both
+    // submission keys even in a narrow skill picker.
+    let summary = if counts.is_empty() { "$total queued" } else { "$total queued · $counts" }
+    let available = std.text.str_width(retrieve) + 2
+    if std.text.str_width(summary) + available <= cells {
+        lines.push(bar(summary, retrieve, cells))
+        return (move lines, true)
+    }
+    let key = if std.text.str_width(counts) + available <= cells { retrieve.clone() }
+        else if !retrieve.is_empty() { key_label(app, .TakeQueue) } else { "" }
+    lines.push(bar(counts, key, cells))
+    (move lines, false)
+}
+
+priv fn editing(app: App) -> bool {
+    app.chat.screen is .Chat || app.chat.screen is .ApiKey || app.chat.screen is .Callback
+}
+
+priv fn frame_rows(rows: u64) -> u64 {
+    if rows == 0 { 24 } else { rows }
+}
+
+priv fn available_rows(rows: u64) -> u64 {
+    if rows >= 10 { rows - 2 } else if rows >= 3 { rows - 1 } else { rows }
+}
+
+// Paint one bounded frame. Drop decoration, then chrome, before the active field.
+priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
+    let output = draw_frame(mut app, width, height_hint)
+    themed(app.light, move output)
+}
+
+priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
+    if (app.chat.screen is .TrustSkills || confirming(app.chat.screen)) && (width != app.cols || height_hint != app.rows) {
+        app.menu.index = 0
+        if app.chat.screen is .TrustSkills && width != app.cols { app.trust_offset = 0 }
+    }
+    app.cols = width
+    app.rows = height_hint
+    let cols: u64 = if width == 0 { 80 } else { width }
+    let rows = frame_rows(height_hint)
+    let out = "\x1b[?25l\x1b[0m\x1b[2J"
+    app.framed = false
+    app.tabs.clear()
+    if app.chat.screen is .Help { out.push(help_page(app, cols, rows)); return out }
+    if app.chat.screen is .Resumes && app.resumes.take() is .Some(picker) {
+        out.push(resume_page(app, mut picker, cols, rows))
+        app.resumes = .Some(move picker)
+        return out
+    }
+    if app.chat.screen is .TrustSkills { out.push(trust_page(mut app, cols, rows)); return out }
+    if app.chat.screen is .ConfirmShell { out.push(shell_page(mut app, cols, rows)); return out }
+    if app.chat.screen is .ConfirmRecovery { out.push(recovery_page(mut app, cols, rows)); return out }
+    let cells = cols - 1
+    let available = available_rows(rows)
+    let top = rows + 1 - available
+    let editing = editing(app)
+    let controls = if suggesting(app) && available == 2 { 1 }
+        else if editing { std.num.min(2, available) }
+        else if app.chat.screen is .Login && app.chat.transcript.is_empty() && available >= 5 { available - 2 }
+        else { std.num.min(available, app.menu.labels.len() + 3) }
+    let welcome_notices = app.chat.startup_notices && app.chat.screen is .Chat && !suggesting(app)
+    let warning = startup_warning(app, rows, controls, welcome_notices)
+    let count = if suggesting(app) { std.num.min(app.chat.suggestions.labels.len(), suggestion_page_size(rows, warning.len())) } else { 0 }
+    let height = available - controls - count
+    let multi = app.chat.screen is .Chat && !app.peers.is_empty() && cells > 0
+    // Short frames lack a divider. Keep the warning or one transcript row.
+    if multi && top == 2 && height > std.num.max(1, warning.len()) {
+        top += 1
+        height -= 1
+    }
+    // Give the startup warning space before the header and footer, never the input.
+    if app.chat.screen is .Chat && count == 0 && height < warning.len() {
+        top = 1
+        if rows - controls < warning.len() { controls = 1 }
+        height = rows - controls
+    }
+    // Keep both borders and space for the greeting above the full warning.
+    let framed = app.chat.screen is .Chat && !app.compact_ui && cells >= 44 && rows >= 14 &&
+        height >= std.num.max(5, warning.len() + 4) && controls == 2
+    app.framed = framed
+    if framed { height -= 2 }
+    let field_cols = if framed { cols - 2 } else { cols }
+    let lines = if app.chat.screen is .Chat { app.chat.editor.visual_lines(field_cols, framed) } else { 1 }
+    let extra: u64 = 0
+    if lines > 1 && height > warning.len() + 1 {
+        let limit = std.num.min(std.num.max(1, rows * 3 / 10) - 1, height - warning.len() - 1)
+        extra = std.num.min(lines - 1, limit)
+        height -= extra
+    }
+    let suggestion_top = top + height
+    app.progress_row = 0
+    if framed && app.chat.session.busy() && !app.chat.transcript.scrolled() && height > 5 {
+        height -= 1
+        app.progress_row = top + height
+        out.push(progress(app, cells))
+    }
+    // Keep at least two transcript rows and all startup disclosures before
+    // borrowing any space for drafts and the pending queue.
+    let reserved = warning.len() + 2
+    let (notes, queue_visible) = input_rows(app, cells, height - std.num.min(height, reserved))
+    height -= notes.len()
+    for i in 0..notes.len() {
+        out.push("\x1b[${top + height + i};1H$DIM${tui.label(notes[i], cells)}$RESET")
+    }
+    // Keep the disclosures separate from scrollable startup diagnostics.
+    if top == 1 && app.debug_warned && !warning.is_empty() && warning[0].len() + 1 + LOG_WARNING.len() <= cells {
+        warning[0].push(" $LOG_WARNING")
+    }
+    let intro = if warning.is_empty() { 0 } else if welcome_notices { std.num.min(height, warning.len()) } else { height }
+    height -= intro
+    app.chat.transcript.diagram_links(app.diagram_links)
+    if app.file_links { app.chat.transcript.file_links(app.cwd) }
+    // Keep the sign-in URL soft-wrapped so it can be copied intact.
+    let content = if app.chat.screen is .Callback { app.chat.transcript.render(cols, height) }
+        else { app.chat.transcript.render_scrollable(cols, height) }
+    if top > 1 { out.push(header(app, cells)) }
+    if top > 2 {
+        if multi { out.push(draw_tabs(mut app, cells)) }
+        else { out.push("\x1b[2;1H$DIVIDER${std.text.repeat("─", cells)}$RESET") }
+    }
+    if intro > 0 { out.push(welcome(app, warning, top, intro, cells)) }
+    if height > 0 { out.push("\x1b[${top + intro};1H$content") }
+    let row = rows + 1 - controls - extra
+    if !editing {
+        let menu = if app.chat.screen is .Settings { app.menu.render_settings(cols, controls) }
+            else { app.menu.render(cols, controls) }
+        out.push("\x1b[${row};1H$menu")
+        return out
+    }
+    if !app.chat.working.is_empty() && !app.chat.session.busy() {
+        let cancel = if app.chat.working == "Running Bash" { "${key_label(app, .Escape)} stop" } else { "Ctrl+C cancel" }
+        let prefix = tui.single_line("${app.chat.working}…  ·  ")
+        let waiting = if std.text.str_width("$prefix$cancel") <= cells { "$prefix${styled_keys(cancel)}" }
+            else { tui.label("$prefix$cancel", cells) }
+        out.push("\x1b[${rows};1H$DIM$waiting$RESET")
+        return out
+    }
+    let border = if app.accent == ACCENT { tui.FRAME } else { app.accent }
+    if framed {
+        row -= 1
+        let rule = std.text.repeat("─", cells - 2)
+        out.push("\x1b[${row - 1};1H${border}╭$rule╮$RESET")
+        out.push("\x1b[${row + extra + 1};1H${border}╰$rule╯$RESET")
+    }
+    if count > 0 { out.push(suggestions(app, suggestion_top, count, cells)) }
+    if controls == 2 {
+        let hints = footer(app, cells, top > 1 || app.progress_row > 0, queue_visible, true)
+        out.push("\x1b[${rows};1H$DIM$hints$RESET")
+    }
+    let hidden = app.chat.screen != .Chat
+    let hint = if hidden { "Esc cancel" }
+        else if count > 0 { suggestion_hint(app, count, cells, framed) }
+        else if inline_steer(app, cells) { "${key_label(app, .Enter)} steer" }
+        else if app.chat.session.busy() || app.file_menu || app.chat.editing_follow.is_some() || literal_input(app) || shell_input(app.chat.editor.text) { "" }
+        else if local_command(app.chat.editor.text) {
+            if builtin_commands().contains(app.chat.editor.text.trim()) { "${key_label(app, .Enter)} run" } else { "" }
+        }
+        else { "${key_label(app, .Enter)} send" }
+    let placeholder = if hidden { "" } else if app.chat.editing_follow == .Some(true) { "Edit Follow-up…" }
+        else if app.chat.session.busy() { STEER_PROMPT.clone() }
+        else { "Ask bd to work on this project…" }
+    out.push("\x1b[${row};1H")
+    if lines > 1 { out.push(app.chat.editor.multiline_field(field_cols, extra + 1, hint, framed, border)) }
+    else { out.push(app.chat.editor.field(hidden, field_cols, placeholder, hint, if framed { .Framed } else { .Plain }, border)) }
+    out
+}
+
+priv fn render(mut app: App, terminal: tui.Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let (cols, rows) = terminal.size()
+    std.sys.Stdio.write_out(frame(mut app, cols, rows))?
+}

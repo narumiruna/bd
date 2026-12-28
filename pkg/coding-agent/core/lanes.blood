@@ -1,0 +1,63 @@
+namespace coding_agent
+
+priv struct Batch {
+    jobs: Vec<Job>
+    grants: Vec<Option<Skill>>
+    read_only: bool
+    codemode: bool = false
+}
+
+// A chat keeps its lane across focus changes. The completion handshake joins
+// the private cancellation scope before we can start or reuse the lane again.
+priv struct Lane {
+    start: std.sync.Channel<Batch>
+    finish: std.sync.Channel<bool>
+    joined: std.sync.Channel<Batch>
+    replies: std.sync.Channel<Finished>
+    events: std.sync.Channel<CodeModeEvent>
+    pending: std.sync.Mutex<str>
+}
+
+priv fn new_lanes() -> Vec<Lane> {
+    let lanes = Vec.new_linear<Lane>()
+    for _ in 0..AGENT_LIMIT {
+        lanes.push_linear(Lane {
+            start: std.sync.Channel.new<Batch>(1), finish: std.sync.Channel.new<bool>(1)
+            joined: std.sync.Channel.new<Batch>(1), replies: std.sync.Channel.new<Finished>(GROUP_LIMIT)
+            events: codemode_events()
+            pending: std.sync.Mutex.new<str>("")
+        })
+    }
+    move lanes
+}
+
+priv fn release_lanes(move lanes: Vec<Lane>) {
+    lanes.drain_with { move lane =>
+        let Lane { start, finish, joined, replies, events, pending } = move lane
+        std.sync.Channel.release(move start)
+        std.sync.Channel.release(move finish)
+        std.sync.Channel.release(move joined)
+        std.sync.Channel.release(move replies)
+        std.sync.Channel.release(move events)
+        let _ = std.sync.Mutex.into_inner(move pending)
+    }
+}
+
+priv fn run_lane(lane: Lane, project: std.os.Fd, dir: str, config_path: str, gate: std.sync.Channel<bool>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    loop {
+        let batch = lane.start.recv() ?? return
+        scope {
+            let worker = fork {
+                if batch.jobs[0] is .Tool { call, approval } && call.name == "codemode" {
+                    let start = std.sys.Clock.now()
+                    let result = run_codemode(call, approval, project, dir, lane.events, config_path, batch.codemode && !batch.read_only)
+                    let duration_ms = (std.sys.Clock.now() - start) / 1_000_000
+                    let _ = lane.replies.try_send(Finished { index: 0, reply: .Tool(move result), duration_ms })
+                } else { work_group(batch.jobs, project, dir, lane.pending, lane.replies, gate, batch.grants, batch.read_only) }
+            }
+            if lane.finish.recv() ?? false { worker.join_ok() } else { worker.cancel() }
+        }
+        let _ = lane.joined.try_send(move batch)
+    }
+}

@@ -1,0 +1,143 @@
+namespace coding_agent
+
+priv struct Flight {
+    traces: Vec<Trace>
+    done: Map<u64, Finished> = Map.new()
+    retries: u64 = 0
+    retry_at: u64 = 0
+    retry: Option<Batch> = .None
+}
+
+priv fn send_batch(mut app: App, lane: Lane, move batch: Batch, traces: [Trace]) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let model = batch.jobs[0] is .Model { .. }
+    if lane.start.try_send(move batch).is_ok() { return true }
+    if model { app.requests -= 1 }
+    for trace in traces { log_event(mut app, .Finish { trace: trace.clone(), outcome: .Cancelled }) }
+    stop(mut app, "Cannot start worker.")
+    false
+}
+
+priv fn start_job(mut app: App, lanes: [Lane], project: std.os.Fd, move job: Job)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { StorageError } {
+    if job is .Tool { call, .. } && communication(call.name) {
+        let trace = start_trace(mut app, operation(job))
+        let result = if call.name == "agent_cancel" || call.name == "agent_close" {
+            control_agents(mut app, call, lanes)?
+        } else { communicate(mut app, call) }
+        let reply = Reply.Tool(move result)
+        trace_reply(mut trace, reply)
+        let outcome = receive(mut app, move reply)
+        log_event(mut app, .Finish { trace, outcome })
+        return
+    }
+    let lane: view Lane = lanes[app.chat.lane]
+    let jobs = dispatch(app.chat.session, move job, project)
+    app.chat.working = match jobs[0] {
+        .Model { .. } => "Thinking"
+        .Tool { .. } => if jobs.len() > 1 { "Running ${jobs.len()} tools" }
+            else if app.chat.active is .Some(a) { "Running ${a.tool}" } else { "Running tool" }
+        .Login { .. } => "Signing in"
+    }
+    let grants: Vec<Option<Skill>> = []
+    let traces: Vec<Trace> = []
+    for i in 0..jobs.len() {
+        if jobs[i] is .Tool { call, approval } {
+            grants.push(app.skills.for_read(call, approval))
+            let display = activity(call, approval)
+            traces.push(start_trace(mut app, operation(jobs[i]), display.ranged, display.edit_count))
+            if i != 0 { app.chat.siblings.push_back(move display) }
+        } else { traces.push(start_trace(mut app, operation(jobs[i]))) }
+    }
+    if !app.chat.siblings.is_empty() { preview_tools(mut app) }
+    let steering = jobs[0] is .Model { .. } && app.chat.session.has_steering()
+    let batch = Batch { jobs, grants, read_only: app.chat.id != MAIN_ID, codemode: app.codemode }
+    if !send_batch(mut app, lane, move batch, traces) { return }
+    if steering { let _ = next_step(mut app) }
+    app.chat.flight = .Some(Flight { traces })
+}
+
+priv fn retry_later(mut app: App, mut flight: Flight, batch: Batch) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if !(batch.jobs[0] is .Model { .. }) { return false }
+    let .Some(item) = flight.done.get_view(0) else { return false }
+    let .Error(failure) = item.reply else { return false }
+    let delay = retry_delay(failure, flight.retries)
+    if delay == 0 { return false }
+    let trace = flight.traces[0]
+    trace.duration_ms = .Some(item.duration_ms)
+    trace_reply(mut trace, item.reply)
+    trace.retry_after_ms = .Some(delay * 1000)
+    log_event(mut app, .Finish { trace, outcome: .Provider(failure.error) })
+    flight.retries += 1
+    flight.retry_at = std.sys.Clock.now() + delay * 1_000_000_000
+    app.chat.streaming = ""
+    app.chat.working = "Retry ${flight.retries}/$MAX_RETRIES"
+    line(mut app, "  ! ", "${explain(failure.error, failure.issue)} ${app.chat.working} in ${delay}s.")
+    true
+}
+
+priv fn poll_job(mut app: App, lane: Lane, cancel: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { StorageError } {
+    let .Some(flight) = app.chat.flight.take() else { return false }
+    if flight.retry.is_some() {
+        if cancel { return true }
+        let ready = std.sys.Clock.now() >= flight.retry_at
+        if ready && flight.retry.take() is .Some(batch) {
+            check_config(app)?
+            if !reserve_request(mut app) { return true }
+            app.chat.working = "Thinking · Retry ${flight.retries}/$MAX_RETRIES"
+            flight.traces[0] = start_trace(mut app, .Model)
+            if !send_batch(mut app, lane, move batch, flight.traces) { return true }
+        }
+        app.chat.flight = .Some(move flight)
+        return ready
+    }
+    let inner = !cancel && collect_inner(mut app, lane.events)
+    let before = flight.done.len()
+    if !cancel || app.chat.active.is_some() { collect_replies(lane.replies, mut flight.done) }
+    let delta = lane.pending.with { mut text => std.mem.take(mut text) }
+    if !delta.is_empty() && !(flight.done.get_view(0) is .Some(item) && item.reply is .Model(_)) {
+        check_config(app)?
+        preview_reply(mut app, delta)
+    }
+    if !cancel && flight.done.len() < flight.traces.len() {
+        let changed = before != flight.done.len()
+        if changed { app.chat.working = "Tools · ${flight.done.len()} of ${flight.traces.len()} finished" }
+        app.chat.flight = .Some(move flight)
+        return inner || changed || !delta.is_empty()
+    }
+    let _ = lane.finish.try_send(!cancel)
+    let batch = lane.joined.recv() ?? fail .StorageUnavailable
+    let _ = collect_inner(mut app, lane.events)
+    if app.chat.inner.is_some() { finish_inner(mut app, .Interrupted, false) }
+    if cancel {
+        // Only results observed before cancellation count. Drop any later
+        // publication, including a stream fragment from the previous task.
+        while lane.replies.try_recv() is .Ok(_) {}
+        lane.pending.with { mut text => text.clear() }
+    }
+    check_config(app)?
+    let _ = tick(mut app)
+    if !cancel && retry_later(mut app, mut flight, batch) {
+        flight.done = Map.new()
+        flight.retry = .Some(move batch)
+        app.chat.flight = .Some(move flight)
+        return true
+    }
+    finish_jobs(mut app, move flight.traces, mut flight.done, flight.retries)
+    if app.chat.refresh_branch || (batch.jobs[0] is .Tool { call, .. } && call.name == "bash") {
+        app.chat.refresh_branch = false
+        app.branch = branch_name()
+    }
+    if cancel && batch.jobs[0] is .Model { .. } {
+        // A cancelled refresh may have retired its token before the worker stopped.
+        let saved = saved_identity(app.dir, app.settings.provider) catch {
+            StorageError.StorageBusy => return true
+            e => { line(mut app, "  ! ", storage_message(e)); .None }
+        }
+        if saved != app.binding {
+            invalidate_compaction(mut app)
+            app.binding = .None
+            line(mut app, "  ! ", "Use /login to sign in again.")
+        }
+    }
+    true
+}

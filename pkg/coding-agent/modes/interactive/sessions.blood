@@ -1,0 +1,44 @@
+namespace coding_agent
+
+priv fn record_queue(mut app: App, move entry: SessionEntry) {
+    if !app.chat.journal.failed {
+        app.chat.journal.unsaved.push(QueueEvent { at: app.chat.session.history.len(), entry })
+    }
+}
+
+priv fn record_input(mut app: App, text: str, follow: bool, manual: bool) {
+    // Only the delivered Message stores the expanded body.
+    record_queue(mut app, .Queued { content: text.clone(), follow, skill: if manual { .Some(true) } else { .None } })
+}
+
+priv fn reset_session(mut app: App) {
+    reset_drafts(mut app)
+    invalidate_compaction(mut app)
+    app.chat.tab_turn = TabTurn {}
+    app.chat.session = agent.Session.new(app.skills.prompt(app.codemode))
+    update_percent(mut app)
+    app.chat.skill_commands = Map.new()
+    app.chat.journal = Journal {}
+}
+
+// An undelivered peer message alone does not start a journal. A queued user prompt does.
+priv fn has_session_input(chat: Chat) -> bool {
+    chat.session.history.len() > 1 || chat.journal.saved > 0 || !chat.journal.unsaved.is_empty()
+}
+
+priv fn append_chat(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    let fd = journal_writer(app.dir, app.config_path, mut app.session_ids, mut app.chat.journal)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if app.chat.journal.saved == 0 { refresh_project_location(mut app) }
+    append_session(fd, mut app.chat.journal, app.chat.session, app.chat.skill_commands, app.cwd)?
+}
+
+priv fn save_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if app.chat.journal.failed || !has_session_input(app.chat) { return }
+    if app.chat.journal.saved == app.chat.session.history.len() && app.chat.journal.unsaved.is_empty() && app.chat.journal.generation == app.chat.session.generation() { return }
+    if (try append_chat(mut app)).is_err() {
+        // A write may have left a partial line. Never append after a failure.
+        app.chat.journal.failed = true
+        line(mut app, "  ! ", "Cannot save this conversation to ~/.bd/sessions/. Continuing without saving.")
+    }
+}

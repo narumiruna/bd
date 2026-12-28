@@ -1,0 +1,60 @@
+namespace coding_agent
+
+test "Markdown settings affect the preview, committed reply and restored transcript but not history" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        app.settings.markdown = .Some(MarkdownSettings { mermaid: .Final })
+        let prompt = r"$x^2$"
+        let reply = "$$\\alpha_1$$\n```mermaid\nflowchart LR\nA-->B\n```"
+        submit(mut app, prompt, false)
+        schedule(mut app)
+        let _ = app.chat.job.take()
+        assert app.chat.transcript.contains("x²") && app.chat.sent[0] == prompt
+        preview_reply(mut app, reply)
+        assert app.chat.transcript.contains("α₁") && app.chat.transcript.contains("flowchart LR")
+        assert !app.chat.transcript.contains("───▶")
+        let _ = receive(mut app, .Model(ai.Completion { text: reply.clone(), usage: .None }))
+        assert app.chat.transcript.contains("α₁") && app.chat.transcript.contains("───▶")
+        assert app.chat.session.history[1] is .Message(user) && user.content == prompt
+        assert app.chat.session.history[2] is .Message(msg) && msg.content == reply
+        assert app.chat.session.next() is .Idle
+        save_session(mut app)
+        let path = "${app.dir}/sessions/${app.chat.journal.name}"
+        let original = std.sys.Fs.read_text(path)?
+        assert original.contains("flowchart LR") && !original.contains("α₁") && !original.contains("───▶")
+        for enabled in [false, true] {
+            submit(mut app, "/new", false)
+            app.settings.markdown = .Some(MarkdownSettings { latex: enabled, mermaid: if enabled { .Streaming } else { .Off } })
+            submit(mut app, "/resume", false)
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Chat && app.chat.sent == [prompt.clone()]
+            assert app.chat.transcript.contains("x²") == enabled && app.chat.transcript.contains("α₁") == enabled
+            assert app.chat.transcript.contains("───▶") == enabled && app.chat.transcript.contains("flowchart LR") == !enabled
+            assert std.sys.Fs.read_text(path)? == original
+        }
+    }
+}
+
+test "a streamed formula and a split Mermaid header render before the reply is saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "render", false)
+        schedule(mut app)
+        let _ = app.chat.job.take()
+        preview_reply(mut app, r"\(a^2\")
+        assert app.chat.transcript.contains(r"\(a^2\")
+        preview_reply(mut app, ")\n```merma")
+        assert app.chat.transcript.contains("a²")
+        preview_reply(mut app, "id\nflowchart LR\nA-->B")
+        assert frame(mut app, 70, 22).contains("───▶")
+        assert app.chat.session.history.len() == 2
+        let _ = receive(mut app, request_error(.TransportFailed))
+        assert !app.chat.transcript.contains("───▶") && app.chat.transcript.contains("Interrupted response")
+        assert app.chat.transcript.contains("A-->B") && app.chat.session.history.len() == 3
+        assert app.chat.session.history[2] is .Message(stop) && stop.role == .Developer && !stop.content.contains("A-->B")
+    }
+}

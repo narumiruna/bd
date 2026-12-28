@@ -1,0 +1,198 @@
+namespace coding_agent
+
+test "an edit detects replacement of the file between read and publication" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-replace") { root =>
+            let path = "$root/file"
+            std.sys.write_text(path, "old text")?
+            let snapshot = std.sys.Fs.lstat(path)?
+            let args: Map<str, str> = Map.new()
+            args.insert("old_text", "old")
+            args.insert("new_text", "new")
+            std.sys.write_text(path, "unrelated update")?
+            assert edit_file(path, "old text", args, snapshot)?.output.starts_with("Error: file changed")
+            assert std.sys.Fs.read_text(path)? == "unrelated update"
+            assert std.sys.Fs.list(root)?.len() == 1
+        }?
+    }
+}
+
+test "project boundaries, config directory and links are checked before file operations" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-paths") { base =>
+            let root = "$base/project"
+            std.sys.Fs.create_dir(root)?
+            assert run_tool_case(root, "write", r#"{"path":".bd/deep/f","content":"bad"}"#).starts_with("Error: ")
+            assert !std.sys.Fs.exists("$root/.bd")?
+            std.sys.Fs.create_dir("$root/.bd")?
+            std.sys.write_text("$root/.bd/private", "private")?
+            std.sys.write_text("$base/outside", "outside")?
+            std.sys.Fs.symlink(base, "$root/escape")?
+            std.sys.Fs.symlink("$base/outside", "$root/link")?
+            std.sys.Fs.symlink("$base/missing", "$root/dangling")?
+            std.sys.Fs.symlink("$root/.bd", "$root/config")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$root/.bd/private"), std.path.OsPath.from_str("$root/hard"))?
+            for path in [
+                "../outside", "$base/outside", "escape/outside", "link", "hard", "config/private",
+                ".bd", "./.bd//private", "$root/.bd/private", "escape", "dangling", ".", ""
+            ] {
+                assert run_tool_case(root, "read", "{\"path\":\"$path\"}", false).starts_with("Error: ")
+                assert run_tool_case(root, "write", "{\"path\":\"$path\",\"content\":\"bad\"}").starts_with("Error: ")
+                assert run_tool_case(root, "edit", "{\"path\":\"$path\",\"old_text\":\"i\",\"new_text\":\"X\"}").starts_with("Error: ")
+            }
+            for path in ["escape/new/f", "dangling/f", ".bd/new/f", "config/new/f", "new/../f"] {
+                assert run_tool_case(root, "write", "{\"path\":\"$path\",\"content\":\"bad\"}").starts_with("Error: ")
+            }
+            assert !std.sys.Fs.exists("$base/new")?
+            assert !std.sys.Fs.exists("$base/missing")?
+            assert !std.sys.Fs.exists("$root/.bd/new")?
+            assert !std.sys.Fs.exists("$root/new")?
+            assert std.sys.Fs.read_text("$base/outside")? == "outside"
+            assert std.sys.Fs.read_text("$root/.bd/private")? == "private"
+            assert run_tool_case(root, "write", r#"{"path":".bd-other/f","content":"allowed"}"#).starts_with("Wrote")
+            assert run_tool_case(root, "read", "{\"path\":\"$root/.bd-other/f\"}") == "allowed"
+        }?
+    }
+}
+
+test "read and edit reject directories and invalid UTF-8; only edits reject oversized text" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-size") { root =>
+            let path = "$root/f"
+            let read = r#"{"path":"f"}"#
+            let edit = r#"{"path":"f","old_text":"a","new_text":"b"}"#
+            std.sys.Fs.create_dir(path)?
+            assert run_tool_case(root, "read", read).starts_with("Error: ")
+            assert run_tool_case(root, "write", r#"{"path":"f","content":"bad"}"#).starts_with("Error: ")
+            std.sys.Fs.remove(path)?
+            assert run_tool_case(root, "bash", r#"{"command":"mkfifo f"}"#).starts_with("Exit status: 0")
+            assert run_tool_case(root, "read", read).starts_with("Error: ")
+            assert run_tool_case(root, "write", r#"{"path":"f","content":"bad"}"#).starts_with("Error: ")
+            std.sys.Fs.remove(path)?
+            std.sys.write_text(path, "Error: diagnostic")?
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let typed = Approval.Yolo.run(call("read", read), project, "$root/.bd")
+            assert typed.status == .Ok && typed.output == "Error: diagnostic"
+            assert run_tool_case(root, "read", read) == "File contents:\nError: diagnostic"
+            let exact = "Error:${std.text.repeat("x", OUTPUT_LIMIT - 6)}"
+            std.sys.write_text(path, exact)?
+            let page = run_tool_case(root, "read", read)
+            assert page.len() <= OUTPUT_LIMIT && page.contains("truncated") && page.contains("\nError:")
+            std.sys.Fs.write(path, [255])?
+            assert run_tool_case(root, "read", read).starts_with("Error: ")
+            assert run_tool_case(root, "edit", edit).starts_with("Error: ")
+            let body = "a${std.text.repeat("🌏", FILE_LIMIT / 4 - 1)}xyz"
+            std.sys.write_text(path, body)?
+            let result = run_tool_case(root, "read", read)
+            assert result.len() <= OUTPUT_LIMIT
+            assert result.starts_with("Warning: line 1 of 1 truncated") && !result.contains("offset=")
+            assert result.contains("\na🌏") && result.ends_with("🌏xyz")
+            assert result.contains("truncated")
+            let grow = r#"{"path":"f","old_text":"a","new_text":"ab"}"#
+            assert run_tool_case(root, "edit", grow).starts_with("Error: ")
+            assert std.sys.Fs.read_text(path)? == body
+            assert run_tool_case(root, "edit", edit).starts_with("Edited")
+            std.sys.write_text(path, "${body}x")?
+            assert run_tool_case(root, "read", read).ends_with("🌏xyzx")
+            assert run_tool_case(root, "edit", edit).starts_with("Error: ")
+            assert std.sys.Fs.read_text(path)? == "${body}x"
+        }?
+    }
+}
+
+test "read identifies image signatures and rejects oversized images without truncating" {
+    assert image_format([255, 216, 255]) is .Some(.Jpeg)
+    assert image_format("RIFF0000WEBP") is .Some(.Webp)
+    assert image_format("GIF87a") is .Some(.Gif)
+    assert image_format("GIF89a") is .Some(.Gif)
+    assert image_format("RIFF0000WAVE").is_none()
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-image-limit") { root =>
+            let args = r#"{"path":"file.png"}"#
+            std.sys.write_text("$root/file.png", "text")?
+            assert run_tool_case(root, "read", args) == "text"
+            std.sys.write_text("$root/file.png", "GIF89a${std.text.repeat("a", 4 * 1024 * 1024)}")?
+            assert run_tool_case(root, "read", args).starts_with("Error: ")
+        }?
+    }
+}
+
+test "read ranges preserve UTF-8, empty lines and original endings" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-lines") { root =>
+            let body = "one\r\n\r\n三\nlast"
+            std.sys.write_text("$root/f", body)?
+            assert run_tool_case(root, "read", r#"{"path":"f","offset":null,"limit":null}"#) == body
+            assert run_tool_case(root, "read", r#"{"path":"f","offset":2,"limit":2}"#) == "Lines 2–3 of 4\n\r\n三\n"
+            assert run_tool_case(root, "read", r#"{"path":"f","limit":1}"#) == "Lines 1–1 of 4\none\r\n"
+            assert run_tool_case(root, "read", r#"{"path":"f","offset":4}"#) == "Lines 4–4 of 4\nlast"
+            std.sys.write_text("$root/f", "x\n")?
+            assert run_tool_case(root, "read", r#"{"path":"f","offset":1,"limit":20}"#) == "Lines 1–1 of 1\nx\n"
+            assert run_tool_case(root, "read", r#"{"path":"f","offset":2}"#).starts_with("No lines")
+            std.sys.write_text("$root/f", "")?
+            assert run_tool_case(root, "read", r#"{"path":"f","limit":2}"#).contains("0 lines total")
+            for bad in ["0", "-1", "1.5", "true", "\"2\"", "18446744073709551616"] {
+                assert run_tool_case(root, "read", "{\"path\":\"f\",\"limit\":$bad}") == INVALID
+            }
+            assert run_tool_case(root, "read", r#"{"path":"f","offset":null,"offset":1}"#) == INVALID
+            std.sys.Fs.write("$root/f", std.enc.base64_decode_vec("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", .Standard)?)?
+            assert run_tool_case(root, "read", r#"{"path":"f","offset":1,"limit":2}"#) == "Read image file f [image/gif]"
+        }?
+    }
+}
+
+test "large reads page on complete lines and never include lines outside the request" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-pages") { root =>
+            let line = "${std.text.repeat("三", 10000)}\r\n"
+            std.sys.write_text("$root/f", "first\n$line${line}last")?
+            let page = run_tool_case(root, "read", r#"{"path":"f"}"#)
+            assert page.len() <= OUTPUT_LIMIT && page.contains("Continue with offset=3.")
+            assert page.ends_with("Lines 1–2 of 4\nfirst\n$line")
+            let next = run_tool_case(root, "read", r#"{"path":"f","offset":3}"#)
+            assert next == "Lines 3–4 of 4\n${line}last"
+            let ranged = run_tool_case(root, "read", r#"{"path":"f","offset":2,"limit":2}"#)
+            assert ranged.ends_with("Lines 2–2 of 4\n$line") && ranged.contains("offset=3.")
+            let huge = std.text.repeat("🌏", OUTPUT_LIMIT / 4 + 1)
+            let body = "before\n$huge\nafter"
+            std.sys.write_text("$root/f", body)?
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let first = Approval.Yolo.run(call("read", r#"{"path":"f"}"#), project, "$root/.bd")
+            assert first.output.ends_with("Lines 1–1 of 3\nbefore\n") && first.truncated
+            let preview = Approval.Yolo.run(call("read", r#"{"path":"f","offset":2,"limit":2}"#), project, "$root/.bd")
+            assert preview.truncated && preview.output.len() <= OUTPUT_LIMIT && preview.output.starts_with("Warning: line 2 of 3 truncated")
+            assert preview.output.contains("offset=3.") && !preview.output.contains("after")
+            let single = Approval.Yolo.run(call("read", r#"{"path":"f","offset":2,"limit":1}"#), project, "$root/.bd")
+            assert !single.output.contains("offset=") && single.truncated
+            let last = Approval.Yolo.run(call("read", r#"{"path":"f","offset":3,"limit":1}"#), project, "$root/.bd")
+            assert last.output == "Lines 3–3 of 3\nafter" && !last.truncated
+        }?
+    }
+}
+
+test "batch edits match the original in any order and never publish partial changes" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-batch") { root =>
+            let body = "abc 🌏 abc!"
+            std.sys.write_text("$root/f", body)?
+            for bad in [
+                r#"[]"#
+                r#"[{"old_text":"abc!","new_text":"ok"},{"old_text":"missing","new_text":""}]"#
+                r#"[{"old_text":"abc!","new_text":"ok"},{"old_text":"abc","new_text":""}]"#
+                r#"[{"old_text":"abc!","new_text":"ok"},{"old_text":"bc!","new_text":""}]"#
+                r#"[{"old_text":"abc!","new_text":"ok","extra":1}]"#
+                r#"[{"old_text":"abc!","new_text":"ok","new_text":""}]"#
+                r#"[{"old_text":"abc!"}]"#
+                r#"[{"old_text":"abc!","new_text":true}]"#
+            ] {
+                assert run_tool_case(root, "edit", "{\"path\":\"f\",\"edits\":$bad}").starts_with("Error:")
+                assert std.sys.Fs.read_text("$root/f")? == body
+            }
+            let edits = r#"{"path":"f","edits":[{"old_text":"abc!","new_text":"🌏"},{"old_text":"🌏","new_text":""}]}"#
+            assert run_tool_case(root, "edit", edits) == "Edited 2 matches."
+            assert std.sys.Fs.read_text("$root/f")? == "abc  🌏"
+        }?
+    }
+}
