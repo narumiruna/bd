@@ -89,6 +89,25 @@ test "Anthropic Messages joins tool fragments and cumulative usage only at messa
     assert (try anthropic_feed(mut s, ANTHROPIC_CALL)) is .Err(.InvalidResponse)
 }
 
+test "Anthropic distinguishes missing usage counts from zero across messages" {
+    for input in [false, true] {
+        for output in [false, true] {
+            let s = Stream {}
+            let first = if input { r#"{"input_tokens":0}"# } else { "{}" }
+            let last = if output { r#"{"output_tokens":0}"# } else { "{}" }
+            anthropic_feed(mut s, "{\"type\":\"message_start\",\"message\":{\"usage\":$first}}")?
+            anthropic_feed(mut s, ANTHROPIC_CALL)?
+            anthropic_feed(mut s, ANTHROPIC_CLOSE)?
+            anthropic_feed(mut s, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":$last}")?
+            anthropic_feed(mut s, ANTHROPIC_STOP)?
+            let result = s.result ?? fail Error.InvalidResponse
+            if input && output {
+                assert result.usage == .Some(Usage { input_tokens: 0, output_tokens: 0, total_tokens: .Some(0) })
+            } else { assert result.usage.is_none() }
+        }
+    }
+}
+
 test "Anthropic Messages retains empty and prefilled tool inputs" {
     let s = Stream {}
     for event in [

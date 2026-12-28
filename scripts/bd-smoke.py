@@ -1406,8 +1406,8 @@ def branches_round(t):
     source, = sessions.glob("*.jsonl")
     t.send("/tree\r")
     t.expect("→ ● bd: answer alpha")
-    t.send(UP + ENTER)
-    assert "answer alpha" not in t.chat_frame("shared answer", "❯ choice A")
+    t.send(UP + ENTER + ENTER)
+    assert "answer alpha" not in t.chat_frame("shared answer", "❯ choice A", "openai · gpt-5.4-mini")
     t.send(b"\x7fB\r")
     history = json.loads(t.request()[1])["input"]
     assert user_texts(history) == ["start", "choice B"] and "answer alpha" not in json.dumps(history)
@@ -1421,8 +1421,8 @@ def branches_round(t):
     original = source.read_bytes()
     t.send("/fork\r")
     t.expect("→ You: choice B")
-    t.send(ENTER)
-    t.chat_frame("Forked", "❯ choice B")
+    t.send(ENTER + ENTER)
+    t.chat_frame("Forked", "❯ choice B", "openai · gpt-5.4-mini")
     t.send(b"\x7fC\r")
     assert users(t) == ["start", "choice C"]
     t.respond(result(message("answer gamma")))

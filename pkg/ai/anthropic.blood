@@ -137,17 +137,21 @@ priv fn anthropic_body(model: Model, input: [Item], tools: [Tool], effort: Optio
     std.json.encode(body)
 }
 
+@derive(Copy)
+priv struct AnthropicUsage {
+    input: Option<u64> = .None
+    output: Option<u64> = .None
+    read: Option<u64> = .None
+    write: u64 = 0
+}
+
 priv fn anthropic_usage(mut s: Stream, doc: std.json.Cursor) fails { std.json.Bad } {
     let .Some(fields) = doc.opt_field("usage")? else { return }
     s.stage = .Usage
-    let usage = s.usage ?? Usage { input_tokens: 0, output_tokens: 0, total_tokens: .None }
-    usage.input_tokens = fields.opt_u64("input_tokens")? ?? usage.input_tokens
-    usage.output_tokens = fields.opt_u64("output_tokens")? ?? usage.output_tokens
-    let details = usage.input_tokens_details ?? InputDetails { cached_tokens: .None }
-    if fields.opt_u64("cache_read_input_tokens")? is .Some(read) { details.cached_tokens = .Some(read) }
-    if fields.opt_u64("cache_creation_input_tokens")? is .Some(write) { details.cache_write_tokens = write }
-    if details.cached_tokens.is_some() || details.cache_write_tokens > 0 { usage.input_tokens_details = .Some(details) }
-    s.usage = .Some(usage)
+    if fields.opt_u64("input_tokens")? is .Some(input) { s.anthropic.input = .Some(input) }
+    if fields.opt_u64("output_tokens")? is .Some(output) { s.anthropic.output = .Some(output) }
+    if fields.opt_u64("cache_read_input_tokens")? is .Some(read) { s.anthropic.read = .Some(read) }
+    if fields.opt_u64("cache_creation_input_tokens")? is .Some(write) { s.anthropic.write = write }
 }
 
 priv fn anthropic_start(mut s: Stream, index: u64, block: std.json.Cursor) fails { Error, std.json.Bad } {
@@ -208,15 +212,15 @@ priv fn anthropic_finish(mut s: Stream) fails { Error } {
     if s.stop.is_empty() || !s.item_types.is_empty() { fail .Incomplete }
     let has_calls = !s.calls.is_empty()
     if has_calls != (s.stop == "tool_use") { fail .InvalidResponse }
-    if s.usage is .Some(prior) {
-        let usage = prior
+    if s.anthropic.input is .Some(input) && s.anthropic.output is .Some(output) {
         s.stage = .Usage
-        if usage.input_tokens_details is .Some(details) {
-            let read = details.cached_tokens ?? 0
-            let cached = read.checked_add(details.cache_write_tokens) ?? fail .InvalidResponse
-            usage.input_tokens = usage.input_tokens.checked_add(cached) ?? fail .InvalidResponse
+        let cached = (s.anthropic.read ?? 0).checked_add(s.anthropic.write) ?? fail .InvalidResponse
+        let count = input.checked_add(cached) ?? fail .InvalidResponse
+        let total = count.checked_add(output) ?? fail .InvalidResponse
+        let usage = Usage { input_tokens: count, output_tokens: output, total_tokens: .Some(total) }
+        if s.anthropic.read.is_some() || s.anthropic.write > 0 {
+            usage.input_tokens_details = .Some(InputDetails { cached_tokens: s.anthropic.read, cache_write_tokens: s.anthropic.write })
         }
-        usage.total_tokens = .Some(usage.input_tokens.checked_add(usage.output_tokens) ?? fail .InvalidResponse)
         s.usage = .Some(usage)
     }
     s.stage = .FinalOutput

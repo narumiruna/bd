@@ -35,6 +35,44 @@ test "model references prefer full IDs, preserve slashes and reject ambiguous ba
     assert app.picker.visible.len() == 3
 }
 
+test "an unavailable full reference cannot select a different provider's nested model ID" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings {} }
+        add_key(mut app, "openrouter", "test-only")
+        select_model(mut app, "openrouter/openai/gpt-oss-120b")
+        let before = current_choice(app)
+        let nested = "openrouter/openai/gpt-5.4-mini"
+        for scoped in [false, true] {
+            if scoped {
+                add_key(mut app, "openai", "sk-FAKE")
+                app.chat.scope = [nested.clone()]
+            }
+            for query in ["openai/gpt-5.4-mini", "OpenAI/GPT-5.4-MINI"] {
+                submit(mut app, "/model $query", false)
+                assert app.chat.screen is .Models && app.picker.visible.contains(nested)
+                assert current_choice(app) == before && app.chat.job.is_none()
+                on_key(mut app, .Escape)
+            }
+        }
+        select_model(mut app, nested)
+        assert settings_id(app.settings) == nested
+    }
+}
+
+test "case-distinct local model IDs require the exact spelling or a unique match" {
+    let rows = model_rows([ai.llama_model("Tiny")?, ai.llama_model("tiny")?, ai.llama_model("Big")?])
+    let picker = ModelPicker { order: scoped_ids(rows, []), rows }
+    assert exact_model(picker, "llama.cpp/tiny") == .Some("llama.cpp/tiny")
+    assert exact_model(picker, "LLAMA.CPP/Tiny") == .Some("llama.cpp/Tiny")
+    assert exact_model(picker, "llama.cpp/TINY").is_none()
+    assert exact_model(picker, "LLAMA.CPP/BIG") == .Some("llama.cpp/Big")
+    picker.order = ["llama.cpp/Tiny"]
+    assert exact_model(picker, "llama.cpp/tiny").is_none()
+}
+
 test "model picker uses structured IDs, keeps selection local and checks the original provider binding" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let home = std.r#test.TempDir.new()?

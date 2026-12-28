@@ -176,7 +176,7 @@ Switching models does not send a request or clear the conversation. **The next r
 Use `/model`, **Ctrl+L** or **/settings → Model** to browse chat models from configured providers. Type words from the provider, model ID or display name. Backspace deletes a character; Ctrl+U clears the filter. The list marks the current model and the startup default. Image generation and classification are [library operations](ai.md#choose-a-model). You can save a TypeSafe key, but TypeSafe has no chat models.
 
 - **Enter** or a direct `/model` command changes only the current conversation. **Ctrl+S** in the picker also saves the startup model, not the thinking level. Esc cancels.
-- Use a full `provider/model` ID or a unique model ID. Full IDs take priority. Keep any slashes inside the ID, as in `/model openrouter/openai/gpt-oss-120b`. An ambiguous or missing match opens the picker with your query.
+- Use a full `provider/model` ID or a unique model ID. Full IDs take priority. An exact spelling wins over case-insensitive matches. Keep any slashes inside the ID, as in `/model openrouter/openai/gpt-oss-120b`. An ambiguous or missing match opens the picker with your query. If a known full ID is unavailable, bd does not automatically select another provider with that ID as a model name.
 - `/logout` lists saved logins. Enter removes only the selected **local** record. It does not revoke remote access or delete conversations. Logging out, replacing a key or changing accounts disconnects tabs using the old login. Sign in again if necessary. Then reselect a model with `/model` in each affected tab before sending. Other providers stay connected.
 
 ### Thinking and model shortcuts
@@ -205,7 +205,7 @@ Use **Refresh status** to check progress in bytes when available. Select a loadi
 
 Enter `/session` to see the session ID and usage by provider and model on the active branch. It counts completed replies and model summaries, not failed attempts or individual tool calls. It works with debug logging off. A fork includes usage from the copied history.
 
-bd uses the reported model when recognized, the requested model only if the response omits it, and `unknown` for invalid or unrecognized IDs. Cache counts are part of input, not extra tokens. Missing or partial data, including older journal entries, can leave counts or costs unknown. A total cost requires an estimate for every included request. [USD estimates](ai.md#usage-and-cost-estimates) use snapshot prices, not your plan, credits or invoice.
+bd uses the reported model when recognized, the requested model only if the response omits it, and `unknown` for invalid or unrecognized IDs. Cache counts are part of input, not extra tokens. If a response omits the input or output count, bd does not assume zero. Missing or partial data, including older journal entries, can leave counts or costs unknown. A total cost requires an estimate for every included request. [USD estimates](ai.md#usage-and-cost-estimates) use snapshot prices, not your plan, credits or invoice.
 
 ### Keyboard shortcuts
 
