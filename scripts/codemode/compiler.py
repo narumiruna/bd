@@ -67,8 +67,7 @@ def _sandbox(deadline):
     python = Path("/usr/bin/python3").resolve(strict=True)
     stdlib = Path("/usr/lib") / python.name
     command = [
-        "/usr/bin/prlimit", "--core=0", "--cpu=35", f"--as={3 << 30}", "--nproc=128",
-        "--nofile=128", f"--fsize={64 << 20}", "--", "/usr/bin/bwrap",
+        "/usr/bin/bwrap",
         "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
         "--new-session", "--uid", "65534", "--gid", "65534", "--cap-drop", "ALL",
         "--clearenv", "--setenv", "PATH", "/bin", "--setenv", "HOME", "/tmp",
@@ -79,7 +78,8 @@ def _sandbox(deadline):
     files = {loader, stdlib / "os.py"}
     for name in ("__init__.py", "aliases.py", "utf_8.py"):
         files.add(stdlib / "encodings" / name)
-    for binary in (toolchain / "blood", Path("/usr/bin/clang"), Path("/usr/bin/wasm-ld"), Path("/usr/bin/python3")):
+    for binary in (toolchain / "blood", Path("/usr/bin/clang"), Path("/usr/bin/wasm-ld"),
+                   Path("/usr/bin/prlimit"), Path("/usr/bin/python3")):
         command.extend(["--ro-bind", binary, "/bin/" + binary.name])
         deps = subprocess.check_output(
             [loader, "--list", binary], env={}, cwd="/", stdin=subprocess.DEVNULL,
@@ -104,7 +104,8 @@ def _run(command, deadline, source=None):
         args = command + [
             "--ro-bind-data", str(package.fileno()), "/tmp/work/package.blood",
             "--ro-bind-data", str(main.fileno()), "/tmp/work/main.blood",
-            "--remount-ro", "/", "--", "/bin/python3", "-ISB", "-c", _DRIVER,
+            "--remount-ro", "/", "--", "/bin/prlimit", "--core=0", "--cpu=35", f"--as={3 << 30}",
+            "--nproc=128", "--nofile=128", f"--fsize={64 << 20}", "--", "/bin/python3", "-ISB", "-c", _DRIVER,
             "probe" if source is None else str(_WASM_LIMIT),
         ]
         result = subprocess.run(

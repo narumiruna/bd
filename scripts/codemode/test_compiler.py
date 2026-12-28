@@ -2,9 +2,10 @@ import json
 import os
 import resource
 import shutil
-import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -56,6 +57,20 @@ class CompilerTests(unittest.TestCase):
             self.assertFalse(compiler.probe())
             with self.assertRaisesRegex(ValueError, "^Isolated Blood compiler unavailable[.]$"):
                 compiler.compile_guest('return "ok"', False)
+
+    def test_existing_host_threads_do_not_consume_the_compiler_limit(self):
+        stop = threading.Event()
+        threads = []
+        try:
+            for _ in range(130):
+                worker = threading.Thread(target=stop.wait)
+                worker.start()
+                threads.append(worker)
+            self.assertTrue(compiler.probe())
+        finally:
+            stop.set()
+            for worker in threads:
+                worker.join()
 
     def test_incomplete_toolchain(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(compiler, "_ROOT", Path(directory)):
@@ -162,17 +177,18 @@ open("marker", "w").close()
                 compiler.compile_guest('return "ok"', False)
 
     def test_limits_and_runner_death(self):
-        pid = os.fork()
-        if not pid:
-            try:
-                os.setsid()
-                compiler.compile_guest('return "ok"', False)
-            finally:
-                os._exit(1)
+        script = '''
+import sys, compiler
+from pathlib import Path
+compiler._ROOT = Path(sys.argv[1])
+compiler.compile_guest('return "ok"', False)
+'''
+        proc = subprocess.Popen([sys.executable, "-B", "-c", script, compiler._ROOT],
+                                cwd=Path(__file__).parent, env={}, start_new_session=True)
         try:
             deadline = time.monotonic() + 10
             while True:
-                children = list(descendants(pid))
+                children = list(descendants(proc.pid))
                 if children:
                     guest = children[-1]
                     try:
@@ -193,8 +209,8 @@ open("marker", "w").close()
                                (resource.RLIMIT_FSIZE, 64 << 20), (resource.RLIMIT_CORE, 0)]:
                 self.assertEqual(resource.prlimit(guest, limit), (cap, cap))
         finally:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
+            proc.kill()
+            proc.wait()
         deadline = time.monotonic() + 3
         while any(Path(f"/proc/{p}").exists() for p in children):
             self.assertLess(time.monotonic(), deadline, "orphaned compiler process")

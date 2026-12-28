@@ -241,6 +241,42 @@ test "CodeMode stops between calls if the configuration directory is replaced" {
     }
 }
 
+test "cancel joins the guest before draining completed Bash activity or starting another write" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.codemode = true
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        let lane: view Lane = slots[0]
+        submit(mut app, "cancel", false)
+        let later = ai.Call { name: "write", call_id: "later", arguments: r#"{"path":"late","content":"unexpected"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [example_guest("return Tools.bash(\"true\")?"), later] }))
+        schedule(mut app)
+        let .Some(job) = app.chat.job.take() else { assert false; return }
+        start_job(mut app, slots, project, move job)?
+        assert lane.events.try_send(.Start(Activity { tool: "Bash", literal: "Bash   true" })).is_ok()
+        assert lane.events.try_send(.Finish { status: .Ok, truncated: false }).is_ok()
+        scope {
+            let worker = fork {
+                let cancelled = (lane.finish.recv() ?? true) == false
+                let queued = lane.events.len()
+                if lane.start.try_recv() is .Ok(batch) { let _ = lane.joined.try_send(move batch) }
+                cancelled && queued == 2
+            }
+            let stopped = try poll_job(mut app, lane, true)
+            assert worker.join_ok() && stopped is .Ok(true)
+        }
+        assert lane.events.len() == 0 && app.chat.transcript.contains("✓ Bash")
+        assert app.chat.session.history[4] is .Output { call_id: "guest", output } && output == agent.INTERRUPTED
+        assert !std.sys.Fs.exists("${home.path()}/late")?
+    }
+}
+
 test "CodeMode bounds Bash by the remaining time and stops dispatch at the deadline" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-guest-budget") { root =>
