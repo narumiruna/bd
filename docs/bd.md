@@ -388,7 +388,7 @@ Run the command from the project directory. If you built `bd` here but did not i
 
 To send a new prompt immediately, add `-p "next task"` after the ID. If `bd` cannot restore the session, it exits without sending the prompt.
 
-If you don't have the ID, enter `/resume` while idle. It starts in **Current** each time. The directory must match exactly. Two subdirectories of the same Git repository count as different projects. Press Tab for **All** to find a conversation from a different or renamed directory. Both lists can include conversations from other logins.
+If you don't have the ID, enter `/resume` while idle. It starts in **Current** each time. The directory must match exactly. Two subdirectories of the same Git repository count as different projects. If you rename the directory while bd is running, new conversations use the new path. Press Tab for **All** to find conversations saved under the old path or in other directories. Both lists can include conversations from other logins.
 
 The picker shows the title first. At 72 columns or more, the project (in **All**) and the last update time (UTC) appear on the right. In narrower terminals, they move below the title when there is room for two lines. Resizing keeps the same conversation selected.
 

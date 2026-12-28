@@ -1087,6 +1087,35 @@ def resume_projects_round(t):
     assert [row["tool"] for row in check_debug_log(log) if row["event"] == "tool.start"] == ["read"]
 
 
+def resume_rename_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    for name in ["project", "moved"]:
+        if name == "moved":
+            (t.root / "project").rename(t.root / name)
+            (t.root / "project").mkdir()
+        t.send(f"Chat in {name}\r")
+        assert users(t) == [f"Chat in {name}"]
+        t.respond(result(message("Saved chat")))
+        t.chat_frame("Saved chat")
+        t.send("/new\r")
+        t.chat_frame("Ask bd to work")
+    journals = (t.root / "home/.bd/sessions").glob("*.jsonl")
+    assert sorted(json.loads(j.read_text().splitlines()[0])["cwd"] for j in journals) == ["/mock/moved", "/mock/project"]
+    (t.root / "moved").rename(t.root / "other")
+    (t.root / "moved").mkdir()
+    t.send("/resume\r")
+    t.expect("No chats in this directory.")
+    t.send("\t")
+    t.expect("1/2")
+    rows = t.expect("↑↓ move").decode()
+    assert "Chat in project" in rows and "Chat in moved" in rows
+    t.send(ESC)
+    t.chat_frame("Ask bd to work")
+    t.close()
+
+
 def branches_round(t):
     t.start()
     t.expect("/login to sign in")
@@ -2926,6 +2955,7 @@ def default_smoke():
     smoke(lambda t: recovery_round(t, images=False))
     smoke(action_hints_round)
     smoke(resume_projects_round)
+    smoke(resume_rename_round)
     smoke(branches_round)
     smoke(agents_round)
     smoke(spawn_round)

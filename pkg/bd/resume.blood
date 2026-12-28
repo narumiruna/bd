@@ -133,6 +133,12 @@ priv struct ResumePicker {
     all: bool = false
 }
 
+priv fn fit_project_label(move label: str) -> str {
+    if std.text.str_width(label) <= 24 { return move label }
+    let tail = tui.suffix(label, 6)
+    "${tui.label(label, 24 - std.text.str_width(tail))}$tail"
+}
+
 priv fn project_label(path: str, shared_suffix: u64) -> str {
     let edge = path.floor_char_boundary(path.len() - shared_suffix)
     let start = leaf_start(path[..edge])
@@ -140,17 +146,9 @@ priv fn project_label(path: str, shared_suffix: u64) -> str {
     let name = tui.single_line(path[start..])
     if std.text.str_width(name) <= 24 { return move name }
     let head = tui.single_line(path[start..edge])
-    let at = head.len()
-    let room: u64 = 16
-    while at > 0 {
-        let prev = std.text.prev_grapheme(head, at)
-        let width = std.text.str_width(head[prev..at])
-        if width > room { break }
-        at = prev
-        room -= width
-    }
-    if at == 0 { return tui.label(name, 24) }
-    tui.label("…${head[at..]}${path[edge..]}", 24)
+    let key = tui.suffix(head, 16)
+    if key.len() < head.len() { name = "…$key${tui.single_line(path[edge..])}" }
+    fit_project_label(move name)
 }
 
 priv fn project_labels(chats: [SavedChat]) -> Map<str, str> {
@@ -174,8 +172,13 @@ priv fn project_labels(chats: [SavedChat]) -> Map<str, str> {
         if i + 1 < paths.len() {
             shared = std.num.max(shared, std.bytes.common_prefix_len(paths[i].0, paths[i + 1].0))
         }
-        let label = project_label(path, shared)
-        while !used.insert(label.clone()) { label = "${i + 1}:$label" }
+        let name = project_label(path, shared)
+        let label = name.clone()
+        let number = i + 1
+        while !used.insert(label.clone()) {
+            label = fit_project_label("$number:$name")
+            number += 1
+        }
         labels.insert(path.to_owned(), move label)
     }
     move labels
@@ -213,6 +216,7 @@ priv fn resume_menu(mut app: App) needs { std.sys.Fs } {
         e => return line(mut app, "  ! ", "Cannot list saved conversations. ${storage_message(e)}")
     }
     if chats.is_empty() { line(mut app, "  bd  ", "No previous conversations."); return }
+    refresh_project_location(mut app)
     show_resumes(mut app, ResumePicker { chats })
 }
 
@@ -438,6 +442,7 @@ priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
     restore_chat(mut app, chat) catch {
         e => return line(mut app, "  ! ", resume_message(e))
     }
+    refresh_project_location(mut app)
     if !chat.cwd.is_empty() && chat.cwd != app.cwd {
         app.chat.notice = "Resumed · Working directory unchanged"
     }
