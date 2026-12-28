@@ -1,4 +1,4 @@
-namespace bd_app
+namespace codemode.host
 
 priv struct GuestFailure { reason: str }
 
@@ -70,7 +70,7 @@ priv fn next_guest_message(run: GuestRun, mut child: std.sys.IoChild) -> GuestMe
 }
 
 priv fn guest_exchange(mut run: GuestRun, mut child: std.sys.IoChild, source: GuestSource, project: std.os.Fd, dir: str,
-    config_path: str, events: std.sync.Channel<InnerEvent>) -> coding_agent.ToolResult
+    events: std.sync.Channel<Event>, config_valid: () -> bool) -> coding_agent.ToolResult
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { GuestFailure, std.sys.IoError } {
     child.write_all("${std.json.encode(source)}\n")?
     loop {
@@ -78,16 +78,16 @@ priv fn guest_exchange(mut run: GuestRun, mut child: std.sys.IoChild, source: Gu
         let _ = guest_budget(run)?
         match move message {
             .Done(output) => {
-                if run.failed { return guest_failure("an action failed") }
+                if run.failed { return failure("an action failed") }
                 return coding_agent.ToolResult { output }
             }
             .Skipped => {
-                if run.failed { return guest_failure("an action failed") }
+                if run.failed { return failure("an action failed") }
                 return coding_agent.ToolResult { status: .Skipped, output: "CodeMode: Bash skipped by model. Earlier changes remain in effect." }
             }
-            .Error(reason) => return guest_failure(if run.failed { "an action failed" } else { reason })
+            .Error(reason) => return failure(if run.failed { "an action failed" } else { reason })
             .Call(call) => {
-                check_config_path(dir, config_path) ?? fail GuestFailure { reason: "configuration directory changed" }
+                if !config_valid() { fail GuestFailure { reason: "configuration directory changed" } }
                 run.calls += 1
                 let result = guest_action(mut run, call, project, dir, events)
                 let _ = guest_budget(run)?

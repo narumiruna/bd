@@ -108,7 +108,7 @@ class Terminal:
                 mounts.extend(["--ro-bind", "/usr/bin/false", f"/usr/bin/{disabled}"])
             adapter = self.root / "wat-runner.py"
             if adapter.exists():
-                fixture = Path(__file__).with_name("codemode") / "test_runner.py"
+                fixture = Path(__file__).resolve().parents[1] / "pkg/codemode/runtime/test_runner.py"
                 mounts.extend(["--ro-bind", RUNTIME, "/testing", "--ro-bind", fixture, "/test_runner.py",
                                "--ro-bind", adapter, RUNTIME / "runner.py"])
         elif RUNTIME.is_dir():
@@ -2772,6 +2772,22 @@ return decision''')
     print("bd CodeMode: availability, errors, Auto skip, sticky failure, ordering, steering, retry, Esc and resume passed")
 
 
+def codemode_config_change(t):
+    (t.root / "wat-runner.py").write_text(WAT_RUNNER)
+    swap = "mv /mock/home/.bd /mock/home/retired && mkdir -m 700 /mock/home/.bd"
+    wat_requests(t, ("bash", {"command": swap}), ("write", {"path": "not-run", "content": "unexpected"}))
+    t.start(codemode=True)
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.send("Check configuration\r")
+    codemode_request(t, False)
+    t.respond(result(blood("guard", 'return "verified"')))
+    t.expect("The ~/.bd directory changed. Restart bd.", timeout=20)
+    assert t.proc.wait(timeout=6) == 1
+    assert (t.root / "home/retired").is_dir() and (t.root / "home/.bd").is_dir()
+    assert not (t.root / "project/not-run").exists()
+
+
 def codemode_stop(t):
     project = t.root / "project"
     t.send("Stop the wait\r")
@@ -2885,5 +2901,6 @@ if __name__ == "__main__":
             for auto in (False, True):
                 smoke(lambda t: codemode_workflow(t, auto, wat))
         smoke(codemode_policy)
+        smoke(codemode_config_change)
     else:
         sys.exit("usage: bd-smoke.py [--codemode]")

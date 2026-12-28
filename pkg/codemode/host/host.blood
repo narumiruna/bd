@@ -1,11 +1,11 @@
-namespace bd_app
+namespace codemode.host
 
 priv const CODEMODE_CALLS: u64 = 32
 priv const CODEMODE_BYTES: u64 = 16384
-priv const CODEMODE_TIMEOUT: u64 = 120_000_000_000
+pub const TIMEOUT_NS: u64 = 120_000_000_000
 priv const CODEMODE_HOME: str = "/usr/local/lib/bd-codemode"
 
-priv fn codemode_tool(approval: coding_agent.Approval) -> ai.Tool {
+pub fn tool(approval: coding_agent.Approval) -> ai.Tool {
     let bash = if approval is .Auto { "Tools.bash(command: str, reason: str, risk: str, approved: bool) with risk low/medium/high/unknown; false skips the command" }
         else { "Tools.bash(command: str)" }
     let tool = ai.Tool {
@@ -23,11 +23,11 @@ priv fn runner_command(probe: bool) -> std.sys.Command {
     let cmd = std.sys.argv_command(argv)
     cmd.cwd = "/"
     cmd.env = .Some([])
-    cmd.timeout_ns = if probe { 3_000_000_000 } else { CODEMODE_TIMEOUT }
+    cmd.timeout_ns = if probe { 3_000_000_000 } else { TIMEOUT_NS }
     cmd
 }
 
-priv fn codemode_available() -> bool needs { std.sys.Process, std.sys.Fs } {
+pub fn available() -> bool needs { std.sys.Process, std.sys.Fs } {
     if std.os.macos() || !(std.sys.Fs.exists("$CODEMODE_HOME/runner.py") ?? false) { return false }
     let result = std.sys.Process.run(runner_command(true)) ?? return false
     result.status == .Code(0) && result.stdout.is_empty() && result.stderr.is_empty()
@@ -37,49 +37,19 @@ priv fn codemode_available() -> bool needs { std.sys.Process, std.sys.Fs } {
 priv struct GuestSource { code: str, auto: bool }
 
 priv fn guest_source(call: ai.Call, approval: coding_agent.Approval) -> Option<GuestSource> {
-    let args = ai.validate_call([codemode_tool(approval)], call) ?? return .None
+    let args = ai.validate_call([tool(approval)], call) ?? return .None
     let code = args.get("code") ?? return .None
     if code.len() > CODEMODE_BYTES || code.trim().is_empty() || code.contains("\u{0}") { return .None }
     .Some(GuestSource { code, auto: approval is .Auto })
 }
 
-priv enum InnerEvent {
-    Start(Activity)
+pub enum Event {
+    Start { call: ai.Call, approval: coding_agent.Approval }
     Finish { status: coding_agent.ToolStatus, truncated: bool }
 }
 
-priv fn finish_inner(mut app: App, status: coding_agent.ToolStatus, truncated: bool) {
-    let .Some(display) = app.chat.inner.take() else { return }
-    app.chat.transcript.dismiss_preview()
-    let note = match status {
-        .Ok => if truncated { "Output truncated" } else { "" }
-        .Error => "Tool failed"
-        .Skipped => if display.skip { "Skipped by model" } else { SKIP_FAILED.clone() }
-        .Interrupted => agent.INTERRUPTED.clone()
-    }
-    completed(mut app.chat.transcript, display, note, status, truncated)
-    if status == .Ok && (display.tool == "Edit" || display.tool == "Write") && !display.file.is_empty() {
-        let _ = app.chat.changed.insert(display.file.clone())
-    }
-    if display.tool == "Bash" && status != .Skipped { app.chat.refresh_branch = true }
-    app.chat.working = "Running CodeMode"
-    preview_tools(mut app)
-}
-
-priv fn collect_inner(mut app: App, events: std.sync.Channel<InnerEvent>) -> bool {
-    let changed = false
-    while events.try_recv() is .Ok(event) {
-        changed = true
-        match move event {
-            .Start(display) => {
-                app.chat.working = "CodeMode · ${display.tool}"
-                app.chat.inner = .Some(move display)
-                preview_tools(mut app)
-            }
-            .Finish { status, truncated } => finish_inner(mut app, status, truncated)
-        }
-    }
-    changed
+pub fn event_channel() -> std.sync.Channel<Event> {
+    std.sync.Channel.new<Event>(2 * CODEMODE_CALLS)
 }
 
 @derive(Copy)
@@ -91,23 +61,22 @@ priv struct GuestRun {
     last: coding_agent.ToolStatus = .Ok
 }
 
-priv fn guest_failure(reason: str) -> coding_agent.ToolResult {
+priv fn message_error(reason: str) -> coding_agent.ToolResult {
+    coding_agent.ToolResult { status: .Error, output: "Error: $reason" }
+}
+
+pub fn failure(reason: str) -> coding_agent.ToolResult {
     message_error("CodeMode: $reason. Changes may have been applied. Check before retrying.")
 }
 
-priv fn guest_action(mut run: GuestRun, call: ai.Call, project: std.os.Fd, dir: str, events: std.sync.Channel<InnerEvent>)
+priv fn guest_action(mut run: GuestRun, call: ai.Call, project: std.os.Fd, dir: str, events: std.sync.Channel<Event>)
     -> coding_agent.ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let display = activity(call, run.approval)
-    if !display.reason.is_empty() {
-        let decision = if display.skip { "skip" } else { "approved" }
-        display.literal.push("  [Auto: $decision · ${display.reason}]")
-    }
-    let _ = events.try_send(.Start(move display))
+    let _ = events.try_send(.Start { call: call.clone(), approval: run.approval })
     let now = std.sys.Clock.now()
     let result = if std.tasks.scope_cancelled() || now >= run.deadline {
         coding_agent.ToolResult { status: .Interrupted, output: agent.INTERRUPTED.clone() }
     } else if run.failed && call.name != "read" {
-        coding_agent.ToolResult { status: .Skipped, output: SKIP_FAILED.clone() }
+        coding_agent.ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() }
     } else { run.approval.run(call, project, dir, run.deadline - now) }
     if result.status == .Error && std.tasks.scope_cancelled() {
         result = coding_agent.ToolResult { status: .Interrupted, output: agent.INTERRUPTED.clone() }
@@ -119,21 +88,20 @@ priv fn guest_action(mut run: GuestRun, call: ai.Call, project: std.os.Fd, dir: 
     move result
 }
 
-priv fn run_codemode(call: ai.Call, approval: coding_agent.Approval, project: std.os.Fd, dir: str, config_path: str, enabled: bool,
-    events: std.sync.Channel<InnerEvent>) -> coding_agent.ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    if !enabled { return message_error("CodeMode unavailable. Requires Main and the optional runner.") }
+pub fn run(call: ai.Call, approval: coding_agent.Approval, project: std.os.Fd, dir: str, events: std.sync.Channel<Event>,
+    config_valid: () -> bool) -> coding_agent.ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let source = guest_source(call, approval) ?? return message_error("CodeMode requires language blood and 1–16384 bytes of Blood code.")
-    let run = GuestRun { approval, deadline: std.sys.Clock.now() + CODEMODE_TIMEOUT }
+    let run = GuestRun { approval, deadline: std.sys.Clock.now() + TIMEOUT_NS }
     let child = std.sys.spawn_io(runner_command(false), std.sys.SpawnOptions.piped()) ?? return message_error("CodeMode runner unavailable.")
-    let result = try { guest_exchange(mut run, mut child, source, project, dir, config_path, events)? } catch {
+    let result = try { guest_exchange(mut run, mut child, source, project, dir, events, config_valid)? } catch {
         std.sys.IoError { kind, .. } => {
             child.abort()
-            return guest_failure(if kind is .TimedOut { "timed out" } else { "runner disconnected" })
+            return failure(if kind is .TimedOut { "timed out" } else { "runner disconnected" })
         }
-        GuestFailure { reason } => { child.abort(); return guest_failure(reason) }
+        GuestFailure { reason } => { child.abort(); return failure(reason) }
     }
-    let exit = child.close() ?? return guest_failure("runner did not close cleanly")
-    if exit.status != .Code(0) || !exit.stdout.is_empty() || !exit.stderr.is_empty() { return guest_failure("invalid runner exit") }
-    if std.sys.Clock.now() >= run.deadline { return guest_failure("timed out") }
+    let exit = child.close() ?? return failure("runner did not close cleanly")
+    if exit.status != .Code(0) || !exit.stdout.is_empty() || !exit.stderr.is_empty() { return failure("invalid runner exit") }
+    if std.sys.Clock.now() >= run.deadline { return failure("timed out") }
     move result
 }

@@ -42,7 +42,7 @@ In both cases, the four tools run once each, in order. The original stays unchan
 
 ### Blood bindings
 
-The [guest template](../scripts/codemode/guest.blood.txt) supplies these types and signatures. Do not repeat them in `code`.
+The [guest template](../pkg/codemode/runtime/guest.blood.txt) supplies these types and signatures. Do not repeat them in `code`.
 
 ```blood
 priv struct Edit { old_text: str, new_text: str }
@@ -53,13 +53,13 @@ priv fn Tools.write(path: str, content: str) -> str needs { Bridge } fails { Too
 priv fn Tools.edit(path: str, edits: Vec<Edit>) -> str needs { Bridge } fails { ToolError }
 ```
 
-The active approval mode selects exactly one Bash signature. [YOLO](../scripts/codemode/yolo.blood.txt):
+The active approval mode selects exactly one Bash signature. [YOLO](../pkg/codemode/runtime/yolo.blood.txt):
 
 ```blood
 priv fn Tools.bash(command: str) -> str needs { Bridge } fails { ToolError }
 ```
 
-[Auto](../scripts/codemode/auto.blood.txt):
+[Auto](../pkg/codemode/runtime/auto.blood.txt):
 
 ```blood
 priv fn Tools.bash(command: str, reason: str, risk: str, approved: bool) -> str needs { Bridge } fails { ToolError }
@@ -73,9 +73,9 @@ priv fn Tools.bash(command: str, reason: str, risk: str, approved: bool) -> str 
 
 ### Guest ABI v1
 
-The [compiler adapter](../scripts/codemode/compiler.py) inserts the body and the mode-specific binding into the template. It builds `guest.main` for `wasm32-wasip1` with Blood 0.0.25 in a temporary Bubblewrap sandbox. The compiler gets read-only tools and inputs, a private workspace and no access to your project, home directory or network. A compilation error dispatches no tools. When available, line and column numbers refer to the supplied body.
+The [compiler adapter](../pkg/codemode/runtime/compiler.py) inserts the body and the mode-specific binding into the template. It builds `guest.main` for `wasm32-wasip1` with Blood 0.0.25 in a temporary Bubblewrap sandbox. The compiler gets read-only tools and inputs, a private workspace and no access to your project, home directory or network. A compilation error dispatches no tools. When available, line and column numbers refer to the supplied body.
 
-The [Python runner](../scripts/codemode/runner.py) uses Wasmtime 51.0.0. The module must export `memory` and `_start() -> ()`. The following are the only available imports. Pointers are offsets in the guest's linear memory. All lengths and capacities are in bytes.
+The [Python runner](../pkg/codemode/runtime/runner.py) uses Wasmtime 51.0.0. The module must export `memory` and `_start() -> ()`. The following are the only available imports. Pointers are offsets in the guest's linear memory. All lengths and capacities are in bytes.
 
 | Import | Wasm signature | Operation |
 | --- | --- | --- |
@@ -99,7 +99,7 @@ The guest owns the buffers. Before dispatch, the runner checks the memory ranges
 
 `name` selects one of the four tools. `args` uses the binding's parameter names. The reply has a `status` (`ok`, `error`, `skipped` or `interrupted`), string `output` and boolean `truncated`. Do not rely on receiving an `interrupted` reply: `bd` stops the run on cancellation.
 
-The runner assigns consecutive call IDs starting at 1 on its [private channel to `bd`](../pkg/bd/codemode_protocol.blood). IDs are not guest fields. `bd` validates each request against the current tool schema and uses the same `Approval.run` path as a direct call. The guest cannot choose a role, approval mode or project root, manage agents or nest `codemode`.
+The runner assigns consecutive call IDs starting at 1 on its [private channel to `bd`](../pkg/codemode/host/protocol.blood). IDs are not guest fields. `bd` validates each request against the current tool schema and uses the same `Approval.run` path as a direct call. The guest cannot choose a role, approval mode or project root, manage agents or nest `codemode`.
 
 `bd_finish_v1` takes raw UTF-8 text, not JSON. Submit it exactly once, even for an empty string. To propagate a skip instead, call `bd_skip_v1` once when the last tool reply was `skipped`. In either case, return normally or exit with zero. A nonzero exit is an error even after a skip. A missing result, repeated submission, call after submission, trap or timeout fails the run.
 

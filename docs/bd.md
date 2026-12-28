@@ -328,7 +328,7 @@ sudo apt-get install -y bubblewrap clang lld util-linux python3
 sudo cp -R "$HOME/.blood/toolchains/v0.0.25" /opt/blood
 ```
 
-Run the [installer](../scripts/codemode/install.sh) from the repository root. Use only a trusted checkout and `uv` executable: the script and `uv` run as root. If `/usr/local/lib/bd-codemode/` already exists, move it aside first. The installer does not overwrite it.
+From the repository root, use the command below to run the [installer](../pkg/codemode/runtime/install.sh). Use only a trusted checkout and `uv` executable: the script and `uv` run as root. If `/usr/local/lib/bd-codemode/` already exists, move it aside first. The installer does not overwrite it.
 
 ```sh
 sudo bash scripts/codemode/install.sh /opt/blood "$(command -v uv)"
