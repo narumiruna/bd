@@ -1,0 +1,122 @@
+namespace mcp_client
+
+priv struct HttpParameter {
+    name: str
+    path: Vec<str>
+    kind: str
+}
+
+priv struct HttpAnnotations {
+    bytes: u64
+    path: Vec<str> = []
+    fields: Vec<HttpParameter> = []
+}
+
+priv fn http_annotations(schema: std.json.Cursor, reachable: bool, depth: u64, mut spec: HttpAnnotations) -> bool {
+    if depth > 64 { return false }
+    let cursor = schema
+    match schema.kind() ?? return false {
+        .Array => {
+            while (cursor.next_elem() ?? return false) is .Some(item) {
+                if !http_annotations(item, false, depth + 1, mut spec) { return false }
+            }
+        }
+        .Object => {
+            while (cursor.next_field() ?? return false) is .Some(field) {
+                if field.key_eq("x-mcp-header") {
+                    if !reachable || spec.path.is_empty() || spec.fields.len() >= 64 { return false }
+                    let name = field.value.as_str() ?? return false
+                    let kind = schema.str_or("type", "") ?? return false
+                    if !http_token(name) || name.len() > 256 || (kind != "string" && kind != "boolean" && kind != "integer") { return false }
+                    for param in spec.fields { if std.text.eq_ignore_ascii_case(param.name, name) { return false } }
+                    spec.bytes += name.len()
+                    for key in spec.path { spec.bytes += key.len() + std.mem.size_of<str>() }
+                    if spec.bytes > RPC_LIMIT { return false }
+                    spec.fields.push(HttpParameter { name, kind, path: spec.path.clone() })
+                } else if reachable && field.key_eq("properties") {
+                    let properties = field.value
+                    while (properties.next_field() ?? return false) is .Some(prop) {
+                        spec.path.push(prop.key_str() ?? return false)
+                        if !http_annotations(prop.value, true, depth + 1, mut spec) { return false }
+                        let _ = spec.path.pop() ?? return false
+                    }
+                } else if !http_annotations(field.value, false, depth + 1, mut spec) { return false }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn http_set_tools(mut state: Http, mut tools: Vec<Tool>) {
+    state.parameters = Map.new()
+    let bytes: u64 = 0
+    for tool in move std.mem.take(mut tools) {
+        let spec = HttpAnnotations { bytes }
+        let schema = http_json(tool.input_schema) ?? continue
+        if !http_annotations(schema, true, 0, mut spec) { continue }
+        bytes = spec.bytes
+        if !spec.fields.is_empty() { state.parameters.insert(tool.name.clone(), move spec.fields) }
+        tools.push(tool)
+    }
+}
+
+priv fn http_encoded(value: str) -> str {
+    if !http_visible(value, true) || value.trim() != value || (value.starts_with("=?base64?") && value.ends_with("?=")) {
+        return "=?base64?${std.enc.base64_str(value, .Standard)}?="
+    }
+    value.clone()
+}
+
+priv fn http_integer(node: std.json.Cursor) -> str fails { Error } {
+    if (node.kind() ?? fail .Protocol) != .Number { fail .Protocol }
+    let value = schema_decimal(node.raw() ?? fail .Protocol) ?? fail .Protocol
+    if value.digits.is_empty() { return "0" }
+    if value.exponent < 0 || value.exponent + value.digits.len().to_i64() > 16 { fail .Protocol }
+    let digits = move value.digits
+    for _ in 0..value.exponent.to_u64() { digits.push("0") }
+    if digits.len() == 16 && digits > "9007199254740991" { fail .Protocol }
+    if value.negative { "-$digits" } else { move digits }
+}
+
+priv fn http_parameter(param: HttpParameter, node: std.json.Cursor, depth: u64 = 0) -> Option<str> fails { Error } {
+    if (node.kind() ?? fail .Protocol) == .Null { return .None }
+    if depth < param.path.len() {
+        let .Some(value) = node.get_field(param.path[depth]) ?? fail .Protocol else { return .None }
+        return http_parameter(param, value, depth + 1)?
+    }
+    let value = match param.kind {
+        "string" => http_encoded(node.as_str() ?? fail .Protocol)
+        "boolean" => if node.as_bool() ?? fail .Protocol { "true" } else { "false" }
+        _ => http_integer(node)?
+    }
+    .Some(value)
+}
+
+priv fn http_tool_headers(state: Http, params: std.json.Cursor, mut headers: Map<str, str>) fails { Error } {
+    let name = (params.field("name") ?? fail .Protocol).as_str() ?? fail .Protocol
+    if name.len() > HTTP_HEAD_LIMIT { fail .TooLarge }
+    headers.insert("Mcp-Name", http_encoded(name))
+    let .Some(fields) = state.parameters.get_view(name) else { return }
+    let .Some(args) = params.get_field("arguments") ?? fail .Protocol else { return }
+    for field in fields {
+        if http_parameter(field, args)? is .Some(value) {
+            headers.insert("Mcp-Param-${field.name}", value)
+        }
+    }
+}
+
+priv fn http_headers(state: Http, config: Config, version: str) -> Map<str, str> fails { Error } {
+    if config.headers.len() > 128 { fail .TooLarge }
+    for name in config.headers.keys_view() {
+        let key = std.text.ascii_lower_str(name)
+        if key.starts_with("mcp-") || key == "accept" || key == "content-type" || key == "last-event-id" { fail .InvalidConfig }
+    }
+    let headers = config.headers.clone()
+    if !version.is_empty() { headers.insert("MCP-Protocol-Version", version.clone()) }
+    if !state.session.is_empty() {
+        if config.url != state.session_url || version != LEGACY { fail .InvalidConfig }
+        headers.insert("Mcp-Session-Id", state.session.clone())
+    }
+    headers
+}

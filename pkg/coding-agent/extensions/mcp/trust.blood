@@ -1,0 +1,179 @@
+namespace coding_agent
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpApproval {
+    folder: str
+    file: str
+    digest: str
+}
+
+priv struct McpInput {
+    personal: Option<str> = .None
+    project: Option<str> = .None
+    approval: Option<McpApproval> = .None
+    location: str
+    revision: str = ""
+    warning: str = ""
+    folder: str = ""
+    file: str = ""
+}
+
+priv fn mcp_digest(text: str) -> str { std.enc.hex_32(std.hash.blake3(text)) }
+
+priv fn mcp_approvals(root: str) -> Map<str, McpApproval> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(text) = read_private("$root/mcp-trust.json")? else { return Map.new() }
+    let saved: Map<str, McpApproval> = Map.new()
+    let cursor = std.json.Cursor.new(text)
+    while (cursor.next_field() ?? fail .InvalidTrust) is .Some(field) {
+        let path = field.key_str() ?? fail .InvalidTrust
+        if !std.path.is_abs(path) || std.path.normalize(path) != path || saved.contains(path) { fail .InvalidTrust }
+        let record = field.value.decode<McpApproval>() ?? fail .InvalidTrust
+        saved.insert(move path, move record)
+    }
+    if !cursor.at_end() { fail .InvalidTrust }
+    move saved
+}
+
+priv fn mcp_directory(path: str) -> std.os.Fd needs { std.sys.Fs } fails { StorageError } {
+    let entry = std.sys.Fs.lstat(path) ?? fail .ConfigChanged
+    if entry.kind != .Dir || entry.file_id().is_none() { fail .ConfigChanged }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .ConfigChanged
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .ConfigChanged
+    if stat.kind != .Dir || stat.file_id() != entry.file_id() { fail .ConfigChanged }
+    move fd
+}
+
+priv fn mcp_directory_id(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { StorageError } {
+    let id = (std.sys.Fs.stat_fd(fd) ?? fail .ConfigChanged).file_id() ?? fail .ConfigChanged
+    "${id.dev}:${id.low}:${id.high}"
+}
+
+priv fn mcp_location(project: std.os.Fd, cwd: str) -> str needs { std.sys.Fs } fails { StorageError } {
+    mcp_digest("${mcp_directory_id(project)?}:$cwd")
+}
+
+priv fn mcp_project(mut input: McpInput, personal: std.sys.FileId, cwd: str, project: std.os.Fd, review: bool)
+    needs { std.sys.Fs } fails { StorageError } {
+    let path = "${directory_path(project)?}/.bd"
+    if !(std.sys.Fs.exists(path) ?? fail .StorageUnavailable) { return }
+    let folder = mcp_directory(path)?
+    defer std.sys.Fs.close_quiet(move folder)
+    let id = (std.sys.Fs.stat_fd(folder) ?? fail .ConfigChanged).file_id() ?? fail .ConfigChanged
+    if personal == id { return }
+    let file = "${directory_path(folder)?}/mcp.json"
+    let stat = std.sys.Fs.lstat(file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        _ => fail .StorageUnavailable
+    }
+    if stat.kind != .File || stat.nlink != 1 || stat.len > STORAGE_LIMIT { fail .UnsafePermissions }
+    let mount = skill_mount(project) ?? fail .ConfigChanged
+    if skill_mount(folder) != .Some(mount) { fail .ConfigChanged }
+    input.folder = mcp_digest("${input.location}:${mcp_directory_id(folder)?}")
+    input.file = mcp_digest("${stat.dev}:${stat.inode}:${stat.inode_hi}:${stat.changed.ns}")
+    if !review && !(input.approval is .Some(record) && record.folder == input.folder && record.file == input.file) { return }
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) ?? fail .ConfigChanged
+    defer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.stat_fd(fd) ?? fail .ConfigChanged) != stat || skill_mount(fd) != .Some(mount) { fail .ConfigChanged }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, STORAGE_LIMIT) ?? fail .StorageUnavailable
+    if (std.sys.Fs.lstat(file) ?? fail .ConfigChanged) != stat ||
+        (std.sys.Fs.lstat(path) ?? fail .ConfigChanged).file_id() != .Some(id) || project_location(project) != cwd {
+        fail .ConfigChanged
+    }
+    let text = bytes.to_str() ?? fail .InvalidSettings
+    if review || (input.approval is .Some(record) && record.digest == mcp_digest(text)) { input.project = .Some(move text) }
+}
+
+priv fn mcp_input(root: str, cwd: str, review: bool = false) -> McpInput needs { std.sys.Fs } fails { StorageError } {
+    if !std.path.is_abs(cwd) || std.path.normalize(cwd) != cwd { fail .ConfigChanged }
+    let project = mcp_directory(cwd)?
+    defer std.sys.Fs.close_quiet(move project)
+    if project_location(project) != cwd { fail .ConfigChanged }
+    let private_id = (std.sys.Fs.lstat("$root/.") ?? fail .StorageUnavailable).file_id() ?? fail .ConfigChanged
+    let input = McpInput {
+        location: mcp_location(project, cwd)?, personal: read_private("$root/mcp.json")?,
+        approval: mcp_approvals(root)?.lookup(cwd)
+    }
+    if (try mcp_project(mut input, private_id, cwd, project, review)) is .Err(e) {
+        if review { fail e }
+        input.warning = "Skipped unsafe project MCP settings. Check .bd/mcp.json."
+    } else if !input.file.is_empty() && input.project.is_none() {
+        input.warning = "Skipped project MCP settings. Review .bd/mcp.json and run bd mcp trust."
+    }
+    let revision: Vec<str> = [
+        "${private_id.dev}:${private_id.low}:${private_id.high}", input.location.clone(), input.folder.clone(), input.file.clone(),
+        input.warning.clone(), std.json.encode(input.approval), mcp_digest(std.json.encode(input.personal)), mcp_digest(std.json.encode(input.project))
+    ]
+    input.revision = mcp_digest(std.json.encode(revision))
+    move input
+}
+
+priv fn mcp_load(dir: str, cwd: str) -> McpSettings needs { std.sys.Fs, std.sys.Env } fails { StorageError } {
+    let lock = lock_dir(dir, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    mcp_settings(mcp_input(directory_path(lock)?, cwd)?)?
+}
+
+priv fn mcp_revision(dir: str, cwd: str) -> str needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    mcp_input(directory_path(lock)?, cwd)?.revision
+}
+
+priv fn mcp_save_approval(root: str, cwd: str, input: McpInput) needs { std.sys.Fs } fails { StorageError } {
+    let .Some(text) = input.project else { fail .InvalidTrust }
+    let saved = mcp_approvals(root)?
+    if saved.lookup(cwd) != input.approval { fail .ConfigChanged }
+    saved.insert(cwd.clone(), McpApproval { folder: input.folder.clone(), file: input.file.clone(), digest: mcp_digest(text) })
+    write_private("$root/mcp-trust.json", std.json.encode(saved), .TrustNotSynced)?
+}
+
+priv fn mcp_trust(dir: str, cwd: str, approve: bool, expected: str = "") needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let root = directory_path(lock)?
+    if !approve {
+        let saved = mcp_approvals(root)?
+        if saved.shift_remove(cwd).is_some() { write_private("$root/mcp-trust.json", std.json.encode(saved), .TrustNotSynced)? }
+        return
+    }
+    let input = mcp_input(root, cwd, true)?
+    if !expected.is_empty() && input.location != expected { fail .ConfigChanged }
+    let _ = mcp_file(input.project)?
+    mcp_save_approval(root, cwd, input)?
+}
+
+priv fn mcp_update(dir: str, cwd: str, server: McpServer, enabled: bool, exposure: McpExposure)
+    needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let root = directory_path(lock)?
+    let input = mcp_input(root, cwd)?
+    if server.revision != input.revision || !mcp_server_name(server.name) { fail .ConfigChanged }
+    let project = mcp_file(input.project)?
+    if project.servers.contains(server.name) != server.project { fail .ConfigChanged }
+    let file = if server.project { move project } else { mcp_file(input.personal)? }
+    let old = file.servers.get_view(server.name) ?? fail .ConfigChanged
+    let fields = mcp_object(old, 32) ?? fail .InvalidSettings
+    if enabled == server.enabled && exposure == server.exposure { return }
+    if enabled != server.enabled { fields.insert("enabled", .Bool { value: enabled }) }
+    if exposure != server.exposure { fields.insert("exposure", .Str { value: mcp_exposure_name(exposure) }) }
+    file.servers.insert(server.name.clone(), mcp_value(fields))
+    let json = mcp_render(move file)?
+    if !server.project {
+        if mcp_input(root, cwd)?.revision != input.revision { fail .ConfigChanged }
+        write_private("$root/mcp.json", json)?
+        return
+    }
+    let folder = mcp_directory("$cwd/.bd")?
+    defer std.sys.Fs.close_quiet(move folder)
+    if input.folder != mcp_digest("${input.location}:${mcp_directory_id(folder)?}") ||
+        mcp_input(root, cwd)?.revision != input.revision { fail .ConfigChanged }
+    write_private("${directory_path(folder)?}/mcp.json", json)?
+    let next = mcp_input(root, cwd, true)?
+    if next.folder != input.folder || next.project != .Some(json) || next.approval != input.approval || next.personal != input.personal {
+        fail .ConfigChanged
+    }
+    mcp_save_approval(root, cwd, next)?
+}

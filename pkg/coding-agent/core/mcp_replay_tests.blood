@@ -1,0 +1,61 @@
+namespace coding_agent
+
+test "MCP replay requires complete successful tool_search metadata, never a result's text" {
+    let docs = mcp_catalog(registry_docs(), [registry_tool("get_page")])
+    let id = docs.tools[0].identity.clone()
+    let output = mcp_tools_json(docs.tools)
+    let session = agent.Session.new("prompt")
+    let _ = session.submit("look up a page", false)
+    let call = ai.Call { call_id: "s", name: "tool_search", arguments: r#"{"query":"page"}"# }
+    session.reply(ai.Completion { text: "", calls: [call], usage: .None })
+    session.result(output.clone())
+    let prefix = ""
+    for i in 0..3 { prefix.push(journal_record(session_entry(session, Journal {}, Map.new(), "", i))) }
+    let legacy = "{\"type\":\"output\",\"call_id\":\"s\",\"output\":${std.json.encode(output)}}\n"
+    let old = replay_chat("today", session_path(decode_journal("$prefix$legacy")?))?
+    assert old.recovery.loaded.is_empty() && old.session.next() is .Idle
+    for status in [ToolStatus.Ok, .Error, .Interrupted, .Skipped] {
+        let info = ResultInfo { at: 3, status, truncated: false, loaded: [id.clone()] }
+        let record = journal_record(session_entry(session, Journal {}, Map.new(), "", 3, .Some(info)))
+        assert record.contains(id) == (status == .Ok)
+    }
+    for (status, truncated) in [(Option.Some(ToolStatus.Error), false), (.Some(.Skipped), false), (.Some(.Interrupted), false), (.None, false), (.Some(.Ok), true)] {
+        let record = journal_record(.Output { call_id: "s", output: output.clone(), status, truncated, loaded: [id.clone()] })
+        let replay = replay_chat("today", session_path(decode_journal("$prefix$record")?))?
+        assert replay.recovery.loaded.is_empty() && replay.session.next() is .Idle
+    }
+    let interrupted = replay_chat("today", session_path(decode_journal(prefix)?))?
+    assert interrupted.recovery.loaded.is_empty() && interrupted.session.next() is .Idle
+    assert interrupted.session.history[3] is .Output { call_id: "s", output: text } && text == agent.INTERRUPTED
+}
+
+test "MCP branch selection and fork prefixes replay only the chosen search IDs without redispatch" {
+    let docs = mcp_catalog(registry_docs(), [registry_tool("get_page"), registry_tool("search")])
+    let page = docs.tools[0].identity.clone()
+    let search = docs.tools[1].identity.clone()
+    let entries: Vec<SessionEntry> = [
+        .Message { role: .Developer, content: "old", images: [] }
+        .Message { role: .User, content: "find docs", images: [] }
+        .Call { call_id: "a", name: "tool_search", arguments: "{}" }
+        .Output { call_id: "a", output: "Error: opaque data", status: .Some(.Ok), loaded: [page.clone(), page.clone(), "bad"] }
+        .Call { call_id: "b", name: "mcp__docs__get_page", arguments: "{}" }
+        .Output { call_id: "b", output: "done", status: .Some(.Ok), loaded: [search.clone()] }
+        .Call { call_id: "c", name: "tool_search", arguments: "{}" }
+        .Output { call_id: "c", output: "opaque", status: .Some(.Ok), loaded: [search.clone()] }
+        .Branch { parent: 1 }
+        .Call { call_id: "d", name: "tool_search", arguments: "{}" }
+        .Output { call_id: "d", output: "opaque", status: .Some(.Ok), loaded: [search.clone()] }
+    ]
+    let (nodes, tip) = tree_nodes(entries)?
+    assert nodes[tip].line == 10
+    for (line, expected) in [(1u64, Vec.new<str>()), (3, [page.clone()]), (5, [page.clone()]), (7, [page.clone(), search.clone()]), (10, [search.clone()])] {
+        let branch = entries.clone()
+        branch.push(.Branch { parent: line })
+        let path = session_path(move branch)
+        let selected = replay_chat("current", path.clone())?
+        let copy = fork_prefix(entries[0], mut path)
+        let forked = replay_chat("current", session_path(decode_journal(copy)?))?
+        assert selected.recovery.loaded == expected && forked.recovery.loaded == expected
+        assert selected.session.next() is .Idle && forked.session.next() is .Idle
+    }
+}

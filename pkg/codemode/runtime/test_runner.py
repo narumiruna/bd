@@ -4,6 +4,7 @@ import struct
 import subprocess
 import sys
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -51,19 +52,24 @@ def finish(ptr=0, length=0):
     return f'(if (call $finish (i32.const {ptr}) (i32.const {length})) (then unreachable))'
 
 
-def guest(requests: list[dict], output: str | None = "verified") -> bytes:
+def guest(requests: list[dict | bytes], output: str | None = "verified", *, imports="", expected=()) -> bytes:
     data = bytearray()
     body = ""
-    for request in requests:
-        encoded = compact(request)
+    for i, request in enumerate(requests):
+        encoded = request if isinstance(request, bytes) else compact(request)
         body += call(len(encoded), len(data))
         data.extend(encoded)
+        if expected:
+            response = compact(expected[i])
+            body += f'(if (i32.ne (local.get $n) (i32.const {len(response)})) (then unreachable))'
+            for offset, byte in enumerate(response, OUT):
+                body += f'(if (i32.ne (i32.load8_u (i32.const {offset})) (i32.const {byte})) (then unreachable))'
     if output is None:
         body += f'(if (call $finish (i32.const {OUT}) (local.get $n)) (then unreachable))'
     else:
         body += finish(len(data), len(output.encode()))
         data.extend(output.encode())
-    return module(body, data)
+    return module(body, data, imports)
 
 
 def exchange(wasm, messages=b""):
@@ -74,7 +80,7 @@ def exchange(wasm, messages=b""):
             runner.main()
         else:
             runner.serve(wasm)
-    return [json.loads(line) for line in outgoing.getvalue().splitlines()]
+    return [json.loads(line, parse_float=Decimal) for line in outgoing.getvalue().splitlines()]
 
 
 class RuntimeTests(unittest.TestCase):
@@ -106,6 +112,19 @@ class RuntimeTests(unittest.TestCase):
                 events = exchange(wasm, reply(1, status, output, truncated))
                 result = compact({"status": status, "output": output, "truncated": truncated}).decode()
                 self.assertEqual(events, [{"op": "call", "id": 1, **request}, {"op": "done", "output": result}])
+
+    def test_nested_request_precision_and_framing(self):
+        raw = (b'\r\n { "args":\r\n {"name": "mcp__docs__get_page", "arguments": {"pages": [null,'
+               b'{"id": 123456789012345678901234567890, "values": [0.123456789012345678900, -0.00, 1e-999]},'
+               b'{"name":"a\\r\\nb"}]}},\n"name":"call_tool"\n}\r\n')
+        call_event, done = exchange(guest([raw]), reply())
+        self.assertEqual(call_event, {"op": "call", "id": 1, **json.loads(raw, parse_float=Decimal)})
+        values = call_event["args"]["arguments"]["pages"][1]["values"]
+        self.assertEqual([str(x) for x in values], ["0.123456789012345678900", "-0.00", "1E-999"])
+        self.assertEqual(done, {"op": "done", "output": "verified"})
+        for duplicate in [b'"\\u0069d":5, "id"', b'"id":null, "id"']:
+            bad = raw.replace(b'"id"', duplicate)
+            self.assertEqual(self.rejected(guest([bad])), "duplicate JSON key")
 
     def test_invalid_tool_requests(self):
         for raw in [b'\xff', b'', b'null', b'[]', b'{}', b'{"name":1,"args":{}}', b'{"name":"read","args":[]}',
@@ -215,6 +234,14 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(exchange(guest([READ] * 32), responses)[-1]["op"], "done")
         self.rejected(guest([READ] * 33), responses, calls=32)
 
+    def test_private_request_line_budget(self):
+        outgoing = io.BytesIO()
+        with patch.object(sys, "stdout", SimpleNamespace(buffer=outgoing)):
+            runner.send_line(b" " * (256 * 1024))
+            with self.assertRaisesRegex(runner.Failure, "host message too large"):
+                runner.send_line(b" " * (256 * 1024 + 1))
+        self.assertEqual(outgoing.getvalue(), b" " * (256 * 1024) + b"\n")
+
     def test_reply_budget(self):
         output = "x" * (CAP - len(reply()) + 1)
         wasm = guest([READ])
@@ -281,14 +308,18 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("secret", exchange(None, raw)[0]["output"])
 
     def test_probe(self):
-        with patch.object(sys, "argv", ["runner.py", "--probe"]), patch.object(sys, "stdout", Mock()) as stdout:
-            self.compiler.probe.return_value = True
-            self.assertEqual(runner.main(), 0)
-            self.compiler.probe.return_value = False
-            self.assertNotEqual(runner.main(), 0)
-            with patch.object(runner, "version", return_value="0"):
+        for mode in ["--probe", "--probe-v2"]:
+            with patch.object(sys, "argv", ["runner.py", mode]), patch.object(sys, "stdout", Mock()) as stdout:
+                self.compiler.probe.return_value = True
+                self.assertEqual(runner.main(), 0)
+                self.compiler.probe.return_value = False
                 self.assertNotEqual(runner.main(), 0)
-            self.assertFalse(stdout.mock_calls)
+                with patch.object(runner, "version", return_value="0"):
+                    self.assertNotEqual(runner.main(), 0)
+                with patch.object(self.compiler, "probe", lambda: True):
+                    self.assertEqual(runner.main(), 0 if mode == "--probe" else 1)
+                self.assertFalse(stdout.mock_calls)
+        self.compiler.compile_guest.assert_not_called()
 
 
 if __name__ == "__main__":

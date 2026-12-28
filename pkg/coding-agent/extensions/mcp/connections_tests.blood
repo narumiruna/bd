@@ -1,0 +1,235 @@
+namespace coding_agent
+
+priv const MCP_LINK_FIXTURE: str = r#"
+use strict;
+use IO::Socket::INET;
+use JSON::PP;
+$| = 1;
+alarm 30;
+open my $log, '>', $ARGV[0] or die;
+$log->autoflush(1);
+my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 8) or die;
+print 'http://127.0.0.1:', $server->sockport, "\n";
+my $json = JSON::PP->new->canonical;
+my $tool = {name=>'get_index', inputSchema=>{type=>'object', properties=>{page=>{type=>'integer'}}, required=>['page']}};
+my %lists;
+while (my $c = $server->accept) {
+    my ($verb, $path) = split ' ', scalar <$c>;
+    my ($len, $auth) = (0, '');
+    while (<$c>) {
+        last if /^\r?$/;
+        $len = $1 if /^Content-Length: (\d+)/i;
+        $auth = $1 if /^Authorization: (.*?)\r?$/i;
+    }
+    my $body = '';
+    while (length($body) < $len) { read($c, $body, $len - length($body), length($body)) or die }
+    my $msg = decode_json($body);
+    my ($method, $params) = @$msg{qw(method params)};
+    my $args = $method eq 'tools/call' ? " $params->{name} " . $json->encode($params->{arguments}) : '';
+    print $log "$path $method$args\n";
+    my $signed = $path eq '/logout' || ($path eq '/docs' && !$lists{$path});
+    die unless $auth eq ($signed ? 'Bearer FAKE-access' : '');
+    my $result = {resultType=>'complete'};
+    if ($method eq 'server/discover') {
+        $result->{capabilities} = {tools=>{}};
+        $result->{supportedVersions} = ['2026-07-28'];
+    } elsif ($method eq 'tools/list') {
+        my $second = ++$lists{$path} == 2;
+        if ($second && $path eq '/archive') {
+            print $c "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer scope=\"read\"\r\nContent-Length: 0\r\n\r\n";
+            close $c;
+            next;
+        }
+        $result->{tools} = $second && $path eq '/changing' ? [] : [$tool];
+        if ($second && $path =~ m{^/(logout|untrust|stop)$}) {
+            print "listing\n";
+            if ($path eq '/stop') {
+                my $n = read($c, my $rest, 1);
+                print "closed\n" if (defined($n) && !$n) || $!{ECONNRESET};
+                next;
+            }
+            die unless <STDIN> eq "resume\n";
+        }
+    } elsif ($method eq 'tools/call') {
+        $result->{content} = [{type=>'text', text=>"index from $path"}];
+    } else { die }
+    my $reply = $json->encode({jsonrpc=>'2.0', id=>$msg->{id}, result=>$result});
+    print $c "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ", length($reply), "\r\n\r\n$reply";
+    close $c;
+}
+"#
+
+priv fn link_fixture(log: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", MCP_LINK_FIXTURE, log.clone()])
+    cmd.env = .Some([])
+    cmd.cwd = "/"
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn link_line(mut child: std.sys.IoChild) -> str fails { std.sys.IoError, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    while !line.to_str()?.ends_with("\n") { assert child.read_stdout_within(mut line, 5_000_000_000)? > 0 }
+    line.to_str()?.trim()
+}
+
+priv fn link_app(home: str, base: str, names: [str]) -> App
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, StorageError } {
+    let app = sample_app()
+    app.dir = open_dir(home)?
+    app.config_path = app.dir.clone()
+    app.cwd = "${std.sys.Fs.resolve(home)?}/project"
+    std.sys.Fs.make_dir_all("${app.cwd}/.bd")?
+    let servers: Vec<str> = []
+    for name in names { servers.push("\"$name\":{\"url\":\"$base/$name\",\"exposure\":\"direct\"}") }
+    std.sys.write_text("${app.cwd}/.bd/mcp.json", "{\"mcpServers\":{${std.text.join(servers, ",")}}}")?
+    mcp_trust(app.dir, app.cwd, true)?
+    let settings = mcp_load(app.dir, app.cwd)?
+    mcp_start(mut app, move settings)
+    move app
+}
+
+priv fn link_login(dir: str, server: McpServer) needs { std.sys.Fs } fails { StorageError } {
+    let token = mcp_auth_sample(server)
+    token.expires_ms = std.u64.MAX
+    token.refresh = ""
+    mcp_auth_replace(dir, server, .None, .Some(move token))?
+}
+
+priv fn link_refresh(link: McpLink, dir: str, path: str, deadline: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    let result = link.live.with { mut live => try mcp_refresh_tools(link, mut live, dir, path, deadline) }
+    result?
+}
+
+priv fn link_declarations(mut app: App, links: [McpLink], deadline: u64) -> McpSnapshot
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error, StorageError, ai.Error } {
+    for i in 0..links.len() { link_refresh(links[i], app.dir, app.config_path, deadline)? }
+    assert mcp_collect(mut app, links)
+    let (_, offered) = model_tools(app, active_provider(app)?.model(app.settings.model)?)
+    assert offered.direct.len() == links.len()
+    move offered
+}
+
+priv fn link_call(server: str) -> ai.Call {
+    ai.Call { call_id: "index", name: "mcp__${server}__get_index", arguments: r#"{"page":42}"# }
+}
+
+test "MCP HTTP dispatch isolates a 401 and requires a fresh declaration after logout even for public tools" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["docs", "archive"])?
+        link_login(app.dir, app.mcp.settings.servers[0])?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let offered = link_declarations(mut app, links, deadline)?
+        let docs = link_call("docs")
+        let before = std.sys.Fs.read_text(log)?
+        assert (try mcp_perform(offered, links, docs, true, false, app.dir, app.config_path, 0)) is .Err(.Timeout)
+        assert mcp_dispatch(offered, links, docs, false, false, app.dir, app.config_path, deadline).status == .Error
+        let invalid = link_call("docs")
+        invalid.arguments = "{}"
+        assert mcp_dispatch(offered, links, invalid, true, false, app.dir, app.config_path, deadline).status == .Error
+        assert std.sys.Fs.read_text(log)? == before
+        let denied = mcp_dispatch(offered, links, link_call("archive"), true, false, app.dir, app.config_path, deadline)
+        assert denied.status == .Error && denied.output.contains(mcp_problem(.Unauthorized))
+        assert mcp_collect(mut app, links) && app.mcp.failures.contains("archive")
+        assert declared_mcp(available_tools(app)) == [docs.name.clone()]
+        mcp_logout(app.dir, app.mcp.settings.servers[0])?
+        assert (try mcp_perform(offered, links, docs, true, false, app.dir, app.config_path, deadline)) is .Err(.InvalidConfig)
+        assert mcp_collect(mut app, links) && !app.mcp.failures.contains("docs")
+        let (_, fresh) = model_tools(app, active_provider(app)?.model(app.settings.model)?)
+        assert fresh.direct.get(docs.name)? == offered.direct.get(docs.name)?
+        assert fresh.catalog.tools[0].generation != offered.catalog.tools[0].generation
+        let result = mcp_dispatch(fresh, links, docs, true, false, app.dir, app.config_path, deadline)
+        assert result.status == .Ok && result.output.contains("index from /docs")
+        let calls = std.sys.Fs.read_text(log)?.lines().filter { line => line.contains("tools/call") }
+        assert calls == [r#"/docs tools/call get_index {"page":42}"#]
+    }
+}
+
+test "MCP HTTP withdrawal and same-name reload never authorize an old declaration" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["changing"])?
+        let call = link_call("changing")
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let original = McpSnapshot {}
+        scope {
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            original = link_declarations(mut app, links, deadline)?
+            assert (try mcp_perform(original, links, call, true, false, app.dir, app.config_path, deadline)) is .Err(.InvalidConfig)
+            assert mcp_collect(mut app, links) && app.mcp.catalog.tools.is_empty() && app.mcp.failures.is_empty()
+            let restored = link_declarations(mut app, links, deadline)?
+            assert restored.direct == original.direct && restored.catalog.tools[0].generation != original.catalog.tools[0].generation
+            assert mcp_dispatch(original, links, call, true, false, app.dir, app.config_path, deadline).status == .Error
+            let file = "${app.cwd}/.bd/mcp.json"
+            std.sys.write_text(file, std.sys.Fs.read_text(file)?.replace("/changing", "/replacement"))?
+            mcp_trust(app.dir, app.cwd, true)?
+            mcp_validate_reload(mut app)
+            let before = std.sys.Fs.read_text(log)?
+            assert mcp_dispatch(restored, links, call, true, false, app.dir, app.config_path, deadline).status == .Error
+            assert std.sys.Fs.read_text(log)? == before
+        }
+        let .Some(next) = app.mcp.pending.take() else { assert false; return }
+        mcp_start(mut app, move next)
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let fresh = link_declarations(mut app, links, deadline)?
+        assert fresh.direct != original.direct
+        assert mcp_dispatch(original, links, call, true, false, app.dir, app.config_path, deadline).status == .Error
+        assert !std.sys.Fs.read_text(log)?.contains("tools/call")
+        let result = mcp_dispatch(fresh, links, call, true, false, app.dir, app.config_path, deadline)
+        assert result.status == .Ok && result.output.contains("index from /replacement")
+    }
+}
+
+test "MCP HTTP logout, revoked project approval and cancellation during re-list stop dispatch" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for action in ["logout", "untrust", "stop"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let log = home.join("requests")?
+            let child = link_fixture(log)?
+            defer child.abort()
+            let app = link_app(home.path(), link_line(mut child)?, [action.clone()])?
+            let server = app.mcp.settings.servers[0]
+            if action == "logout" { link_login(app.dir, server)? }
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            let offered = link_declarations(mut app, links, deadline)?
+            let call = link_call(action)
+            scope {
+                let worker = fork { mcp_dispatch(offered, links, call, true, false, app.dir, app.config_path, deadline) }
+                errdefer worker.cancel()
+                assert link_line(mut child)? == "listing"
+                if action == "stop" { worker.cancel() }
+                else {
+                    if action == "logout" { mcp_logout(app.dir, server)? }
+                    else { mcp_trust(app.dir, app.cwd, false)? }
+                    child.write_all("resume\n")?
+                    let result = worker.join_ok()
+                    let expected = if action == "logout" { mcp_problem(.Unauthorized) } else { mcp_problem(.InvalidConfig) }
+                    assert result.status == .Error && result.output.contains(expected)
+                }
+            }
+            if action == "stop" { assert link_line(mut child)? == "closed" && std.sys.Clock.now() < deadline }
+            assert links[0].live.with(|mut live| live.client.is_none() && live.auth.is_empty())
+            assert !std.sys.Fs.read_text(log)?.contains("tools/call")
+        }
+    }
+}

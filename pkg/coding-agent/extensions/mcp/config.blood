@@ -1,0 +1,286 @@
+namespace coding_agent
+
+priv const MCP_SERVER_LIMIT: u64 = 32
+
+priv struct McpIssue { message: str }
+
+priv struct McpFile {
+    root: Map<str, std.json.Value> = Map.new()
+    servers: Map<str, std.json.Value> = Map.new()
+}
+
+priv fn mcp_object(value: std.json.Value, limit: u64) -> Map<str, std.json.Value> fails { McpIssue } {
+    let .Object { keys, values } = value else { fail McpIssue { message: "Expected a JSON object." } }
+    if keys.len() > limit { fail McpIssue { message: "Too many settings." } }
+    let fields: Map<str, std.json.Value> = Map.new()
+    for i in 0..keys.len() {
+        if fields.contains(keys[i]) { fail McpIssue { message: "Duplicate setting." } }
+        fields.insert(keys[i].clone(), values[i].clone())
+    }
+    move fields
+}
+
+priv fn mcp_value(fields: Map<str, std.json.Value>) -> std.json.Value {
+    let obj = std.json.object()
+    fields.for_each { key, value => obj.push(key, value) }
+    obj.finish()
+}
+
+priv fn mcp_file(text: Option<str>) -> McpFile fails { StorageError } {
+    let .Some(json) = text else { return McpFile {} }
+    let root = mcp_object(std.json.Value.parse(json) ?? fail .InvalidSettings, 64) ?? fail .InvalidSettings
+    let entries = root.get_view("mcpServers") ?? fail .InvalidSettings
+    let servers = mcp_object(entries, MCP_SERVER_LIMIT) ?? fail .InvalidSettings
+    McpFile { root, servers }
+}
+
+priv fn mcp_render(move file: McpFile) -> str fails { StorageError } {
+    file.root.insert("mcpServers", mcp_value(file.servers))
+    let json = std.json.format_pretty_with(std.json.encode(file.root), std.json.PrettyOptions { max_output: STORAGE_LIMIT }) ?? fail .InvalidSettings
+    "$json\n"
+}
+
+priv fn mcp_exposure_name(value: McpExposure) -> str {
+    match value {
+        .Codemode => "codemode"
+        .Deferred => "deferred"
+        .Direct => "direct"
+        .Hidden => "hidden"
+    }
+}
+
+priv fn mcp_parse_exposure(value: str) -> McpExposure fails { McpIssue } {
+    match value {
+        "codemode" | "codemode-deferred" => .Codemode
+        "deferred" => .Deferred
+        "direct" => .Direct
+        "hidden" => .Hidden
+        _ => fail McpIssue { message: "Invalid tool exposure." }
+    }
+}
+
+priv fn mcp_pattern(pattern: str, name: str) -> bool {
+    let first = pattern.find("*") ?? return pattern == name
+    if !name.starts_with(pattern[0..first]) { return false }
+    let at = first
+    let part = first + 1
+    while (try pattern.find_from("*", part)) is .Ok(star) {
+        if part < star {
+            let found = name.find_from(pattern[part..star], at) ?? return false
+            at = found + (star - part)
+        }
+        part = star + 1
+    }
+    let suffix = pattern[part..]
+    suffix.len() <= name.len() - at && name.ends_with(suffix)
+}
+
+priv fn mcp_exposure(server: McpServer, name: str) -> McpExposure {
+    if server.overrides.lookup(name) is .Some(exact) { return exact }
+    for i in 0..server.overrides.len() {
+        if mcp_pattern(server.overrides.keys_view()[i], name) { return server.overrides.values_view()[i] }
+    }
+    server.exposure
+}
+
+priv fn mcp_server_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn mcp_plain(text: str) -> bool {
+    for c in text.chars() { if c < 32 || (c >= 127 && c <= 159) { return false } }
+    true
+}
+
+priv fn mcp_env_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 256 || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return false }
+    }
+    true
+}
+
+priv fn mcp_expand(text: str, resolve: bool) -> str needs { std.sys.Env } fails { McpIssue } {
+    if text.trim().starts_with("!") { fail McpIssue { message: "Command substitution is not supported." } }
+    let out = ""
+    let at: u64 = 0
+    while (try text.find_from(r"${", at)) is .Ok(start) {
+        out.push(text[at..start])
+        let end = text.find_from("}", start + 2) ?? fail McpIssue { message: "Incomplete environment reference." }
+        let name = text[start + 2..end]
+        if !mcp_env_name(name) { fail McpIssue { message: "Invalid environment reference." } }
+        if resolve {
+            let value = std.sys.Env.var_non_empty(name) ?? fail McpIssue { message: "Missing environment variable." }
+            out.push(value)
+        } else { out.push(text[start..end + 1]) }
+        if out.len() > 65536 { fail McpIssue { message: "Environment value too large." } }
+        at = end + 1
+    }
+    out.push(text[at..])
+    if out.contains("\x00") || out.len() > 65536 { fail McpIssue { message: "Invalid environment value." } }
+    move out
+}
+
+priv fn mcp_header_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 256 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && std.bytes.find_byte(b"!#$%&'*+-.^_`|~", 0, 15, b) == 15 { return false }
+    }
+    if name.starts_with("mcp-") || name.starts_with("proxy-") { return false }
+    match name {
+        "host" | "content-length" | "transfer-encoding" | "connection" | "accept" | "content-type" |
+        "last-event-id" | "expect" | "te" | "trailer" | "upgrade" => false
+        _ => true
+    }
+}
+
+priv fn mcp_variables(mut server: McpServer, value: std.json.Value, headers: bool, resolve: bool)
+    needs { std.sys.Env } fails { McpIssue } {
+    let fields = mcp_object(value, 128)?
+    let seen: Set<str> = Set.new()
+    let total: u64 = 0
+    for i in 0..fields.len() {
+        let key = fields.keys_view()[i].clone()
+        if headers {
+            let name = std.text.ascii_lower_str(key)
+            if !mcp_header_name(name) || !seen.insert(move name) { fail McpIssue { message: "Invalid or duplicate HTTP header." } }
+        } else if !mcp_env_name(key) { fail McpIssue { message: "Invalid environment key." } }
+        let text = fields.values_view()[i].as_str_view() ?? fail McpIssue { message: "Expected string values in env or headers." }
+        let expanded = mcp_expand(text, resolve)?
+        total += expanded.len() + key.len()
+        if total > 131072 { fail McpIssue { message: "Environment or headers too large." } }
+        if headers {
+            for c in expanded.chars() {
+                if c < 32 || c > 126 { fail McpIssue { message: "Invalid HTTP header value." } }
+            }
+            server.config.headers.insert(move key, move expanded)
+        } else { server.config.env.push("$key=$expanded") }
+    }
+}
+
+priv fn mcp_effective(file: McpFile, project: McpFile, name: str) -> Map<str, std.json.Value> fails { McpIssue } {
+    let .Some(value) = project.servers.get_view(name) else {
+        return mcp_object(file.servers.get_view(name) ?? fail McpIssue { message: "Missing server." }, 32)?
+    }
+    let overlay = mcp_object(value, 32)?
+    if overlay.contains("command") || overlay.contains("url") || overlay.contains("type") { return move overlay }
+    let base = file.servers.get_view(name) ?? fail McpIssue { message: "Project override has no user server." }
+    let merged = mcp_object(base, 32)?
+    for key in overlay.keys_view() {
+        if key != "enabled" && key != "exposure" && key != "toolExposure" {
+            fail McpIssue { message: "Invalid project override." }
+        }
+    }
+    overlay.for_each { key, item => merged.insert(key.clone(), item.clone()) }
+    move merged
+}
+
+priv fn mcp_server_fields(mut server: McpServer, fields: Map<str, std.json.Value>, resolve: bool)
+    needs { std.sys.Env } fails { McpIssue } {
+    let stdio = fields.contains("command")
+    if stdio == fields.contains("url") { fail McpIssue { message: "Specify either command or url." } }
+    if fields.get_view("enabled") is .Some(value) {
+        server.enabled = value.as_bool() ?? fail McpIssue { message: "Expected a boolean for enabled." }
+    }
+    for i in 0..fields.len() {
+        let item: view std.json.Value = fields.values_view()[i]
+        match fields.keys_view()[i] {
+            "enabled" => ()
+            "type" => {
+                let kind = item.as_str() ?? ""
+                if (stdio && kind != "stdio") || (!stdio && kind != "http" && kind != "streamable-http") {
+                    fail McpIssue { message: "Invalid transport type." }
+                }
+            }
+            "command" => {
+                let command = item.as_str() ?? ""
+                if command.trim().is_empty() || command.starts_with("!") || !mcp_plain(command) {
+                    fail McpIssue { message: "Expected a single executable." }
+                }
+                server.config.command = move command
+            }
+            "args" if stdio => {
+                let args = std.json.decode<Vec<str>>(item.encode()) ?? fail McpIssue { message: "Expected an array of arguments." }
+                for arg in args { if arg.contains("\x00") { fail McpIssue { message: "Invalid argument." } } }
+                server.config.args = move args
+            }
+            "env" if stdio => ()
+            "url" => {
+                let url = item.as_str() ?? ""
+                if !mcp_client.valid_url(url) { fail McpIssue { message: "Expected HTTPS or loopback HTTP." } }
+                server.config.url = move url
+            }
+            "headers" if !stdio => ()
+            "oauth" if !stdio => {
+                let oauth = mcp_object(item, 1)?
+                let id = oauth.get_view("clientId") ?? fail McpIssue { message: "Expected oauth.clientId." }
+                let client = id.as_str() ?? ""
+                if client.trim().is_empty() || client.len() > 512 || !mcp_plain(client) { fail McpIssue { message: "Invalid OAuth client ID." } }
+                server.client_id = move client
+            }
+            "timeout" => {
+                let seconds = item.as_u64() ?? 0
+                if seconds == 0 || seconds > 86400 { fail McpIssue { message: "Expected timeout in seconds (1-86400)." } }
+                server.config.timeout_ms = seconds * 1000
+            }
+            "description" => {
+                let text = item.as_str() ?? fail McpIssue { message: "Expected a description string." }
+                if !mcp_plain(text) || text.len() > 1024 { fail McpIssue { message: "Invalid description." } }
+                server.description = move text
+            }
+            "exposure" => server.exposure = mcp_parse_exposure(item.as_str() ?? "")?
+            "toolExposure" => {
+                let overrides = mcp_object(item, 256)?
+                for j in 0..overrides.len() {
+                    let pattern: view str = overrides.keys_view()[j]
+                    if pattern.is_empty() || pattern.len() > 256 || !mcp_plain(pattern) { fail McpIssue { message: "Invalid tool pattern." } }
+                    let value = mcp_parse_exposure(overrides.values_view()[j].as_str() ?? "")?
+                    server.overrides.insert(pattern.to_owned(), value)
+                }
+            }
+            _ => fail McpIssue { message: "Unsupported server setting for this transport." }
+        }
+    }
+    let variable = if stdio { "env" } else { "headers" }
+    if fields.get_view(variable) is .Some(values) {
+        let expand = resolve && server.enabled
+        mcp_variables(mut server, values, !stdio, expand)?
+    }
+}
+
+priv fn mcp_settings(input: McpInput) -> McpSettings needs { std.sys.Env } fails { StorageError } {
+    let user = mcp_file(input.personal)?
+    let project = mcp_file(input.project)?
+    let settings = McpSettings { warning: input.warning.clone(), revision: input.revision.clone() }
+    let names: Vec<str> = []
+    for name in user.servers.keys_view() { names.push(name.clone()) }
+    for name in project.servers.keys_view() { if !user.servers.contains(name) { names.push(name.clone()) } }
+    if names.len() > MCP_SERVER_LIMIT { fail .InvalidSettings }
+    for name in names {
+        let local = project.servers.contains(name)
+        let server = McpServer { name: name.clone(), identity: "", revision: input.revision.clone(), project: local }
+        if !mcp_server_name(name) {
+            server.name = "<invalid>"
+            server.problem = "Invalid server name."
+        } else {
+            try {
+                let fields = mcp_effective(user, project, name)?
+                server.identity = mcp_digest(std.json.encode<Vec<str>>([input.location.clone(), name.clone(), "$local", std.json.encode(fields)]))
+                mcp_server_fields(mut server, fields, true)?
+            } catch {
+                McpIssue { message } => {
+                    server.config = mcp_client.Config {}
+                    server.problem = move message
+                }
+            }
+        }
+        settings.servers.push(move server)
+    }
+    move settings
+}

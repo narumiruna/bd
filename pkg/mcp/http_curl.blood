@@ -1,0 +1,164 @@
+namespace mcp_client
+
+priv const HTTP_HEAD_LIMIT: u64 = 64 * 1024
+
+pub fn valid_url(url: str) -> bool {
+    if url.len() > 8192 { return false }
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { return false }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c < 33 || c > 126 || c == '\\' || c == '"' || c == '#' { return false }
+    }
+    let start: u64 = if secure { 8 } else { 7 }
+    let end = std.num.min(url.find_from("/", start) ?? url.len(), url.find_from("?", start) ?? url.len())
+    let host = url[start..end]
+    let split = if host.starts_with("[") { (host.find("]") ?? return false) + 1 } else { host.find(":") ?? host.len() }
+    if split == 0 || split > 253 { return false }
+    if split < host.len() {
+        if host.byte(split) != ':' { return false }
+        let port = host[split + 1..host.len()]
+        if port.is_empty() || port.len() > 5 { return false }
+        for i in 0..port.len() { if !std.text.is_ascii_digit(port.byte(i)) { return false } }
+        let n = std.num.parse_u64(port) ?? return false
+        if n == 0 || n > 65535 { return false }
+    }
+    let name = host[0..split].clone()
+    if name.starts_with("[") {
+        let ip = std.sys.Ipv6Addr.parse(name[1..split - 1]) ?? return false
+        return secure || ip == std.sys.Ipv6Addr.LOCALHOST
+    }
+    if !secure {
+        if std.text.eq_ignore_ascii_case(name, "localhost") { return true }
+        let ip = std.sys.Ipv4Addr.parse(name) ?? return false
+        return ip.octets()[0] == 127
+    }
+    for part in name.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        for i in 0..part.len() {
+            if !std.text.is_ascii_alnum(part.byte(i)) && part.byte(i) != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn http_token(name: str) -> bool {
+    if name.is_empty() { return false }
+    let extra = b"!#$%&'*+-.^_`|~"
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && std.bytes.find_byte(extra, 0, extra.len(), c) == extra.len() { return false }
+    }
+    true
+}
+
+priv fn http_visible(value: str, spaces: bool) -> bool {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if spaces && (c == ' ' || c == '\t') { continue }
+        if c < 33 || c > 126 { return false }
+    }
+    true
+}
+
+priv fn http_quote(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
+}
+
+priv fn http_input(method: str, url: str, headers: Map<str, str>, body: str) -> str fails { Error } {
+    if !valid_url(url) || (method != "GET" && method != "POST" && method != "DELETE") { fail .InvalidConfig }
+    if body.len() > RPC_LIMIT || headers.len() > 128 { fail .TooLarge }
+    if body.contains("\u{0}") || (method != "POST" && !body.is_empty()) { fail .InvalidConfig }
+    let input = "request = \"$method\"\nheader = \"Expect:\"\n"
+    let seen: Set<str> = Set.new()
+    for name in headers.keys_view() {
+        let value = headers.get(name) ?? fail .InvalidConfig
+        if name.len() + value.len() > HTTP_HEAD_LIMIT { fail .TooLarge }
+        let key = std.text.ascii_lower_str(name)
+        if !http_token(name) || !http_visible(value, true) || !seen.insert(key.clone()) { fail .InvalidConfig }
+        if key.starts_with("proxy-") || key is "host" | "connection" | "content-length" | "expect" | "te" | "trailer" | "transfer-encoding" | "upgrade" {
+            fail .InvalidConfig
+        }
+        let field = if value.is_empty() { "$name;" } else { "$name: ${http_quote(value)}" }
+        input.push("header = \"$field\"\n")
+        if input.len() > HTTP_HEAD_LIMIT { fail .TooLarge }
+    }
+    if method == "POST" { input.push("data-raw = \"${http_quote(body)}\"\n") }
+    input.push("url = \"$url\"\n")
+    if input.len() > RPC_LIMIT { fail .TooLarge }
+    input
+}
+
+priv fn http_command(secure: bool, budget: u64) -> std.sys.Command {
+    let cmd = std.sys.argv_command([
+        "/usr/bin/curl", "-q", "--silent", "--no-buffer", "--include", "--globoff", "--http1.1",
+        "--proto", if secure { "=https" } else { "=http" }, "--max-filesize", "$RPC_LIMIT", "--config", "-"
+    ])
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = budget
+    cmd
+}
+
+priv fn http_io(kind: std.sys.IoKind) -> Error {
+    if std.tasks.scope_cancelled() { return .Cancelled }
+    if kind is .TimedOut { .Timeout } else { .Unavailable }
+}
+
+priv fn http_write(mut child: std.sys.IoChild, input: [u8], deadline: u64) needs { std.sys.Clock } fails { Error } {
+    let sent: u64 = 0
+    while sent < input.len() {
+        let left = remaining(deadline)?
+        let step = child.write_some(input[sent..input.len()]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(left, 250_000).to_i64() })
+                continue
+            }
+            e => fail http_io(e.kind)
+        }
+        sent += step
+    }
+}
+
+priv fn http_transfer(method: str, url: str, headers: Map<str, str>, body: str, mut stream: HttpStream)
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    let input = http_input(method, url, headers, body)?
+    let _ = remaining(stream.idle)?
+    let cmd = http_command(url.starts_with("https://"), remaining(stream.deadline)?)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail http_io(e.kind) }
+    let bytes = std.bytes.Bytes.new()
+    try {
+        http_write(mut child, input, stream.idle)?
+        child.close_stdin()
+        stream.sent = true
+        loop {
+            let left = remaining(stream.idle)?
+            let step = child.read_stdout_within(mut bytes, left) catch { e => fail http_io(e.kind) }
+            let _ = remaining(stream.idle)?
+            if step == 0 { break }
+            if http_feed(mut stream, bytes.view_of())? {
+                child.abort()
+                return
+            }
+        }
+    } catch { e => { child.abort(); fail e } }
+    let status = child.wait() catch { e => fail http_io(e.kind) }
+    let _ = remaining(stream.idle)?
+    match status {
+        .Code(0) => {}
+        .Code(28) => fail .Timeout
+        .Code(63) => fail .TooLarge
+        _ => fail .Unavailable
+    }
+    if stream.start == 0 || stream.sse { fail .Protocol }
+    stream.response.body = bytes.to_str_range(stream.start, bytes.len()) ?? fail .Protocol
+}
+
+priv fn http_request(method: str, url: str, headers: Map<str, str>, body: str, deadline: u64) -> HttpResponse
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    let stream = HttpStream { deadline, idle: deadline }
+    http_transfer(method, url, headers, body, mut stream)?
+    stream.response
+}

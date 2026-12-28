@@ -15,6 +15,7 @@ pub struct Tool {
     pub parameters: Vec<str>
     // Strict schemas require all keys. Optional values use null on the wire.
     pub types: Map<str, ParameterType> = Map.new()
+    pub schema: str = ""
 }
 
 @derive(Eq)
@@ -37,7 +38,8 @@ priv struct Function {
     kind: str = "function"
     name: str
     description: str
-    parameters: Parameters
+    @std.Json(raw: true)
+    parameters: str
     @std.Json(omit_empty)
     strict: Option<bool> = .Some(true)
 }
@@ -86,7 +88,59 @@ priv struct Property {
     choices: Option<Vec<str>> = .None
 }
 
+priv fn google_schema(schema: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
+    if depth > 32 { return false }
+    let fields = schema
+    while fields.next_field()? is .Some(field) {
+        match field.key_str()? {
+            "properties" => {
+                let properties = field.value
+                while properties.next_field()? is .Some(prop) {
+                    if !google_schema(prop.value, depth + 1)? { return false }
+                }
+            }
+            "items" => if !google_schema(field.value, depth + 1)? { return false }
+            "additionalProperties" => {
+                if field.value.kind()? == .Object {
+                    if !google_schema(field.value, depth + 1)? { return false }
+                } else { let _ = field.value.as_bool()? }
+            }
+            "anyOf" => {
+                let choices = field.value
+                while choices.next_elem()? is .Some(choice) {
+                    if !google_schema(choice, depth + 1)? { return false }
+                }
+            }
+            "type" | "description" | "title" | "required" | "enum" | "minimum" | "maximum" | "minItems" | "maxItems" => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+pub fn supports_tool(model: Model, tool: Tool) -> bool {
+    if tool.schema.is_empty() { return true }
+    if !tool.parameters.is_empty() || !tool.types.is_empty() || tool.schema.len() > 131072 { return false }
+    let schema = document(tool.schema) ?? return false
+    let fields = schema
+    let keys = Set.new<str>()
+    while (fields.next_field() ?? return false) is .Some(field) {
+        if !keys.insert(field.key_str() ?? return false) { return false }
+    }
+    if (schema.opt_str("type") ?? return false) != .Some("object") { return false }
+    match model.api {
+        "google-generative-ai" | "google-vertex" | "google-interactions" => google_schema(schema, 0) ?? false
+        "anthropic-messages" | "mistral-conversations" | "pi-messages" | "bedrock-converse-stream" | "openai-completions" => true
+        _ => responses_api(model.api)
+    }
+}
+
 priv fn function(tool: Tool) -> Function {
+    if !tool.schema.is_empty() {
+        return Function {
+            name: tool.name.clone(), description: tool.description.clone(), parameters: tool.schema.clone(), strict: .Some(false)
+        }
+    }
     let properties: Map<str, Property> = Map.new()
     for name in tool.parameters {
         let property = match tool.types.lookup(name) {
@@ -115,7 +169,7 @@ priv fn function(tool: Tool) -> Function {
     Function {
         name: tool.name.clone()
         description: tool.description.clone()
-        parameters: Parameters { properties, required: tool.parameters.clone() }
+        parameters: std.json.encode(Parameters { properties, required: tool.parameters.clone() })
     }
 }
 
@@ -153,6 +207,7 @@ priv fn string_array(value: std.json.Cursor, fields: Option<Vec<str>>) -> str fa
 pub fn validate_call(tools: [Tool], call: Call) -> Map<str, str> fails { Error } {
     for tool in tools {
         if tool.name != call.name { continue }
+        if !tool.schema.is_empty() { fail .InvalidResponse }
         let args: Map<str, str> = Map.new()
         let cursor = std.json.Cursor.new(call.arguments)
         while (cursor.next_field() ?? fail .InvalidResponse) is .Some(field) {

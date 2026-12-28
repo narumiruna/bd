@@ -1,0 +1,261 @@
+namespace mcp_client
+
+priv const MODERN: str = "2026-07-28"
+priv const LEGACY: str = "2025-11-25"
+priv const CLIENT_INFO: str = r#"{"name":"bd","version":"1"}"#
+priv const RPC_LIMIT: u64 = 8 * 1024 * 1024
+
+priv struct Protocol {
+    rpc: jsonrpc.Client = jsonrpc.Client.new()
+    version: str = MODERN
+    token: u64 = 0
+    subscription: i64 = 0
+    listening: bool = false
+    cancelled_probe: i64 = 0
+    changed: bool = false
+}
+
+priv struct Exchange {
+    method: str = ""
+    id: i64 = 0
+    token: u64 = 0
+    progress: Option<f64> = .None
+    timeout: u64 = 0
+    deadline: u64 = 0
+    idle: u64 = 0
+    messages: u64 = 0
+    bytes: u64 = 0
+    reply: str = ""
+}
+
+priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .Timeout }
+    deadline - now
+}
+
+priv fn reset_idle(mut request: Exchange) needs { std.sys.Clock } {
+    request.idle = std.num.min(request.deadline, std.sys.Clock.now().saturating_add(request.timeout))
+}
+
+priv fn rpc_begin(mut protocol: Protocol, mut request: Exchange, fields: str) -> str fails { Error } {
+    if request.method == "notifications/initialized" { return protocol.rpc.notify_no_params(request.method) }
+    let params = "{"
+    if request.method == "initialize" {
+        params.push("\"protocolVersion\":\"$LEGACY\",\"clientInfo\":$CLIENT_INFO,\"capabilities\":{}")
+    } else {
+        params.push("\"_meta\":{")
+        if protocol.version == MODERN {
+            params.push("\"io.modelcontextprotocol/protocolVersion\":\"$MODERN\",")
+            params.push("\"io.modelcontextprotocol/clientInfo\":$CLIENT_INFO,\"io.modelcontextprotocol/clientCapabilities\":{}")
+        }
+        if request.method == "tools/list" || request.method == "tools/call" {
+            if protocol.version == MODERN { params.push(",") }
+            protocol.token += 1
+            request.token = protocol.token
+            params.push("\"progressToken\":${request.token}")
+        }
+        params.push("}")
+        if !fields.is_empty() { params.push(","); params.push(fields) }
+    }
+    params.push("}")
+    let buf = std.bytes.Bytes.new()
+    let id = protocol.rpc.call_raw_into(request.method, .Some(params), mut buf) ?? fail .Protocol
+    request.id = id.as_i64() ?? fail .Protocol
+    buf.to_str() ?? fail .Protocol
+}
+
+priv fn rpc_unique(node: std.json.DocNode) fails { Error } {
+    if node.is_object() {
+        let keys: Vec<str> = []
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            keys.push(field.key_str())
+            rpc_unique(field.value)?
+        }
+        keys.sort()
+        for i in 1..keys.len() { if keys[i - 1] == keys[i] { fail .Protocol } }
+    } else if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) { rpc_unique(item)? }
+    }
+}
+
+priv fn rpc_raw(node: std.json.DocNode) -> str fails { Error } {
+    std.text.from_utf8_slice(node.raw_bytes()) ?? fail .Protocol
+}
+
+priv fn rpc_string(node: std.json.DocNode, key: str) -> str fails { Error } {
+    let field = node.get(key) ?? fail .Protocol
+    field.as_str() ?? fail .Protocol
+}
+
+priv fn rpc_flag(node: std.json.DocNode, key: str) -> bool fails { Error } {
+    let .Some(field) = node.get(key) else { return false }
+    field.as_bool() ?? fail .Protocol
+}
+
+priv fn Exchange.advance(mut request: Exchange, params: std.json.DocNode) needs { std.sys.Clock } {
+    if request.token == 0 || !request.reply.is_empty() { return }
+    let token = params.get("progressToken") ?? return
+    if token.as_u64() != .Some(request.token) { return }
+    let progress = params.get("progress") ?? return
+    let value = progress.as_f64() ?? return
+    if request.progress is .Some(last) && value <= last { return }
+    request.progress = .Some(value)
+    reset_idle(mut request)
+}
+
+priv fn Protocol.notice(mut protocol: Protocol, mut request: Exchange, method: str, root: std.json.DocNode)
+    needs { std.sys.Clock } fails { Error } {
+    let .Some(params) = root.get("params") else {
+        if method == "notifications/tools/list_changed" { protocol.changed = true }
+        return
+    }
+    if !params.is_object() { fail .Protocol }
+    let subscription: Option<std.json.DocNode> = if params.get("_meta") is .Some(meta) {
+        meta.get("io.modelcontextprotocol/subscriptionId")
+    } else { .None }
+    if subscription is .Some(id) && (protocol.subscription == 0 || id.as_i64() != .Some(protocol.subscription)) { return }
+    match method {
+        "notifications/tools/list_changed" => {
+            if subscription.is_none() || protocol.listening { protocol.changed = true }
+        }
+        "notifications/subscriptions/acknowledged" => {
+            if subscription.is_none() { return }
+            let filter = params.get("notifications") ?? fail .Protocol
+            protocol.listening = rpc_flag(filter, "toolsListChanged")?
+        }
+        "notifications/cancelled" => {
+            let id = params.get("requestId") ?? return
+            if protocol.subscription != 0 && id.as_i64() == .Some(protocol.subscription) {
+                let _ = protocol.rpc.cancel(.Int(protocol.subscription))
+                protocol.subscription = 0
+                protocol.listening = false
+            }
+        }
+        "notifications/progress" => request.advance(params)
+        _ => {}
+    }
+}
+
+priv fn rpc_receive(mut protocol: Protocol, mut request: Exchange, raw: [u8]) -> Option<str>
+    needs { std.sys.Clock } fails { Error } {
+    request.messages += 1
+    request.bytes += raw.len()
+    if request.messages > 1024 || request.bytes > RPC_LIMIT { fail .TooLarge }
+    let doc = std.json.Doc.parse_bytes_with(raw, std.json.ParseOptions { max_depth: 64, surrogates: .Reject }) ?? fail .Protocol
+    let root = doc.root()
+    if !root.is_object() { fail .Protocol }
+    rpc_unique(root)?
+    if root.get("method").is_some() {
+        if root.get("result").is_some() || root.get("error").is_some() { fail .Protocol }
+        let incoming = jsonrpc.parse_request_view(raw) ?? fail .Protocol
+        let method = incoming.method_str() ?? fail .Protocol
+        if incoming.id is .Some(key) {
+            if protocol.version == MODERN || key.is_null() { fail .Protocol }
+            let buf = std.bytes.Bytes.new()
+            let id = key.to_id() ?? fail .Protocol
+            if method == "ping" {
+                jsonrpc.encode_result_raw_into(id, "{}", mut buf) ?? fail .Protocol
+            } else {
+                jsonrpc.encode_error_into(id, jsonrpc.RpcError.method_not_found(), mut buf)
+            }
+            return .Some(buf.to_str() ?? fail .Protocol)
+        }
+        protocol.notice(mut request, method, root)?
+        return .None
+    }
+    let id = (root.get("id") ?? fail .Protocol).as_i64() ?? fail .Protocol
+    if id <= 0 { fail .Protocol }
+    if id == protocol.cancelled_probe {
+        let _ = jsonrpc.parse_response_view(raw) ?? fail .Protocol
+        protocol.cancelled_probe = 0
+        return .None
+    }
+    protocol.rpc.receive_with(raw) { _ => () } ?? fail .Protocol
+    if id == protocol.subscription {
+        protocol.subscription = 0
+        protocol.listening = false
+    } else {
+        if id != request.id || !request.reply.is_empty() { fail .Protocol }
+        request.reply = std.text.from_utf8_slice(raw) ?? fail .Protocol
+    }
+    .None
+}
+
+priv fn rpc_result(doc: std.json.Doc, method: str, stdio: bool) fails { Error } {
+    let root = doc.root()
+    if root.get("error") is .Some(error) {
+        if method == "server/discover" {
+            let code = (error.get("code") ?? fail .Protocol).as_i64() ?? fail .Protocol
+            if !stdio || code is -32020 | -32021 | -32022 { fail .Protocol }
+        }
+        fail .Remote
+    }
+    let result = root.get("result") ?? fail .Protocol
+    if !result.is_object() { fail .Protocol }
+    if result.get("resultType") is .Some(kind) {
+        match kind.as_str() {
+            .Some("complete") => {}
+            .Some("input_required") if method == "tools/call" => fail .Remote
+            _ => fail .Protocol
+        }
+    }
+}
+
+priv fn capabilities(doc: std.json.Doc, modern: bool) -> (bool, bool) fails { Error } {
+    let result = doc.root().get("result") ?? fail .Protocol
+    if modern {
+        let versions = result.get("supportedVersions") ?? fail .Protocol
+        if !versions.is_array() { fail .Protocol }
+        let found = false
+        let items = versions.elems()
+        while items.next(versions) is .Some(item) {
+            if (item.as_str() ?? fail .Protocol) == MODERN { found = true }
+        }
+        if !found { fail .Protocol }
+    } else if rpc_string(result, "protocolVersion")? != LEGACY { fail .Protocol }
+    let caps = result.get("capabilities") ?? fail .Protocol
+    if !caps.is_object() { fail .Protocol }
+    let .Some(tools) = caps.get("tools") else { return (false, false) }
+    if !tools.is_object() { fail .Protocol }
+    (true, rpc_flag(tools, "listChanged")?)
+}
+
+priv fn collect_page(doc: std.json.Doc, mut tools: Vec<Tool>, mut names: Set<str>) -> Option<str> fails { Error } {
+    let result = doc.root().get("result") ?? fail .Protocol
+    let page = result.get("tools") ?? fail .Protocol
+    if !page.is_array() { fail .Protocol }
+    if tools.len() + page.len() > 1024 { fail .TooLarge }
+    let items = page.elems()
+    while items.next(page) is .Some(item) {
+        let name = rpc_string(item, "name")?
+        if name.is_empty() || !names.insert(name.clone()) { fail .Protocol }
+        let input = item.get("inputSchema") ?? fail .Protocol
+        if !input.is_object() { fail .Protocol }
+        let description = if item.get("description") is .Some(text) { text.as_str() ?? fail .Protocol } else { "" }
+        let tool = Tool { name, description, input_schema: rpc_raw(input)? }
+        if item.get("outputSchema") is .Some(output) {
+            if !output.is_object() { fail .Protocol }
+            tool.output_schema = .Some(rpc_raw(output)?)
+        }
+        tools.push(move tool)
+    }
+    if result.get("nextCursor") is .Some(next) { return .Some(next.as_str() ?? fail .Protocol) }
+    .None
+}
+
+priv fn call_result(doc: std.json.Doc) -> CallResult fails { Error } {
+    let result = doc.root().get("result") ?? fail .Protocol
+    let content = result.get("content") ?? fail .Protocol
+    if !content.is_array() { fail .Protocol }
+    let items = content.elems()
+    while items.next(content) is .Some(item) {
+        if rpc_string(item, "type")? == "text" { let _ = rpc_string(item, "text")? }
+    }
+    let call = CallResult { content: rpc_raw(content)?, is_error: rpc_flag(result, "isError")? }
+    if result.get("structuredContent") is .Some(data) { call.structured_content = .Some(rpc_raw(data)?) }
+    call
+}

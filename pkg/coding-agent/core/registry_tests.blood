@@ -1,0 +1,224 @@
+namespace coding_agent
+
+priv fn registry_docs() -> McpServer {
+    let docs = McpServer { name: "docs", identity: "fixture-id", description: "Documentation reference" }
+    docs.overrides.insert("get_*", .Deferred)
+    docs.overrides.insert("get_index", .Direct)
+    docs.overrides.insert("delete_*", .Hidden)
+    move docs
+}
+
+priv fn registry_tool(name: str, description: str = "") -> mcp_client.Tool {
+    mcp_client.Tool { name: name.clone(), description: description.clone(), input_schema: r#"{"type":"object"}"# }
+}
+
+test "MCP registry uses original names for exposure, keeps direct tools searchable and hides withdrawn tools" {
+    let docs = registry_docs()
+    let catalog = mcp_catalog(docs, [registry_tool("search"), registry_tool("get_page"), registry_tool("delete_page"), registry_tool("get_index")])
+    assert catalog.unsupported == 0 && catalog.tools.len() == 3
+    assert catalog.tools[0].name == "mcp__docs__get_index" && catalog.tools[0].exposure == .Direct
+    assert catalog.tools[1].name == "mcp__docs__get_page" && catalog.tools[1].exposure == .Deferred
+    assert catalog.tools[2].name == "mcp__docs__search" && catalog.tools[2].exposure == .Codemode
+    assert catalog.tools[2].server == "docs" && catalog.tools[2].tool.name == "search"
+    assert mcp_find(catalog, "INDEX") == [catalog.tools[0].clone()]
+    assert mcp_find(catalog, "page") == [catalog.tools[1].clone()]
+    assert mcp_find(catalog, "delete").is_empty()
+    assert mcp_find(mcp_catalog(docs, [registry_tool("search")]), "page").is_empty()
+    docs.name = "other"
+    let other = mcp_catalog(docs, [registry_tool("search")])
+    assert other.tools[0].name == "mcp__other__search" && other.tools[0].identity != catalog.tools[2].identity
+    docs.enabled = false
+    assert mcp_catalog(docs, [registry_tool("search")]) == McpCatalog {}
+}
+
+test "MCP registry aliases are stable across normalization collisions, list reordering and removal" {
+    let server = registry_docs()
+    let head = std.text.repeat("part_", 42)
+    let tools: Vec<mcp_client.Tool> = []
+    for name in ["get-page", "get.page", "get_page", "get__page", "_get_page", "get_page_", "GET_page", "雪", "${head}a", "${head}b"] {
+        tools.push(registry_tool(name))
+    }
+    let one = mcp_catalog(server, [registry_tool("get-page")])
+    let reserved = one.tools[0].name.strip_prefix("mcp__docs__")?
+    tools.push(registry_tool(reserved))
+    let catalog = mcp_catalog(server, tools)
+    assert catalog.tools.len() == tools.len() && catalog.unsupported == 0
+    let reversed: Vec<mcp_client.Tool> = []
+    for i in 0..tools.len() { reversed.push(tools[tools.len() - 1 - i].clone()) }
+    assert mcp_catalog(server, reversed) == catalog
+    for i in 0..catalog.tools.len() {
+        let entry = catalog.tools[i]
+        assert entry.name.len() <= 64 && entry.name.split("__").len() == 3 && !entry.name.contains("___")
+        for j in 0..entry.name.len() {
+            let b = entry.name.byte(j)
+            assert std.text.is_ascii_alnum(b) || b == '_'
+        }
+        if i > 0 { assert std.bytes.cmp(catalog.tools[i - 1].name, entry.name) == .Less }
+        let alone = mcp_catalog(server, [entry.tool.clone()])
+        assert alone.tools[0] == entry
+    }
+    assert one.tools[0].exposure == .Codemode
+    let dotted = mcp_catalog(server, [registry_tool("get.page")])
+    assert dotted.tools[0].identity != one.tools[0].identity
+}
+
+test "MCP source aliases stay independent of versions, normalized tool names and other servers" {
+    let server = registry_docs()
+    let first = mcp_catalog(server, [registry_tool("a__search"), registry_tool("_search")])
+    let aliases: Set<str> = Set.new()
+    for entry in first.tools { assert aliases.insert(entry.name.clone()) }
+    let sources: Set<str> = Set.new()
+    let long = std.text.repeat("a", 96)
+    for name in ["docs_", "docs__a", "docs-a", "docs_a", "${long}b", "${long}c"] {
+        server.name = name.clone()
+        let catalog = mcp_catalog(server, [registry_tool("search")])
+        let entry = catalog.tools[0]
+        assert entry.server == name && entry.source == entry.name.strip_suffix("__search")?
+        assert aliases.insert(entry.name.clone()) && sources.insert(entry.source.clone())
+    }
+    server.name = "docs-a"
+    let hashed = mcp_catalog(server, [registry_tool("search")])
+    server.name = hashed.tools[0].source.strip_prefix("mcp__")?.clone()
+    let reserved = mcp_catalog(server, [registry_tool("search")])
+    assert reserved.tools[0].source != hashed.tools[0].source
+    server.name = "${long}_private"
+    let short = mcp_catalog(server, [registry_tool("search")])
+    assert !short.tools[0].source.contains("private") && mcp_find(short, "private").is_empty()
+}
+
+test "MCP version digests bind the effective exposure, original metadata, schemas and server without changing aliases" {
+    let server = registry_docs()
+    let tool = registry_tool("search", "Search guides")
+    let base = mcp_catalog(server, [tool.clone()])
+    let identities: Set<str> = Set.new()
+    for i in 0..6 {
+        if i == 1 { server.identity = "replacement" }
+        if i == 2 { server.exposure = .Direct }
+        if i == 3 { tool.description = "Search references" }
+        if i == 4 { tool.input_schema = r#"{"type":"object","additionalProperties":false}"# }
+        if i == 5 { tool.output_schema = .Some(r#"{"type":"array"}"#) }
+        let catalog = mcp_catalog(server, [tool.clone()])
+        let entry = catalog.tools[0]
+        assert entry.name == base.tools[0].name && entry.source == base.tools[0].source
+        assert entry.identity.len() == 64 && identities.insert(entry.identity.clone())
+        for j in 0..entry.identity.len() { assert std.text.is_ascii_hexdigit(entry.identity.byte(j)) }
+    }
+}
+
+test "MCP registry rejects every ambiguous duplicate and invalid schema but counts no hidden tools" {
+    let server = registry_docs()
+    let invalid = mcp_client.Tool { name: "invalid", input_schema: r#"{"type":"string"}"# }
+    let hidden = mcp_client.Tool { name: "delete_all", input_schema: "null" }
+    let duplicate = mcp_client.Tool { name: "duplicate", input_schema: "null" }
+    let output = registry_tool("output")
+    output.output_schema = .Some(r#"{},"extra":true"#)
+    let catalog = mcp_catalog(server, [registry_tool("valid"), invalid, hidden, duplicate, registry_tool("duplicate"), output,
+        registry_tool(""), registry_tool(" \t"), registry_tool("broken\u{0}name"), registry_tool(std.text.repeat("x", 1025))])
+    assert catalog.tools.len() == 1 && catalog.tools[0].tool.name == "valid" && catalog.unsupported == 8
+    let empty = mcp_catalog(server, [registry_tool("delete_page")])
+    assert empty == McpCatalog {}
+    assert mcp_summary(empty).is_empty()
+    assert mcp_namespaces(empty) == r#"{"namespaces":[]}"# && mcp_tools_json(empty.tools) == r#"{"tools":[]}"#
+}
+
+test "MCP registry enforces per-source tool and data limits" {
+    let server = registry_docs()
+    let tools: Vec<mcp_client.Tool> = []
+    for i in 0..1025 { tools.push(registry_tool("t$i")) }
+    let too_many = mcp_catalog(server, tools)
+    assert too_many.tools.is_empty() && too_many.unsupported == tools.len()
+    tools.clear()
+    let description = std.text.repeat("d", 4096)
+    for i in 0..520 { tools.push(registry_tool("t$i", description)) }
+    let large = mcp_catalog(server, tools)
+    assert !large.tools.is_empty() && large.tools.len() * description.len() < 2 * 1024 * 1024
+    assert large.tools.len() + large.unsupported == tools.len()
+}
+
+test "MCP search requires only a string query, deduplicates words and ranks at most eight visible tools" {
+    let search = [mcp_search_tool()]
+    let call = ai.Call { name: "tool_search", call_id: "1", arguments: r#"{"query":"page"}"# }
+    assert ai.validate_call(search, call)?.get("query")? == "page"
+    for arguments in ["{}", r#"{"query":0}"#, r#"{"query":"page","server":"docs"}"#] {
+        call.arguments = arguments.clone()
+        assert (try ai.validate_call(search, call)).is_err()
+    }
+    let tools: Vec<mcp_client.Tool> = []
+    for i in 0..10 { tools.push(registry_tool("part_$i", "common")) }
+    tools.push(registry_tool("part_x", "unique café"))
+    let catalog = mcp_catalog(registry_docs(), tools)
+    let hits = mcp_find(catalog, "common UNIQUE")
+    assert hits.len() == 8 && hits[0].tool.name == "part_x"
+    for i in 1..8 { assert hits[i].tool.name == "part_${i - 1}" }
+    assert mcp_find(catalog, "COMMON_common.unique") == hits
+    assert mcp_find(catalog, "CAFÉ")[0].tool.name == "part_x"
+    assert mcp_find(catalog, "REFERENCE").len() == 8
+    for query in ["", "! _ -", "nowhere", std.text.repeat("common ", 600)] { assert mcp_find(catalog, query).is_empty() }
+}
+
+test "MCP BM25 uses original name terms, frequency and document length" {
+    let long = "${std.text.repeat("prefix_", 20)}tailword"
+    let catalog = mcp_catalog(registry_docs(), [
+        registry_tool("a", "topic and many other irrelevant words to dilute the match")
+        registry_tool("b", "topic")
+        registry_tool("c", "topic topic")
+        registry_tool(long)
+    ])
+    let ranked = mcp_find(catalog, "Topic")
+    assert ranked.len() == 3 && ranked[0].tool.name == "c" && ranked[1].tool.name == "b" && ranked[2].tool.name == "a"
+    assert mcp_find(catalog, "TAILWORD")[0].tool.name == long
+}
+
+test "MCP discovery exposes only escaped public fields and original nested schemas" {
+    let server = registry_docs()
+    server.config.env = ["FIXTURE=private-value"]
+    server.config.headers.insert("X-Fixture", "private-value")
+    server.config.command = "private-command"
+    server.description = "Look up \"manuals\" <tools>"
+    let page = registry_tool("get_page", "Read \"docs\"\n雪")
+    page.input_schema = r#"{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"}}}}"#
+    let output = r#"{"type":"array","examples":[9007199254740993]}"#
+    page.output_schema = .Some(output.clone())
+    let catalog = mcp_catalog(server, [page.clone(), registry_tool("search"), registry_tool("delete_page")])
+    catalog.tools[0].generation = 987654321
+    let namespaces = mcp_namespaces(catalog)
+    let sources = std.json.Cursor.new(namespaces).field("namespaces")?.decode<Vec<McpNamespace>>()?
+    assert sources.len() == 1 && sources[0].name == "mcp__docs" && sources[0].description == server.description && sources[0].count == 2
+    let listed = mcp_tools_json(catalog.tools)
+    let labels = std.json.Cursor.new(listed).field("tools")?.decode<Vec<McpToolLabel>>()?
+    assert labels.len() == 2 && labels[0].name == "mcp__docs__get_page" && labels[0].description == page.description
+    assert !listed.contains("Schema") && !listed.contains("manuals")
+    let description = mcp_describe(catalog.tools[0])
+    let doc = std.json.Cursor.new(description)
+    assert doc.field("name")?.as_str()? == labels[0].name && doc.field("description")?.as_str()? == page.description
+    assert std.text.from_utf8_slice(doc.field("inputSchema")?.raw()?)? == page.input_schema
+    assert std.text.from_utf8_slice(doc.field("outputSchema")?.raw()?)? == output
+    assert !mcp_describe(catalog.tools[1]).contains("outputSchema")
+    let summary = mcp_summary(catalog)
+    assert summary.contains("untrusted data") && summary.contains("manuals") && !summary.contains("<tools>") && !summary.contains("get_page")
+    for text in [summary, namespaces, listed, description] {
+        for private in ["private-value", "private-command", "fixture-id", "delete_page", "987654321", catalog.tools[0].identity.clone()] {
+            assert !text.contains(private)
+        }
+    }
+    assert mcp_find(catalog, "private").is_empty()
+}
+
+test "MCP namespace prompts bound UTF-8 summaries and complete source records, never tool descriptions" {
+    let catalog = McpCatalog {}
+    let docs = registry_docs()
+    docs.description = "${std.text.repeat("雪", 100)}omitted"
+    for i in 0..32 {
+        docs.name = "docs$i"
+        let source = mcp_catalog(docs, [registry_tool("search", "not-in-prompt")])
+        catalog.tools.push(source.tools[0].clone())
+    }
+    let prompt = mcp_summary(catalog)
+    assert prompt.len() <= 4096 && prompt.contains("mcp__docs0") && prompt.contains("雪…")
+    assert !prompt.contains("omitted") && !prompt.contains("not-in-prompt")
+    let lines = prompt.lines()
+    for i in 1..lines.len() {
+        let row = std.json.decode<McpNamespace>(lines[i])?
+        assert row.description.len() <= 256 && row.count == 1
+    }
+}

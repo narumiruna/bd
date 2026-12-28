@@ -1,0 +1,214 @@
+namespace coding_agent
+
+priv const MCP_USAGE: str = r#"Usage: bd mcp add NAME [--exposure MODE] [--env KEY=VALUE]... -- COMMAND [ARGS...]
+       bd mcp add NAME [--exposure MODE] [--header KEY=VALUE]... --url URL
+       bd mcp remove NAME
+       bd mcp list [--json]
+       bd mcp login NAME | logout NAME
+       bd mcp trust | untrust
+
+Add and remove edit ~/.bd/mcp.json. Modes: codemode (default), deferred, direct, hidden.
+Use a quoted reference such as 'Authorization=Bearer ${DOCS_TOKEN}' instead of a secret.
+List connects to enabled servers. Login requires a terminal.
+Review .bd/mcp.json before trust: it permits programs, network access and environment references.
+"#
+
+@derive(std.Json)
+priv struct McpListItem {
+    name: str
+    source: str
+    enabled: bool
+    exposure: str
+    status: str
+    tools: u64 = 0
+    problem: str = ""
+}
+
+@derive(std.Json)
+priv struct McpList {
+    servers: Vec<McpListItem> = []
+    warning: str = ""
+}
+
+priv fn mcp_key_value(mut fields: Map<str, std.json.Value>, arg: str) fails { McpIssue } {
+    let at = arg.find("=") ?? fail McpIssue { message: "Expected KEY=VALUE." }
+    let name = arg[0..at]
+    if name.is_empty() || fields.contains(name) { fail McpIssue { message: "Invalid or repeated key." } }
+    fields.insert(name.clone(), .Str { value: arg[at + 1..].clone() })
+}
+
+priv fn mcp_add_args(args: Vec<str>) -> std.json.Value needs { std.sys.Env } fails { McpIssue } {
+    let fields: Map<str, std.json.Value> = Map.new()
+    let env: Map<str, std.json.Value> = Map.new()
+    let headers: Map<str, std.json.Value> = Map.new()
+    let i: u64 = 3
+    while i < args.len() {
+        let value = args.get_cloned(i + 1) ?? fail McpIssue { message: "Missing option value or executable." }
+        match args[i] {
+            "--" => {
+                fields.insert("command", .Str { value: move value })
+                if i + 2 < args.len() {
+                    let rest = std.json.Value.parse(std.json.encode(args.slice(i + 2, args.len()))) ?? fail McpIssue { message: "Invalid arguments." }
+                    fields.insert("args", move rest)
+                }
+                break
+            }
+            "--env" => mcp_key_value(mut env, value)?
+            "--header" => mcp_key_value(mut headers, value)?
+            "--url" if !fields.contains("url") => fields.insert("url", .Str { value: move value })
+            "--exposure" if !fields.contains("exposure") => fields.insert("exposure", .Str { value: move value })
+            _ => fail McpIssue { message: "Unknown or repeated option." }
+        }
+        i += 2
+    }
+    if !env.is_empty() { fields.insert("env", mcp_value(env)) }
+    if !headers.is_empty() { fields.insert("headers", mcp_value(headers)) }
+    let server = McpServer { name: args[2].clone(), identity: "" }
+    mcp_server_fields(mut server, fields, false)?
+    mcp_value(fields)
+}
+
+priv fn mcp_edit_user(dir: str, name: str, move entry: Option<std.json.Value>) needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = "${directory_path(lock)?}/mcp.json"
+    let old = read_private(path)?
+    let file = mcp_file(old)?
+    if move entry is .Some(item) {
+        if file.servers.contains(name) || file.servers.len() >= MCP_SERVER_LIMIT { fail .InvalidSettings }
+        file.servers.insert(name.clone(), move item)
+    } else if file.servers.shift_remove(name).is_none() { fail .InvalidSettings }
+    let json = mcp_render(move file)?
+    if read_private(path)? != old { fail .ConfigChanged }
+    write_private(path, json)?
+}
+
+priv fn mcp_cli_current(dir: str, path: str, cwd: str, server: McpServer) -> bool needs { std.sys.Fs } {
+    (try check_config_path(dir, path)).is_ok() && (mcp_revision(dir, cwd) ?? return false) == server.revision
+}
+
+priv fn mcp_probe_tools(dir: str, path: str, cwd: str, server: McpServer, end: u64) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    let now = std.sys.Clock.now()
+    if now >= end { fail .Timeout }
+    let deadline = std.num.min(end, now.saturating_add(1_000_000 * std.num.min(server.config.timeout_ms, 10_000)))
+    if !mcp_cli_current(dir, path, cwd, server) { fail .InvalidConfig }
+    let config = mcp_authorize(dir, server, deadline)?
+    if !mcp_cli_current(dir, path, cwd, server) { fail .InvalidConfig }
+    let client = mcp_client.connect(config, deadline)?
+    defer client.close()
+    if !mcp_cli_current(dir, path, cwd, server) { fail .InvalidConfig }
+    let tools = client.list_tools(deadline)?
+    let count: u64 = 0
+    for tool in tools { if mcp_exposure(server, tool.name) != .Hidden { count += 1 } }
+    count
+}
+
+priv fn mcp_cli_list(dir: str, path: str, cwd: str, settings: McpSettings, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let listing = McpList { warning: settings.warning.clone() }
+    let code: u8 = 0
+    let end = std.sys.Clock.now().saturating_add(60_000_000_000)
+    for server in settings.servers {
+        let item = McpListItem {
+            name: server.name.clone(), source: if server.project { "project" } else { "user" },
+            enabled: server.enabled, exposure: mcp_exposure_name(server.exposure), status: "disabled"
+        }
+        if !server.problem.is_empty() {
+            item.status = "invalid"
+            item.problem = server.problem.clone()
+        } else if server.enabled {
+            match try mcp_probe_tools(dir, path, cwd, server, end) {
+                .Ok(n) => { item.status = "connected"; item.tools = n }
+                .Err(e) => { item.status = "failed"; item.problem = "$e" }
+            }
+        }
+        if !item.problem.is_empty() { code = 1 }
+        listing.servers.push(move item)
+    }
+    if json {
+        std.sys.Stdio.write_out("${std.json.encode(listing)}\n") ?? return 1
+    } else {
+        if !listing.warning.is_empty() { std.sys.Stdio.eprintln(listing.warning) }
+        for item in listing.servers {
+            let detail = if item.problem.is_empty() { "${item.tools} tools" } else { item.problem.clone() }
+            std.sys.Stdio.write_out("${item.name} (${item.source}, ${item.exposure}) ${item.status}: $detail\n") ?? return 1
+        }
+    }
+    code
+}
+
+priv fn mcp_cli_run(args: Vec<str>, dir: str, path: str, project: std.os.Fd) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty }
+    fails { StorageError } {
+    let cwd = project_location(project)
+    if cwd.is_empty() { fail .ConfigChanged }
+    match args[1] {
+        "add" | "remove" => {
+            let entry: Option<std.json.Value> = if args[1] == "add" {
+                .Some(mcp_add_args(args) catch { McpIssue { message } => { std.sys.Stdio.eprintln(message); return 2 } })
+            } else { .None }
+            mcp_edit_user(dir, args[2], move entry) catch {
+                StorageError.InvalidSettings => {
+                    std.sys.Stdio.eprintln("Cannot edit ~/.bd/mcp.json. Check the file, server name and 32-server limit. Add does not replace a server.")
+                    return 1
+                }
+                e => fail e
+            }
+            return 0
+        }
+        "trust" | "untrust" => { mcp_trust(dir, cwd, args[1] == "trust", mcp_location(project, cwd)?)?; return 0 }
+        _ => {}
+    }
+    let settings = mcp_load(dir, cwd)?
+    if project_location(project) != cwd { fail .ConfigChanged }
+    if args[1] == "list" { return mcp_cli_list(dir, path, cwd, settings, args.len() == 3) }
+    for server in settings.servers {
+        if server.name != args[2] { continue }
+        if !server.problem.is_empty() || server.config.url.is_empty() { break }
+        if !mcp_cli_current(dir, path, cwd, server) { fail .ConfigChanged }
+        if args[1] == "logout" { mcp_logout(dir, server)?; return 0 }
+        if server.enabled { return mcp_login_cli(dir, server) }
+    }
+    std.sys.Stdio.eprintln("Choose a configured HTTP server. Login requires an enabled server.")
+    1
+}
+
+priv fn mcp_cli(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } {
+    if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+        std.sys.Stdio.write_out(MCP_USAGE) ?? return 1
+        return 0
+    }
+    let valid = args.len() >= 2 && match args[1] {
+        "add" => args.len() >= 5 && mcp_server_name(args[2])
+        "remove" | "login" | "logout" => args.len() == 3 && mcp_server_name(args[2])
+        "list" => args.len() == 2 || (args.len() == 3 && args[2] == "--json")
+        "trust" | "untrust" => args.len() == 2
+        _ => false
+    }
+    if !valid { std.sys.Stdio.eprintln(MCP_USAGE); return 2 }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { std.sys.Stdio.eprintln("Set HOME to use ~/.bd."); return 1 }
+    try {
+        let path = open_dir(home)?
+        let config = mcp_directory(path)?
+        defer std.sys.Fs.close_quiet(move config)
+        let dir = "${directory_path(config)?}/."
+        check_config_path(dir, path)?
+        let project = mcp_directory(".")?
+        defer std.sys.Fs.close_quiet(move project)
+        mcp_cli_run(args, dir, path, project)?
+    } catch {
+        e => {
+            let message = match e {
+                .InvalidSettings => "Invalid MCP settings. Check mcpServers in mcp.json."
+                .InvalidTrust => "Check .bd/mcp.json and ~/.bd/mcp-trust.json before approving this project."
+                .ConfigChanged => "MCP settings or project directory changed. Check the paths and try again."
+                .InvalidAuth => "Invalid MCP credentials. Check ~/.bd/mcp-auth.json."
+                _ => storage_message(e)
+            }
+            std.sys.Stdio.eprintln(message)
+            1
+        }
+    }
+}

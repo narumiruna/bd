@@ -123,13 +123,17 @@ Read `answers` by question name. A `.Bool` answer gives a probability. A `.Choic
 
 ## Function calls
 
-Use `ai.respond(model, credential, input, tools)` for one chat request with tools. Each [`ai.Tool`](../pkg/ai/tools.blood) has a name, description, and ordered list of required parameter names. Arguments form a flat object. Each parameter is a string by default. For example:
+Use `ai.respond(model, credential, input, tools)` for one chat request with tools. For flat arguments, give each [`ai.Tool`](../pkg/ai/tools.blood) a name, description, and ordered list of required parameter names. Each parameter is a string by default. For example:
 
 ```blood
 let tools = [ai.Tool { name: "read", description: "Read a project file", parameters: ["path"] }]
 let input: Vec<ai.Item> = [.Message(ai.Message { role: .User, content: "Read README.md" })]
 let reply = ai.respond(model, credential, input, tools)?
 ```
+
+For a nested JSON Schema, set `parameters: []`, leave `types` empty, and set `schema` to the original JSON object text. Use an object root (`"type":"object"`) of at most 128 KiB. Check each declaration with `ai.supports_tool(model, tool)` after a model change. The Google adapters accept a conservative subset: object properties, additional properties, array items, required fields, types, titles, descriptions, enums, numeric bounds, array length bounds and `anyOf`. Unsupported declarations fail request preparation instead of silently dropping constraints. The check is local. It does not verify provider or account support.
+
+Dynamic declarations do not opt into strict mode. They preserve optional fields and explicit nulls. The host must validate `ai.Call.arguments` against the original schema before dispatch. `ai.validate_call` only accepts the flat format and rejects dynamic declarations.
 
 Use the same `ai.ToolMode` in `ai.fits(model, input, tools, effort, mode)` and `ai.respond(model, credential, input, tools, fit_history, effort, mode)`. This replaces the trailing `disable_tools` and `multiple_calls` flags:
 
@@ -169,4 +173,4 @@ tool.types.insert("apply", .Boolean)
 
 For an array of positive integers, use `tool.types.insert("to", .PositiveIntegerArray)` with `to` in `parameters`. Each item must be a JSON integer greater than zero that fits in a `u64`. Decode the returned JSON text with `std.json.decode<Vec<u64>>(raw)?`. Check length and uniqueness in the tool if required.
 
-A reply can contain text, calls, or both. Keep assistant text in the history. For one reply, append all `.Call` items first, then one matching `.Output { call_id, output }` or `.ImageOutput { call_id, output, image }` per call. A new call after a result starts a separate tool round. Gemini and Mistral can omit IDs; use the IDs returned in `Completion.calls` for the results. If Bedrock or Gemini requires a different ID format, the adapter assigns distinct IDs and matches each result to its call. Before dispatch, use `ai.validate_call(tools, call)` to check the name, argument types, and exact keys. Return a tool error for invalid arguments or a denied call. The library does not execute tools. See [the agent loop](../pkg/agent/loop.blood) and [the coding tools](../pkg/coding-agent/core/tools.blood).
+A reply can contain text, calls, or both. Keep assistant text in the history. For one reply, append all `.Call` items first, then one matching `.Output { call_id, output }` or `.ImageOutput { call_id, output, image }` per call. A new call after a result starts a separate tool round. Gemini and Mistral can omit IDs; use the IDs returned in `Completion.calls` for the results. If Bedrock or Gemini requires a different ID format, the adapter assigns distinct IDs and matches each result to its call. For flat arguments, use `ai.validate_call(tools, call)` before dispatch to check the name, argument types, and exact keys. Return a tool error for invalid arguments or a denied call. The library does not execute tools. See [the agent loop](../pkg/agent/loop.blood) and [the coding tools](../pkg/coding-agent/core/tools.blood).

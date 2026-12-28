@@ -51,11 +51,24 @@ def receive(limit, keys):
 
 
 def send(obj):
-    line = encode(obj)
+    send_line(encode(obj))
+
+
+def send_line(line):
     if len(line) > 256 * 1024:
         raise Failure("host message too large")
     sys.stdout.buffer.write(line + b"\n")
     sys.stdout.buffer.flush()
+
+
+def call_line(raw, call_id):
+    request = decode(raw, {"name", "args"})
+    if not isinstance(request["name"], str) or not isinstance(request["args"], dict):
+        raise Failure("invalid tool request")
+    encode(request)
+    header = encode({"op": "call", "id": call_id})
+    fields = raw.lstrip()[1:].translate(None, b"\r\n")
+    return header[:-1] + b"," + fields
 
 
 def check_range(size, ptr, length):
@@ -94,12 +107,10 @@ class Bridge:
         if cap < MAX_REPLY:
             raise Failure("guest reply buffer too small")
         region(caller, out, cap)
-        request = decode(read(caller, ptr, length), {"name", "args"})
-        if not isinstance(request["name"], str) or not isinstance(request["args"], dict):
-            raise Failure("invalid tool request")
+        line = call_line(read(caller, ptr, length), self.calls + 1)
         self.calls += 1
         self.request_bytes += length
-        send({"op": "call", "id": self.calls, **request})
+        send_line(line)
         reply = receive(MAX_REPLY, {"id", "status", "output", "truncated"})
         if (type(reply["id"]) is not int or reply.pop("id") != self.calls
                 or reply["status"] not in ("ok", "error", "skipped", "interrupted")
@@ -223,7 +234,8 @@ def limit_resources():
 
 
 def main():
-    probe = sys.argv[1:] == ["--probe"]
+    extended = sys.argv[1:] == ["--probe-v2"]
+    probe = extended or sys.argv[1:] == ["--probe"]
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import compiler
@@ -232,7 +244,8 @@ def main():
             raise Failure("unsupported Wasmtime version")
         if probe:
             with engine():
-                return 0 if compiler.probe() else 1
+                ready = compiler.probe(extended=True) if extended else compiler.probe()
+                return 0 if ready else 1
         if len(sys.argv) != 1:
             return 1
         request = receive(128 * 1024, {"code", "auto"})

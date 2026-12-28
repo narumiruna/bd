@@ -1,0 +1,236 @@
+namespace coding_agent
+
+priv const MCP_AUTH_FIXTURE: str = r#"
+use strict;
+use IO::Socket::INET;
+use JSON::PP;
+use Digest::SHA qw(sha256_base64);
+$| = 1;
+alarm 30;
+my $listener = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 8, Proto => 'tcp') or die;
+my $base = 'http://127.0.0.1:' . $listener->sockport;
+my $redirect = 'http://127.0.0.1:8765/callback';
+print "$base\n";
+my $count = 0;
+sub decode {
+    my $value = shift;
+    $value =~ tr/+/ /;
+    $value =~ s/%([0-9a-fA-F]{2})/chr(hex($1))/ge;
+    return $value;
+}
+while (my $c = $listener->accept) {
+    my ($method, $path) = split ' ', scalar <$c>;
+    my $size = 0;
+    while (<$c>) {
+        last if /^\r?$/;
+        die if /^(Authorization|X-Private):/i;
+        $size = $1 if /^Content-Length: (\d+)/i;
+    }
+    my $body = '';
+    while (length($body) < $size) { read($c, $body, $size - length($body), length($body)) or die }
+    my ($status, $header, $reply) = (200, '', {});
+    if ($path eq '/stall') {
+        print "pending\n";
+        my $n = read($c, my $rest, 1);
+        print "closed\n" if defined($n) && $n == 0;
+        close $c;
+        next;
+    }
+    if ($path =~ m{^/(docs|fallback|wrong|plain|missing|cross|mismatch)$}) {
+        die unless $method eq 'POST' && decode_json($body)->{method} eq 'server/discover';
+        $status = 401;
+        $header = qq{WWW-Authenticate: Bearer resource_metadata="$base/meta$path", scope="docs:read"\r\n} unless $path eq '/fallback';
+    } elsif ($path =~ m{^/meta(/\w+)$}) {
+        $reply = {resource => "$base$1", authorization_servers => ["$base/issuer$1"], scopes_supported => ['admin']};
+        $reply->{resource} = "$base/unrelated" if $1 eq '/mismatch';
+    } elsif ($path eq '/.well-known/oauth-protected-resource') {
+        $reply = {resource => $base, authorization_servers => ["$base/tenant"], scopes_supported => ['read', 'list']};
+    } elsif ($path =~ m{^/\.well-known/oauth-authorization-server/issuer/(\w+)$} || $path eq '/tenant/.well-known/openid-configuration') {
+        my $which = $1 || '';
+        $reply = {issuer => $which ? "$base/issuer/$which" : "$base/tenant", authorization_endpoint => "$base/authorize",
+            token_endpoint => "$base/token", code_challenge_methods_supported => ['S256'], registration_endpoint => "$base/register",
+            authorization_response_iss_parameter_supported => $which ? JSON::PP::true : JSON::PP::false};
+        $reply->{issuer} = "$base/wrong" if $which eq 'wrong';
+        $reply->{code_challenge_methods_supported} = ['plain'] if $which eq 'plain';
+        delete $reply->{code_challenge_methods_supported} if $which eq 'missing';
+        $reply->{token_endpoint} = 'https://other.example/token' if $which eq 'cross';
+    } elsif ($path eq '/register') {
+        my $d = decode_json($body);
+        die unless $d->{redirect_uris}[0] eq $redirect && $d->{application_type} eq 'native' && $d->{client_name} eq 'bd';
+        die unless $d->{token_endpoint_auth_method} eq 'none' && $d->{grant_types}[1] eq 'refresh_token';
+        $status = 201;
+        $reply = {client_id => 'dynamic+client', redirect_uris => [$redirect], token_endpoint_auth_method => 'none'};
+    } elsif ($path eq '/token') {
+        my %f = map { my ($k, $v) = split /=/, $_, 2; ($k, decode($v)) } split /&/, $body;
+        my $dynamic = $f{client_id} eq 'dynamic+client';
+        die unless $method eq 'POST' && ($dynamic || $f{client_id} eq 'registered') && $f{resource} eq ($dynamic ? "$base/docs" : $base);
+        if ($f{grant_type} eq 'authorization_code') {
+            my $digest = sha256_base64($f{code_verifier});
+            $digest =~ tr|+/|-_|;
+            die unless $f{code} eq "+/$digest" && $f{redirect_uri} eq $redirect;
+            $reply = {access_token => 'FAKE-first', token_type => 'Bearer', expires_in => 5};
+            $reply->{refresh_token} = 'FAKE+refresh/0' if $dynamic;
+        } elsif ($f{grant_type} eq 'refresh_token' && $f{refresh_token} eq "FAKE+refresh/$count" && $count < 2) {
+            $count++;
+            $reply = {access_token => "FAKE-rotated-$count", refresh_token => "FAKE+refresh/$count", token_type => 'bearer', expires_in => 5};
+        } else { $status = 400; $reply = {error => 'invalid_grant'} }
+    } else { $status = 404 }
+    my $json = encode_json($reply);
+    print $c "HTTP/1.1 $status Test\r\n${header}Content-Type: application/json\r\nConnection: close\r\nContent-Length: " . length($json) . "\r\n\r\n$json";
+    close $c;
+}
+"#
+
+priv fn mcp_auth_callback(login: mcp_client.Login, scope: str) -> str fails { std.Malformed, NotFound } {
+    let query = login.url.split_once("?")?.after
+    assert std.url.query_param(query, "response_type")? == "code"
+    assert std.url.query_param(query, "code_challenge_method")? == "S256"
+    assert std.url.query_param(query, "scope")? == scope
+    assert std.url.query_param(query, "client_id")? == login.client().client_id
+    assert std.url.query_param(query, "resource")? == login.client().resource
+    let state = std.url.query_param(query, "state")?
+    let digest = std.url.query_param(query, "code_challenge")?
+    let redirect = std.url.query_param(query, "redirect_uri")?
+    assert digest.len() == 43 && state.len() == 43 && !query.contains("code_verifier")
+    "$redirect?code=%2B%2F$digest&state=$state"
+}
+
+test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, registers and rotates before dispatch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", MCP_AUTH_FIXTURE])
+        cmd.env = .Some([])
+        cmd.cwd = "/"
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let line = std.bytes.Bytes.new()
+        while !line.to_str()?.ends_with("\n") { assert child.read_stdout_within(mut line, 5_000_000_000)? > 0 }
+        let base = line.to_str()?.trim()
+        let server = McpServer { name: "docs", identity: "docs", config: mcp_client.Config { url: "$base/docs" } }
+        server.config.headers.insert("X-Private", "FAKE-private")
+        for path in ["wrong", "plain", "missing", "cross", "mismatch"] {
+            let bad = server.clone()
+            bad.config.url = "$base/$path"
+            assert (try mcp_begin(bad)) is .Err(.Unauthorized)
+        }
+        let login = mcp_begin(server)?
+        let callback = mcp_auth_callback(login, "docs:read")?
+        assert (try mcp_finish(dir, server, login, callback)) is .Err(.Unauthorized)
+        assert (try mcp_finish(dir, server, login, "$callback&iss=$base/other")) is .Err(.Unauthorized)
+        let alias = server.clone()
+        alias.name = "different"
+        let redirect = "$callback&iss=${login.client().issuer}"
+        assert (try mcp_finish(dir, alias, login, redirect)) is .Err(.InvalidConfig)
+        assert !std.sys.Fs.exists("$dir/mcp-auth.json")?
+        mcp_finish(dir, server, login, redirect)?
+        assert mcp_logged_in(dir, server) && !mcp_logged_in(dir, alias)
+        let deadline: u64 = 60_000_000_000
+        assert !mcp_authorize(dir, alias, deadline)?.headers.contains("Authorization")
+        let config = mcp_authorize(dir, server, deadline)?
+        assert config.headers.get("Authorization")? == "Bearer FAKE-first" && config.headers.get("X-Private")? == "FAKE-private"
+        assert !server.config.headers.contains("Authorization")
+        let fallback = server.clone()
+        fallback.config.url = "$base/fallback"
+        fallback.client_id = "registered"
+        assert !mcp_authorize(dir, fallback, deadline)?.headers.contains("Authorization")
+        let registered = mcp_begin(fallback)?
+        assert registered.client().resource == base && !registered.client().dynamic
+        mcp_finish(dir, fallback, registered, mcp_auth_callback(registered, "read list")?)?
+        for i in 1..=2 {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
+            let fresh = mcp_authorize(dir, server, deadline)?
+            assert fresh.headers.get("Authorization")? == "Bearer FAKE-rotated-$i"
+            let stored = read_private("$dir/mcp-auth.json")? ?? ""
+            assert stored.contains("FAKE+refresh/$i") && !stored.contains("FAKE+refresh/${i - 1}")
+            assert !stored.contains("FAKE-private") && !stored.contains("code_verifier")
+        }
+        assert (try mcp_authorize(dir, fallback, deadline)) is .Err(.Unauthorized)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
+        assert (try mcp_authorize(dir, server, deadline)) is .Err(.Unauthorized)
+        assert !(read_private("$dir/mcp-auth.json")? ?? "").contains("FAKE+refresh")
+        assert (try mcp_authorize(dir, server, deadline)) is .Err(.Unauthorized)
+        mcp_logout(dir, server)?
+        assert !mcp_logged_in(dir, server) && mcp_logged_in(dir, fallback)
+        assert !mcp_authorize(dir, server, deadline)?.headers.contains("Authorization")
+        let pending = mcp_auth_sample(server)
+        pending.client.issuer = base.clone()
+        pending.client.token_endpoint = "$base/stall"
+        mcp_auth_replace(dir, server, .None, .Some(move pending))?
+        scope {
+            let worker = fork { let _ = try mcp_authorize(dir, server, deadline) }
+            defer worker.cancel()
+            let ready = std.bytes.Bytes.new()
+            let _ = child.read_stdout_within(mut ready, 5_000_000_000)?
+            assert ready.to_str()? == "pending\n"
+            mcp_logout(dir, server)?
+        }
+        let closed = std.bytes.Bytes.new()
+        let _ = child.read_stdout_within(mut closed, 5_000_000_000)?
+        assert closed.to_str()? == "closed\n" && !mcp_logged_in(dir, server)
+        assert !std.sys.Fs.exists("$dir/auth.json")?
+    }
+}
+
+priv fn mcp_auth_sample(server: McpServer) -> mcp_client.OAuthToken {
+    let client = mcp_client.OAuthClient { name: server.name.clone(), url: server.config.url.clone(), resource: server.config.url.clone(),
+        issuer: "https://auth.example", token_endpoint: "https://auth.example/token", client_id: "test", dynamic: true }
+    mcp_client.OAuthToken { client, access: "FAKE-access", refresh: "FAKE-refresh", expires_ms: 1000 }
+}
+
+test "MCP private OAuth records fail closed on tampering, unsafe permissions, and logout during rotation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let server = McpServer { name: "docs", identity: "docs", config: mcp_client.Config { url: "https://docs.example/mcp" } }
+        let token = mcp_auth_sample(server)
+        let record = Option.Some(token.clone())
+        mcp_auth_replace(dir, server, .None, record)?
+        let path = "$dir/mcp-auth.json"
+        let raw = read_private(path)? ?? ""
+        assert raw.contains("FAKE-access") && mcp_logged_in(dir, server)
+        assert (try mcp_authorize(dir, server, 0)) is .Err(.Timeout)
+        let fixed = server.clone()
+        fixed.config.headers.insert("auTHORization", "FAKE-static")
+        assert (try mcp_begin(fixed)) is .Err(.InvalidConfig)
+        assert mcp_authorize(dir, fixed, 1)?.headers.get("auTHORization")? == "FAKE-static"
+        assert !mcp_authorize(dir, fixed, 1)?.headers.contains("Authorization")
+        let other = server.clone()
+        other.client_id = "different"
+        assert (try mcp_authorize(dir, other, 1)) is .Err(.Unauthorized)
+        mcp_logout(dir, server)?
+        assert (try mcp_auth_replace(dir, server, record, record)) is .Err(.LoginChanged)
+        assert mcp_authorize(dir, server, 1)?.headers.is_empty()
+        assert !(read_private(path)? ?? "").contains("FAKE-access")
+        let duplicate: Vec<mcp_client.OAuthToken> = [token.clone(), token.clone()]
+        for bad in [raw.replace("FAKE-access", "fake\\r\\nX-Test: fail"), raw.replace("auth.example/token", "other.example/token"),
+            std.json.encode(duplicate), "{bad"] {
+            write_private(path, bad)?
+            assert (try mcp_authorize(dir, server, 1)) is .Err(.Unauthorized)
+        }
+        write_private(path, raw)?
+        change_mode(path, 0o644)?
+        assert (try mcp_authorize(dir, server, 1)) is .Err(.Unauthorized)
+        assert (try mcp_logout(dir, server)) is .Err(.UnsafePermissions)
+        change_mode(path, 0o600)?
+        let target = home.join("auth")?
+        std.sys.Fs.rename(path, target)?
+        std.sys.Fs.symlink(target, path)?
+        assert (try mcp_authorize(dir, server, 1)) is .Err(.Unauthorized)
+        assert (try mcp_logout(dir, server)) is .Err(.UnsafePermissions)
+        assert std.sys.Fs.read_text(target)? == raw
+    }
+}
+
+test "MCP login never prints a URL or reads a callback without a terminal" {
+    provide { std.sys.SystemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Stdio.Capture } {
+        let server = McpServer { name: "docs", identity: "docs", config: mcp_client.Config { url: "https://docs.example/mcp" } }
+        std.sys.Stdio.Capture.feed_text("FAKE-callback\n")
+        assert mcp_login_cli("", server) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()? == "MCP sign-in requires an interactive terminal.\n"
+        assert std.sys.Stdio.Capture.stdin_left() > 0
+    }
+}

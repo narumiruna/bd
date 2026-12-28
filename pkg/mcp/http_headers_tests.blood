@@ -1,0 +1,123 @@
+namespace mcp_client
+
+test "MCP HTTP accepts HTTPS or an unambiguous loopback HTTP authority only" {
+    for url in ["https://docs.example.invalid", "https://[2001:db8::1]:443/mcp", "http://localhost?x=1", "http://127.0.0.1:3000/mcp", "http://[::1]:80/"] {
+        assert valid_url(url)
+    }
+    for url in [
+        "", "ftp://localhost", "//localhost", "http://docs.example.invalid", "https:///a", "https://host:0", "https://host:65536",
+        "https://u:pass@host", "https://host/#fragment", "https://host/\nurl=bad", "https://host/\"", "https://host/\u{0}", "https://[]",
+        "http://127.1", "http://127.00.0.1", "http://0177.0.0.1", "http://127.0.0.1@host", "http://127.0.0.1\\@host", "http://localhost%40host",
+        "http://localhost.evil", "http://localhost:", "http://[::1]@host", "http://[::2]", "http://localhost:8080:80"
+    ] { assert !valid_url(url) }
+}
+
+test "MCP curl never inherits config or places the URL, headers or body in argv" {
+    let cmd = http_command(true, 30)
+    assert cmd.program == "/usr/bin/curl" && cmd.args[0] == "-q" && cmd.env == .Some([])
+    assert cmd.args.contains("=https") && cmd.args.contains("--globoff") && cmd.args.contains("--config")
+    assert !cmd.args.contains("--location") && !cmd.args.contains("--insecure") && !cmd.args.contains("--retry")
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "Bearer FAKE-TOKEN")
+    let payload = "@FAKE-DATA\n\"\\\r\nurl = fake"
+    let input = http_input("POST", "https://host.invalid/FAKE-PATH", headers, payload)?
+    assert input.contains("FAKE-PATH") && input.contains("Bearer FAKE-TOKEN")
+    assert input.contains(r#"data-raw = "@FAKE-DATA\n\"\\\r\nurl = fake""#)
+    for arg in cmd.args { assert !arg.contains("FAKE") }
+    let url = "http://127.0.0.1/mcp"
+    for key in ["", "@file", "bad:key", "bad key", "new\nkey", "Proxy-Authorization", "HOST", "Transfer-Encoding", "Content-Length", "authorization"] {
+        let bad = headers.clone()
+        bad.insert(key.clone(), "v")
+        assert (try http_input("GET", url, bad, "")) is .Err(.InvalidConfig)
+    }
+    for key in ["mcp-name", "McP-Param-id", "MCP-Session-Id", "Accept", "Content-Type", "Last-Event-Id"] {
+        let config = Config {}
+        config.headers.insert(key.clone(), "bad")
+        assert (try http_headers(Http {}, config, "2026-07-28")) is .Err(.InvalidConfig)
+    }
+    headers.insert("X-Test", "abc\r\nurl = untrusted")
+    assert (try http_input("POST", url, headers, "{}")) is .Err(.InvalidConfig)
+}
+
+test "MCP modern HTTP filters invalid tool header annotations and mirrors only statically reachable parameters" {
+    let schema = r#"{"type":"object","properties":{"opts":{"type":"object","properties":{"page":{"type":"integer","x-mcp-header":"Page"},"flag":{"type":"boolean","x-mcp-header":"Flag"}}},"title":{"type":"string","x-mcp-header":"Title"},"skip":{"type":"string","x-mcp-header":"Skip"},"absent":{"type":"string","x-mcp-header":"Missing"}}}"#
+    let tools: Vec<Tool> = [Tool { name: "get_page", input_schema: schema }]
+    for bad in [
+        r#"{"x-mcp-header":"Top","type":"string"}"#
+        r#"{"properties":{"a":{"type":"string","x-mcp-header":""}}}"#
+        r#"{"properties":{"a":{"type":"number","x-mcp-header":"A"}}}"#
+        r#"{"properties":{"a":{"type":"string","x-mcp-header":"A\r\nB"}}}"#
+        r#"{"properties":{"a":{"type":"integer","x-mcp-header":"a"},"b":{"type":"integer","x-mcp-header":"A"}}}"#
+        r#"{"properties":{"a":{"items":{"type":"string","x-mcp-header":"A"}}}}"#
+        r#"{"properties":{"a":{"allOf":[{"type":"string","x-mcp-header":"A"}]}}}"#
+    ] { tools.push(Tool { name: "bad", input_schema: bad.clone() }) }
+    let state = Http {}
+    http_set_tools(mut state, mut tools)
+    assert tools.len() == 1 && tools[0].name == "get_page"
+    let headers: Map<str, str> = Map.new()
+    let params = r#"{"name":"get_page","arguments":{"opts":{"page":-12.30e1,"flag":false},"title":"line1\nline2","skip":null}}"#
+    http_tool_headers(state, std.json.Cursor.new(params), mut headers)?
+    assert headers.len() == 4 && headers.get("Mcp-Name")? == "get_page"
+    assert headers.get("Mcp-Param-Page")? == "-123" && headers.get("Mcp-Param-Flag")? == "false"
+    assert headers.get("Mcp-Param-Title")? == "=?base64?bGluZTEKbGluZTI=?="
+    for number in ["9007199254740992", "-9007199254740992", "1e32", "0.001", "null", "false", "\"1\""] {
+        assert (try http_integer(std.json.Cursor.new(number))) is .Err(.Protocol)
+    }
+    for number in ["0", "1.0", "-9007199254740991", "9007199254740991"] {
+        assert (try http_integer(std.json.Cursor.new(number))).is_ok()
+    }
+    assert http_encoded("Hello, 世界") == "=?base64?SGVsbG8sIOS4lueVjA==?="
+    assert http_encoded(" padded ") == "=?base64?IHBhZGRlZCA=?="
+    assert http_encoded("=?base64?literal?=") == "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="
+    let changed: Vec<Tool> = [Tool { name: "get_page", input_schema: "{}" }]
+    http_set_tools(mut state, mut changed)
+    assert state.parameters.is_empty()
+}
+
+test "MCP SSE handles byte splits, UTF-8, CR, CRLF, comments, priming, and multiple data fields" {
+    provide { std.sys.Clock.Fixed } {
+        let stream = HttpStream { deadline: 100, idle: 100, rpc: true }
+        let raw = std.bytes.of_str("HTTP/1.1 100 Continue\r\nTest: foo\r\n\r\nHTTP/1.1 200 OK\r\nCoNtEnT-TYPE: Text/Event-Stream; charset=utf-8\r\n\r\n\u{feff}: ok\rid: 1\rdata:\r\rdata: {\"jsonrpc\":\"2.0\",\r\ndata:\"id\":1,\"result\":{\"title\":\"你好\"}}\n\n")
+        for end in 0..raw.len() { assert !http_feed(mut stream, raw[0..end])? }
+        assert http_feed(mut stream, raw)?
+        assert !stream.response.headers.contains("test") && stream.messages.len() == 1
+        assert std.json.Cursor.new(stream.messages[0]).field("result")?.field("title")?.as_str()? == "你好"
+    }
+}
+
+test "MCP SSE ignores wrong or repeated progress and cannot extend the absolute budget" {
+    provide { std.sys.Clock.Test } {
+        let stream = HttpStream { deadline: 17, idle: 10, timeout: 10, token: .Some(1), rpc: true }
+        let first = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":0.1}}"#
+        let wrong = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":2,"progress":0.9}}"#
+        let next = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":0.2}}"#
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 4 })
+        http_progress(mut stream, std.json.Cursor.new(wrong))
+        assert stream.idle == 10
+        http_progress(mut stream, std.json.Cursor.new(first))
+        assert stream.idle == 14
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5 })
+        http_progress(mut stream, std.json.Cursor.new(first))
+        assert stream.idle == 14
+        http_progress(mut stream, std.json.Cursor.new(next))
+        assert stream.idle == 17
+    }
+}
+
+test "MCP HTTP bounds headers, payloads and messages and rejects invalid framing" {
+    provide { std.sys.Clock.Fixed } {
+        for raw in ["HTTP/1.1 200 OK\r\nMcp-Session-Id: x\r\nmcp-session-id: y\r\n\r\n", "HTTP/1.1 401注\r\n\r\n", "HTTP/1.1 200 OK\r\nBad\n\n", "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\n\ndata: {} {}\n\n"] {
+            let stream = HttpStream { deadline: 10, idle: 10, rpc: true }
+            assert (try http_feed(mut stream, raw)) is .Err(.Protocol)
+        }
+        let duplicate = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"id\":1,\"result\":{}}\n\ndata: {\"id\":1,\"result\":{}}\n\n"
+        let replies = HttpStream { deadline: 10, idle: 10, rpc: true }
+        assert (try http_feed(mut replies, duplicate)) is .Err(.Protocol)
+        let stream = HttpStream { deadline: 10, idle: 10, rpc: true }
+        assert (try http_feed(mut stream, std.bytes.Bytes.zeroed(HTTP_HEAD_LIMIT))) is .Err(.TooLarge)
+        let body = HttpStream { deadline: 10, idle: 10, start: 1 }
+        assert (try http_feed(mut body, std.bytes.Bytes.zeroed(RPC_LIMIT + 2))) is .Err(.TooLarge)
+        let events = HttpStream { deadline: 10, idle: 10, start: 1, sse: true, lines: 65536 }
+        assert (try http_feed(mut events, "x\n")) is .Err(.TooLarge)
+    }
+}

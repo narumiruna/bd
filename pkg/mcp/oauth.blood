@@ -1,0 +1,213 @@
+namespace mcp_client
+
+priv const OAUTH_REDIRECT: str = "http://127.0.0.1:8765/callback"
+priv const OAUTH_LIMIT: u64 = 16 * 1024
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct OAuthClient {
+    pub name: str
+    pub url: str
+    pub resource: str
+    pub issuer: str
+    pub token_endpoint: str
+    pub client_id: str
+    pub dynamic: bool
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct OAuthToken {
+    pub client: OAuthClient
+    pub access: str
+    pub refresh: str
+    pub expires_ms: u64
+}
+
+pub struct Login {
+    pub url: str
+    priv binding: OAuthClient
+    priv state: str
+    priv verifier: str
+    priv require_issuer: bool
+    priv deadline: u64
+}
+
+pub fn Login.client(login: Login) -> view OAuthClient from { login } { login.binding }
+
+priv fn oauth_post(url: str, content_type: str, body: str, deadline: u64) -> str
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Content-Type", content_type.clone())
+    headers.insert("Accept", "application/json")
+    let response = http_request("POST", url, headers, body, deadline)?
+    if response.status != 200 && !(content_type == "application/json" && response.status == 201) { fail .Unauthorized }
+    if response.body.len() > 64 * 1024 { fail .TooLarge }
+    move response.body
+}
+
+priv fn oauth_value(value: str) -> bool {
+    if value.is_empty() || value.len() > OAUTH_LIMIT { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 33 || value.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn oauth_bearer(value: str) -> bool {
+    if !oauth_value(value) || value.starts_with("=") { return false }
+    let padding = false
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == '=' { padding = true; continue }
+        if padding || !(std.text.is_ascii_alnum(c) || c is '-' | '.' | '_' | '~' | '+' | '/') { return false }
+    }
+    true
+}
+
+priv fn oauth_form(value: str) -> str {
+    let output = ""
+    std.url.encode_form(mut output, value)
+    output
+}
+
+pub fn OAuthClient.matches(client: OAuthClient, name: str, url: str, client_id: str) -> bool {
+    client.name == name && client.url == url && (if client.dynamic { client_id.is_empty() } else { client_id == client.client_id })
+}
+
+priv fn oauth_valid_client(client: OAuthClient) -> bool {
+    let origin = oauth_origin(client.url) ?? return false
+    let issuer = oauth_origin(client.issuer) ?? return false
+    let endpoint = oauth_origin(client.token_endpoint) ?? return false
+    !client.name.is_empty() && oauth_value(client.client_id) && !client.client_id.starts_with("!") &&
+        (client.resource == client.url || client.resource == origin) && endpoint == issuer &&
+        (!origin.starts_with("https://") || issuer.starts_with("https://"))
+}
+
+pub fn OAuthToken.valid(token: OAuthToken) -> bool {
+    oauth_valid_client(token.client) && oauth_bearer(token.access) && token.expires_ms > 0 &&
+        (token.refresh.is_empty() || oauth_value(token.refresh))
+}
+
+priv fn oauth_now_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(0, std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+pub fn OAuthToken.expired(token: OAuthToken) -> bool needs { std.sys.Clock } {
+    oauth_now_ms() >= token.expires_ms
+}
+
+pub fn begin_login(name: str, url: str, client_id: str, deadline: u64) -> Login
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = remaining(deadline)?
+    let _ = oauth_origin(url)?
+    if name.is_empty() || (!client_id.is_empty() && (!oauth_value(client_id) || client_id.starts_with("!"))) { fail .InvalidConfig }
+    let challenge = oauth_probe(url, deadline)?
+    let info = oauth_resource(url, challenge.metadata, deadline)?
+    let issuer = info.authorization_servers[0]
+    if url.starts_with("https://") && !issuer.starts_with("https://") { fail .Unauthorized }
+    let server = oauth_server(issuer, deadline)?
+    let scope = if challenge.scope.is_empty() { std.text.join(info.scopes_supported, " ") } else { challenge.scope.clone() }
+    if scope.len() > 4096 { fail .TooLarge }
+    if !scope.is_empty() {
+        for item in scope.split(" ") {
+            if !oauth_value(item) || item.contains("\"") || item.contains("\\") { fail .Protocol }
+        }
+    }
+    let dynamic = client_id.is_empty()
+    let id = if dynamic { oauth_register(server, deadline)? } else { client_id.clone() }
+    let client = OAuthClient {
+        name: name.clone(), url: url.clone(), resource: info.resource.clone(), issuer: issuer.clone(),
+        token_endpoint: server.token_endpoint.clone(), client_id: move id, dynamic
+    }
+    if !oauth_valid_client(client) { fail .Unauthorized }
+    let verifier = std.enc.base64_str(std.sys.Random.bytes(32) ?? fail .Unavailable, .UrlNoPad)
+    let state = std.enc.base64_str(std.sys.Random.bytes(32) ?? fail .Unavailable, .UrlNoPad)
+    let digest = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    let page = "${server.authorization_endpoint}?response_type=code&client_id=${oauth_form(client.client_id)}"
+    page.push("&redirect_uri=${oauth_form(OAUTH_REDIRECT)}&resource=${oauth_form(client.resource)}")
+    page.push("&code_challenge=$digest&code_challenge_method=S256&state=$state")
+    if !scope.is_empty() { page.push("&scope=${oauth_form(scope)}") }
+    if page.len() > OAUTH_LIMIT { fail .TooLarge }
+    let _ = remaining(deadline)?
+    Login { url: move page, binding: move client, state, verifier, require_issuer: server.authorization_response_iss_parameter_supported,
+        deadline: std.u64.saturating_add(std.sys.Clock.now(), 600_000_000_000) }
+}
+
+priv fn oauth_code(login: Login, callback: str) -> str fails { Error } {
+    if callback.is_empty() { fail .Cancelled }
+    if !oauth_value(callback) || callback.contains("#") { fail .Unauthorized }
+    let query = callback.strip_prefix("$OAUTH_REDIRECT?") ?? fail .Unauthorized
+    let at: u64 = 0
+    let code = ""
+    let matched = false
+    let issuer = false
+    let error = ""
+    while at < query.len() {
+        let pair = std.url.next_param(query, mut at) ?? fail .Unauthorized
+        match pair.key {
+            "state" => {
+                if matched || pair.value != login.state { fail .Unauthorized }
+                matched = true
+            }
+            "iss" => {
+                if issuer || pair.value != login.binding.issuer { fail .Unauthorized }
+                issuer = true
+            }
+            "code" => {
+                if !code.is_empty() || !oauth_value(pair.value) { fail .Unauthorized }
+                code = pair.value.clone()
+            }
+            "error" => {
+                if !error.is_empty() || !oauth_value(pair.value) { fail .Unauthorized }
+                error = pair.value.clone()
+            }
+            _ => {}
+        }
+    }
+    if !matched || login.require_issuer && !issuer { fail .Unauthorized }
+    if error == "access_denied" { fail .Cancelled }
+    if !error.is_empty() || code.is_empty() { fail .Unauthorized }
+    code
+}
+
+@derive(std.Json)
+priv struct TokenResponse {
+    access_token: str
+    token_type: str
+    refresh_token: str = ""
+    expires_in: u64 = 3600
+}
+
+priv fn oauth_token(client: OAuthClient, grant: str, refresh: str, deadline: u64) -> OAuthToken
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let _ = remaining(deadline)?
+    if !oauth_valid_client(client) { fail .Unauthorized }
+    let body = "$grant&client_id=${oauth_form(client.client_id)}&resource=${oauth_form(client.resource)}"
+    let now = oauth_now_ms()
+    let raw = oauth_post(client.token_endpoint, "application/x-www-form-urlencoded", body, deadline)?
+    let response = std.json.decode<TokenResponse>(raw) ?? fail .Unauthorized
+    if !std.text.eq_ignore_ascii_case(response.token_type, "Bearer") || response.expires_in == 0 ||
+        response.expires_in > (std.u64.MAX - now) / 1000 { fail .Unauthorized }
+    let token = OAuthToken {
+        client: client.clone(), access: response.access_token.clone(), expires_ms: now + response.expires_in * 1000,
+        refresh: if response.refresh_token.is_empty() { refresh.clone() } else { response.refresh_token.clone() }
+    }
+    let _ = remaining(deadline)?
+    if !token.valid() || token.expired() { fail .Unauthorized }
+    token
+}
+
+pub fn Login.finish(login: Login, callback: str, deadline: u64) -> OAuthToken
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let end = std.num.min(deadline, login.deadline)
+    let _ = remaining(end)?
+    let code = oauth_code(login, callback)?
+    let grant = "grant_type=authorization_code&code=${oauth_form(code)}&code_verifier=${login.verifier}&redirect_uri=${oauth_form(OAUTH_REDIRECT)}"
+    oauth_token(login.binding, grant, "", end)?
+}
+
+pub fn OAuthToken.renew(token: OAuthToken, deadline: u64) -> OAuthToken needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if !token.valid() || token.refresh.is_empty() { fail .Unauthorized }
+    oauth_token(token.client, "grant_type=refresh_token&refresh_token=${oauth_form(token.refresh)}", token.refresh, deadline)?
+}

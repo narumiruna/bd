@@ -1,8 +1,32 @@
 namespace codemode.host
 
+priv layer LegacyRunner: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args.contains("--probe") { return std.sys.Process.run_status(cmd)? }
+        std.sys.Output { status: .Code(1), stdout: "", stderr: "" }
+    }
+    ..
+}
+
+test "the legacy probe cannot enable extended bindings" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        assert !available() && !extended()
+        std.sys.Fs.make_dir_all(CODEMODE_HOME)?
+        std.sys.write_text("$CODEMODE_HOME/runner.py", "fixture")?
+        assert available() == !std.os.macos()
+        assert extended() == !std.os.macos()
+        provide { LegacyRunner } {
+            assert available() == !std.os.macos()
+            assert !extended()
+        }
+        std.sys.Clock.Test.set_step(std.time.nanos(PROBE_NS))
+        assert !extended()
+    }
+}
+
 test "runner calls are strictly sequential and keep the original arguments" {
     let run = GuestRun { deadline: 1 }
-    let args = r#"{"value":[1, 2],"value":false}"#
+    let args = r#"{"value":[1, {"numbers":[9007199254740993,0.12345678901234567890123,-0.00e-10]},null],"value":false}"#
     let valid = "{\"op\":\"call\",\"id\":1,\"name\":\"opaque\",\"args\":$args}"
     assert guest_message("$valid\n", run) is .Some(.Call(c)) && c.id == 1 && c.name == "opaque" && c.args_json == args
     for bad in [
@@ -50,6 +74,41 @@ test "the private channel cannot replay a completed action on duplicate ID or di
             }
             assert outcome is .Aborted(_) && calls == 1
         }
+    }
+}
+
+test "one deadline covers all calls including the dispatcher's work" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Test } {
+        let cmd = fixture_command(r#"for id in 1 2 3; do echo '{"op":"call","id":'$id',"name":"opaque","args":{}}'; read -r reply; done"#)
+        let calls: u64 = 0
+        let outcome = run_command(cmd, Source { code: "fixture", auto: false }) { _, deadline =>
+            assert deadline == TIMEOUT_NS
+            std.sys.Clock.Test.advance(std.time.nanos(TIMEOUT_NS / 2))
+            calls += 1
+            .Ok(Reply { status: .Ok, output: "" })
+        }
+        assert outcome is .Aborted("timed out") && calls == 2
+    }
+}
+
+test "the private line budget includes encoding and excludes the newline" {
+    provide { std.sys.Host } {
+        let request = r#"{"op":"call","id":1,"name":"opaque","args":{}}"#
+        let done = r#"echo '{"op":"done","output":"ok"}'"#
+        let cmd = fixture_command("printf '%262144s\\n' '$request'; read -r reply; $done")
+        let source = Source { code: std.text.repeat("x", MAX_BYTES), auto: false }
+        let empty = GuestReply { id: 1, status: .Ok, output: "", truncated: false }
+        let room = 327680 - std.json.encode(empty).len()
+        let text = std.text.repeat("\"", room / 2)
+        if room % 2 != 0 { text.push("x") }
+        let ok = run_command(cmd, source) { _, _ => .Ok(Reply { status: .Ok, output: text.clone() }) }
+        assert ok is .Done("ok")
+        text.push("x")
+        let oversized = run_command(cmd, source) { _, _ => .Ok(Reply { status: .Ok, output: text.clone() }) }
+        assert oversized is .Aborted("reply too large")
+        source.code.push("x")
+        let too_long = run_command(cmd, source) { _, _ => .Err("unexpected dispatch") }
+        assert too_long is .Aborted("source too large")
     }
 }
 

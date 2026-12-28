@@ -1,0 +1,177 @@
+namespace mcp_client
+
+priv const SCHEMA_BYTES: u64 = 128 * 1024
+priv const SCHEMA_DEPTH: u64 = 32
+priv const SCHEMA_BUDGET: u64 = 2_000_000
+
+@derive(Copy)
+priv enum SchemaError { Invalid, Limit }
+
+pub fn supported_schema(schema: str) -> bool {
+    (try schema_rules(schema)).is_ok()
+}
+
+pub fn valid_arguments(schema: str, arguments: str) -> bool {
+    let rules = schema_rules(schema) ?? return false
+    let input = schema_document(arguments) ?? return false
+    let budget = SCHEMA_BUDGET
+    schema_matches(rules.root(), rules.root(), input.root(), mut budget) ?? false
+}
+
+priv fn schema_spend(mut budget: u64, cost: u64) fails { SchemaError } {
+    if budget < cost { fail .Limit }
+    budget -= cost
+}
+
+priv fn schema_lookup(object: std.json.DocNode, key: str, mut budget: u64) -> Option<std.json.DocNode> from { object } fails { SchemaError } {
+    schema_spend(mut budget, (object.len() + 1) * (key.len() + 1))?
+    object.get(key)
+}
+
+priv fn schema_distinct(move names: Vec<str>) -> bool {
+    if names.len() < 2 { return true }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i - 1] == names[i] { return false }
+    }
+    true
+}
+
+priv fn schema_scan(node: std.json.DocNode) fails { SchemaError } {
+    if node.is_object() {
+        let names: Vec<str> = []
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            names.push(field.key_str())
+            schema_scan(field.value)?
+        }
+        if !schema_distinct(move names) { fail .Invalid }
+    } else if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) { schema_scan(item)? }
+    } else if node.is_number() {
+        let _ = schema_decimal(node.raw_bytes())?
+    }
+}
+
+priv fn schema_document(text: str) -> std.json.Doc fails { SchemaError } {
+    if text.len() > SCHEMA_BYTES { fail .Limit }
+    let options = std.json.ParseOptions { max_depth: SCHEMA_DEPTH, surrogates: .Reject }
+    let doc = std.json.Doc.parse_with(text, options) ?? fail .Invalid
+    if !doc.root().is_object() { fail .Invalid }
+    schema_scan(doc.root())?
+    doc
+}
+
+priv fn schema_rules(text: str) -> std.json.Doc fails { SchemaError } {
+    let doc = schema_document(text)?
+    let root = doc.root()
+    let kind = root.get("type") ?? fail .Invalid
+    if kind.as_str() != .Some("object") { fail .Invalid }
+    let budget = SCHEMA_BUDGET
+    if !schema_check(root, root, 0, mut budget)? { fail .Invalid }
+    doc
+}
+
+priv fn schema_reference(ref: std.json.DocNode, mut budget: u64) -> str fails { SchemaError } {
+    schema_spend(mut budget, ref.len())?
+    let path = ref.as_str() ?? fail .Invalid
+    let prefix = r"#/$defs/"
+    if !path.starts_with(prefix) || path.len() == prefix.len() { fail .Invalid }
+    let name = path[prefix.len()..path.len()]
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
+            fail .Invalid
+        }
+    }
+    name.clone()
+}
+
+priv fn schema_type_name(name: str) -> bool {
+    match name {
+        "null" | "boolean" | "integer" | "number" | "string" | "array" | "object" => true
+        _ => false
+    }
+}
+
+priv fn schema_names(node: std.json.DocNode, types: bool, mut budget: u64) -> bool fails { SchemaError } {
+    if types && node.is_str() {
+        schema_spend(mut budget, node.len())?
+        return schema_type_name(node.as_str() ?? fail .Invalid)
+    }
+    if !node.is_array() || types && node.len() == 0 { return false }
+    let names: Vec<str> = []
+    let items = node.elems()
+    while items.next(node) is .Some(item) {
+        schema_spend(mut budget, item.len() + 1)?
+        let name = item.as_str() ?? fail .Invalid
+        if types && !schema_type_name(name) { return false }
+        names.push(move name)
+    }
+    schema_distinct(move names)
+}
+
+priv fn schema_check(root: std.json.DocNode, rule: std.json.DocNode, depth: u64, mut budget: u64) -> bool fails { SchemaError } {
+    if depth > SCHEMA_DEPTH { fail .Limit }
+    schema_spend(mut budget, rule.len() + 8)?
+    if rule.is_bool() { return true }
+    if !rule.is_object() { return false }
+    let fields = rule.fields()
+    while fields.next(rule) is .Some(field) {
+        let key = field.key_str()
+        let arg = field.value
+        let valid = match key {
+            r"$schema" => depth == 0 && match arg.as_str() {
+                .Some("https://json-schema.org/draft/2020-12/schema") | .Some("https://json-schema.org/draft/2020-12/schema#") => true
+                _ => false
+            }
+            "title" | "description" | r"$comment" | "x-mcp-header" => arg.is_str()
+            "default" | "const" => true
+            "examples" => arg.is_array()
+            "readOnly" | "writeOnly" | "deprecated" | "uniqueItems" => arg.is_bool()
+            "type" => schema_names(arg, true, mut budget)?
+            "required" => schema_names(arg, false, mut budget)?
+            "enum" => arg.is_array() && arg.len() > 0 && schema_unique(arg, mut budget)?
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => arg.is_number()
+            "multipleOf" => {
+                let step = schema_number(arg, mut budget)?
+                !step.negative && !step.digits.is_empty() && step.digits.len() <= 18
+            }
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" | "minContains" | "maxContains" => {
+                let bound = schema_number(arg, mut budget)?
+                !bound.negative && bound.exponent >= 0
+            }
+            "properties" | "dependentSchemas" | "dependentRequired" | r"$defs" => {
+                if !arg.is_object() || key == r"$defs" && depth != 0 { return false }
+                let entries = arg.fields()
+                while entries.next(arg) is .Some(entry) {
+                    if key == "dependentRequired" {
+                        schema_spend(mut budget, 1)?
+                        if !schema_names(entry.value, false, mut budget)? { return false }
+                    } else if !schema_check(root, entry.value, depth + 1, mut budget)? { return false }
+                }
+                true
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                if !arg.is_array() || arg.len() == 0 { return false }
+                let items = arg.elems()
+                while items.next(arg) is .Some(item) {
+                    if !schema_check(root, item, depth + 1, mut budget)? { return false }
+                }
+                true
+            }
+            "additionalProperties" | "items" | "contains" | "not" | "if" | "then" | "else" => {
+                schema_check(root, arg, depth + 1, mut budget)?
+            }
+            r"$ref" => {
+                let defs = schema_lookup(root, r"$defs", mut budget)? ?? fail .Invalid
+                let name = schema_reference(arg, mut budget)?
+                let target = schema_lookup(defs, name, mut budget)? ?? fail .Invalid
+                schema_check(root, target, depth + 1, mut budget)?
+            }
+            _ => false
+        }
+        if !valid { return false }
+    }
+    true
+}

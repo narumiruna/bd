@@ -1,0 +1,76 @@
+namespace mcp_client
+
+priv fn oauth_sample() -> Login {
+    let client = OAuthClient {
+        name: "docs", url: "https://docs.example/mcp", resource: "https://docs.example/mcp", issuer: "https://auth.example/tenant",
+        token_endpoint: "https://auth.example/token", client_id: "docs-client", dynamic: false
+    }
+    Login { url: "https://auth.example/authorize", binding: move client, state: "fresh", verifier: "fake", require_issuer: true, deadline: 100 }
+}
+
+test "OAuth honors Bearer metadata and scope without trusting quoted or unrelated challenges" {
+    let challenge = oauth_challenge(r#"Basic realm="other, scope=admin", bEaReR realm="docs, v2", resource_metadata = "https://docs.example/meta", scope="read list""#)?
+    assert challenge.metadata == "https://docs.example/meta" && challenge.scope == "read list"
+    assert oauth_challenge("Bearer")?.scope.is_empty()
+    assert oauth_challenge("Basic resource_metadata=bogus")?.metadata.is_empty()
+    for bad in ["Bearer scope=one, scope=two", "Bearer resource_metadata=https://a, RESOURCE_METADATA=https://b", "Bearer scope=\"unterminated"] {
+        assert (try oauth_challenge(bad)) is .Err(.Protocol)
+    }
+}
+
+test "OAuth discovers OAuth and OIDC well-known locations and rejects unsafe or ambiguous endpoints" {
+    let base = "https://auth.example"
+    assert oauth_metadata_urls(base)? == ["$base/.well-known/oauth-authorization-server", "$base/.well-known/openid-configuration"]
+    assert oauth_metadata_urls("$base/tenant/")? == ["$base/.well-known/oauth-authorization-server/tenant",
+        "$base/.well-known/openid-configuration/tenant", "$base/tenant/.well-known/openid-configuration"]
+    for url in ["http://auth.example", "$base#redirect", "$base/authorize?state=bad", "$base/../token", "https://name@auth.example", "$base\\trick", "$base\n"] {
+        assert (try oauth_origin(url)).is_err()
+    }
+    let client = oauth_sample().binding
+    assert oauth_valid_client(client)
+    assert client.matches("docs", client.url, client.client_id)
+    assert !client.matches("docs", client.url, "other") && !client.matches("docs", client.url, "")
+    client.token_endpoint = "https://auth.example.evil/token"
+    assert !oauth_valid_client(client)
+    client.issuer = "http://127.0.0.1:1234"
+    client.token_endpoint = "${client.issuer}/token"
+    assert !oauth_valid_client(client)
+}
+
+test "OAuth callbacks bind exact issuer, redirect and state before handling errors or exchanging codes" {
+    let login = oauth_sample()
+    let callback = "$OAUTH_REDIRECT?state=fresh&code=abc%2B%2F%3D"
+    let issuer = "&iss=${oauth_form(login.binding.issuer)}"
+    assert oauth_code(login, "$callback$issuer")? == "abc+/="
+    for bad in [callback.clone(), "$callback$issuer/", "$callback$issuer$issuer", "$callback$issuer&%73tate=fresh", "$callback$issuer&code=two",
+        "$callback$issuer#fragment", "$callback$issuer&error=problem", "$callback$issuer&extra=%ZZ", "$callback$issuer&iss=",
+        "$OAUTH_REDIRECT?state=other&code=abc$issuer", "$OAUTH_REDIRECT?code=abc$issuer", "http://127.0.0.1:8765/other?state=fresh&code=abc$issuer"] {
+        assert (try oauth_code(login, bad)) is .Err(.Unauthorized)
+    }
+    let denied = "$OAUTH_REDIRECT?state=fresh&error=access_denied"
+    assert (try oauth_code(login, denied)) is .Err(.Unauthorized)
+    assert (try oauth_code(login, "$denied$issuer")) is .Err(.Cancelled)
+    assert (try oauth_code(login, "")) is .Err(.Cancelled)
+    login.require_issuer = false
+    assert oauth_code(login, callback)? == "abc+/="
+    assert (try oauth_code(login, "$callback&iss=https://AUTH.example/tenant")) is .Err(.Unauthorized)
+    provide { std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        assert (try login.finish(callback, 1000)) is .Err(.Timeout)
+    }
+}
+
+test "OAuth rejects injected bearer values, invalid resource binding, stale tokens and elapsed budgets" {
+    let token = OAuthToken { client: oauth_sample().binding, access: "FAKE+Access/Token=", refresh: "FAKE-refresh", expires_ms: 1 }
+    assert token.valid()
+    for bad in ["", "=", "fake=token", "fake\r\nHeader: bad", "fake token", "fake\"token", "fake\u{007f}"] { assert !oauth_bearer(bad) }
+    provide { std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Live } {
+        assert !token.expired()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
+        assert token.expired()
+        assert (try token.renew(1_000_000)) is .Err(.Timeout)
+        assert (try begin_login("docs", token.client.url, "", 1_000_000)) is .Err(.Timeout)
+    }
+    token.client.resource = "https://other.example/mcp"
+    assert !token.valid()
+}

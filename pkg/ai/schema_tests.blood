@@ -1,0 +1,74 @@
+namespace ai
+
+priv fn nested_tool() -> Tool {
+    Tool {
+        name: "mcp__docs__search", description: "Search pages", parameters: []
+        schema: r#"{"type":"object","properties":{"filters":{"type":"array","items":{"type":"object","properties":{"page":{"anyOf":[{"type":"integer"},{"type":"null"}]}}}}},"required":["filters"]}"#
+    }
+}
+
+test "each chat API declares nested schemas without strict reinterpretation and pairs structured calls" {
+    let tool = nested_tool()
+    let call = Call {
+        call_id: "page_1", name: tool.name.clone()
+        arguments: r#"{"filters":[{"page":null},{},{"page":9007199254740993}]}"#
+    }
+    assert (try validate_call([tool.clone()], call)) is .Err(.InvalidResponse)
+    let input: Vec<Item> = [
+        .Message(Message { role: .User, content: "look" }),
+        .Call(call.clone()),
+        .Output { call_id: call.call_id.clone(), output: "found-page" }
+    ]
+    let apis = Set.new<str>()
+    provide { std.sys.Clock.Fixed } {
+        for p in providers() {
+            for model in p.models() {
+                if !apis.insert(model.api.clone()) { continue }
+                assert supports_tool(model, tool)
+                check_fit(model, input, [tool.clone()], .None, .Parallel)?
+                let (req, previous, trimmed) = request(model, catalog_key(p), input, [tool.clone()], false, .None, .Parallel)?
+                assert !trimmed && previous.contains("page_1")
+                let body = document(req.body)?
+                let first = if model.api == "bedrock-converse-stream" {
+                    body.field("toolConfig")?.field("tools")?.index(0)?.field("toolSpec")?
+                } else if model.api == "pi-messages" {
+                    body.field("context")?.field("messages")?.index(0)?.field("toolsAdded")?.index(0)?
+                } else { body.field("tools")?.index(0)? }
+                let entry = match model.api {
+                    "google-generative-ai" | "google-vertex" => first.field("functionDeclarations")?.index(0)?
+                    "openai-completions" | "mistral-conversations" => first.field("function")?
+                    _ => first
+                }
+                assert entry.field("name")?.as_str()? == tool.name && !entry.bool_or("strict", false)?
+                let schema = match model.api {
+                    "google-generative-ai" | "google-vertex" => entry.field("parametersJsonSchema")?
+                    "anthropic-messages" => entry.field("input_schema")?
+                    "bedrock-converse-stream" => entry.field("inputSchema")?.field("json")?
+                    _ => entry.field("parameters")?
+                }
+                assert raw_json(schema)? == tool.schema
+                assert req.body.contains(call.arguments) || req.body.contains(std.json.encode(call.arguments))
+                assert req.body.contains("found-page")
+            }
+        }
+    }
+    assert apis.len() == 11
+}
+
+test "invalid dynamic schema is rejected before serialization and provider limits do not affect built-ins" {
+    let model = provider("openai")?.models()[0].clone()
+    let google = provider("google")?.models()[0].clone()
+    let tool = nested_tool()
+    let flat = Tool { name: "read", description: "text", parameters: ["path"] }
+    assert tool_tokens([tool.clone()]) > tool_tokens([flat.clone()])
+    for schema in ["null", "[]", "{}", r#"{"type":"object"},"injected":true"#, r#"{"type":"object","type":"number"}"#] {
+        tool.schema = schema.clone()
+        assert !supports_tool(model, tool)
+        assert (try check_fit(model, [], [tool.clone()], .None)) is .Err(.InvalidResponse)
+    }
+    tool.schema = r#"{"type":"object","properties":{"page":{"const":42}}}"#
+    assert supports_tool(model, tool) && !supports_tool(google, tool)
+    assert supports_tool(google, flat) && fits(google, [], [flat], .None)
+    tool.parameters.push("page")
+    assert !supports_tool(model, tool)
+}

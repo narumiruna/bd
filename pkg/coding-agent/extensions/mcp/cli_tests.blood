@@ -1,0 +1,109 @@
+namespace coding_agent
+
+priv const MCP_LIST_FIXTURE: str = r#"
+use JSON::PP;
+$| = 1;
+die unless $ENV{TEST_KEY} eq 'prefix-fake-key' && !exists $ENV{UNRELATED};
+open my $log, '>>', shift or die;
+print STDERR "fake-diagnostic\n";
+while (<STDIN>) {
+    my $r = decode_json($_);
+    print $log "$r->{method}\n";
+    my $result = $r->{method} eq 'server/discover'
+        ? {supportedVersions => ['2026-07-28'], capabilities => {tools => {}}}
+        : {tools => [{name => 'show', inputSchema => {type => 'object'}}, {name => 'private', inputSchema => {type => 'object'}}]};
+    print encode_json({jsonrpc => '2.0', id => $r->{id}, result => $result}), "\n";
+}
+"#
+
+test "bd mcp add and remove preserve unrelated content and never start a server" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed,
+        std.sys.Tty.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("HOME", tmp.path())
+        std.sys.Env.Test.set("KEY", "fake-credential")
+        let dir = open_dir(tmp.path())?
+        let path = "$dir/mcp.json"
+        let marker = tmp.join("started")?
+        let initial = r#"{"$schema":"local","mcpServers":{"existing":{"enabled":false,"command":"old","extra":12345678901234567890}}}"#
+        write_private(path, initial)?
+        assert mcp_cli(["mcp", "add", "docs", "--env", r"VALUE=${KEY}", "--exposure", "deferred", "--", "/usr/bin/touch", marker.clone()]) == 0
+        assert mcp_cli(["mcp", "add", "other", "--header", r"Authorization=Bearer ${KEY}", "--url", "https://example.invalid"]) == 0
+        let raw = read_private(path)? ?? ""
+        assert !raw.contains("fake-credential") && raw.contains(r"${KEY}") && raw.contains("12345678901234567890")
+        let servers = mcp_load(dir, tmp.path())?.servers
+        assert servers.len() == 3 && servers[1].exposure == .Deferred && servers[1].config.env == ["VALUE=fake-credential"]
+        assert servers[1].config.args == [marker.clone()]
+        assert servers[2].config.headers.get("Authorization")? == "Bearer fake-credential"
+        assert mcp_cli(["mcp", "add", "docs", "--", "replacement"]) == 1
+        assert mcp_cli(["mcp", "remove", "unknown"]) == 1
+        assert mcp_cli(["mcp", "add", "name", "--env", "BAD", "--", "fixture"]) == 2
+        assert mcp_cli(["mcp", "add", "name", "--env", "KEY=!fake-credential", "--", "fixture"]) == 2
+        assert mcp_cli(["mcp", "add", "name", "--url", "https://example.invalid", "--", "fixture"]) == 2
+        assert mcp_cli(["mcp", "add", "name", "--header", "X=bad", "--", "fixture"]) == 2
+        assert mcp_cli(["mcp", "login"]) == 2 && mcp_cli(["mcp", "list", "--unknown"]) == 2
+        assert read_private(path)? == .Some(raw)
+        assert mcp_cli(["mcp", "remove", "docs"]) == 0 && mcp_cli(["mcp", "remove", "other"]) == 0
+        assert std.json.Value.parse(read_private(path)? ?? "")? == std.json.Value.parse(initial)?
+        assert !std.sys.Fs.exists(marker)? && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("fake-credential")
+    }
+}
+
+test "bd mcp handles an empty HOME and routes HTTP login and logout without starting a session" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+        std.sys.Tty.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("HOME", tmp.path())
+        let dir = open_dir(tmp.path())?
+        let project = mcp_directory(tmp.path())?
+        defer std.sys.Fs.close_quiet(move project)
+        assert mcp_cli_run(["mcp", "list", "--json"], dir, dir, project)? == 0
+        let listing = std.json.decode<McpList>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert listing.servers.is_empty() && listing.warning.is_empty() && std.sys.Fs.list(dir)?.is_empty()
+        assert mcp_cli(["mcp", "add", "site", "--url", "https://example.invalid/mcp"]) == 0
+        assert mcp_cli_run(["mcp", "login", "site"], dir, dir, project)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("interactive terminal")
+        assert mcp_cli_run(["mcp", "logout", "site"], dir, dir, project)? == 0
+        assert std.sys.Fs.list(dir)?.len() == 1 && read_private("$dir/mcp.json")?.is_some()
+    }
+}
+
+test "bd mcp list diagnoses each server, does not call tools and prints no credentials or stderr" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed,
+        std.sys.Tty.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("HOME", tmp.path())
+        std.sys.Env.Test.set("KEY", "fake-key")
+        std.sys.Env.Test.set("UNRELATED", "fake-unrelated")
+        let dir = open_dir(tmp.path())?
+        let cwd = tmp.join("project")?
+        std.sys.Fs.make_dir_all("$cwd/.bd")?
+        let log = tmp.join("methods")?
+        let marker = tmp.join("disabled")?
+        let script = std.json.encode(MCP_LIST_FIXTURE)
+        let json = "{\"mcpServers\":{\"docs\":{\"command\":\"/usr/bin/perl\",\"args\":[\"-e\",$script,${std.json.encode(log)}],"
+        json.push(r#""env":{"TEST_KEY":"prefix-${KEY}"},"toolExposure":{"private":"hidden"}},"#)
+        json.push(r#""bad":{"command":"broken","env":{"TOKEN":"${MISSING}"}},"#)
+        json.push(r#""missing":{"command":"/does-not-exist/bd-test"},"#)
+        json.push("\"disabled\":{\"command\":\"/usr/bin/touch\",\"args\":[${std.json.encode(marker)}],\"enabled\":false}}}")
+        write_private("$dir/mcp.json", json)?
+        std.sys.write_text("$cwd/.bd/mcp.json", r#"{"mcpServers":{"project":{"command":"untrusted"}}}"#)?
+        let project = mcp_directory(cwd)?
+        defer std.sys.Fs.close_quiet(move project)
+        assert mcp_cli_run(["mcp", "list", "--json"], dir, dir, project)? == 1
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        let listing = std.json.decode<McpList>(output)?
+        assert listing.warning.contains("bd mcp trust") && listing.servers.len() == 4
+        assert listing.servers[0].name == "docs" && listing.servers[0].status == "connected" && listing.servers[0].tools == 1
+        assert listing.servers[1].status == "invalid" && listing.servers[2].status == "failed"
+        assert listing.servers[3].status == "disabled" && !std.sys.Fs.exists(marker)?
+        assert !output.contains("fake-") && !output.contains("private") && !output.contains("untrusted")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty() && std.sys.Fs.read_text(log)? == "server/discover\ntools/list\n"
+        assert mcp_cli_run(["mcp", "trust"], dir, dir, project)? == 0 && mcp_load(dir, cwd)?.servers.len() == 5
+        assert mcp_cli_run(["mcp", "untrust"], dir, dir, project)? == 0 && mcp_load(dir, cwd)?.servers.len() == 4
+    }
+}

@@ -1,0 +1,119 @@
+namespace coding_agent
+
+priv fn mcp_too_small(cols: u64, rows: u64) -> bool {
+    (cols > 0 && cols < 24) || (rows > 0 && rows < 5)
+}
+
+priv fn mcp_connection(state: McpState, server: McpServer) -> str {
+    if !server.problem.is_empty() { return "invalid" }
+    if !server.enabled { return "disabled" }
+    if state.failures.get_view(server.name) is .Some(failure) {
+        if failure == mcp_problem(.Unauthorized) && mcp_oauth_server(server) { return "sign-in required" }
+        return "failed"
+    }
+    if state.versions.contains(server.name) { "connected" } else { "connecting" }
+}
+
+priv fn mcp_origin(server: McpServer) -> str { if server.project { "project" } else { "user" } }
+
+priv fn mcp_default(server: McpServer) -> str {
+    let value = mcp_exposure_name(server.exposure)
+    if server.overrides.is_empty() { value } else { "$value + overrides" }
+}
+
+priv fn mcp_tool_count(n: u64) -> str { if n == 1 { "1 tool" } else { "$n tools" } }
+
+priv fn mcp_picker(app: App, index: u64) -> tui.Menu {
+    let menu = tui.Menu { title: "MCP servers", labels: [], index }
+    if app.mcp_menu.page is .Servers {
+        let counts = Map.new<str, u64>()
+        for entry in app.mcp.catalog.tools {
+            if entry.exposure != .Hidden { counts.insert(entry.server.clone(), (counts.lookup(entry.server) ?? 0) + 1) }
+        }
+        for server in app.mcp.settings.servers {
+            let count = mcp_tool_count(counts.lookup(server.name) ?? 0)
+            let status = mcp_connection(app.mcp, server)
+            menu.labels.push("${server.name}  ·  $status  ·  ${mcp_origin(server)}  ·  $count  ·  ${mcp_default(server)}")
+        }
+        return move menu
+    }
+    let server = app.mcp.settings.servers[app.mcp_menu.server]
+    menu.title = "MCP · ${server.name}"
+    match app.mcp_menu.page {
+        .Actions => {
+            for choice in mcp_choices(server, app.mcp_menu.signed_in) {
+                menu.labels.push(match choice {
+                    .Tools => "Registered tools"
+                    .Exposure => "Change default exposure"
+                    .Toggle => if server.enabled { "Disable server" } else { "Enable server" }
+                    .Reconnect => "Reconnect all enabled servers (/reload)"
+                    .SignIn => if app.mcp_menu.signed_in { "Sign in again" } else { "Sign in" }
+                    .SignOut => "Sign out"
+                })
+            }
+        }
+        .Tools => {
+            menu.title.push(" · Effective exposure")
+            for entry in app.mcp.catalog.tools {
+                if entry.server != server.name || entry.exposure == .Hidden { continue }
+                let rule = if entry.exposure != server.exposure { "  ·  override" } else { "" }
+                menu.labels.push("${mcp_exposure_name(entry.exposure)}  ·  ${entry.name}$rule")
+            }
+            if menu.labels.is_empty() { menu.labels.push("No registered tools") }
+            menu.index = std.num.min(index, menu.labels.len() - 1)
+        }
+        .Exposure => {
+            menu.title.push(" · Default exposure")
+            for exposure in MCP_EXPOSURES {
+                let hint = match exposure {
+                    .Codemode => "Discover and call through CodeMode"
+                    .Deferred => "Load with tool_search for the next request"
+                    .Direct => "Declare to the model on every request"
+                    .Hidden => "Exclude from discovery and calls"
+                }
+                menu.labels.push("${mcp_exposure_name(exposure)}  ·  $hint")
+            }
+        }
+        _ => {}
+    }
+    move menu
+}
+
+priv fn mcp_menu_details(app: App) -> Vec<str> {
+    if app.mcp_menu.page is .Servers {
+        if app.mcp.settings.warning.is_empty() { return [] }
+        return ["Some settings skipped. Check mcp.json and project trust."]
+    }
+    let server = app.mcp.settings.servers[app.mcp_menu.server]
+    let transport = if server.config.url.is_empty() { "stdio" } else { "HTTP" }
+    let details: Vec<str> = ["${mcp_origin(server)} · $transport · ${mcp_connection(app.mcp, server)}"]
+    if app.mcp_menu.page is .Exposure {
+        details.push("Current: ${mcp_default(server)}. Tool overrides stay in effect.")
+        return move details
+    }
+    let count: u64 = 0
+    let codemode = false
+    let search = false
+    for entry in app.mcp.catalog.tools {
+        if entry.exposure == .Deferred { search = true }
+        if entry.server == server.name && entry.exposure != .Hidden {
+            count += 1
+            if entry.exposure == .Codemode { codemode = true }
+        }
+    }
+    details.push("${mcp_tool_count(count)} · Default: ${mcp_default(server)}")
+    if mcp_oauth_server(server) {
+        details.push(if app.mcp_menu.signed_in { "OAuth · saved sign-in" } else { "OAuth · no saved sign-in" })
+    }
+    if codemode && !app.mcp.extended && !search { details.push("codemode tools unavailable: no compatible CodeMode runner or tool_search.") }
+    move details
+}
+
+priv fn mcp_menu_view(mut app: App, cols: u64, rows: u64) -> str {
+    if app.mcp_menu.page is .SigningIn { return "\x1b[H${tui.label("MCP sign-in… · Esc cancel", cols - 1)}" }
+    if app.mcp_menu.page is .Callback { return mcp_callback_view(app, cols, rows) }
+    if mcp_too_small(cols, rows) { return "\x1b[H${tui.label("Resize · Esc back", cols - 1)}" }
+    if app.mcp_menu.page is .Servers | .Tools { app.menu = mcp_picker(app, app.menu.index) }
+    let details = mcp_menu_details(app)
+    "\x1b[H${app.menu.render_with_details(cols, rows, details)}"
+}

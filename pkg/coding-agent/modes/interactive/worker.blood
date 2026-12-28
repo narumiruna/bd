@@ -11,7 +11,7 @@ priv fn finish_turn(mut app: App) {
     app.chat.elapsed = 0
 }
 
-priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome needs { std.sys.Fs } {
+priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0, loaded: Vec<str> = []) -> Outcome needs { std.sys.Fs } {
     let active = app.chat.active.take()
     if active.is_some() { app.chat.transcript.dismiss_preview() }
     app.chat.working = ""
@@ -42,7 +42,7 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
             .Provider(e)
         }
         .Model(response) => {
-            if app.chat.compact.sent_generation == app.chat.session.generation() {
+            if app.chat.compact.sent_generation == app.chat.session.generation() && (app.chat.id != MAIN_ID || app.chat.offered.catalog == app.mcp.catalog) {
                 app.chat.compact.measured_at = app.chat.session.history.len()
                 app.chat.compact.measured = if response.usage is .Some(u) { std.num.min(u.input_tokens, 10000000) } else { 0 }
             }
@@ -71,7 +71,15 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
             }
             if move result.image is .Some(image) { app.chat.session.image_result(move output, move image) }
             else {
-                if !app.chat.journal.failed { app.chat.journal.results.push_back(ResultInfo { status: result.status, truncated: result.truncated, at: app.chat.session.history.len() }) }
+                if !loaded.is_empty() && result.status == .Ok {
+                    mcp_remember(mut app.chat.journal.loaded, loaded)
+                    app.chat.compact.measured = 0
+                }
+                if !app.chat.journal.failed {
+                    app.chat.journal.results.push_back(ResultInfo {
+                        status: result.status, truncated: result.truncated, at: app.chat.session.history.len(), loaded: loaded.clone()
+                    })
+                }
                 app.chat.session.result(move output)
             }
             outcome
@@ -98,7 +106,7 @@ priv fn next_step(mut app: App) -> agent.Step {
 
 priv fn schedule(mut app: App) {
     if app.chat.job.is_some() || app.chat.flight.is_some() || !chat_busy(app.chat) { return }
-    if !(app.chat.screen is .Chat | .Drafts | .Help) { return }
+    if !(app.chat.screen is .Chat | .Drafts | .Help) || !mcp_ready(app, app.chat.compact.now) { return }
     let before = app.chat.session.history.len()
     if app.chat.compact.waiting && app.chat.compact.active.is_some() { return }
     while app.chat.action_failed && app.chat.session.pending_call(0) is .Some(call) && call.name != "read" {

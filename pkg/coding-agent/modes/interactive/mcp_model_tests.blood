@@ -1,0 +1,289 @@
+namespace coding_agent
+
+priv fn model_docs(server: McpServer) -> McpCatalog {
+    let page = registry_tool("get_page")
+    page.input_schema = r#"{"type":"object","properties":{"page":{"const":42}}}"#
+    mcp_catalog(server, [registry_tool("get_index"), page, registry_tool("search"), registry_tool("delete_page")])
+}
+
+priv fn offer_docs(mut app: App) {
+    app.mcp.settings.servers = [registry_docs()]
+    app.mcp.catalog = model_docs(app.mcp.settings.servers[0])
+}
+
+priv fn declared_mcp(tools: [ai.Tool]) -> Vec<str> {
+    let names: Vec<str> = []
+    for tool in tools { if mcp_action(tool.name) { names.push(tool.name.clone()) } }
+    move names
+}
+
+priv fn page_query() -> ai.Call {
+    ai.Call { call_id: "s", name: "tool_search", arguments: r#"{"query":"page"}"# }
+}
+
+priv fn page_call() -> ai.Call {
+    ai.Call { call_id: "p", name: "mcp__docs__get_page", arguments: r#"{"page":42}"# }
+}
+
+test "MCP declarations and namespace summaries are Main-only; discovery is not a direct grant" {
+    let app = sample_app()
+    let model = active_provider(app)?.model(app.settings.model)?
+    offer_docs(mut app)
+    let (tools, first) = model_tools(app, model)
+    assert declared_mcp(tools) == ["mcp__docs__get_index", "tool_search"] && !first.guest
+    let context = agent_context(app, app.chat.session)
+    assert context[0] is .Message(m) && m.content.contains("mcp__docs") && !m.content.contains("delete_page")
+    assert app.chat.session.history[0] is .Message(m) && !m.content.contains("mcp__docs")
+    let index = ai.Call { call_id: "i", name: "mcp__docs__get_index", arguments: "{}" }
+    assert mcp_target(first, index, true, false).is_some() && mcp_target(first, index, false, false).is_none()
+    assert mcp_target(first, page_call(), true, false).is_none()
+    let (denied, ids) = mcp_selected(first, app.mcp.catalog, page_query(), model, false)
+    assert denied.status == .Error && ids.is_empty()
+    app.codemode = true
+    app.mcp.extended = true
+    let (_, guest) = model_tools(app, model)
+    assert mcp_target(guest, page_call(), true, true).is_some()
+    assert mcp_find(guest.catalog, "page").len() == 1 && app.chat.journal.loaded.is_empty()
+    assert mcp_target(guest, page_call(), true, false).is_none()
+    let search = ai.Call { call_id: "q", name: "tool_search", arguments: r#"{"query":"search"}"# }
+    let (_, indirect) = mcp_selected(guest, app.mcp.catalog, search, model, true)
+    assert indirect == [app.mcp.catalog.tools[2].identity.clone()]
+    app.mcp.catalog = mcp_catalog(registry_docs(), [registry_tool("search")])
+    assert declared_mcp(available_tools(app)).is_empty()
+    offer_docs(mut app)
+    add_agent(mut app, "Bob")
+    let (peer, snapshot) = model_tools(app, model)
+    assert declared_mcp(peer).is_empty() && snapshot.catalog.tools.is_empty() && !snapshot.search && !snapshot.guest
+    assert agent_context(app, app.chat.session)[0] is .Message(m) && !m.content.contains("mcp__docs")
+}
+
+test "MCP dispatch and search reject stale versions, withdrawals and same-name replacements" {
+    let app = sample_app()
+    offer_docs(mut app)
+    let model = active_provider(app)?.model(app.settings.model)?
+    let id = app.mcp.catalog.tools[1].identity.clone()
+    app.chat.journal.loaded = [id.clone()]
+    let (_, offered) = model_tools(app, model)
+    let .Some(page) = mcp_target(offered, page_call(), true, false) else { assert false; return }
+    let invalid = page_call()
+    invalid.arguments = r#"{"page":1}"#
+    assert mcp_target(offered, invalid, true, false).is_none()
+    assert mcp_matches(McpReport { catalog: offered.catalog.clone() }, page)
+    for change in ["generation", "withdrawn", "server", "exposure", "hidden"] {
+        let server = registry_docs()
+        if change == "server" { server.identity = "replacement" }
+        if change == "exposure" { server.overrides.insert("get_page", .Codemode) }
+        if change == "hidden" { server.overrides.insert("get_page", .Hidden) }
+        let current = if change == "withdrawn" { McpCatalog {} } else { model_docs(server) }
+        let serial: u64 = if change == "generation" { 1 } else { 0 }
+        for tool in mut current.tools { tool.generation = serial }
+        if change == "server" || change == "exposure" {
+            assert current.tools[1].name == page.name && current.tools[1].identity != id
+        }
+        assert !mcp_matches(McpReport { serial, catalog: current.clone() }, page)
+        let (result, ids) = mcp_selected(offered, current, page_query(), model, true)
+        assert ids.is_empty() && !result.output.contains(page.name)
+    }
+}
+
+test "MCP model switches re-filter loaded schemas and account for exactly the offered tools" {
+    let app = sample_app()
+    offer_docs(mut app)
+    let _ = app.chat.session.submit("read", false)
+    let base = input_tokens(app) - ai.tool_tokens(available_tools(app))
+    let openai = active_provider(app)?.model(app.settings.model)?
+    let google = ai.provider("google")?.models()[0].clone()
+    app.chat.journal.loaded = [app.mcp.catalog.tools[1].identity.clone()]
+    for model in [openai.clone(), google, openai] {
+        app.settings.provider = model.provider.id()
+        app.settings.model = model.id.clone()
+        schedule(mut app)
+        let .Some(.Model { input, tools, effort, .. }) = app.chat.job.take() else { assert false; return }
+        let compatible = model.provider == .OpenAI
+        let names = declared_mcp(tools)
+        assert names.contains("mcp__docs__get_index") && names.contains("tool_search")
+        assert names.contains(page_call().name) == compatible
+        assert mcp_target(app.chat.offered, page_call(), true, false).is_some() == compatible
+        let (_, ids) = mcp_selected(app.chat.offered, app.mcp.catalog, page_query(), model, true)
+        assert !ids.is_empty() == compatible
+        assert input_tokens(app) == base + ai.tool_tokens(tools)
+        ai.check_fit(model, input, tools, effort, .Parallel)?
+    }
+}
+
+test "MCP tool calls in a disabled summary cannot load, dispatch or commit" {
+    let app = at_capacity(163200)
+    offer_docs(mut app)
+    schedule(mut app)
+    let .Some(summary) = app.chat.compact.queued.take() else { assert false; return }
+    assert declared_mcp(summary.tools).contains("tool_search")
+    ai.check_fit(summary.model, summary.input, summary.tools, summary.effort, .Disabled)?
+    let reply = ai.Completion { text: "short", usage: .None, calls: [page_query(), page_call()] }
+    finish_compaction(mut app, Summary { ticket: summary.ticket, response: .Some(reply) })
+    assert app.chat.session.generation() == 0 && app.chat.session.pending_call(0).is_none()
+    assert app.chat.job is .Some(.Model { .. }) && app.chat.journal.loaded.is_empty()
+    assert !app.chat.offered.direct.contains(page_call().name)
+}
+
+test "MCP startup waits only for enabled direct servers and overrides on one ten-second deadline" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test } {
+        let app = sample_app()
+        let start = std.sys.Clock.now()
+        mcp_start(mut app, McpSettings { servers: [
+            registry_docs()
+            McpServer { name: "direct", identity: "d", exposure: .Direct }
+            McpServer { name: "later", identity: "l", exposure: .Deferred }
+            McpServer { name: "guest", identity: "g" }
+            McpServer { name: "off", identity: "o", exposure: .Direct, enabled: false }
+            McpServer { name: "invalid", identity: "i", exposure: .Direct, problem: "invalid" }
+        ] })
+        let links = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move links)
+        let pool = links.view_linear()
+        assert !mcp_ready(app, start) && pool.len() == 4
+        app.chat.compact.measured = 900
+        add_agent(mut app, "Bob")
+        assert mcp_ready(app, start)
+        app.chat.compact.measured = 400
+        mcp_publish(pool[1], McpCatalog {}, "unavailable")
+        assert mcp_collect(mut app, pool) && app.chat.compact.measured == 400
+        focus_agent(mut app, MAIN_ID)
+        assert app.chat.compact.measured == 0 && !mcp_ready(app, start + 9_999_999_999)
+        assert mcp_ready(app, start + 10_000_000_000)
+        mcp_publish(pool[0], model_docs(registry_docs()))
+        assert mcp_collect(mut app, pool) && mcp_ready(app, start)
+        let _ = app.mcp.versions.remove("direct")
+        assert !mcp_ready(app, start)
+    }
+}
+
+priv const MODEL_SERVERS: str = r#"{"mcpServers":{"docs":{"command":"fixture","toolExposure":{"get_*":"deferred","get_index":"direct","delete_*":"hidden"}},"archive":{"command":"other","exposure":"direct"}}}"#
+
+priv fn saved_docs(home: str) -> App needs { std.sys.Fs, std.sys.Env } fails { StorageError } {
+    let app = compaction_app(home)?
+    app.cwd = std.sys.Fs.resolve(home) ?? fail .StorageUnavailable
+    write_private("${app.dir}/mcp.json", MODEL_SERVERS)?
+    app.mcp.settings = mcp_load(app.dir, app.cwd)?
+    app.mcp.catalog = model_docs(app.mcp.settings.servers[0])
+    move app
+}
+
+test "MCP retries and the entire reply batch retain their original declarations until the next model request" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = saved_docs(home.path())?
+        let project = std.sys.Fs.open(app.cwd, .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let links = mcp_links(McpSettings {}, app.cwd)
+        defer mcp_release(move links)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        let lane: view Lane = slots[0]
+        let summaries = std.sync.Channel.new<Snapshot>(1)
+        defer std.sync.Channel.release(move summaries)
+        let current: Option<Ticket> = .None
+        let frozen = app.mcp.catalog.clone()
+        let original = declared_mcp(available_tools(app))
+        submit(mut app, "read a page", false)
+        assert advance(mut app, slots, project, summaries, mut current)?
+        let .Ok(first) = lane.start.try_recv() else { assert false; return }
+        assert first.jobs[0] is .Model { tools, .. } && declared_mcp(tools) == original && first.offered.catalog == frozen
+        reply_on_lane(lane, move first, request_error(.Timeout))
+        assert poll_job(mut app, lane, false)? && lane.finish.try_recv() is .Ok(true)
+        let archive = mcp_catalog(app.mcp.settings.servers[1], [registry_tool("search")])
+        app.mcp.catalog.tools.push(archive.tools[0].clone())
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
+        assert advance(mut app, slots, project, summaries, mut current)?
+        let .Ok(retry) = lane.start.try_recv() else { assert false; return }
+        assert retry.offered.catalog == frozen && !retry.offered.direct.contains(archive.tools[0].name)
+        assert retry.jobs[0] is .Model { input, tools, .. } && declared_mcp(tools) == original &&
+            input[0] is .Message(m) && !m.content.contains("mcp__archive")
+        let index = ai.Call { name: "mcp__docs__get_index", call_id: "i", arguments: "{}" }
+        let usage = ai.Usage { input_tokens: 9999, output_tokens: 5, total_tokens: .None }
+        let response = ai.Completion { text: "", usage: .Some(usage), calls: [page_query(), index.clone(), page_call()] }
+        reply_on_lane(lane, move retry, .Model(response))
+        assert poll_job(mut app, lane, false)? && lane.finish.try_recv() is .Ok(true) && app.chat.compact.measured == 0
+        assert advance(mut app, slots, project, summaries, mut current)?
+        assert lane.start.try_recv().is_err() && app.chat.journal.loaded == [frozen.tools[1].identity.clone()]
+        for (call, allowed) in [(index, true), (page_call(), false)] {
+            assert advance(mut app, slots, project, summaries, mut current)?
+            let .Ok(batch) = lane.start.try_recv() else { assert false; return }
+            assert batch.jobs.len() == 1 && batch.jobs[0] is .Tool { call: sent, .. } && sent == call
+            assert batch.offered.catalog == frozen && mcp_target(batch.offered, call, true, false).is_some() == allowed
+            let result = if allowed { ToolResult { output: "index" } }
+                else { mcp_dispatch(batch.offered, links.view_linear(), call, true, false, app.dir, app.config_path, std.u64.MAX) }
+            assert (result.status == .Ok) == allowed
+            reply_on_lane(lane, move batch, .Tool(result))
+            assert poll_job(mut app, lane, false)? && lane.finish.try_recv() is .Ok(true)
+        }
+        assert advance(mut app, slots, project, summaries, mut current)?
+        let .Ok(next) = lane.start.try_recv() else { assert false; return }
+        assert next.offered.catalog == app.mcp.catalog && mcp_target(next.offered, page_call(), true, false).is_some()
+        let .Model { input, tools, .. } = next.jobs[0] else { assert false; return }
+        assert declared_mcp(tools).contains(page_call().name) && declared_mcp(tools).contains(archive.tools[0].name)
+        assert input.len() == 8 && input[5] is .Output { call_id: "s", .. } && input[6] is .Output { call_id: "i", .. }
+        assert input[7] is .Output { call_id: "p", output } && output == INVALID
+    }
+}
+
+priv fn restored_page(app: App) -> bool {
+    assert !chat_busy(app.chat) && app.chat.flight.is_none() && app.chat.session.pending_call(0).is_none()
+    assert app.chat.offered.direct.is_empty() && !app.chat.offered.search
+    declared_mcp(available_tools(app)).contains(page_call().name)
+}
+
+test "MCP /new, /resume, /tree, /fork and --fork restore branch selections but not authority" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = saved_docs(home.path())?
+        submit(mut app, "find", false)
+        schedule(mut app)
+        let _ = take_model(mut app)
+        let usage = ai.Usage { input_tokens: 2000, output_tokens: 5, total_tokens: .None }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .Some(usage), calls: [page_query()] }))
+        schedule(mut app)
+        let .Some(.Tool { call, .. }) = app.chat.job.take() else { assert false; return }
+        let (result, loaded) = mcp_search(mut app, call)
+        assert app.chat.compact.measured == 2000 && loaded.len() == 1
+        receive(mut app, .Tool(result), 0, loaded)
+        assert app.chat.compact.measured == 0 && !app.chat.offered.direct.contains(page_call().name)
+        app.chat.session.reply(ai.Completion { text: "found", usage: .None })
+        schedule(mut app)
+        branch_turn(mut app, "after", "done")
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        submit(mut app, "/new", false)
+        assert !restored_page(app) && app.chat.journal.loaded.is_empty()
+        resume_by_id(mut app, id)?
+        assert restored_page(app) && app.chat.journal.loaded == loaded
+        let before = BranchPicker { source: branch_source(app)?, current: 6, rows: [1] }
+        switch_branch(mut app, before, 0, false)?
+        assert !restored_page(app) && app.chat.journal.loaded.is_empty()
+        fork_by_id(mut app, id)?
+        assert !restored_page(app) && app.chat.journal.name != "$id.jsonl"
+        let after = BranchPicker { source: branch_source(app)?, current: 0, rows: [3] }
+        switch_branch(mut app, after, 0, false)?
+        assert restored_page(app)
+        let fork = BranchPicker { source: branch_source(app)?, current: 3, rows: [5] }
+        switch_branch(mut app, fork, 0, true)?
+        assert restored_page(app) && app.chat.editor.text == "after"
+        let child = app.chat.journal.name.strip_suffix(".jsonl")?
+        let original = app.cwd.clone()
+        let other = "$original/other"
+        std.sys.Fs.make_dir_all(other)?
+        for changed in ["project", "server"] {
+            if changed == "project" { app.cwd = other.clone() }
+            else {
+                app.cwd = original.clone()
+                write_private("${app.dir}/mcp.json", MODEL_SERVERS.replace("fixture", "replacement"))?
+            }
+            app.mcp.settings = mcp_load(app.dir, app.cwd)?
+            app.mcp.catalog = model_docs(app.mcp.settings.servers[0])
+            assert app.mcp.catalog.tools[1].identity != loaded[0]
+            resume_by_id(mut app, child)?
+            assert !restored_page(app) && app.chat.session.next() is .Idle
+        }
+    }
+}

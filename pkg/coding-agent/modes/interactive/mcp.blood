@@ -1,0 +1,130 @@
+namespace coding_agent
+
+priv struct McpState {
+    disabled: bool = false
+    extended: bool = false
+    settings: McpSettings = McpSettings {}
+    pending: Option<McpSettings> = .None
+    catalog: McpCatalog = McpCatalog {}
+    versions: Map<str, u64> = Map.new()
+    failures: Map<str, str> = Map.new()
+    wait_until: u64 = 0
+    notified_model: str = ""
+}
+
+priv fn mcp_direct(server: McpServer) -> bool {
+    if server.exposure == .Direct { return true }
+    for exposure in server.overrides.values_view() { if exposure == .Direct { return true } }
+    false
+}
+
+priv fn mcp_ready(app: App, now: u64) -> bool {
+    if app.chat.id != MAIN_ID || app.mcp.wait_until <= now { return true }
+    for server in app.mcp.settings.servers {
+        if server.enabled && server.problem.is_empty() && mcp_direct(server) && !app.mcp.versions.contains(server.name) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mcp_enabled(state: McpState) -> bool {
+    for server in state.settings.servers {
+        if server.enabled && server.problem.is_empty() { return true }
+    }
+    false
+}
+
+priv fn mcp_current(app: App) -> bool needs { std.sys.Fs } {
+    if app.mcp.disabled || (try check_config(app)).is_err() { return false }
+    let revision = mcp_revision(app.dir, app.cwd) ?? return false
+    revision == app.mcp.settings.revision
+}
+
+priv fn mcp_start(mut app: App, move settings: McpSettings) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if app.mcp.disabled { return }
+    app.mcp = McpState { settings }
+    if !app.mcp.settings.warning.is_empty() { line(mut app, "  ! ", app.mcp.settings.warning.clone()) }
+    let invalid = app.mcp.settings.servers.any { server => !server.problem.is_empty() }
+    if invalid { line(mut app, "  ! ", "Skipped invalid MCP settings. Use /mcp or bd mcp list for details.") }
+    if !mcp_enabled(app.mcp) { return }
+    app.mcp.extended = app.codemode && codemode.host.extended()
+    app.mcp.wait_until = std.sys.Clock.now() + 10_000_000_000
+}
+
+priv fn mcp_validate_reload(mut app: App) needs { std.sys.Fs, std.sys.Env } {
+    if app.mcp.disabled { return }
+    refresh_project_location(mut app)
+    if app.cwd.is_empty() { return }
+    let next = mcp_load(app.dir, app.cwd) catch {
+        e => {
+            app.lifecycle = .Running
+            line(mut app, "  ! ", "Cannot reload MCP settings ($e). Check mcp.json and file permissions. Settings unchanged.")
+            return
+        }
+    }
+    for server in next.servers {
+        if !server.problem.is_empty() {
+            app.lifecycle = .Running
+            line(mut app, "  ! ", "Cannot reload MCP settings. ${server.problem} Settings unchanged.")
+            return
+        }
+    }
+    app.mcp.pending = .Some(move next)
+}
+
+priv fn mcp_collect(mut app: App, links: [McpLink]) -> bool {
+    let changed = for i in 0..links.len() {
+        let name = links[i].server.name
+        let serial = links[i].report.with { mut report => report.serial }
+        if serial != (app.mcp.versions.lookup(name) ?? 0) { break true }
+    } else { false }
+    if !changed { return false }
+    let catalog = McpCatalog {}
+    let names = Set.new<str>()
+    let collisions = Set.new<str>()
+    app.mcp.failures = Map.new()
+    for i in 0..links.len() {
+        let report = links[i].report.with { mut item => item.clone() }
+        if report.serial == 0 { continue }
+        let name = links[i].server.name
+        app.mcp.versions.insert(name.clone(), report.serial)
+        if !report.problem.is_empty() { app.mcp.failures.insert(name.clone(), move report.problem) }
+        catalog.unsupported += report.catalog.unsupported
+        for entry in move report.catalog.tools {
+            entry.generation = report.serial
+            if !names.insert(entry.name.clone()) { let _ = collisions.insert(entry.name.clone()) }
+            catalog.tools.push(move entry)
+        }
+    }
+    if !collisions.is_empty() {
+        catalog.tools = catalog.tools.filter { entry => !collisions.contains(entry.name) }
+    }
+    app.mcp.catalog = move catalog
+    app.mcp.notified_model = ""
+    if app.chat.id == MAIN_ID { app.chat.compact.measured = 0 }
+    for peer in mut app.peers { if peer.id == MAIN_ID { peer.compact.measured = 0 } }
+    true
+}
+
+priv fn mcp_hints(mut app: App, model: ai.Model, offered: McpSnapshot) {
+    if app.chat.id != MAIN_ID || app.mcp.notified_model == model.id || !mcp_enabled(app.mcp) { return }
+    app.mcp.notified_model = model.id.clone()
+    let unavailable = false
+    let incompatible = false
+    for entry in offered.catalog.tools {
+        if entry.exposure == .Codemode && !offered.search && !offered.guest && !offered.direct.contains(entry.name) { unavailable = true }
+        if (entry.exposure == .Direct || offered.search) && !ai.supports_tool(model, mcp_definition(entry)) { incompatible = true }
+    }
+    if unavailable { line(mut app, "  ! ", "Some MCP tools need updated CodeMode bindings or a deferred tool to enable tool_search. See /mcp.") }
+    if incompatible { line(mut app, "  ! ", "Some MCP schemas cannot be declared for this model. Switch /model or use CodeMode.") }
+    if offered.catalog.unsupported > 0 { line(mut app, "  ! ", "Skipped unsupported MCP tools. Check schema and size limits.") }
+    if !app.mcp.failures.is_empty() { line(mut app, "  ! ", "Some MCP servers are unavailable. Check /mcp.") }
+}
+
+priv fn mcp_search(mut app: App, call: ai.Call) -> (ToolResult, Vec<str>) needs { std.sys.Fs } {
+    if app.chat.id != MAIN_ID || !mcp_current(app) { return (message_error("Tool search unavailable."), []) }
+    let provider = active_provider(app) ?? return (message_error("Sign in first."), [])
+    let model = provider.model(app.settings.model) ?? return (message_error("Unknown model."), [])
+    mcp_selected(app.chat.offered, app.mcp.catalog, call, model, true)
+}

@@ -33,7 +33,7 @@ priv fn refresh_project_location(mut app: App) needs { std.sys.Fs } {
 }
 
 priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut scan: PathScan, busy: bool) -> Option<tui.Key>
-    needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Tty, std.sys.Clock } fails { std.sys.IoError, StorageError } {
+    needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Tty, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
     let keys = loop {
         if poll_paths(mut app, mut scan) { render(mut app, terminal)? }
         let events = terminal.read(busy || app.paths.pending)?
@@ -42,7 +42,7 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
             if busy { let _ = tick(mut app) }
             render(mut app, terminal)?
             // Input collected before a resize referred to the previous page.
-            if (app.chat.screen is .TrustSkills || confirming(app.chat.screen)) && events.contains(.Enter) { return .None }
+            if (app.chat.screen is .TrustSkills | .Mcp || confirming(app.chat.screen)) && events.contains(.Enter) { return .None }
         } else if busy && !events.is_empty() {
             let _ = tick(mut app)
         } else if busy && rows >= 3 && cols > 1 && app.chat.turn_start.is_some() {
@@ -76,8 +76,16 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
         let previous = app.chat.screen
         let hidden = previous is .ApiKey || previous is .Callback
         chat_key(mut app, pins, key)
+        let mcp_transition = if previous is .Mcp { mcp_ui(mut app, mut terminal)? } else { app.chat.screen is .Mcp }
         // Render any new trust choices before accepting another key.
-        if app.lifecycle is .Reload { .. } { return .None }
+        if app.lifecycle is .Reload { .. } {
+            mcp_validate_reload(mut app)
+            return .None
+        }
+        if mcp_transition {
+            if busy && app.lifecycle is .Running { render(mut app, terminal)? }
+            return .None
+        }
         save_session(mut app)
         // Consent must come in a separate read after the command was displayed.
         if was_confirming != confirming(app.chat.screen) {
@@ -187,7 +195,7 @@ priv fn branch_name() -> str needs { std.sys.Process } {
 // Only one summary runs at a time. Waiting snapshots stay with their owners.
 // Replacing a conversation cancels its summary, never another chat's model or tools.
 priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut scan: PathScan,
-    project: std.os.Fd, slots: [Lane], gate: std.sync.Channel<bool>) needs {
+    project: std.os.Fd, slots: [Lane], gate: std.sync.Channel<bool>, links: [McpLink]) needs {
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
 } fails { std.sys.IoError, StorageError } {
@@ -217,6 +225,7 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
                 run_shell(mut app, mut terminal, project)?
                 redraw = true
             }
+            if mcp_collect(mut app, links) { redraw = true }
             if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
             // A background Main can close several tabs, including the selected
             // one. Neither the remaining work nor the focus is tied to a slot.
@@ -235,8 +244,9 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
             let busy = polling(app)
             if !busy && (app.chat.notice == BUSY_EXIT || app.chat.notice == BUSY_COMMAND) { app.chat.notice = "" }
             if redraw { render(mut app, terminal)? }
-            redraw = !busy
-            if input(mut app, mut pins, mut terminal, mut scan, busy)? is .Some(key) {
+            let timed = busy || app.mcp.versions.len() < links.len() || app.chat.screen is .Mcp
+            redraw = !timed
+            if input(mut app, mut pins, mut terminal, mut scan, timed)? is .Some(key) {
                 let lane = app.chat.lane
                 let _ = poll_job(mut app, slots[lane], true)?
                 on_key(mut app, key)
@@ -263,12 +273,20 @@ priv fn event_loop(mut app: App, prompt: str, trust: bool) needs {
     let pins = SkillPins.new()
     defer pins.close()
     initialize_project(mut app, mut pins, project_location(project), trust, prompt.is_empty())
+    if !app.mcp.disabled {
+        let settings = mcp_load(app.dir, app.cwd) ?? McpSettings { warning: "Cannot load MCP. Check mcp.json and file permissions." }
+        mcp_start(mut app, move settings)
+    }
     if !prompt.is_empty() { submit(mut app, prompt, false) }
     let interactive = prompt.is_empty()
     while !(app.lifecycle is .Quit) {
         if app.lifecycle is .Reload { .. } {
             check_config(app)?
+            let disabled = app.mcp.disabled
+            let settings = app.mcp.pending.take() ?? McpSettings {}
             rebuild(mut app, mut pins, project_location(project), interactive)
+            app.mcp.disabled = disabled
+            mcp_start(mut app, move settings)
         }
         interactive = true
         if app.lifecycle is .ReviewingSkills {
@@ -284,15 +302,26 @@ priv fn event_loop(mut app: App, prompt: str, trust: bool) needs {
         let dir = app.dir.clone()
         let config_path = app.config_path.clone()
         let slots = lanes.view_linear()
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
         scope {
+            let discovery = fork {
+                if !links.is_empty() {
+                    let _ = std.tasks.for_n_bounded(links.len(), links.len()) { i =>
+                        mcp_watch(links[i], dir, config_path)
+                    }
+                }
+            }
+            defer discovery.cancel()
             let workers = fork {
                 let _ = std.tasks.for_n_bounded(AGENT_LIMIT, AGENT_LIMIT) { i =>
-                    run_lane(slots[i], project, dir, config_path, gate)
+                    run_lane(slots[i], project, dir, config_path, gate, links)
                 }
             }
             defer workers.cancel()
             while app.lifecycle is .Running {
-                pump(mut app, mut pins, mut terminal, mut scan, project, slots, gate)?
+                pump(mut app, mut pins, mut terminal, mut scan, project, slots, gate, links)?
             }
             if app.lifecycle is .Quit {
                 for i in 0..app.peers.len() {
@@ -320,14 +349,22 @@ priv fn initial_prompt(args: [str]) -> Option<str> {
 @derive(Eq)
 priv struct Options {
     trust: bool = false
+    no_mcp: bool = false
     resume: Option<str> = .None
     fork_session: bool = false
     prompt: str = ""
 }
 
 priv fn options(args: Vec<str>) -> Option<Options> {
-    let trust = args.get_view(0) == .Some("--trust-project-skills")
-    let start: u64 = if trust { 1 } else { 0 }
+    let start: u64 = 0
+    let trust = false
+    let no_mcp = false
+    while start < args.len() {
+        if args[start] == "--no-mcp" && !no_mcp { no_mcp = true }
+        else if args[start] == "--trust-project-skills" && !trust { trust = true }
+        else { break }
+        start += 1
+    }
     let resume: Option<str> = .None
     let fork_session = args.get_view(start) == .Some("--fork")
     if fork_session || args.get_view(start) == .Some("-r") || args.get_view(start) == .Some("--resume") {
@@ -337,15 +374,17 @@ priv fn options(args: Vec<str>) -> Option<Options> {
         start += 2
     }
     let prompt = initial_prompt(args[start..]) ?? return .None
-    .Some(Options { trust, resume, fork_session, prompt })
+    .Some(Options { trust, no_mcp, resume, fork_session, prompt })
 }
 
 pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
 } {
+    if args.get_view(0) == .Some("mcp") { return mcp_cli(args) }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        std.sys.Stdio.write_out(r#"Usage: bd [--trust-project-skills] [-r ID | --fork ID] [-p TEXT]
+        std.sys.Stdio.write_out(r#"Usage: bd [--trust-project-skills] [--no-mcp] [-r ID | --fork ID] [-p TEXT]
+       bd mcp add|remove|list|trust|untrust|login|logout ...
 
 Start an interactive coding agent in the current directory.
 At the prompt, type /login to sign in, / for commands or /help for shortcuts.
@@ -355,6 +394,7 @@ Use /exit or press Ctrl+D at an empty, idle prompt to quit.
 Use /trust to review project skill decisions saved in ~/.bd/trust.json.
 
 Options:
+  --no-mcp                Skip MCP configuration and connections, including on /reload
   --trust-project-skills  Allow all project skill sources for this process only
   -r, --resume ID         Continue the saved session by its full ID (printed on exit)
       --fork ID           Copy a saved session and its branches to a new session
@@ -369,7 +409,7 @@ Examples:
         return 0
     }
     let .Some(opts) = options(args) else {
-        std.sys.Stdio.eprintln("Usage: bd [--trust-project-skills] [-r ID | --fork ID] [-p TEXT] (use the full session ID and nonempty text). See bd --help.")
+        std.sys.Stdio.eprintln("Usage: bd [--trust-project-skills] [--no-mcp] [-r ID | --fork ID] [-p TEXT] (use the full session ID and nonempty text). See bd --help.")
         return 2
     }
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
@@ -387,6 +427,7 @@ Examples:
         let settings = load_settings(dir)?
         let binding = saved_identity(dir, settings.provider)?
         let app = bootstrap(dir, home, move settings, binding)
+        app.mcp.disabled = opts.no_mcp
         app.keys = load_keys(dir) catch {
             StorageError.InvalidSettings => {
                 std.sys.Stdio.eprintln("Invalid ~/.bd/keybindings.json. Fix or remove the file to use the default bindings.")

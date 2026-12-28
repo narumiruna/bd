@@ -1,0 +1,130 @@
+namespace mcp_client
+
+priv const STDIO_LIMIT: u64 = 4 * 1024 * 1024
+
+priv struct Stdio {
+    child: std.sys.IoChild
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn stdio_open(config: Config) -> Stdio needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(config.command)
+    cmd.args = config.args.clone()
+    cmd.env = .Some(config.env.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail .InvalidConfig
+        _ => fail .Unavailable
+    }
+    Stdio { child }
+}
+
+priv fn Stdio.cancel(mut pipe: Stdio, id: i64) {
+    if id == 0 { return }
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}\n"
+    let _ = pipe.child.write_some(note) ?? return
+}
+
+priv fn stdio_close(move pipe: Stdio, subscription: i64) needs { std.sys.Clock, std.sys.Process } {
+    pipe.cancel(subscription)
+    pipe.child.close_stdin()
+    for _ in 0..50 {
+        if (pipe.child.try_wait() ?? break).is_some() { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    pipe.child.abort()
+}
+
+priv fn Stdio.write_chunk(mut pipe: Stdio, bytes: [u8], deadline: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let left = remaining(deadline)?
+    pipe.child.write_some(bytes) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(left, 500_000).to_i64() })
+            0
+        }
+        _ => fail .Unavailable
+    }
+}
+
+priv fn Stdio.send(mut pipe: Stdio, body: str, request: Exchange) needs { std.sys.Clock } fails { Error } {
+    if body.len() > STDIO_LIMIT { fail .TooLarge }
+    if body.contains("\n") || body.contains("\r") { fail .Protocol }
+    let line = "$body\n"
+    let bytes: [u8] = line
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let step = pipe.write_chunk(bytes[sent..bytes.len()], request.idle) catch {
+            e => {
+                if sent > 0 && request.method == "tools/call" { fail .UnknownOutcome }
+                fail e
+            }
+        }
+        sent += step
+    }
+}
+
+priv fn Stdio.feed(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchange, chunk: [u8])
+    needs { std.sys.Clock } fails { Error } {
+    let start: u64 = 0
+    while start < chunk.len() {
+        let end = std.bytes.find_byte(chunk, start, chunk.len(), '\n')
+        if pipe.partial.len() + end - start > STDIO_LIMIT { fail .TooLarge }
+        pipe.partial.push_bytes(chunk[start..end])
+        if end == chunk.len() { return }
+        let reply = rpc_receive(mut protocol, mut request, pipe.partial.view_of())?
+        pipe.partial.clear()
+        if reply is .Some(response) {
+            let line = "$response\n"
+            if (pipe.child.write_some(line) ?? fail .Unavailable) != line.len() { fail .Unavailable }
+        }
+        start = end + 1
+    }
+}
+
+priv fn Stdio.read(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchange, poll: bool)
+    needs { std.sys.Clock } fails { Error } {
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let wait = if poll { 0 } else { remaining(request.idle)? }
+        let n = pipe.child.read_stdout_within(mut chunk, wait) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                if poll { return }
+                fail .Timeout
+            }
+            _ => { if std.tasks.scope_cancelled() { fail .Cancelled }; fail .Unavailable }
+        }
+        if n == 0 { fail .Unavailable }
+        if !poll { let _ = remaining(request.idle)? }
+        pipe.feed(mut protocol, mut request, chunk.view_of())?
+        if !request.reply.is_empty() || (!poll && request.id == 0 && pipe.partial.is_empty()) { return }
+        chunk.clear()
+    }
+}
+
+priv fn stdio_exchange(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchange, body: str)
+    needs { std.sys.Clock } fails { Error } {
+    if request.method.is_empty() {
+        pipe.read(mut protocol, mut request, true)?
+        return
+    }
+    if !pipe.partial.is_empty() {
+        let pending = Exchange { idle: request.idle }
+        pipe.read(mut protocol, mut pending, false)?
+    }
+    if protocol.changed && request.method == "tools/call" { fail .Unavailable }
+    pipe.send(body, request)?
+    if request.id == 0 || request.method == "subscriptions/listen" { return }
+    pipe.read(mut protocol, mut request, false) catch {
+        e => {
+            if request.method != "initialize" && request.reply.is_empty() { pipe.cancel(request.id) }
+            if request.method == "tools/call" { fail .UnknownOutcome }
+            if request.method == "server/discover" && e == .Timeout && pipe.partial.is_empty() {
+                protocol.cancelled_probe = request.id
+                fail .Remote
+            }
+            fail e
+        }
+    }
+}

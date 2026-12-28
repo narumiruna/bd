@@ -1,0 +1,117 @@
+namespace coding_agent
+
+priv fn registry_request(name: str, json: str = "{}") -> codemode.host.Call {
+    codemode.host.Call { id: 1, name: name.clone(), args_json: json.clone() }
+}
+
+test "guest discovery returns only tool labels until an exact describe request" {
+    let page = registry_tool("get_page")
+    page.output_schema = .Some(r#"{"type":"array","items":{"type":"integer"}}"#)
+    let catalog = mcp_catalog(registry_docs(), [page, registry_tool("get_index"), registry_tool("delete_page")])
+    for request in [
+        registry_request("list_namespaces")
+        registry_request("list_tools", r#"{"namespace":"mcp__docs"}"#)
+        registry_request("search_tools", r#"{"query":"page"}"#)
+    ] {
+        let text = guest_lookup(request, catalog) ?? ""
+        assert text.contains("mcp__docs") && !text.contains("delete") && !text.contains("Schema")
+    }
+    let page_info = guest_lookup(registry_request("describe_tool", r#"{"name":"mcp__docs__get_page"}"#), catalog) ?? ""
+    assert page_info.contains("inputSchema") && page_info.contains("outputSchema") && page_info.contains("integer")
+    let index_info = guest_lookup(registry_request("describe_tool", r#"{"name":"mcp__docs__get_index"}"#), catalog) ?? ""
+    assert index_info.contains("inputSchema") && !index_info.contains("outputSchema")
+    for request in [
+        registry_request("describe_tool", r#"{"name":"mcp__docs__delete_page"}"#)
+        registry_request("list_namespaces", r#"{"main":true}"#)
+        registry_request("search_tools", r#"{"query":"page","query":"index"}"#)
+        registry_request("list_tools", r#"{"namespace":null}"#)
+        registry_request("mcp__docs__get_page")
+    ] { assert guest_lookup(request, catalog).is_none() }
+}
+
+test "guest operations preserve argument bytes and full MCP results within their separate budgets" {
+    let arguments = r#"{"filters":[9007199254740993,0.000000000000000000009,{"key":null}]}"#
+    let raw = "{\"name\":\"mcp__docs__get_index\",\"arguments\":$arguments}"
+    let inner = guest_target(registry_request("call_tool", raw)) ?? inner_call("", "")
+    assert inner.arguments == arguments && inner.call_id == "1"
+    let catalog = mcp_catalog(registry_docs(), [registry_tool("get_index")])
+    let snapshot = McpSnapshot { catalog, guest: true }
+    snapshot.direct.insert(inner.name.clone(), snapshot.catalog.tools[0].identity.clone())
+    for guest in [true, false] {
+        assert mcp_target(snapshot, inner, true, guest).is_some()
+        assert mcp_target(snapshot, inner, false, guest).is_none()
+        let dupe = inner_call(inner.name, r#"{"filters":[{"x":1,"x":2}]}"#)
+        assert mcp_target(snapshot, dupe, true, guest).is_none()
+        let result = mcp_client.CallResult { content: r#"[{"type":"text","text":"Error: data"}]"#, structured_content: .Some("null") }
+        let ok = mcp_output(result, guest)
+        assert ok.status == .Ok && ok.output.contains(r#""structuredContent":null"#)
+        result.structured_content = .None
+        result.is_error = true
+        let error = mcp_output(result, guest)
+        assert error.status == .Error && error.output.contains(r#""isError":true"#) && !error.output.contains("structuredContent")
+        result.content = "[{\"type\":\"text\",\"text\":\"${std.text.repeat("x", 330000)}\"}]"
+        let overflow = mcp_output(result, guest)
+        assert overflow.status == .Error && overflow.truncated
+        if guest { assert !overflow.output.contains("isError") }
+    }
+    for input in [
+        r#"{"name":"read","arguments":null}"#
+        r#"{"name":"read","arguments":"{}"}"#
+        r#"{"name":"read","arguments":{},"role":"Main"}"#
+        r#"{"name":"read","name":"bash","arguments":{}}"#
+        r#"{"name":"read","arguments":{},"arguments":{}}"#
+    ] { assert guest_target(registry_request("call_tool", input)).is_none() }
+}
+
+test "guest admission sees initial background discovery but never a replacement from a newer generation" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let docs = registry_docs()
+        let pool = mcp_links(McpSettings { servers: [docs.clone()] }, "/")
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let pending = McpSnapshot { guest: true }
+        assert guest_snapshot(pending, links).catalog.tools.is_empty()
+        mcp_publish(links[0], mcp_catalog(docs, [registry_tool("get_page")]))
+        let active = guest_snapshot(pending, links)
+        assert active.catalog.tools.len() == 1 && active.catalog.tools[0].generation == 1 && active.direct.is_empty()
+        mcp_publish(links[0], mcp_catalog(docs, [registry_tool("get_page", "new definition")]))
+        assert guest_snapshot(pending, links).catalog.tools.is_empty()
+        assert guest_snapshot(active, links).catalog.tools.is_empty()
+    }
+}
+
+test "generic guest calls cannot bypass project approval, recurse or act after a failed operation" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-guest-registry") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = "$root/.bd"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let pool = mcp_links(McpSettings {}, root)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let snapshot = McpSnapshot { guest: true }
+            let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + 3_000_000_000 }
+            let skip = registry_request("call_tool", r#"{"name":"bash","arguments":{"command":"touch fired","approved":false,"reason":"test","risk":"low"}}"#)
+            assert dispatch_guest(mut run, skip, project, dir, events, dir, snapshot, links) is .Ok(r) && r.status == .Skipped
+            assert !run.failed && !std.sys.Fs.exists("$root/fired")?
+            for name in ["codemode", "mcp__docs__unknown", "agent_spawn", "tool_search", "bash"] {
+                let request = registry_request("call_tool", "{\"name\":\"$name\",\"arguments\":{}}")
+                assert dispatch_guest(mut run, request, project, dir, events, dir, snapshot, links) is .Ok(r) && r.status == .Error
+                assert run.failed
+                run.failed = false
+            }
+            run.failed = true
+            let call = registry_request("call_tool", r#"{"name":"mcp__docs__get_index","arguments":{}}"#)
+            assert dispatch_guest(mut run, call, project, dir, events, dir, snapshot, links) is .Ok(r) && r.status == .Skipped
+            let read = registry_request("call_tool", r#"{"name":"read","arguments":{"path":"f","offset":null,"limit":null}}"#)
+            std.sys.write_text("$root/f", "safe")?
+            assert dispatch_guest(mut run, read, project, dir, events, dir, snapshot, links) is .Ok(r) && r.status == .Ok && r.output.contains("safe")
+            assert run.failed && guest_result(.Done("safe"), run.failed).status == .Error
+            run.deadline = 0
+            assert dispatch_guest(mut run, call, project, dir, events, dir, snapshot, links).is_err()
+        }?
+    }
+}

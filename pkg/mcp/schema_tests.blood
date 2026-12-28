@@ -1,0 +1,238 @@
+namespace mcp_client
+
+priv fn schema_slot(rule: str) -> str {
+    "{\"type\":\"object\",\"properties\":{\"x\":$rule},\"required\":[\"x\"]}"
+}
+
+test "MCP tool schemas require one object with type object and complete JSON object arguments" {
+    let empty = r#"{"type":"object","additionalProperties":false}"#
+    assert supported_schema(empty)
+    assert valid_arguments(empty, " \n{}\t")
+    assert !valid_arguments(empty, r#"{"extra":null}"#)
+    let open = r#"{"type":"object"}"#
+    assert valid_arguments(open, r#"{"extra":[true, {"name":null}]}"#)
+    for bad in ["{}", r#"{"type":"array"}"#, r#"{"type":["object"]}"#, r#"{"type":"object"} {}"#, r#"{"type":"object",}"#] {
+        assert !supported_schema(bad)
+        assert !valid_arguments(bad, "{}")
+    }
+    for bad in ["", "null", "true", "3", "[]", "{", "{}[]", "{} x", r#"{"x":"\ud800"}"#, r#"{"x":[1,]}"#, r#"{"x":01}"#,
+        r#"{"x":+1}"#, r#"{"x":1.}"#, r#"{"x":1e+}"#, r#"{"x":NaN}"#, r#"{"x":Infinity}"#] {
+        assert !supported_schema(bad)
+        assert !valid_arguments(open, bad)
+    }
+}
+
+test "MCP schemas and arguments reject decoded duplicate names even in unrestricted or annotation data" {
+    let open = r#"{"type":"object"}"#
+    for bad in [r#"{"x":null,"x":1}"#, r#"{"a":[{"x":true,"\u0078":false}]}"#, r#"{"nested":{"雪":0,"\u96ea":0}}"#] {
+        assert !valid_arguments(open, bad)
+    }
+    for bad in [r#"{"type":"object","\u0074ype":"object"}"#, r#"{"type":"object","properties":{"x":{},"x":true}}"#,
+        r#"{"type":"object","examples":[{"a":0,"a":null}]}"#, r#"{"type":"object","default":{"inner":{"x":[],"x":{}}}}"#] {
+        assert !supported_schema(bad)
+        assert !valid_arguments(bad, "{}")
+    }
+}
+
+test "MCP documentation search accepts nested filters without adding defaults or treating missing as null" {
+    let schema = r#"{
+        "$schema":"https://json-schema.org/draft/2020-12/schema",
+        "type":"object","title":"Search","description":"Search pages","$comment":"v2",
+        "properties":{
+            "query":{"type":"string","minLength":1,"examples":["tools"],"x-mcp-header":"Query"},
+            "filters":{"type":"object","required":["tag"],"properties":{
+                "tag":{"type":["string","null"],"default":"all","deprecated":false},
+                "scope":{"enum":["public","team"],"readOnly":true},
+                "tokens":{"type":"array","items":{"type":"string"},"writeOnly":false}
+            },"additionalProperties":false},
+            "limit":{"anyOf":[{"type":"integer","minimum":1,"maximum":100},{"type":"null"}],"default":8}
+        },"required":["query"],"additionalProperties":false
+    }"#
+    assert supported_schema(schema)
+    assert valid_arguments(schema, r#"{"query":"mcp"}"#)
+    assert valid_arguments(schema, r#"{"query":"bd","filters":{"tag":null,"scope":"team","tokens":["one","two"]},"limit":null}"#)
+    assert valid_arguments(schema, r#"{"query":"bd","filters":{"tag":"api"},"limit":100}"#)
+    for bad in [r#"{"query":""}"#, r#"{"query":"bd","filters":{}}"#, r#"{"query":"bd","filters":{"tag":null,"extra":1}}"#,
+        r#"{"query":"bd","filters":{"tag":"api","tokens":["one",false]}}"#, r#"{"query":"bd","limit":"10"}"#,
+        r#"{"query":"bd","filters":null}"#, r#"{"query":"bd","limit":0}"#, r#"{"query":"bd","limit":101}"#] {
+        assert !valid_arguments(schema, bad)
+    }
+}
+
+test "MCP schema annotations are data and unknown validation rules fail closed before matching" {
+    let annotations = r#"{"type":"object","default":{"$ref":"data"},"examples":[{"pattern":"data"}],"properties":{"x":{"description":"hint"}}}"#
+    assert valid_arguments(annotations, r#"{"x":42}"#)
+    for bad in [r#"{"type":"object","$schema":"https://example.invalid/schema"}"#,
+        r#"{"type":"object","$schema":"http://json-schema.org/draft-07/schema#"}"#,
+        r#"{"type":"object","$ref":"https://example.invalid/tool"}"#, r#"{"type":"object","$ref":"file:///schema.json"}"#,
+        r#"{"type":"object","properties":{"optional":{"pattern":".*"}}}"#,
+        r#"{"type":"object","anyOf":[true,{"unknown":false}]}"#,
+        r#"{"type":"object","then":{"items":{"format":"date"}}}"#,
+        r#"{"type":"object","$defs":{"unused":{"unevaluatedProperties":false}}}"#,
+        r#"{"type":"object","additionalProperties":{"patternProperties":{}}}"#] {
+        assert !supported_schema(bad)
+        assert !valid_arguments(bad, "{}")
+    }
+}
+
+test "MCP schemas reject malformed keyword operands and inconsistent repeated choices" {
+    for bad in ["null", "0", "[]", r#"{"type":"date"}"#, r#"{"type":[]}"#, r#"{"type":["string","string"]}"#,
+        r#"{"type":["number",null]}"#, r#"{"required":"x"}"#, r#"{"required":["a","\u0061"]}"#, r#"{"properties":[]}"#,
+        r#"{"enum":[]}"#, r#"{"enum":[1,1.0]}"#, r#"{"allOf":[]}"#, r#"{"prefixItems":[]}"#, r#"{"items":[{}]}"#,
+        r#"{"minItems":-1}"#, r#"{"maxLength":1.1}"#, r#"{"minimum":"0"}"#, r#"{"exclusiveMinimum":true}"#,
+        r#"{"multipleOf":0}"#, r#"{"multipleOf":-1}"#, r#"{"multipleOf":1234567890123456789}"#, r#"{"uniqueItems":1}"#,
+        r#"{"examples":{}}"#, r#"{"title":null}"#, r#"{"x-mcp-header":3}"#, r#"{"$schema":"https://json-schema.org/draft/2020-12/schema"}"#] {
+        let schema = schema_slot(bad)
+        assert !supported_schema(schema)
+        assert !valid_arguments(schema, r#"{"x":null}"#)
+    }
+}
+
+test "MCP number and integer checks compare exact decimal digits beyond binary and machine integer precision" {
+    let integer = schema_slot(r#"{"type":"integer","minimum":9007199254740993,"exclusiveMaximum":18446744073709551617}"#)
+    for good in ["9007199254740993", "9007199254740993.0", "900719925474099300e-2", "1.8446744073709551616E+19"] {
+        assert valid_arguments(integer, "{\"x\":$good}")
+    }
+    for bad in ["9007199254740992", "9007199254740992.999999999999999999", "9007199254740993.000000001", "18446744073709551617", "true", "null"] {
+        assert !valid_arguments(integer, "{\"x\":$bad}")
+    }
+    let decimal = schema_slot(r#"{"type":"number","exclusiveMinimum":-0.100000000000000000001,"maximum":0.100000000000000000001}"#)
+    for good in ["-0.1", "0.100000000000000000001", "1e-2000", "-0.000e-4096"] {
+        assert valid_arguments(decimal, "{\"x\":$good}")
+    }
+    for bad in ["-0.100000000000000000001", "-0.100000000000000000002", "0.100000000000000000002", "1e2000"] {
+        assert !valid_arguments(decimal, "{\"x\":$bad}")
+    }
+    assert valid_arguments(schema_slot(r#"{"type":"integer"}"#), r#"{"x":-0.0e-1000}"#)
+    assert !valid_arguments(schema_slot(r#"{"type":"integer"}"#), r#"{"x":1e-1000}"#)
+}
+
+test "MCP multipleOf uses decimal divisibility rather than floating point tolerance" {
+    let schema = schema_slot(r#"{"type":"number","multipleOf":3e-2}"#)
+    for good in ["-1.23", "0", "0.30", "9007199254740993", "3e4096"] {
+        assert valid_arguments(schema, "{\"x\":$good}")
+    }
+    for bad in ["0.3000000000000000000000001", "1e-3000", "1.21", "9007199254740992", "1e4096"] {
+        assert !valid_arguments(schema, "{\"x\":$bad}")
+    }
+    assert valid_arguments(schema_slot(r#"{"multipleOf":0.125}"#), r#"{"x":1.5}"#)
+    assert !valid_arguments(schema_slot(r#"{"multipleOf":10}"#), r#"{"x":15}"#)
+}
+
+test "MCP string length counts decoded Unicode scalars and type-specific rules ignore other kinds" {
+    let schema = schema_slot(r#"{"type":["string","null"],"minLength":2.0,"maxLength":2e0,"maximum":-1}"#)
+    assert valid_arguments(schema, r#"{"x":"雪\ud83d\ude00"}"#)
+    assert valid_arguments(schema, r#"{"x":"e\u0301"}"#)
+    assert valid_arguments(schema, r#"{"x":null}"#)
+    assert !valid_arguments(schema, r#"{"x":"😀"}"#)
+    assert !valid_arguments(schema, r#"{"x":"雪ab"}"#)
+}
+
+test "MCP enum const and uniqueItems share structural equality without type coercion" {
+    let schema = schema_slot(r#"{"enum":[null,true,0,9007199254740993,{"a":[1,"雪"],"b":false}]}"#)
+    for good in ["null", "true", "-0.0", "90071992547409930e-1", r#"{"b":false,"a":[1.0,"\u96ea"]}"#] {
+        assert valid_arguments(schema, "{\"x\":$good}")
+    }
+    for bad in ["false", "1", "9007199254740992", r#""true""#, r#"{"b":false,"a":["雪",1]}"#] {
+        assert !valid_arguments(schema, "{\"x\":$bad}")
+    }
+    let unique = schema_slot(r#"{"type":"array","uniqueItems":true}"#)
+    assert valid_arguments(unique, r#"{"x":[null,false,0,true,1,"1",[1,2],[2,1]]}"#)
+    assert !valid_arguments(unique, r#"{"x":[{"p":null,"q":[2]},{"q":[2e0],"p":null}]}"#)
+    assert !valid_arguments(unique, r#"{"x":[1,99,1.00]}"#)
+    assert valid_arguments(schema_slot(r#"{"const":{"a":true,"b":1}}"#), r#"{"x":{"b":1.0,"a":true}}"#)
+    assert !valid_arguments(schema_slot(r#"{"const":null}"#), r#"{"x":"null"}"#)
+}
+
+test "MCP array schemas apply tuple prefixes, item bounds and contains counts" {
+    let schema = schema_slot(r#"{"type":"array","minItems":2,"maxItems":4,"prefixItems":[{"const":"pages"}],"items":{"type":"integer"},"contains":{"const":7},"minContains":1,"maxContains":1}"#)
+    assert valid_arguments(schema, r#"{"x":["pages",7,8,9]}"#)
+    for bad in [r#"["pages"]"#, r#"["pages",8]"#, r#"["pages",7,7]"#, r#"["pages",7,true]"#, r#"["ids",7]"#, r#"["pages",7,8,9,10]"#] {
+        assert !valid_arguments(schema, "{\"x\":$bad}")
+    }
+    let tuple = schema_slot(r#"{"prefixItems":[true],"items":false}"#)
+    assert valid_arguments(tuple, r#"{"x":[]}"#)
+    assert valid_arguments(tuple, r#"{"x":[null]}"#)
+    assert !valid_arguments(tuple, r#"{"x":[null,null]}"#)
+    assert !valid_arguments(schema_slot(r#"{"contains":true}"#), r#"{"x":[]}"#)
+    assert valid_arguments(schema_slot(r#"{"contains":false,"minContains":0}"#), r#"{"x":[1]}"#)
+}
+
+test "MCP object rules isolate named properties, additional schemas and dependent rules" {
+    let schema = r#"{
+        "type":"object","minProperties":1,"maxProperties":3,
+        "properties":{"id":{"type":"integer"},"blocked":false,"token":true},
+        "additionalProperties":{"type":"string"},
+        "dependentRequired":{"token":["id"]},
+        "dependentSchemas":{"id":{"required":["name"]}}
+    }"#
+    assert valid_arguments(schema, r#"{"id":7,"name":"page","token":null}"#)
+    assert valid_arguments(schema, r#"{"other":"yes"}"#)
+    for bad in ["{}", r#"{"other":null}"#, r#"{"blocked":"yes"}"#, r#"{"token":null}"#, r#"{"id":3}"#, r#"{"a":"","b":"","c":"","d":""}"#] {
+        assert !valid_arguments(schema, bad)
+    }
+}
+
+test "MCP find_resource type, presence, and conditional choices compose at the root" {
+    let schema = r#"{
+        "type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}},
+        "oneOf":[{"required":["id"]},{"required":["name"]}],
+        "allOf":[true,{"not":{"required":["blocked"]}}],
+        "if":{"required":["id"]},"then":{"properties":{"id":{"minLength":2}}},"else":{"properties":{"name":{"minLength":3}}}
+    }"#
+    assert valid_arguments(schema, r#"{"id":"42"}"#)
+    assert valid_arguments(schema, r#"{"name":"abc"}"#)
+    for bad in ["{}", r#"{"id":"42","name":"abc"}"#, r#"{"id":"x"}"#, r#"{"name":"ab"}"#, r#"{"name":"abc","blocked":false}"#] {
+        assert !valid_arguments(schema, bad)
+    }
+}
+
+test "MCP local definitions resolve only bounded root definitions and keep reference siblings" {
+    let schema = r##"{
+        "type":"object","$defs":{"Page.ID":{"type":"integer","minimum":1},"Page":{"type":"object","properties":{"id":{"$ref":"#/$defs/Page.ID","maximum":10}},"required":["id"]}},
+        "properties":{"pages":{"type":"array","items":{"$ref":"#/$defs/Page"}}}
+    }"##
+    assert supported_schema(schema)
+    assert valid_arguments(schema, r#"{"pages":[{"id":1},{"id":10}]}"#)
+    assert !valid_arguments(schema, r#"{"pages":[{"id":0}]}"#)
+    assert !valid_arguments(schema, r#"{"pages":[{"id":11}]}"#)
+    for bad in [r##"{"type":"object","$defs":{"A":{"$ref":"#/$defs/A"}}}"##,
+        r##"{"type":"object","$defs":{"A":{"$ref":"#/$defs/B"},"B":{"$ref":"#/$defs/A"}}}"##,
+        r##"{"type":"object","$ref":"#/$defs/Missing"}"##,r##"{"type":"object","$ref":"#"}"##,
+        r##"{"type":"object","$defs":{"a/b":true},"$ref":"#/$defs/a~1b"}"##] {
+        assert !supported_schema(bad)
+        assert !valid_arguments(bad, "{}")
+    }
+}
+
+test "MCP reference expansion is bounded independently of JSON depth" {
+    let chain = r##"{"type":"object","$ref":"#/$defs/p0","$defs":{"##
+    for i in 0..31 { chain.push("\"p$i\":{\"$$ref\":\"#/$$defs/p${i + 1}\"},") }
+    let at_limit = "$chain\"p31\":true}}"
+    assert supported_schema(at_limit)
+    assert valid_arguments(at_limit, "{}")
+    let over = "$chain\"p31\":{\"$$ref\":\"#/$$defs/p32\"},\"p32\":true}}"
+    assert !supported_schema(over)
+    assert !valid_arguments(over, "{}")
+}
+
+test "MCP input and validation budgets reject overflows without turning a limit into a match" {
+    let open = r#"{"type":"object"}"#
+    let long = std.text.repeat("x", 128 * 1024)
+    assert !supported_schema("{\"type\":\"object\",\"description\":\"$long\"}")
+    assert !valid_arguments(open, "{\"x\":\"$long\"}")
+    let deep = std.text.repeat("[", 32)
+    let end = std.text.repeat("]", 32)
+    assert !valid_arguments(open, "{\"x\":${deep}0$end}")
+    assert !supported_schema("{\"type\":\"object\",\"default\":${deep}0$end}")
+    assert valid_arguments(open, "{\"x\":${std.text.repeat("1", 256)}}")
+    assert !valid_arguments(open, "{\"x\":${std.text.repeat("1", 257)}}")
+    assert !valid_arguments(open, r#"{"x":1e-4097}"#)
+    assert !supported_schema(schema_slot(r#"{"minimum":1e99999999999999999999}"#))
+    let many = "{\"x\":["
+    for i in 0..1100 { many.push("$i,") }
+    many.push("1100]}")
+    assert valid_arguments(open, many)
+    assert !valid_arguments(schema_slot(r#"{"not":{"uniqueItems":true}}"#), many)
+    assert !valid_arguments(schema_slot(r#"{"anyOf":[{"uniqueItems":true},true]}"#), many)
+}

@@ -1,0 +1,110 @@
+namespace mcp_client
+
+priv struct SchemaDecimal {
+    negative: bool = false
+    digits: str = ""
+    exponent: i64 = 0
+}
+
+priv fn schema_decimal(raw: [u8]) -> SchemaDecimal fails { SchemaError } {
+    if raw.is_empty() || raw.len() > 256 { fail .Invalid }
+    let negative = raw[0] == '-'
+    let i: u64 = if negative { 1 } else { 0 }
+    let fractional = false
+    let scale: i64 = 0
+    let digits = std.bytes.Bytes.new()
+    let end: u64 = 0
+    while i < raw.len() && raw[i] != 'e' && raw[i] != 'E' {
+        let digit = raw[i]
+        i += 1
+        if digit == '.' {
+            fractional = true
+            continue
+        }
+        if fractional { scale += 1 }
+        if digit != '0' || !digits.is_empty() { digits.push_byte(digit) }
+        if digit != '0' { end = digits.len() }
+    }
+    let exponent: i64 = 0
+    if i < raw.len() {
+        exponent = std.num.parse_i64_bytes(raw[i + 1..raw.len()]) ?? fail .Invalid
+        if exponent < -4096 || exponent > 4096 { fail .Invalid }
+    }
+    if end == 0 { return SchemaDecimal {} }
+    exponent += (digits.len() - end).to_i64() - scale
+    let text = std.text.from_utf8_slice(digits.view_of()[0..end]) ?? fail .Invalid
+    SchemaDecimal { negative, digits: move text, exponent }
+}
+
+priv fn schema_number(node: std.json.DocNode, mut budget: u64) -> SchemaDecimal fails { SchemaError } {
+    if !node.is_number() { fail .Invalid }
+    let raw = node.raw_bytes()
+    schema_spend(mut budget, raw.len())?
+    schema_decimal(raw)?
+}
+
+priv fn schema_compare(a: SchemaDecimal, b: SchemaDecimal) -> Ordering {
+    if a.negative != b.negative { return if a.negative { .Less } else { .Greater } }
+    if a.digits.is_empty() || b.digits.is_empty() { return a.digits.len().cmp(b.digits.len()) }
+    let left = a.digits.len().to_i64() + a.exponent
+    let right = b.digits.len().to_i64() + b.exponent
+    let order = if left == right { a.digits.cmp(b.digits) } else { left.cmp(right) }
+    if a.negative { order.reverse() } else { order }
+}
+
+priv fn schema_multiple(value: SchemaDecimal, step: SchemaDecimal, mut budget: u64) -> bool fails { SchemaError } {
+    if value.digits.is_empty() { return true }
+    if value.exponent < step.exponent { return false }
+    let divisor = std.num.parse_u64(step.digits) ?? fail .Invalid
+    if divisor == 1 { return true }
+    let zeros = (value.exponent - step.exponent).to_u64()
+    schema_spend(mut budget, zeros)?
+    let remainder: u64 = 0
+    for i in 0..value.digits.len() {
+        remainder = (remainder * 10 + (value.digits.byte(i) - '0').to_u64()) % divisor
+    }
+    for _ in 0..zeros { remainder = (remainder * 10) % divisor }
+    remainder == 0
+}
+
+priv fn schema_equal(a: std.json.DocNode, b: std.json.DocNode, mut budget: u64) -> bool fails { SchemaError } {
+    schema_spend(mut budget, 4)?
+    if a.kind() != b.kind() || a.len() != b.len() { return false }
+    match a.kind() {
+        .Null => true
+        .Bool => a.as_bool() == b.as_bool()
+        .Number => schema_compare(schema_number(a, mut budget)?, schema_number(b, mut budget)?) is .Equal
+        .Str => {
+            schema_spend(mut budget, a.len())?
+            std.bytes.eq(a.as_str_bytes() ?? fail .Invalid, b.as_str_bytes() ?? fail .Invalid)
+        }
+        .Array => {
+            let left = a.elems()
+            let right = b.elems()
+            while left.next(a) is .Some(item) {
+                let other = right.next(b) ?? fail .Invalid
+                if !schema_equal(item, other, mut budget)? { return false }
+            }
+            true
+        }
+        .Object => {
+            let fields = a.fields()
+            while fields.next(a) is .Some(field) {
+                let other = schema_lookup(b, field.key_str(), mut budget)? ?? return false
+                if !schema_equal(field.value, other, mut budget)? { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn schema_unique(array: std.json.DocNode, mut budget: u64) -> bool fails { SchemaError } {
+    let items = array.elems()
+    while items.next(array) is .Some(item) {
+        let rest = items
+        while rest.next(array) is .Some(other) {
+            if schema_equal(item, other, mut budget)? { return false }
+        }
+    }
+    true
+}

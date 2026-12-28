@@ -5,6 +5,7 @@ priv struct Batch {
     grants: Vec<Option<Skill>>
     read_only: bool
     codemode: bool = false
+    offered: McpSnapshot = McpSnapshot {}
 }
 
 // A chat keeps its lane across focus changes. The completion handshake joins
@@ -43,15 +44,19 @@ priv fn release_lanes(move lanes: Vec<Lane>) {
     }
 }
 
-priv fn run_lane(lane: Lane, project: std.os.Fd, dir: str, config_path: str, gate: std.sync.Channel<bool>)
+priv fn run_lane(lane: Lane, project: std.os.Fd, dir: str, config_path: str, gate: std.sync.Channel<bool>, links: [McpLink])
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     loop {
         let batch = lane.start.recv() ?? return
         scope {
             let worker = fork {
-                if batch.jobs[0] is .Tool { call, approval } && call.name == "codemode" {
+                if batch.jobs[0] is .Tool { call, approval } && (call.name == "codemode" || mcp_action(call.name)) {
                     let start = std.sys.Clock.now()
-                    let result = run_codemode(call, approval, project, dir, lane.events, config_path, batch.codemode && !batch.read_only)
+                    let result = if call.name == "codemode" {
+                        run_codemode(call, approval, project, dir, lane.events, config_path, batch.codemode && !batch.read_only, batch.offered, links)
+                    } else {
+                        mcp_dispatch(batch.offered, links, call, !batch.read_only, false, dir, config_path, start + 120_000_000_000)
+                    }
                     let duration_ms = (std.sys.Clock.now() - start) / 1_000_000
                     let _ = lane.replies.try_send(Finished { index: 0, reply: .Tool(move result), duration_ms })
                 } else { work_group(batch.jobs, project, dir, lane.pending, lane.replies, gate, batch.grants, batch.read_only) }
