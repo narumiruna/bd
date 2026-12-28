@@ -425,7 +425,7 @@ After a successful handoff, new requests use the fixed instructions, one summary
 
 ## Settings and saved conversations
 
-**Upgrading:** bd reads existing `provider`, `model` and `thinking` values in `~/.bd/settings.json` as startup defaults. **Enter no longer saves a startup default** in `/model` or `/thinking`. Press **Ctrl+S** in the respective picker instead. The optional `model_thinking` object maps full model IDs to levels; `enabled_models` is the saved ordered list of full IDs. For example:
+**Upgrading:** bd reads existing `provider`, `model` and `thinking` values in `~/.bd/settings.json` as startup defaults. **Enter no longer saves a startup default** in `/model` or `/thinking`. Press **Ctrl+S** in the respective picker instead. The optional `model_thinking` object maps full model IDs to levels; `enabled_models` is the saved ordered list of full IDs. If an ID appears more than once, bd uses its first position. For example:
 
 ```json
 {

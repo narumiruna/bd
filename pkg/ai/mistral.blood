@@ -208,12 +208,13 @@ priv fn mistral_call(mut s: Stream, item: std.json.Cursor) fails { Error, std.js
 }
 
 priv fn mistral_delta(mut s: Stream, delta: std.json.Cursor) fails { Error, std.json.Bad } {
-    invalidate_delta_usage(mut s, delta)?
+    invalidate_nontext_usage(mut s, delta)?
     if delta.opt_field("error")?.is_some() { fail .ResponseFailed }
     if delta.opt_field("refusal")?.is_some() { fail .Refused }
     if delta.opt_field("function_call")?.is_some() { fail .InvalidResponse }
     if delta.opt_field("content")? is .Some(content) {
         s.stage = .Text
+        let before = s.text.len()
         if content.kind()? == .Str { append_text(mut s, content.as_str()?) }
         else {
             let parts = content
@@ -221,12 +222,13 @@ priv fn mistral_delta(mut s: Stream, delta: std.json.Cursor) fails { Error, std.
                 if part.kind()? == .Str { append_text(mut s, part.as_str()?); continue }
                 match part.field("type")?.as_str()? {
                     "text" => append_text(mut s, part.field("text")?.as_str()?)
-                    "thinking" => {}
+                    "thinking" => s.usage = .None
                     "refusal" => fail .Refused
                     _ => fail .InvalidResponse
                 }
             }
         }
+        if s.text.len() != before { s.usage = .None }
     }
     if delta.opt_field("tool_calls")? is .Some(items) {
         let calls = items
