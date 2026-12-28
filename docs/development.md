@@ -6,7 +6,7 @@
 
 ## Check the workspace
 
-Install the [quick start prerequisites](../README.md#quick-start). Run these commands from the repository root on Linux. Use `-o` to put the binaries in `bin/` instead of the repository root:
+Install the [build prerequisites](../README.md#build-from-source) and check the [runtime requirements](../README.md#quick-start). Run these commands from the repository root on Linux. Use `-o` to put the binaries in `bin/` instead of the repository root:
 
 ```sh
 blood pkg fetch

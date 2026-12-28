@@ -3,11 +3,10 @@ set -eu
 
 main() {
     platform="$(uname -s)-$(uname -m)"
-    case "$platform" in
-        Linux-x86_64) target=linux-x86_64 ;;
-        Darwin-arm64) target=macos-arm64 ;;
-        *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
-    esac
+    if [ "$platform" != Linux-x86_64 ]; then
+        echo "Unsupported platform: $platform. This installer requires Linux x86-64." >&2
+        exit 1
+    fi
 
     bindir="${HOME:?HOME is required}/.local/bin"
     mkdir -p "$bindir"
@@ -21,7 +20,7 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     cd "$tmp"
     base=https://github.com/narumiruna/bd/releases/latest/download
-    archive="bd-$target.tar.gz"
+    archive=bd-linux-x86_64.tar.gz
     for file in "$archive" "$archive.sha256"; do
         curl -fsSL --proto '=https' -o "$file" "$base/$file"
     done

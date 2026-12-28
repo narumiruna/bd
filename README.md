@@ -6,7 +6,9 @@
 
 ## Quick start
 
-On Linux (x86-64) or macOS (Apple silicon), install or update `bd` to the latest release at `~/.local/bin/bd`:
+The installer supports Linux x86-64. `bd` needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`.
+
+To install or update `~/.local/bin/bd` to the latest release, run:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/narumiruna/bd/main/tools/install.sh | sh
@@ -18,7 +20,7 @@ The [installer](tools/install.sh) verifies the archive's SHA-256 checksum before
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-On Linux, `bd` needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`. To compile it yourself, see [Build from source](#build-from-source).
+To compile `bd` yourself, see [Build from source](#build-from-source).
 
 > [!WARNING]
 > `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Only use `bd` in projects you can share with your model provider. Read [what `bd` can access](docs/bd.md#what-bd-can-access) before signing in.
