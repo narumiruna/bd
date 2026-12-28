@@ -37,8 +37,8 @@ blood build bd.main -o bin/bd
 | Work with [multiple agents](docs/bd.md#work-with-multiple-agents) | Ask Main to start teammates, or enter `/agent add Bob` and address `@Bob` or `@all`. Click a tab or press **Alt+1–9** to switch. Only Main can edit or run Bash. |
 | Use an [Agent Skill](docs/bd.md#agent-skills) | Type `/skill:` and press **Tab** to complete a name. |
 | Inspect tool calls and results | Press **Ctrl+O** to expand or collapse details. |
-| Edit pending messages | Press **Alt+↑** or **Alt+Q**. Select one with Enter, or press Delete to discard it. |
-| Stop the current task | Press **Esc** after closing suggestions or menus. Pending messages become drafts. Completed actions are not undone. |
+| Edit your pending messages | Press **Alt+↑** or **Alt+Q**. Select one with Enter, or press Delete to discard it. |
+| Stop the current task | Press **Esc** after closing suggestions or menus. Your pending messages become drafts. Completed actions are not undone. |
 | Find commands and shortcuts | Enter `/help` while idle. Press **Esc** to return to chat. |
 | Clear the input or exit | **Ctrl+C** clears the input. At an empty idle prompt, type `/exit` or press **Ctrl+D**. Resolve pending drafts and shell output first. |
 | Continue a previous conversation | Run `bd -r <session-id>` with the ID printed on exit (`./bin/bd -r <session-id>` for a local build), or enter `/resume` while idle. |

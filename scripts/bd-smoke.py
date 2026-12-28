@@ -1115,10 +1115,22 @@ def spawn_round(t):
         following = json.loads(t.request(prefix)[1])
         pair = {"id": 4, "sender_id": 1, "sender": "Main", "message": "Only these two"}
         assert letters(following["input"])[1:] == ([pair] if n + 1 in selected else [])
+        if n + 1 in selected:
+            # The group message steered this peer before its proposed reply could run.
+            skipped = following["input"][-2]
+            assert skipped["call_id"] == f"reply-{n}" and skipped["output"].startswith("Skipped:")
+            output = agent_call(t, "agent_send", f"revised-{n}", prefix=prefix, to=[1], message=f"Hello {n}!")
+        else:
+            output = following["input"][-1]["output"]
+        assert output == f"Queued #{n + 4} for Main."
         t.respond(result(message("Sent")), prefix=prefix)
     t.chat_frame("● Main  ✓ agent1  ✓ agent2  ✓ agent3", "↗ agent1, agent3")
-    t.respond(result(message("Checking replies")))
-    answers = letters(json.loads(t.request()[1])["input"])
+    # Peer steers also supersede a writer's undispatched work, not just peer replies.
+    t.respond(result(call("write", "stale", path="obsolete", content="should not run")))
+    history = json.loads(t.request()[1])["input"]
+    assert history[-4]["call_id"] == "stale" and history[-4]["output"].startswith("Skipped:")
+    assert not (t.root / "project/obsolete").exists()
+    answers = letters(history)
     assert answers == [{"id": n + 4, "sender_id": n + 1, "sender": name, "message": f"Hello {n}!"}
                        for n, name in enumerate(peers, 1)]
     t.respond(result(message("Three replies received")))

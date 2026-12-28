@@ -55,6 +55,7 @@ priv fn chat_title(path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } fail
             message.push_bytes(bytes[start..i])
             let text = message.to_str() ?? fail .StorageUnavailable
             let entry = std.json.decode<SessionEntry>(text) ?? fail .StorageUnavailable
+            if entry is .Queued { content, .. } { return tui.label(content, 100) }
             if entry is .Message { role: .Assistant, content, peer: .Some(true), .. } {
                 let letter = decode_letter(content)?
                 return tui.label("↙ ${letter.sender}  ${letter.message}", 100)
@@ -180,7 +181,8 @@ priv fn load_chat(app: App, chat: SavedChat, mut recovery: Recovery) -> (agent.S
             if (tag.as_str() ?? fail .StorageUnavailable) == "checkpoint" { continue }
             fail .StorageUnavailable
         }
-        if i == 1 && !(entry is .Message { role: .User, .. } | .Message { role: .Assistant, peer: .Some(true), .. }) {
+        // A user can submit input after a peer wakes a new tab but before the first dispatch.
+        if i == 1 && !(entry is .Queued { .. } | .Message { role: .User, .. } | .Message { role: .Assistant, peer: .Some(true), .. }) {
             fail .StorageUnavailable
         }
         restore_entry(mut session, mut pending, mut recovery, move entry)?
@@ -343,7 +345,7 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
                     // Only older journals and synthetic skips lack worker metadata.
                     let status: coding_agent.ToolStatus = if output == agent.INTERRUPTED { .Interrupted }
                         else if output.starts_with("Error:") { .Error }
-                        else if output == SKIP_FAILED || output == "Skipped: the user changed the task." ||
+                        else if output == SKIP_FAILED || output == agent.PEER_SKIP || output == "Skipped: the user changed the task." ||
                             output == "Skipped: insufficient context for more tool results." ||
                             (tool.tool == "Bash" && output.starts_with("Skipped by model: ")) { .Skipped }
                         else { .Ok }
@@ -366,7 +368,6 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
     invalidate_compaction(mut app)
     app.chat.journal = Journal { generation: session.generation(), name: chat.name.clone(), file: chat.stat.file_id(), saved,
         bytes: chat.stat.len, attachments: move recovery.attachments, received: move recovery.received }
-    app.chat.inbox.clear()
     app.chat.tab_turn = TabTurn {}
     // Changing journals is not a new prompt. Respect both an existing stop
     // on this tab and a restored instruction to wait for the user.
