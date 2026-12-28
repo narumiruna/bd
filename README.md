@@ -1,5 +1,7 @@
 # bd
 
+[![BloodPkg](https://bloodpkg.org/badge/narumiruna/bd.svg)](https://bloodpkg.org/pkg/narumiruna/bd/)
+
 ![bd welcome screen with the /login command, Bash permissions warning, and chat prompt](https://assets.narumi.dev/bloody/bd-welcome.png)
 
 `bd` is a terminal coding agent written in [Blood](https://github.com/anomalyco/blood). Ask it to explore a codebase, edit files, or run tests. While it works, you can steer the current task or queue the next one.
