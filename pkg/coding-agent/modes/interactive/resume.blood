@@ -1,0 +1,310 @@
+namespace coding_agent
+
+priv fn chat_by_id(app: App, id: str) -> SavedChat needs { std.sys.Fs } fails { StorageError } {
+    if !valid_session_id(id) { fail .StorageUnavailable }
+    saved_chat(app.dir, app.config_path, "$id.jsonl")?
+}
+
+priv fn resume_command(app: App) -> Option<str> needs { std.sys.Fs } {
+    if app.chat.journal.failed || app.chat.journal.file.is_none() { return .None }
+    let id = app.chat.journal.name.strip_suffix(".jsonl") ?? return .None
+    let chat = chat_by_id(app, id) ?? return .None
+    if chat.stat.file_id() != app.chat.journal.file || chat.stat.len != app.chat.journal.bytes { return .None }
+    .Some("bd -r $id")
+}
+
+// Only read a prefix for the picker; tool results can include large images.
+priv fn read_chat_preview(path: str, mut chat: SavedChat) needs { std.sys.Fs } fails { StorageError } {
+    let st = chat.stat
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable) != st { fail .StorageUnavailable }
+    // The catalog and expanded command can each exceed one 16 KiB page.
+    let limit = std.num.min(st.len, 512 * 1024)
+    let at: u64 = 0
+    let header = true
+    let message = std.bytes.Bytes.new()
+    while at < limit {
+        let bytes = std.sys.Fs.read_exact_at(fd, at, std.num.min(16384, limit - at)) ?? fail .StorageUnavailable
+        at += bytes.len()
+        let start: u64 = 0
+        for i in 0..bytes.len() {
+            if bytes[i] != 10 { continue }
+            message.push_bytes(bytes[start..i])
+            let text = message.to_str() ?? fail .StorageUnavailable
+            let entry = std.json.decode<SessionEntry>(text) ?? fail .StorageUnavailable
+            if header {
+                if move entry is .Message { role: .Developer, cwd: .Some(dir), .. } && dir.starts_with("/") {
+                    chat.cwd = move dir
+                }
+                message.clear()
+                header = false
+                start = i + 1
+                continue
+            }
+            chat.title = chat_title(move entry)?
+            return
+        }
+        message.push_bytes(bytes[start..bytes.len()])
+    }
+    fail .StorageUnavailable
+}
+
+priv fn chat_title(move entry: SessionEntry) -> str fails { StorageError } {
+    if entry is .Queued { content, .. } { return tui.label(content, 100) }
+    if entry is .Message { role: .Assistant, content, peer: .Some(true), .. } {
+        let letter = decode_letter(content)?
+        return tui.label("↙ ${letter.sender}  ${letter.message}", 100)
+    }
+    if move entry is .Message { role: .User, content, skill_command, attachment_at, .. } {
+        if attachment_at is .Some(at) && at < content.len() && content.is_char_boundary(at) {
+            return tui.label(content[..at], 100)
+        }
+        return tui.label(skill_command ?? content, 100)
+    }
+    fail .StorageUnavailable
+}
+
+priv fn has_saved_chat(app: App) -> bool needs { std.sys.Fs } {
+    if app.binding.is_none() { return false }
+    let chats = saved_chats(app, true) ?? return false
+    !chats.is_empty()
+}
+
+priv fn saved_chats(app: App, first_only: bool = false) -> Vec<SavedChat> needs { std.sys.Fs } fails { StorageError } {
+    check_config(app)?
+    let root = "${app.dir}/sessions"
+    let dir = std.sys.Fs.open(root, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return []
+        _ => fail .StorageUnavailable
+    }
+    defer std.sys.Fs.close_quiet(move dir)
+    check_dir(std.sys.Fs.stat_fd(dir) ?? fail .StorageUnavailable)?
+    let base = directory_path(dir)?
+    let chats: Vec<SavedChat> = []
+    let files = std.sys.Fs.list(base) ?? fail .StorageUnavailable
+    for file in files {
+        if !file.name.ends_with(".jsonl") || file.name == app.chat.journal.name { continue }
+        for peer in app.peers { if file.name == peer.journal.name { break } } else {
+            let path = "$base/${file.name}"
+            let st = std.sys.Fs.lstat(path) ?? continue
+            if (try check_private(st)).is_err() || st.len == 0 { continue }
+            // The welcome hint needs only the first eligible file, not any message text.
+            let chat = SavedChat { name: file.name.clone(), stat: st }
+            if first_only { return [move chat] }
+            if (try read_chat_preview(path, mut chat)).is_err() { chat.title = file.name.clone() }
+            chats.push(move chat)
+        }
+    }
+    chats.sort_by(|a, b| b.stat.modified.cmp(a.stat.modified))
+    move chats
+}
+
+priv struct ResumePicker {
+    chats: Vec<SavedChat>
+    rows: Vec<u64> = []
+    projects: Map<str, str> = Map.new()
+    project_cells: u64 = 0
+    all: bool = false
+}
+
+priv fn fit_project_label(move label: str, cells: u64) -> str {
+    if std.text.str_width(label) <= cells { return move label }
+    if cells < 3 { return tui.suffix(label, cells) }
+    let tail = tui.suffix(label, std.num.min(6, cells / 2))
+    "${tui.label(label, cells - std.text.str_width(tail))}$tail"
+}
+
+priv fn project_label(path: str, shared_suffix: u64, cells: u64) -> str {
+    let edge = path.floor_char_boundary(path.len() - shared_suffix)
+    let start = leaf_start(path[..edge])
+    if start == path.len() { return "/" }
+    let name = tui.single_line(path[start..])
+    if std.text.str_width(name) > cells {
+        let head = tui.single_line(path[start..edge])
+        let key = tui.suffix(head, cells * 2 / 3)
+        if key.len() < head.len() { name = "…$key${tui.single_line(path[edge..])}" }
+    }
+    if std.text.trim_view(name).len() != name.len() { name = "\"$name\"" }
+    fit_project_label(move name, cells)
+}
+
+priv fn project_labels(chats: [SavedChat], cells: u64) -> Map<str, str> {
+    let labels = Map.new<str, str>()
+    let paths: Vec<(Vec<u8>, u64)> = []
+    for i in 0..chats.len() {
+        let cwd: view str = chats[i].cwd
+        if cwd.is_empty() || labels.contains(cwd) { continue }
+        labels.insert(cwd.to_owned(), "")
+        let suffix = std.bytes.of_str(cwd)
+        suffix.reverse()
+        paths.push((move suffix, i))
+    }
+    paths.sort_by(|a, b| std.bytes.cmp(a.0, b.0))
+    let used = Set.new<str>()
+    let unknown = tui.label("Unknown project", cells)
+    let _ = used.insert(unknown.clone())
+    labels.insert("", move unknown)
+    for i in 0..paths.len() {
+        let path: view str = chats[paths[i].1].cwd
+        let shared: u64 = 0
+        if i > 0 { shared = std.bytes.common_prefix_len(paths[i].0, paths[i - 1].0) }
+        if i + 1 < paths.len() {
+            shared = std.num.max(shared, std.bytes.common_prefix_len(paths[i].0, paths[i + 1].0))
+        }
+        let name = project_label(path, shared, cells)
+        let label = name.clone()
+        let number = i + 1
+        while !used.insert(label.clone()) {
+            let prefix = "$number:"
+            label = if prefix.len() >= cells { "$number" }
+                else { "$prefix${fit_project_label(name.clone(), cells - prefix.len())}" }
+            number += 1
+        }
+        labels.insert(path.to_owned(), move label)
+    }
+    move labels
+}
+
+priv fn show_resumes(mut app: App, move picker: ResumePicker) needs { std.sys.Fs } {
+    refresh_project_location(mut app)
+    let preferred = picker.rows.get_cloned(app.menu.index)
+    picker.rows.clear()
+    let labels: Vec<str> = []
+    let selected: u64 = 0
+    for i in 0..picker.chats.len() {
+        let chat: view SavedChat = picker.chats[i]
+        if !picker.all && (chat.cwd.is_empty() || chat.cwd != app.cwd) { continue }
+        if preferred == .Some(i) { selected = labels.len() }
+        picker.rows.push(i)
+        labels.push(chat.title.clone())
+    }
+    app.resumes = .Some(move picker)
+    choose(mut app, .Resumes, "Resume", move labels, selected)
+}
+
+priv fn resume_key(mut app: App, key: tui.Key) -> bool needs { std.sys.Fs } {
+    if key is .Enter { return app.menu.labels.is_empty() }
+    if !(key is .Tab) { return false }
+    let .Some(picker) = app.resumes.take() else { return false }
+    picker.all = !picker.all
+    show_resumes(mut app, move picker)
+    true
+}
+
+priv fn resume_menu(mut app: App) needs { std.sys.Fs } {
+    if app.binding.is_none() { line(mut app, "  ! ", "Use /login to sign in first."); return }
+    let chats = saved_chats(app) catch {
+        e => return line(mut app, "  ! ", "Cannot list saved conversations. ${storage_message(e)}")
+    }
+    if chats.is_empty() { line(mut app, "  bd  ", "No previous conversations."); return }
+    show_resumes(mut app, ResumePicker { chats })
+}
+
+priv fn resume_message(e: StorageError) -> str {
+    match e {
+        .LoginRequired => "Run bd and use /login before resuming a conversation."
+        .StorageUnavailable => "Cannot resume this conversation. It may be missing, changed or incomplete."
+        _ => "Cannot resume this conversation. ${storage_message(e)}"
+    }
+}
+
+priv fn resume_by_id(mut app: App, id: str) needs { std.sys.Fs } fails { StorageError } {
+    if app.binding.is_none() { fail .LoginRequired }
+    let chat = chat_by_id(app, id)?
+    restore_chat(mut app, chat)?
+    app.chat.startup_notices = true
+}
+
+priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
+    let .Some(picker) = app.resumes.take() else { return }
+    if chat_busy(app.chat) {
+        return line(mut app, "  ! ", "Message received. Finish this turn before resuming another conversation.")
+    }
+    let chat: view SavedChat = picker.chats[picker.rows[chat_index]]
+    restore_chat(mut app, chat) catch {
+        e => return line(mut app, "  ! ", resume_message(e))
+    }
+    refresh_project_location(mut app)
+    if !chat.cwd.is_empty() && chat.cwd != app.cwd {
+        app.chat.notice = "Resumed · Working directory unchanged"
+    }
+}
+
+priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails { StorageError } {
+    let entries = decode_journal(read_journal(app.dir, app.config_path, chat)?)?
+    let playback = replay_chat(app.skills.prompt(app.codemode), session_path(move entries))?
+    install_chat(mut app, move playback, existing_journal(chat))?
+}
+
+priv fn install_chat(mut app: App, move playback: Playback, move journal: Journal) needs { std.sys.Fs } fails { StorageError } {
+    let session = move playback.session
+    let recovery = move playback.recovery
+    let transcript = tui.Transcript.new()
+    let sent: Vec<str> = []
+    let literal_sent: Set<u64> = Set.new()
+    let pending_tools: std.VecDeque<Activity> = std.VecDeque.new()
+    for index in 0..session.history.len() {
+        match session.history[index] {
+            .Message(msg) => {
+                if msg.role == .User {
+                    let display = display_prompt(msg.content, recovery.skill_commands.lookup(index), recovery.attachments.lookup(index))
+                    transcript.push_prompt(display, "", rendering(app.settings))
+                    if session.literal_inputs.contains(index) { let _ = literal_sent.insert(sent.len()) }
+                    sent.push(move display)
+                } else if recovery.received.contains(index) {
+                    let letter = decode_letter(msg.content)?
+                    transcript.push("  ↙ ${letter.sender}  ", letter.message)
+                } else if msg.role == .Assistant { transcript.push_markdown(ASSISTANT, msg.content, rendering(app.settings)) }
+            }
+            .Call(call) => {
+                // Approval may have changed since the journal was written.
+                let mode: Approval = if call.name == "bash" &&
+                    (try ai.validate_call(tools(.Auto), call)) is .Ok(_) { .Auto } else { .Yolo }
+                pending_tools.push_back(activity(call, mode))
+            }
+            .Output { output, .. } | .ImageOutput { output, .. } => {
+                let tool = pending_tools.pop_front() ?? Activity { tool: "Tool", literal: "Tool" }
+                if recovery.results.front() is .Some(r) && r.at == index {
+                    completed(mut transcript, tool, output, r.status, r.truncated)
+                    let _ = recovery.results.pop_front()
+                } else {
+                    // Only older journals and synthetic skips lack worker metadata.
+                    let status: ToolStatus = if output == agent.INTERRUPTED { .Interrupted }
+                        else if output.starts_with("Error:") { .Error }
+                        else if output == agent.SKIP_FAILED || output == agent.PEER_SKIP || output == "Skipped: the user changed the task." ||
+                            output == "Skipped: insufficient context for more tool results." ||
+                            (tool.tool == "Bash" && output.starts_with("Skipped by model: ")) { .Skipped }
+                        else { .Ok }
+                    completed(mut transcript, tool, output, status, output.starts_with("Warning:") || output.contains("\n[output truncated: middle omitted]\n"))
+                }
+            }
+        }
+    }
+    for input in recovery.inputs {
+        if input.resolved { continue }
+        let tag = if input.follow { "  not sent · follow-up  " } else { "  not sent · steer  " }
+        transcript.push(tag, input.content)
+    }
+    reset_drafts(mut app)
+    app.chat.sent = move sent
+    app.chat.literal_sent = move literal_sent
+    app.chat.skill_commands = move recovery.skill_commands
+    if app.detailed_ui { transcript.toggle_tools() }
+    app.chat.transcript = move transcript
+    invalidate_compaction(mut app)
+    if journal.file.is_some() { journal.saved = playback.saved }
+    journal.generation = session.generation()
+    journal.attachments = move recovery.attachments
+    journal.received = move recovery.received
+    app.chat.journal = move journal
+    app.chat.tab_turn = TabTurn {}
+    // Changing journals is not a new prompt. Respect both an existing stop
+    // on this tab and a restored instruction to wait for the user.
+    if session.history[session.history.len() - 1] is .Message(m) && m.role == .Developer && m.content == agent.STOP_NOTICE {
+        app.chat.paused = true
+    }
+    app.chat.session = move session
+    if !app.peers.is_empty() { app.resume_hint = has_saved_chat(app) }
+    update_percent(mut app)
+}

@@ -1,0 +1,389 @@
+namespace coding_agent
+
+priv fn branch_turn(mut app: App, prompt: str, answer: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    submit(mut app, prompt, false)
+    app.chat.session.reply(ai.Completion { text: answer.clone(), usage: .None })
+    schedule(mut app)
+    save_session(mut app)
+}
+
+test "/tree retains both alternatives, restores the selected tip and sends only its path" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        branch_turn(mut app, "shared", "original answer")
+        branch_turn(mut app, "step A", "answer A")
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        let path = "${app.dir}/sessions/$id.jsonl"
+        let original = std.sys.Fs.read_text(path)?
+        on_key(mut app, .Text("/tre"))
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Tree && app.menu.index == 3 && app.menu.labels[3].contains("● bd: answer A")
+        on_key(mut app, .Enter)
+        assert app.chat.notice.contains("Already") && std.sys.Fs.read_text(path)? == original
+        submit(mut app, "/tree", false)
+        on_key(mut app, .Up)
+        on_key(mut app, .Enter)
+        assert app.chat.editor.text == "step A" && app.chat.sent == ["shared"] && !app.chat.session.busy()
+        assert !app.chat.transcript.contains("answer A") && app.chat.transcript.contains("original answer")
+        assert resume_command(app) == .Some("bd -r $id")
+        on_key(mut app, .Backspace)
+        on_key(mut app, .Text("B"))
+        on_key(mut app, .Enter)
+        schedule(mut app)
+        let input = take_model(mut app)
+        assert input.len() == 4 && input[2] is .Message(m) && m.content == "original answer"
+        assert input[3] is .Message(m) && m.content == "step B"
+        receive(mut app, .Model(ai.Completion { text: "answer B", usage: .None }))
+        schedule(mut app)
+        save_session(mut app)
+        assert std.sys.Fs.read_text(path)?.starts_with(original) && std.sys.Fs.list("${app.dir}/sessions")?.len() == 1
+        let resumed = reopen(app.dir)
+        assert resumed.chat.sent == ["shared", "step B"] && !resumed.chat.transcript.contains("answer A")
+        submit(mut resumed, "/tree", false)
+        let tree = plain_screen(frame(mut resumed, 42, 12))
+        assert tree.contains("├─ You: step A") && tree.contains("└─ You: step B") && resumed.menu.index == 5
+        on_key(mut resumed, .Up)
+        on_key(mut resumed, .Up)
+        on_key(mut resumed, .Enter)
+        assert resumed.chat.editor.text.is_empty() && resumed.chat.sent == ["shared", "step A"]
+        assert resumed.chat.transcript.contains("answer A") && !resumed.chat.transcript.contains("answer B")
+        resume_by_id(mut app, id)?
+        assert app.chat.sent == ["shared", "step A"] && app.chat.session.next() is .Idle
+        branch_turn(mut app, "more A", "leaf A")
+        submit(mut app, "/tree", false)
+        assert app.menu.index == 5 && app.menu.labels[5].contains("leaf A") && app.menu.labels[7].contains("answer B")
+        on_key(mut app, .End)
+        on_key(mut app, .Enter)
+        assert app.chat.sent == ["shared", "step B"] && app.chat.session.history.len() == 5
+    }
+}
+
+test "/fork copies only the selected ancestry from any branch, leaving the source untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        branch_turn(mut app, "shared", "common")
+        branch_turn(mut app, "left", "other branch")
+        submit(mut app, "/tree", false)
+        on_key(mut app, .Up)
+        on_key(mut app, .Up)
+        on_key(mut app, .Enter)
+        branch_turn(mut app, "right", "right answer")
+        branch_turn(mut app, "第三行\nedit me", "not copied")
+        submit(mut app, "/tree", false)
+        on_key(mut app, .Home)
+        for _ in 0..3 { on_key(mut app, .Down) }
+        on_key(mut app, .Enter)
+        let source = app.chat.journal.name.clone()
+        let root = "${app.dir}/sessions"
+        let original = std.sys.Fs.read_text("$root/$source")?
+        app.cwd = "/new/project"
+        on_key(mut app, .Text("/for"))
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Fork && app.menu.index == 3 && app.menu.labels.len() == 4
+        on_key(mut app, .Enter)
+        assert app.chat.editor.text == "第三行\nedit me" && app.chat.sent == ["shared", "right"]
+        assert app.chat.journal.name != source && app.chat.session.next() is .Idle && app.chat.job.is_none()
+        let copy = "$root/${app.chat.journal.name}"
+        let prefix = std.sys.Fs.read_text(copy)?
+        assert prefix.contains("right answer") && !prefix.contains("edit me") && !prefix.contains("other branch")
+        assert std.json.Cursor.new(prefix.lines()[0]).field("cwd")?.as_str()? == app.cwd
+        assert (std.sys.Fs.lstat(copy)?.mode & 0o7777) == 0o600 && std.sys.Fs.list(root)?.len() == 2
+        on_key(mut app, .Text(" again"))
+        on_key(mut app, .Enter)
+        save_session(mut app)
+        assert std.sys.Fs.read_text(copy)?.contains("edit me again") && std.sys.Fs.read_text("$root/$source")? == original
+        let child = compaction_app(home.path())?
+        resume_by_id(mut child, app.chat.journal.name.strip_suffix(".jsonl")?)?
+        assert child.chat.sent == ["shared", "right", "第三行\nedit me again"]
+        submit(mut child, "/resume", false)
+        on_key(mut child, .Enter)
+        assert child.chat.journal.name == source && child.chat.sent == ["shared", "left"]
+    }
+}
+
+test "/fork records only its own project even if a copied message has cwd metadata" {
+    let app = sample_app()
+    let path: Vec<SessionEntry> = [
+        .Message { role: .User, content: "keep", images: [], cwd: .Some("/not-a-project") }
+    ]
+    let text = fork_prefix(app, mut path)
+    assert text.lines().len() == 2 && !text.contains("/not-a-project")
+    assert std.json.Cursor.new(text.lines()[0]).field("cwd")?.as_str()? == app.cwd
+    assert path[0] is .Message { content: "keep", cwd: .None, .. }
+}
+
+test "first prompt selection keeps the original tree but starts a fork with no saved draft" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        branch_turn(mut app, "first", "past")
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        submit(mut app, "/tree", false)
+        on_key(mut app, .Home)
+        on_key(mut app, .Enter)
+        assert app.chat.editor.text == "first" && app.chat.session.history.len() == 1 && app.chat.sent.is_empty()
+        resume_by_id(mut app, id)?
+        assert app.chat.editor.text.is_empty() && app.chat.sent.is_empty() && app.chat.session.history.len() == 1
+        branch_turn(mut app, "second", "alternate root")
+        submit(mut app, "/fork", false)
+        on_key(mut app, .Home)
+        on_key(mut app, .Enter)
+        save_session(mut app)
+        assert app.chat.editor.text == "first" && app.chat.session.history.len() == 1 && resume_command(app).is_none()
+        assert app.resume_hint && std.sys.Fs.list("${app.dir}/sessions")?.len() == 1
+        on_key(mut app, .Enter)
+        save_session(mut app)
+        assert app.chat.journal.saved == 2 && app.chat.journal.name != "$id.jsonl"
+        let forked = std.sys.Fs.read_text("${app.dir}/sessions/${app.chat.journal.name}")?
+        assert std.json.Cursor.new(forked.lines()[0]).field("cwd")?.as_str()? == app.cwd
+        let fresh = compaction_app(home.path())?
+        resume_by_id(mut fresh, app.chat.journal.name.strip_suffix(".jsonl")?)?
+        assert fresh.chat.sent == ["first"] && !fresh.chat.transcript.contains("past")
+        resume_by_id(mut fresh, id)?
+        assert fresh.chat.sent == ["second"] && fresh.chat.transcript.contains("alternate root")
+    }
+}
+
+test "forking past an interrupted queue-only start never writes a journal starting with a stop notice" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.chat.session.receive_peer("$PEER_PREFIX${std.json.encode(Letter { id: 1, sender: "Bob", message: "wake" })}")
+        submit(mut app, "withdrawn", false)
+        save_session(mut app)
+        on_key(mut app, .Escape)
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        assert resumed.chat.paused && resumed.chat.sent.is_empty()
+        branch_turn(mut resumed, "first delivered", "answer")
+        assert resumed.chat.session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 4, summary: "after stop" })
+        save_session(mut resumed)
+        branch_turn(mut resumed, "edit", "later")
+        submit(mut resumed, "/fork", false)
+        on_key(mut resumed, .Enter)
+        assert resumed.chat.editor.text == "edit" && resumed.chat.sent == ["first delivered"]
+        let id = resumed.chat.journal.name.strip_suffix(".jsonl")?
+        resume_by_id(mut app, id)?
+        assert app.chat.sent == ["first delivered"] && !app.chat.transcript.contains("withdrawn")
+        assert app.chat.session.checkpoint is .Some(cp) && cp.boundary == 3 && cp.summary == "after stop"
+    }
+}
+
+test "branch search filters the full text and maps the result back to the selected entry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        let target = "opening ${std.text.repeat("long ", 80)}多行\nNeedle"
+        branch_turn(mut app, target, "answer one")
+        branch_turn(mut app, "next", "answer two")
+        submit(mut app, "/tree", false)
+        on_key(mut app, .Text("missing"))
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Tree && app.menu.labels.is_empty() && frame(mut app, 42, 12).contains("No matches")
+        on_key(mut app, .Escape)
+        assert app.chat.screen is .Tree && app.menu.labels.len() == 4
+        on_key(mut app, .Text("One Answex"))
+        on_key(mut app, .Backspace)
+        assert app.menu.labels.len() == 1 && app.menu.labels[0].contains("answer one")
+        on_key(mut app, .Enter)
+        assert app.chat.sent == [target.clone()] && app.chat.editor.text.is_empty()
+        submit(mut app, "/fork", false)
+        on_key(mut app, .Paste("NEEDLE 多行"))
+        assert app.menu.labels.len() == 1 && app.menu.labels[0].contains("opening")
+        on_key(mut app, .Enter)
+        assert app.chat.editor.text == target && app.chat.sent.is_empty()
+    }
+}
+
+test "branch points never split tool batches or redispatch a queued prompt" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        submit(mut app, "read files", false)
+        app.chat.session.reply(ai.Completion { text: "inspecting", calls: [recovery_read(0), recovery_read(1)], usage: .None })
+        app.chat.session.result("one")
+        submit(mut app, "queued", false)
+        app.chat.session.image_result("two", ai.Image { format: .Png, data: [1, 2, 3] })
+        assert next_step(mut app) is .Model
+        app.chat.session.reply(ai.Completion { text: "finished", usage: .None })
+        schedule(mut app)
+        save_session(mut app)
+        submit(mut app, "/tree", false)
+        assert app.menu.labels.len() == 5 && app.menu.labels[2].contains("Tool: read, read")
+        on_key(mut app, .Up)
+        on_key(mut app, .Enter)
+        assert app.chat.editor.text == "queued" && app.chat.session.queued() == 0 && app.chat.session.next() is .Idle
+        assert app.chat.session.history.len() == 7 && !app.chat.transcript.contains("not sent")
+        assert app.chat.session.history[6] is .ImageOutput { image, .. } && image.data == [1, 2, 3]
+        on_key(mut app, .Interrupt)
+        branch_turn(mut app, "different", "new answer")
+        let resumed = reopen(app.dir)
+        assert resumed.chat.sent == ["read files", "different"] && resumed.chat.session.next() is .Idle
+        submit(mut resumed, "/fork", false)
+        on_key(mut resumed, .Enter)
+        assert resumed.chat.editor.text == "different" && resumed.chat.session.history.len() == 7
+        assert !std.sys.Fs.read_text("${app.dir}/sessions/${resumed.chat.journal.name}")?.contains("queued")
+    }
+}
+
+test "tree navigation scopes checkpoints to the path and invalidates late summaries" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        branch_turn(mut app, "shared", "reply")
+        branch_turn(mut app, "A", "reply A")
+        assert app.chat.session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 5, summary: "summary A" })
+        save_session(mut app)
+        branch_turn(mut app, "more", "later")
+        submit(mut app, "/compact", false)
+        let .Some(ticket) = app.chat.compact.active else { assert false; return }
+        submit(mut app, "/tree", false)
+        on_key(mut app, .Home)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.chat.compact.active.is_none() && app.chat.session.checkpoint.is_none() && app.chat.journal.generation == 0
+        finish_compaction(mut app, handoff_result(ticket))
+        assert app.chat.session.generation() == 0
+        branch_turn(mut app, "B", "reply B")
+        assert app.chat.session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 5, summary: "summary B" })
+        save_session(mut app)
+        let resumed = reopen(app.dir)
+        assert resumed.chat.session.context()[1] is .Message(m) && m.content.contains("summary B")
+        submit(mut resumed, "/tree", false)
+        assert resumed.menu.labels[4].contains("checkpoint")
+        resumed.menu.index = 4
+        on_key(mut resumed, .Enter)
+        let original = reopen(resumed.dir)
+        assert original.chat.session.context()[1] is .Message(m) && m.content.contains("summary A")
+        assert original.chat.sent == ["shared", "A"] && !original.chat.transcript.contains("summary A")
+    }
+}
+
+test "branch prompts preserve literal text, skill commands and escaped bangs without attaching shell output" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        app.chat.attachment = "$SHELL_DATA\nCommand: echo\nold output"
+        branch_turn(mut app, "!text", "answer")
+        branch_turn(mut app, "/skill:check", "skill done")
+        submit_content(mut app, "/exit", "/exit", false, .Addressed)
+        app.chat.session.reply(ai.Completion { text: "literal", usage: .None })
+        schedule(mut app)
+        save_session(mut app)
+        submit(mut app, "/tree", false)
+        let frame_text = plain_screen(frame(mut app, 100, 24))
+        assert !frame_text.contains("PACKAGE_BODY") && !frame_text.contains("old output")
+        on_key(mut app, .Up)
+        on_key(mut app, .Enter)
+        assert literal_input(app) && app.chat.editor.text == "/exit" && app.chat.sent == ["!text", "/skill:check"]
+        assert app.chat.session.history[1] is .Message(m) && m.content.contains("old output")
+        assert app.chat.session.history[3] is .Message(m) && m.content.contains("PACKAGE_BODY")
+        on_key(mut app, .Up)
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Text("/help"))
+        on_key(mut app, .Enter)
+        on_key(mut app, .Escape)
+        assert literal_input(app) && app.chat.editor.text == "/exit"
+        on_key(mut app, .Enter)
+        assert app.lifecycle is .Running && app.chat.session.literal_inputs.contains(5)
+        stop(mut app, "stopped")
+        save_session(mut app)
+        submit(mut app, "/tree", false)
+        app.menu.index = 2
+        on_key(mut app, .Enter)
+        assert app.chat.editor.text == "/skill:check" && restored_skill(app) && !suggesting(app)
+        on_key(mut app, .Interrupt)
+        submit(mut app, "/fork", false)
+        on_key(mut app, .Home)
+        on_key(mut app, .Enter)
+        assert app.chat.editor.text == "\\!text" && app.chat.attachment.is_empty()
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.chat.session.history[1] is .Message(m) && m.content == "!text"
+    }
+}
+
+test "empty, busy, cancelled, stale and peer-interrupted branch menus leave history intact" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        for command in ["/tree", "/fork"] {
+            submit(mut app, command, false)
+            assert app.chat.screen is .Chat && app.chat.sent.is_empty() && app.chat.job.is_none()
+        }
+        submit(mut app, "keep", false)
+        for command in ["/tree", "/fork"] {
+            submit(mut app, command, false)
+            assert app.chat.notice == BUSY_COMMAND && app.chat.session.queued() == 0
+        }
+        app.chat.session.reply(ai.Completion { text: "done", usage: .None })
+        schedule(mut app)
+        save_session(mut app)
+        let path = "${app.dir}/sessions/${app.chat.journal.name}"
+        let original = std.sys.Fs.read_text(path)?
+        for command in ["/tree", "/fork"] {
+            submit(mut app, command, false)
+            on_key(mut app, .Escape)
+            assert app.chat.screen is .Chat && app.branches.is_none() && app.chat.sent == ["keep"]
+            assert std.sys.Fs.read_text(path)? == original
+        }
+        submit(mut app, "/fork", false)
+        app.chat.session.receive_peer("$PEER_PREFIX${std.json.encode(Letter { id: 1, sender: "Bob", message: "wait" })}")
+        on_key(mut app, .Enter)
+        assert app.chat.session.queued() == 1 && app.chat.sent == ["keep"] && app.chat.transcript.contains("Message received")
+        let other = reopen(app.dir)
+        submit(mut other, "/tree", false)
+        on_key(mut other, .Home)
+        std.sys.write_text(path, "$original{}\n")?
+        on_key(mut other, .Enter)
+        assert other.chat.sent == ["keep"] && other.chat.editor.text.is_empty() && other.chat.transcript.contains("Cannot switch")
+        assert std.sys.Fs.read_text(path)? == "$original{}\n" && std.sys.Fs.list("${app.dir}/sessions")?.len() == 1
+    }
+}
+
+test "--fork requires a full ID, copies all branches and rejects bad references before creating a journal" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        branch_turn(mut app, "first", "original")
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        assert options(["--trust-project-skills", "--fork", id.clone(), "-p", "more"]) ==
+            .Some(Options { trust: true, resume: .Some(id.clone()), fork_session: true, prompt: "more" })
+        assert options(["--fork", "../file"]).is_none() && options(["--fork"]).is_none()
+        assert options(["--fork", id.clone(), "-r", id.clone()]).is_none()
+        submit(mut app, "/tree", false)
+        on_key(mut app, .Home)
+        on_key(mut app, .Enter)
+        on_key(mut app, .Interrupt)
+        branch_turn(mut app, "alternative", "other")
+        let root = "${app.dir}/sessions"
+        let path = "$root/$id.jsonl"
+        let data = std.sys.Fs.read_text(path)?
+        let copy = compaction_app(home.path())?
+        copy.cwd = "/elsewhere"
+        fork_by_id(mut copy, id)?
+        assert copy.chat.sent == ["alternative"] && copy.chat.journal.name != app.chat.journal.name
+        assert std.sys.Fs.read_text("$root/${copy.chat.journal.name}")? == data
+        submit(mut copy, "/tree", false)
+        on_key(mut copy, .Home)
+        on_key(mut copy, .Down)
+        on_key(mut copy, .Enter)
+        assert copy.chat.sent == ["first"] && std.sys.Fs.read_text(path)? == data
+        let bad = std.json.encode(SessionEntry.Branch { parent: data.lines().len() })
+        std.sys.write_text(path, "$data$bad\n")?
+        assert (try fork_by_id(mut copy, id)) is .Err(.StorageUnavailable)
+        assert (try resume_by_id(mut copy, id)) is .Err(.StorageUnavailable)
+        assert std.sys.Fs.list(root)?.len() == 2 && copy.chat.sent == ["first"]
+    }
+}

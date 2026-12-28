@@ -1,0 +1,164 @@
+namespace coding_agent
+
+priv fn take_model(mut app: App) -> Vec<ai.Item> {
+    let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return [] }
+    if app.chat.session.has_steering() { assert next_step(mut app) is .Model }
+    move input
+}
+
+// The old decoder ignores the new key, but its content comparison cannot
+// acknowledge a dispatched Skill. Such journals must stay on a newer bd.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum LegacyQueueEntry {
+    Queued { content: str, follow: bool }
+}
+
+test "queued Skills use the frozen body once and bind commands after checkpoints and tool results" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let command = "/skill:check original"
+        submit(mut app, "start", false)
+        schedule(mut app)
+        submit(mut app, command, true)
+        submit(mut app, "same", false)
+        submit(mut app, command, false)
+        submit(mut app, "same", true)
+        assert app.chat.session.queued() == 4 && app.chat.skill_commands.len() == 0
+        assert !app.chat.transcript.contains(command) && !app.chat.transcript.contains("same")
+        assert app.chat.session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 2, summary: "handoff" })
+        save_session(mut app)
+        let path = "${app.dir}/sessions/${app.chat.journal.name}"
+        let queued = std.sys.Fs.read_text(path)?
+        let lines = queued.lines()
+        assert !queued.contains("PACKAGE_BODY") && lines.len() == 7
+        assert std.json.decode<SessionEntry>(lines[2])? is .Queued { content, skill: .Some(true), follow: true } && content == command
+        assert std.json.decode<LegacyQueueEntry>(lines[2])? is .Queued { content, follow: true } && content == command
+        assert !lines[3].contains("skill") && std.json.decode<SessionEntry>(lines[6])? is .Checkpoint { .. }
+        std.sys.Fs.remove("${app.home}/.agents/skills/check/SKILL.md")?
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        let interrupted = sample_app()
+        interrupted.dir = app.dir.clone()
+        interrupted.config_path = app.dir.clone()
+        resume_by_id(mut interrupted, id)?
+        assert interrupted.chat.session.next() is .Idle && interrupted.chat.sent == ["start"]
+        assert interrupted.chat.transcript.contains("not sent · follow-up  $command") && interrupted.chat.transcript.contains("not sent · steer  $command")
+        assert app.chat.job.take() is .Some(.Model { .. })
+        let call = ai.Call { name: "read", call_id: "source", arguments: "{}" }
+        receive(mut app, .Model(ai.Completion { text: "", calls: [call], usage: .None }))
+        schedule(mut app)
+        assert app.chat.job.take() is .Some(.Tool { call, .. }) && call.call_id == "source"
+        receive(mut app, .Tool(ToolResult { output: "file" }))
+        schedule(mut app)
+        assert app.chat.session.history[3] is .Output { call_id: "source", output: "file" }
+        assert app.chat.session.history.len() == 4 && app.chat.session.queued() == 4
+        assert !app.chat.transcript.contains("same")
+        let first = take_model(mut app)
+        assert first.len() == 5 && first[4] is .Message(m) && m.content == "same"
+        receive(mut app, .Model(ai.Completion { text: "first", usage: .None }))
+        schedule(mut app)
+        assert app.chat.skill_commands.len() == 0 && !app.chat.transcript.contains(command)
+        let input = take_model(mut app)
+        assert input.len() == 7 && input[6] is .Message(m) && m.content.contains("PACKAGE_BODY") && m.content.ends_with("original")
+        assert app.chat.skill_commands.len() == 1 && app.chat.skill_commands.get_view(6) == .Some(command)
+        assert app.chat.session.queued() == 2 && app.chat.transcript.render(100, 50).split(command).len() == 2
+        for _ in 0..2 {
+            receive(mut app, .Model(ai.Completion { text: "next", usage: .None }))
+            schedule(mut app)
+            assert app.chat.job.take() is .Some(.Model { .. })
+        }
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        assert app.chat.job.is_none() && !app.chat.session.busy() && app.chat.skill_commands.len() == 2
+        assert app.chat.transcript.render(100, 50).split(command).len() == 3 && !app.chat.transcript.contains("PACKAGE_BODY")
+        save_session(mut app)
+        assert std.sys.Fs.read_text(path)?.split("PACKAGE_BODY").len() == 3
+        let resumed = move interrupted
+        resume_by_id(mut resumed, id)?
+        assert resumed.chat.session.generation() == 1 && resumed.chat.session.next() is .Idle
+        assert resumed.chat.sent == ["start", "same", command.clone(), command.clone(), "same"]
+        assert resumed.chat.skill_commands.get_view(6) == .Some(command) && resumed.chat.skill_commands.get_view(8) == .Some(command)
+        assert resumed.chat.session.history[8] is .Message(m) && m.content.contains("PACKAGE_BODY")
+        assert !resumed.chat.transcript.contains("not sent") && !resumed.chat.transcript.contains("PACKAGE_BODY")
+    }
+}
+
+test "taking pending Skills during a tool leaves the tool runnable and Discard settles the journal" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        submit(mut app, "start", false)
+        let call = ai.Call { name: "read", call_id: "active", arguments: "{}" }
+        app.chat.session.reply(ai.Completion { text: "", calls: [call], usage: .None })
+        schedule(mut app)
+        submit(mut app, "/skill:check", true)
+        submit(mut app, "/skill:check-workspace", false)
+        withdraw(mut app)
+        assert app.chat.drafts.len() == 2 && app.chat.drafts[0].text == "/skill:check" && app.chat.drafts[1].text == "/skill:check-workspace"
+        draft_menu(mut app, 0)
+        assert app.chat.job.take() is .Some(.Tool { .. }) && app.chat.active.is_some()
+        receive(mut app, .Tool(ToolResult { output: "finished" }))
+        schedule(mut app)
+        assert app.chat.job.take() is .Some(.Model { input, .. }) && input.len() == 4 && input[3] is .Output { output: "finished", .. }
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        assert !app.chat.session.busy() && app.chat.screen == .Drafts
+        save_session(mut app)
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        app.chat.screen = .Chat
+        app.chat.attachment = "local result"
+        resume_by_id(mut app, id)?
+        assert app.chat.sent == ["start"] && app.chat.session.next() is .Idle
+        assert !app.chat.transcript.contains("not sent") && app.chat.skill_commands.len() == 0
+        assert app.chat.drafts.is_empty() && app.chat.attachment.is_empty()
+    }
+}
+
+test "withdrawing while waiting for capacity leaves the original model step intact" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = at_capacity(260000)
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        submit(mut app, "withdraw me", false)
+        withdraw(mut app)
+        assert app.chat.compact.waiting && app.chat.session.busy() && app.chat.session.queued() == 0
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        schedule(mut app)
+        assert app.chat.job.take() is .Some(.Model { input, .. }) && input.len() == 2
+        assert !app.chat.compact.waiting && app.chat.drafts[0].text == "withdraw me"
+        receive(mut app, .Model(ai.Completion { text: "ok", usage: .None }))
+        schedule(mut app)
+        assert !app.chat.session.busy() && app.chat.session.history.len() == 3
+    }
+}
+
+test "legacy queues require identical content; only explicitly marked Skills match by command" {
+    let legacy = r#"{"type":"queued","content":"plain","follow":false}"#
+    let session = agent.Session.new("instructions")
+    let pending: std.VecDeque<str> = std.VecDeque.new()
+    let recovery = Recovery {}
+    restore_entry(mut session, mut pending, mut recovery, std.json.decode<SessionEntry>(legacy)?)?
+    restore_entry(mut session, mut pending, mut recovery, .Message { role: .User, content: "plain", images: [] })?
+    assert recovery.inputs[0].resolved && recovery.skill_commands.len() == 0
+    let bad = SessionEntry.Queued { content: "ordinary", follow: false, skill: .Some(true) }
+    assert (try restore_entry(mut session, mut pending, mut recovery, move bad)) is .Err(.StorageUnavailable)
+    for manual in [false, true] {
+        let wrong: Vec<SessionEntry> = [
+            .Message { role: .User, content: "changed", images: [] },
+            .Message { role: .User, content: "expanded", images: [], skill_command: .Some("/skill:other") },
+            .Message { role: .Assistant, content: "expanded", images: [], skill_command: .Some("/skill:check") }
+        ]
+        if manual { wrong.push(.Message { role: .User, content: "/skill:check", images: [] }) }
+        else { wrong.push(.Message { role: .User, content: "expanded", images: [], skill_command: .Some("/skill:check") }) }
+        for msg in move wrong {
+            let attempt = Recovery {}
+            let item = SessionEntry.Queued { content: "/skill:check", follow: true, skill: if manual { .Some(true) } else { .None } }
+            restore_entry(mut session, mut pending, mut attempt, move item)?
+            assert (try restore_entry(mut session, mut pending, mut attempt, move msg)) is .Err(.StorageUnavailable)
+            assert !attempt.inputs[0].resolved && attempt.skill_commands.len() == 0
+        }
+    }
+}

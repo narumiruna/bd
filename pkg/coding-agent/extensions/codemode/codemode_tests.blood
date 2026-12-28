@@ -19,7 +19,7 @@ test "CodeMode validates the guest language, source limit and approval mode" {
             defer std.sys.Fs.close_quiet(move project)
             let channel = codemode_events()
             defer std.sync.Channel.release(move channel)
-            let result = run_codemode(forged, .Auto, project, root, channel) { true }
+            let result = run_guest(forged, .Auto, project, root, channel, root)
             assert result.status == .Error && result.output.contains("requires language blood")
             assert channel.try_recv().is_err()
         }?
@@ -62,7 +62,7 @@ test "CodeMode preserves structured read status and uses the project descriptor 
             defer std.sys.Fs.close_quiet(move project)
             let events = codemode_events()
             defer std.sync.Channel.release(move events)
-            let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + CODEMODE_TIMEOUT_NS }
+            let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + codemode.host.TIMEOUT_NS }
             let body = "Error: literal\n${std.text.repeat("三", 500)}\n"
             let read = inner_call("read", r#"{"path":"f","offset":null,"limit":null}"#)
             assert guest_action(mut run, read, project, "$root/.bd", events).status == .Error && !run.failed
@@ -90,7 +90,7 @@ test "CodeMode reports ordered activity and stops later actions after failure" {
             defer std.sys.Fs.close_quiet(move project)
             let events = codemode_events()
             defer std.sync.Channel.release(move events)
-            let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + CODEMODE_TIMEOUT_NS }
+            let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + codemode.host.TIMEOUT_NS }
             let dir = "$root/.bd"
             let skip = inner_call("bash", r#"{"command":"touch skipped","reason":"not needed","risk":"low","approved":false}"#)
             assert guest_action(mut run, skip, project, dir, events).status == .Skipped && !run.failed
@@ -139,7 +139,7 @@ test "all CodeMode file tools reject paths outside the project and protected ent
                     inner_call("edit", "{\"path\":\"$path\",\"edits\":[{\"old_text\":\"original\",\"new_text\":\"bad\"}]}")
                 ]
                 for call in calls {
-                    let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + CODEMODE_TIMEOUT_NS }
+                    let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + codemode.host.TIMEOUT_NS }
                     assert guest_action(mut run, call, project, "$root/.bd", events).status == .Error
                 }
             }
@@ -158,7 +158,7 @@ test "CodeMode uses direct Bash output, truncation, stdin, directory and exit st
             defer std.sync.Channel.release(move events)
             for command in ["pwd; if read -r x; then exit 2; fi; printf err >&2", "printf '%060000d' 1", "printf error >&2; exit 7"] {
                 let call = inner_call("bash", "{\"command\":${std.json.encode(command)}}")
-                let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + CODEMODE_TIMEOUT_NS }
+                let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + codemode.host.TIMEOUT_NS }
                 let direct = run.approval.run(call, project, "$root/.bd")
                 let inner = guest_action(mut run, call, project, "$root/.bd", events)
                 assert inner.status == direct.status && inner.truncated == direct.truncated && inner.output == direct.output
@@ -178,19 +178,14 @@ test "CodeMode stops between calls if the configuration directory is replaced" {
             let pin = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
             defer std.sys.Fs.close_quiet(move pin)
             let dir = "${fd_path(pin)?}/."
-            let id = std.sys.Fs.stat_fd(pin)?.file_id()
             let events = codemode_events()
             defer std.sync.Channel.release(move events)
             let swap = codemode.host.Call { id: 1, name: "bash", args_json: r#"{"command":"mv .bd retired && mkdir -m 700 .bd"}"# }
             let write = codemode.host.Call { id: 2, name: "write", args_json: r#"{"path":"marker","content":"unexpected"}"# }
             let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + 3_000_000_000 }
-            let first = dispatch_guest(mut run, swap, project, dir, events) {
-                (try std.sys.Fs.lstat(path)) is .Ok(current) && current.file_id() == id
-            }
+            let first = dispatch_guest(mut run, swap, project, dir, events, path)
             assert first is .Ok(reply) && reply.status == .Ok
-            let second = dispatch_guest(mut run, write, project, dir, events) {
-                (try std.sys.Fs.lstat(path)) is .Ok(current) && current.file_id() == id
-            }
+            let second = dispatch_guest(mut run, write, project, dir, events, path)
             assert second is .Err("configuration directory changed")
             assert std.sys.Fs.exists("$root/retired")? && std.sys.Fs.exists(path)?
             assert !std.sys.Fs.exists("$root/marker")? && events.len() == 2

@@ -1,0 +1,656 @@
+namespace coding_agent
+
+priv fn at_capacity(tokens: u64) -> App {
+    let app = sample_app()
+    let _ = app.chat.session.submit(std.text.repeat("goal ", 100), false)
+    app.chat.compact.measured = tokens
+    app.chat.compact.measured_at = 2
+    app
+}
+
+priv fn handoff_result(ticket: Ticket) -> Summary {
+    Summary { ticket: ticket.clone(), response: .Some(ai.Completion { text: "summary only", usage: .None }) }
+}
+
+priv fn compaction_app(home: str) -> App needs { std.sys.Fs } fails { StorageError } {
+    let app = sample_app()
+    app.dir = open_dir(home)?
+    app.config_path = app.dir.clone()
+    save_login(app.dir, app.settings, fake_key())?
+    move app
+}
+
+test "/compact works with auto compact off and only summarizes new history once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.settings.compaction_threshold = 0
+        submit(mut app, "/compact", false)
+        assert app.chat.compact.active.is_none() && app.chat.transcript.contains("Nothing new")
+        submit(mut app, std.text.repeat("goal ", 100), false)
+        schedule(mut app)
+        let _ = app.chat.job.take()
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        submit(mut app, "/compact", false)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        assert snapshot.ticket.manual && app.chat.job.is_none() && !app.chat.session.busy()
+        assert program_status(app) == .Working
+        submit(mut app, "/compact", false)
+        assert app.chat.compact.queued.is_none() && app.chat.transcript.contains("already in progress")
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        assert app.chat.session.generation() == 1 && app.chat.transcript.contains("Context compacted")
+        assert program_status(app) == .Done
+        submit(mut app, "/compact", false)
+        assert app.chat.compact.active.is_none() && app.chat.sent.len() == 1 && app.chat.session.history.len() == 3
+    }
+}
+
+test "a late manual summary cannot replace the status of a newer task or login" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        for action in ["failure", "new task", "cancel", "/login", "/new"] {
+            let app = compaction_app(home.path())?
+            submit(mut app, std.text.repeat("goal ", 100), false)
+            schedule(mut app)
+            let _ = app.chat.job.take()
+            receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+            schedule(mut app)
+            submit(mut app, "/compact", false)
+            let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+            assert program_status(app) == .Working
+            if action != "failure" { submit(mut app, action, false) }
+            if action == "cancel" { on_key(mut app, .Escape) }
+            if action == "new task" {
+                schedule(mut app)
+                let _ = app.chat.job.take()
+                receive(mut app, .Model(ai.Completion { text: "new reply", usage: .None }))
+                schedule(mut app)
+            }
+            finish_compaction(mut app, Summary { ticket: snapshot.ticket, response: .None })
+            let expected: ProgramStatus = match action {
+                "failure" => .Error
+                "new task" => .Done
+                "/login" => .Auth
+                _ => .Idle
+            }
+            assert program_status(app) == expected
+            if action == "/login" {
+                on_key(mut app, .Escape)
+                assert program_status(app) == .Idle
+            }
+        }
+    }
+}
+
+test "threshold freezes once, isolates prompt, ignores stale usage and invalidates old tickets" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let below = at_capacity(163199)
+        schedule(mut below)
+        assert below.chat.compact.active.is_none() && below.chat.job.is_some()
+        let app = at_capacity(163200)
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        assert app.chat.working.is_empty() && plain_screen(header(app, 80)).contains("Context 60% · Compacting")
+        assert snapshot.input.len() == 3 && snapshot.input[2] is .Message(m) && m.role == .Developer && m.content == handoff_prompt()
+        assert app.chat.job.take() is .Some(.Model { input, .. }) && input.len() == 2
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        assert app.chat.session.generation() == 1 && app.chat.session.context().len() == 2
+        assert app.chat.transcript.contains("Auto · Context compacted · 60% →")
+        let usage = ai.Usage { input_tokens: 200000, output_tokens: 50, total_tokens: .None }
+        receive(mut app, .Model(ai.Completion { text: "reply", usage: .Some(usage) }))
+        assert input_tokens(app) < 10000 && app.chat.session.context().len() == 3
+        assert !app.chat.transcript.contains("summary only")
+        schedule(mut app)
+        submit(mut app, "/new", false)
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        assert app.chat.session.generation() == 0 && app.chat.session.history.len() == 1
+    }
+}
+
+test "capacity wait retains the model step, handles input, and stops safely when disabled" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = at_capacity(260000)
+        app.settings.compaction_threshold = 100
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        assert app.chat.compact.waiting && app.chat.job.is_none() && program_status(app) == .Working
+        submit(mut app, "steer", false)
+        for _ in 0..70 { schedule(mut app) }
+        assert app.chat.session.queued() == 1 && app.chat.session.history.len() == 2
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        schedule(mut app)
+        let input = take_model(mut app)
+        assert input.len() == 3 && input[2] is .Message(m) && m.content == "steer"
+        assert !app.chat.compact.waiting && app.chat.session.queued() == 0
+        let interrupted = at_capacity(260000)
+        schedule(mut interrupted)
+        on_key(mut interrupted, .Escape)
+        assert !interrupted.chat.compact.waiting && !interrupted.chat.session.busy()
+        let .Some(ticket) = interrupted.chat.compact.active else { assert false; return }
+        finish_compaction(mut interrupted, handoff_result(ticket))
+        assert program_status(interrupted) == .Idle
+        let off = at_capacity(260000)
+        off.settings.compaction_threshold = 0
+        schedule(mut off)
+        assert off.chat.job.is_none() && off.chat.compact.active.is_none() && off.chat.transcript.contains("disabled")
+        assert program_status(off) == .Error
+    }
+}
+
+test "a peer steer cannot trigger a summary without new committed history" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        for checkpoint in [false, true] {
+            let app = sample_app()
+            app.settings.model = "gpt-4o"
+            app.settings.compaction_threshold = 1
+            add_agent(mut app, "Bob")
+            let bob = app.chat.id
+            if checkpoint {
+                submit(mut app, "earlier", false)
+                receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+                schedule(mut app)
+                assert app.chat.session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 3, summary: "history" })
+            }
+            focus_agent(mut app, MAIN_ID)
+            assert communicate(mut app, direct(bob, std.text.repeat("a", 6000))).status == .Ok
+            focus_agent(mut app, bob)
+            schedule(mut app)
+            assert app.chat.compact.active.is_none() && app.chat.compact.queued.is_none()
+            let input = take_model(mut app)
+            assert app.chat.compact.percent >= 1 && input.len() == (if checkpoint { 3 } else { 2 })
+        }
+    }
+}
+
+test "foreground capacity includes the queued steer without acknowledging a rejected request" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = at_capacity(1)
+        let model = ai.Provider.OpenAI.model(app.settings.model)?
+        app.chat.compact.measured = model.context_window - std.num.min(model.max_tokens, 16384)
+        app.settings.compaction_threshold = 0
+        add_agent(mut app, "Bob")
+        let fill = std.text.repeat("x", 6000)
+        assert communicate(mut app, direct(MAIN_ID, "no room$fill")).status == .Ok
+        focus_agent(mut app, MAIN_ID)
+        schedule(mut app)
+        assert app.chat.job.is_none() && app.chat.flight.is_none() && app.requests == 0
+        assert app.chat.transcript.contains("not delivered · Bob  no room") && app.chat.transcript.contains("disabled")
+        assert app.chat.journal.received.is_empty() && app.chat.session.history.len() == 3
+        assert app.chat.session.history[2] is .Message(m) && m.content == agent.STOP_NOTICE
+        assert app.chat.compact.percent == input_tokens(app) * 100 / model.context_window
+    }
+}
+
+test "capacity waits keep the selected steer verbatim outside the handoff" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        for peer in [true, false] {
+            let app = at_capacity(260000)
+            if peer {
+                add_agent(mut app, "Bob")
+                assert communicate(mut app, direct(MAIN_ID, "original")).status == .Ok
+                focus_agent(mut app, MAIN_ID)
+            } else { submit(mut app, "original", false) }
+            let .Some(candidate) = app.chat.session.peek_steer() else { assert false; return }
+            let original = candidate.content.clone()
+            schedule(mut app)
+            let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+            assert app.chat.compact.waiting && snapshot.ticket.boundary == 2 && snapshot.input.len() == 3
+            assert snapshot.input[2] is .Message(m) && m.role == .Developer && m.content == handoff_prompt()
+            assert app.chat.session.history.len() == 2 && !app.chat.transcript.contains("original")
+            submit(mut app, "second", false)
+            finish_compaction(mut app, handoff_result(snapshot.ticket))
+            schedule(mut app)
+            assert app.chat.session.queued() == 2 && app.chat.session.history.len() == 2
+            let input = take_model(mut app)
+            assert input.len() == 3 && input[1] is .Message(m) && m.content.contains("summary only")
+            assert input[2] is .Message(m) && m.content == original && m.role == (if peer { .Assistant } else { .User })
+            assert app.chat.session.history.len() == 3 && app.chat.journal.received.contains(2) == peer
+            assert app.chat.session.queued() == 1 && app.chat.session.queued_input(0) is .Some(item) && item.text == "second"
+        }
+    }
+}
+
+test "withdrawing the last steer during compaction ends the turn even if a follow-up arrives" {
+    provide { std.sys.Host, std.os.Libc } {
+        for scenario in ["local", "delivered", "follow-up"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = compaction_app(home.path())?
+            let project = std.sys.Fs.open(home.path(), .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let lanes = new_lanes()
+            defer release_lanes(move lanes)
+            let slots = lanes.view_linear()
+            let summaries = std.sync.Channel.new<Snapshot>(1)
+            defer std.sync.Channel.release(move summaries)
+            let current: Option<Ticket> = .None
+            add_agent(mut app, "Bob")
+            let bob = app.chat.id
+            submit(mut app, std.text.repeat("goal ", 100), false)
+            if scenario != "local" {
+                assert communicate(mut app, direct(MAIN_ID, "result")).status == .Ok
+                focus_agent(mut app, MAIN_ID)
+                schedule(mut app)
+                let _ = take_model(mut app)
+                focus_agent(mut app, bob)
+            }
+            submit(mut app, "withdraw", false)
+            let usage = ai.Usage { input_tokens: 260000, output_tokens: 50, total_tokens: .None }
+            receive(mut app, .Model(ai.Completion { text: "finished", usage: .Some(usage) }))
+            schedule(mut app)
+            let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+            assert app.chat.compact.waiting && tab_status(app.chat).icon == "●"
+            withdraw(mut app)
+            if scenario == "follow-up" { submit(mut app, "next task", true) }
+            app.chat.elapsed = 2_000_000_000
+            finish_compaction(mut app, handoff_result(snapshot.ticket))
+            assert advance(mut app, slots, project, summaries, mut current)?
+            assert !app.chat.compact.waiting && app.chat.drafts[0].text == "withdraw"
+            assert app.chat.transcript.contains("Completed in 2s")
+            if scenario == "follow-up" {
+                assert app.chat.turn_start.is_some() && app.chat.elapsed == 0 && app.chat.tab_turn.first_to_main.is_none()
+                let lane: view Lane = slots[app.chat.lane]
+                let .Ok(batch) = lane.start.try_recv() else { assert false; return }
+                assert batch.jobs[0] is .Model { input, .. } && input.len() == 3 && input[2] is .Message(m) && m.content == "next task"
+                reply_on_lane(lane, move batch, .Model(ai.Completion { text: "local reply", usage: .None }))
+                assert advance(mut app, slots, project, summaries, mut current)?
+                assert app.chat.session.history.len() == 5
+            } else { assert app.chat.session.history.len() == 3 }
+            assert !app.chat.session.busy() && app.chat.flight.is_none() && app.chat.job.is_none()
+            assert tab_status(app.chat).icon == (if scenario == "delivered" { "↙" } else { "✓" })
+        }
+    }
+}
+
+test "after a capacity wait peer and user steers arrive separately before follow-ups" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = at_capacity(260000)
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        assert app.chat.compact.waiting && app.chat.job.is_none()
+        submit(mut app, "later", true)
+        add_agent(mut app, "Bob")
+        assert communicate(mut app, direct(MAIN_ID, "peer update")).status == .Ok
+        focus_agent(mut app, MAIN_ID)
+        submit(mut app, "correction", false)
+        schedule(mut app)
+        assert app.chat.session.queued() == 3 && app.chat.job.is_none()
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        schedule(mut app)
+        let input = take_model(mut app)
+        assert input.len() == 3 && input[1] is .Message(m) && m.content.contains("summary only")
+        assert input[2] is .Message(m) && m.role == .Assistant && m.content.contains("peer update")
+        assert app.chat.session.queued() == 2
+        receive(mut app, .Model(ai.Completion { text: "answer", usage: .None }))
+        schedule(mut app)
+        let next = take_model(mut app)
+        assert next.len() == 5 && next[4] is .Message(m) && m.role == .User && m.content == "correction"
+        assert app.chat.session.queued() == 1 && app.chat.session.queued_input(0) is .Some(item) && item.follow
+    }
+}
+
+test "summary failure backs off without changing foreground state" {
+    let app = at_capacity(163200)
+    schedule(mut app)
+    let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+    finish_compaction(mut app, Summary { ticket: snapshot.ticket.clone(), response: .None })
+    assert app.chat.job.is_some() && app.chat.session.busy() && app.chat.session.generation() == 0
+    let model = ai.Provider.OpenAI.model(app.settings.model)?
+    app.chat.compact.now = 29999999999
+    plan_request(mut app, model)
+    assert app.chat.compact.active.is_none()
+    app.chat.compact.now += 1
+    plan_request(mut app, model)
+    assert app.chat.compact.active.is_some() && app.chat.compact.serial == 2
+    finish_compaction(mut app, handoff_result(snapshot.ticket))
+    assert app.chat.compact.active.is_some() && app.chat.session.generation() == 0
+}
+
+test "a late handoff preserves an executing tool, queued steering and its output exactly once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = at_capacity(163200)
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        let _ = app.chat.job.take()
+        let call = ai.Call { name: "read", call_id: "id", arguments: r#"{"path":"file"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", calls: [call], usage: .None }))
+        schedule(mut app)
+        assert app.chat.job.take() is .Some(.Tool { .. })
+        submit(mut app, "new constraint", false)
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        assert app.chat.session.queued() == 1 && app.chat.active.is_some()
+        receive(mut app, .Tool(ToolResult { output: "result" }))
+        schedule(mut app)
+        let input = take_model(mut app)
+        assert input.len() == 5 && input[1] is .Message(m) && m.content.contains("summary only")
+        assert input[2] is .Call(c) && c.call_id == "id"
+        assert input[3] is .Output { call_id: "id", output: "result" }
+        assert input[4] is .Message(m) && m.content == "new constraint" && app.chat.session.queued() == 0
+    }
+}
+
+test "lock contention, rate limits and timeouts exhaust background retries without stopping a safe turn" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = at_capacity(163200)
+        app.dir = open_dir(home.path())?
+        let lock = lock_dir(app.dir, .ExclusiveNonBlocking)?
+        defer std.sys.Fs.close_quiet(move lock)
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        let busy = summarize(app.dir, move snapshot, gate)
+        assert busy.failure is .StorageError && busy.response.is_none()
+        finish_compaction(mut app, move busy)
+        let model = ai.Provider.OpenAI.model(app.settings.model)?
+        for error in [ai.Error.Http { status: 429 }, .Timeout] {
+            app.chat.compact.now = app.chat.compact.retry_at
+            plan_request(mut app, model)
+            let .Some(next) = app.chat.compact.queued.take() else { assert false; return }
+            finish_compaction(mut app, Summary { ticket: next.ticket, response: .None, failure: .Provider(error) })
+        }
+        app.chat.compact.now = app.chat.compact.retry_at
+        plan_request(mut app, model)
+        assert app.chat.compact.active.is_none() && app.chat.job.is_some() && app.chat.session.busy()
+        app.chat.compact.measured = 260000
+        plan_request(mut app, model)
+        assert app.chat.job.is_none() && !app.chat.session.busy() && app.chat.transcript.contains("failed")
+    }
+}
+
+test "an oversized tool delta cannot be dropped or compacted again after waiting" {
+    provide { std.sys.MemFs } {
+        let app = at_capacity(163200)
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        let _ = app.chat.job.take()
+        let call = ai.Call { name: "read", call_id: "large", arguments: "{}" }
+        receive(mut app, .Model(ai.Completion { text: "", calls: [call], usage: .None }))
+        schedule(mut app)
+        let _ = app.chat.job.take()
+        receive(mut app, .Tool(ToolResult { output: std.text.repeat("x", 900000) }))
+        schedule(mut app)
+        assert app.chat.compact.waiting && app.chat.job.is_none()
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        schedule(mut app)
+        assert app.chat.transcript.contains("still too large") && !app.chat.session.busy()
+        assert app.chat.job.is_none() && app.chat.compact.active.is_none() && app.chat.compact.serial == 1
+        assert app.chat.session.context()[3] is .Output { call_id: "large", output } && output.len() == 900000
+    }
+}
+
+test "a bounded local handoff uses recall text and preserves UTF-8, not skill bodies or attached output" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        submit(mut app, std.text.repeat("界🌍", 6000), false)
+        stop(mut app, "Stopped")
+        app.chat.attachment = "$SHELL_DATA\nprivate shell output"
+        submit(mut app, "keep this prompt", false)
+        stop(mut app, "Stopped")
+        app.chat.skill_commands.insert(app.chat.session.history.len(), "/skill:check test")
+        let _ = app.chat.session.submit("private skill body", false)
+        stop(mut app, "Stopped")
+        save_session(mut app)
+        for resumed in [false, true] {
+            if resumed { app = reopen(app.dir) }
+            let cp = local_checkpoint(app, 1, app.chat.session.history.len()).checkpoint
+            assert cp.summary.len() <= 32768 && cp.summary.contains("界🌍") && cp.summary.contains("[truncated]")
+            assert cp.summary.ends_with("User: keep this prompt\nUser: /skill:check test") && !cp.summary.contains("private")
+        }
+    }
+}
+
+test "token pressure, malformed history and oversized fixed instructions do not offer lossy recovery" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        submit(mut app, "goal", false)
+        app.chat.compact.measured = 280000
+        app.chat.compact.measured_at = 2
+        stop(mut app, "Stopped")
+        submit(mut app, "/compact", false)
+        assert app.chat.transcript.contains("token limit") && app.chat.screen is .Chat && recovery_idle(app)
+        app.chat.session.history[0] = .Message(ai.Message { role: .Developer, content: std.text.repeat("x", 8 * 1024 * 1024) })
+        app.chat.session.history.push(.Call(recovery_read(0)))
+        submit(mut app, "/compact", false)
+        assert app.chat.screen is .Chat && app.chat.session.generation() == 0 && recovery_idle(app)
+        assert app.chat.transcript.contains("invalid conversation history")
+        app.chat.session.history.push(.Output { call_id: "read-0", output: "ok" })
+        submit(mut app, "/compact", false)
+        assert app.chat.screen is .Chat && app.chat.session.generation() == 0 && recovery_idle(app)
+        assert app.chat.transcript.contains("Cannot safely reduce") && app.chat.session.history.len() == 5
+    }
+}
+
+test "local recovery requires a visible, current offer and a matching login" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = oversized_session(home.path(), .Images)?
+        app.settings.compaction_threshold = 0
+        submit(mut app, "/compact", false)
+        assert app.chat.screen is .Chat && app.chat.compact.proposal.is_none() && app.chat.notice == BUSY_COMMAND
+        submit(mut app, "pending follow-up", true)
+        schedule(mut app)
+        assert recovery_idle(app) && app.chat.transcript.contains("pending follow-up") && app.chat.transcript.contains("/compact")
+        for action in ["unseen", "resize", "settings", "login"] {
+            submit(mut app, "/compact", false)
+            assert app.chat.screen is .ConfirmRecovery && app.chat.session.generation() == 0
+            if action != "unseen" {
+                let page = frame(mut app, 80, 20)
+                assert page.contains("omit older details") && page.contains("→ Cancel")
+            }
+            on_key(mut app, .Down)
+            if action == "resize" {
+                assert frame(mut app, 26, 4).contains("Resize to review") && app.menu.index == 0
+            }
+            if action == "settings" { app.settings.approval = .Auto }
+            if action == "login" {
+                app.settings.approval = .Yolo
+                save_login(app.dir, app.settings, ai.Credential.ApiKey { key: "sk-other" })?
+            }
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Chat && app.chat.compact.proposal.is_none() && recovery_idle(app)
+            assert app.chat.session.generation() == 0 && app.chat.session.history.len() == 7
+            app.settings.approval = .Yolo
+        }
+    }
+}
+
+test "recovery cannot assume small headers while another instance holds the login lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let credential = ai.Credential.ApiKey { key: "sk-${std.text.repeat("x", 128 * 1024)}" }
+        save_login(open_dir(home.path())?, sample_app().settings, credential)?
+        let app = open_recovery_app(home.path())?
+        submit(mut app, "inspect", false)
+        app.chat.session.reply(ai.Completion { text: "", calls: [recovery_read(0)], usage: .None })
+        app.chat.session.image_result("older", ai.Image { format: .Png, data: Vec.filled(256 * 1024, 1) })
+        app.chat.session.reply(ai.Completion { text: "", calls: [recovery_read(1), recovery_read(2)], usage: .None })
+        for i in 0..2 {
+            app.chat.session.image_result("image", ai.Image { format: .Png, data: Vec.filled(3048 * 1024, 1) })
+        }
+        schedule(mut app)
+        assert recovery_idle(app) && app.chat.transcript.contains("8 MiB")
+        let lock = lock_dir(app.dir, .ExclusiveNonBlocking)?
+        submit(mut app, "/compact", false)
+        std.sys.Fs.close_quiet(move lock)
+        assert app.chat.screen is .Chat && app.chat.compact.proposal.is_none() && app.chat.transcript.contains(BUSY_MESSAGE)
+        assert app.chat.session.generation() == 0 && recovery_idle(app)
+        submit(mut app, "/compact", false)
+        let _ = frame(mut app, 80, 20)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.chat.session.checkpoint is .Some(cp) && cp.boundary == 8
+        submit(mut app, "continue", false)
+        schedule(mut app)
+        let .Some(.Model { input, model, effort, tools, .. }) = app.chat.job.take() else { assert false; return }
+        ai.check_fit(model, input, tools, effort, .Parallel, .Some(credential))?
+    }
+}
+
+test "manual recovery rechecks actual headers and never dispatches a second oversized request" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let credential = ai.Credential.ApiKey { key: "sk-${std.text.repeat("x", 128 * 1024)}" }
+        save_login(open_dir(home.path())?, sample_app().settings, credential)?
+        let app = open_recovery_app(home.path())?
+        submit(mut app, "inspect", false)
+        app.chat.session.reply(ai.Completion { text: "", calls: [recovery_read(0), recovery_read(1)], usage: .None })
+        for i in 0..2 {
+            app.chat.session.image_result("image", ai.Image { format: .Png, data: Vec.filled(3048 * 1024, 1) })
+        }
+        schedule(mut app)
+        let .Some(.Model { input, model, effort, tools, .. }) = app.chat.job.take() else { assert false; return }
+        assert ai.fits(model, input, tools, effort, .Parallel)
+        assert (try ai.check_fit(model, input, tools, effort, .Parallel, .Some(credential))) is .Err(.RequestTooLarge)
+        receive(mut app, request_error(.RequestTooLarge))
+        assert app.chat.transcript.contains("/compact")
+        submit(mut app, "/compact", false)
+        assert app.chat.screen is .ConfirmRecovery && recovery_idle(app)
+        on_key(mut app, .Escape)
+        submit(mut app, "/new", false)
+        submit(mut app, "another task", false)
+        stop(mut app, "Stopped")
+        submit(mut app, "/compact", false)
+        assert app.chat.compact.active.is_some() && app.chat.screen is .Chat
+    }
+}
+
+test "a late summary cannot cover new results; local recovery preserves the remaining suffix once across restart" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = at_capacity(163200)
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        save_login(app.dir, app.settings, fake_key())?
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        let _ = app.chat.job.take()
+        for i in 0..2 {
+            app.chat.session.reply(ai.Completion { text: "", calls: [recovery_read(i)], usage: .None })
+            app.chat.session.image_result("payload-$i", ai.Image { format: .Png, data: Vec.filled(3456 * 1024, 1) })
+        }
+        submit(mut app, "keep the index intact", false)
+        schedule(mut app)
+        assert app.chat.compact.waiting && app.chat.job.is_none()
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        schedule(mut app)
+        assert recovery_idle(app) && app.chat.session.generation() == 1 && app.chat.transcript.contains("/compact")
+        assert app.chat.session.context()[3] is .ImageOutput { call_id: "read-0", .. }
+        save_session(mut app)
+        submit(mut app, "/compact", false)
+        let _ = frame(mut app, 80, 20)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        assert app.chat.session.generation() == 2 && program_status(app) == .Done
+        save_session(mut app)
+        for resumed in [false, true] {
+            if resumed { app = reopen(app.dir) }
+            submit(mut app, "continue once", false)
+            schedule(mut app)
+            let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
+            assert input.len() == 6 && input[1] is .Message(m) && m.content.split("summary only").len() == 2
+            assert input[2] is .Call(c) && c.call_id == "read-1"
+            assert input[3] is .ImageOutput { call_id: "read-1", output: "payload-1", .. }
+            assert app.chat.transcript.contains("keep the index intact")
+            assert input[4] is .Message(m) && m.content == agent.STOP_NOTICE
+            assert input[5] is .Message(m) && m.content == "continue once"
+        }
+    }
+}
+
+test "threshold preference validates integer range and defaults old files" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let path = "$dir/settings.json"
+        write_private(path, r#"{"debug":false}"#)?
+        assert load_settings(dir)?.compaction_threshold == 60
+        for n in [0u64, 1, 100] {
+            save_preference(dir, .Threshold(n))?
+            assert load_settings(dir)?.compaction_threshold == n
+        }
+        for bad in ["101", "-1", "0.5", "null"] {
+            write_private(path, "{\"compaction_threshold\":$bad}")?
+            assert (try load_settings(dir)) is .Err(.InvalidSettings)
+        }
+    }
+}
+
+test "resume skips invalid optional checkpoints but never hides a split tool exchange" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = at_capacity(163200)
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        let call = ai.Call { name: "read", call_id: "one", arguments: "{}" }
+        app.chat.session.reply(ai.Completion { text: "", usage: .None, calls: [call] })
+        app.chat.session.result("original")
+        save_session(mut app)
+        let path = "${app.dir}/sessions/${app.chat.journal.name}"
+        let raw = std.sys.Fs.read_text(path)?
+        let split = std.json.encode(SessionEntry.Checkpoint { version: 1, generation: 2, boundary: 3, summary: "split", usage: .None })
+        let future = std.json.encode(SessionEntry.Checkpoint { version: 2, generation: 2, boundary: 4, summary: "unknown", usage: .None })
+        let valid = std.json.encode(SessionEntry.Checkpoint { version: 1, generation: 1, boundary: 2, summary: "valid", usage: .None })
+        for prefix in ["", "$valid\n"] {
+            write_private(path, "$raw$prefix$split\n$future\n")?
+            let app = reopen(app.dir)
+            assert app.chat.journal.saved == 4 && app.chat.session.context().len() == 4
+            assert app.chat.journal.generation == (if prefix.is_empty() { 0 } else { 1 })
+            let items = app.chat.session.context()
+            assert items[2] is .Call(c) && c.call_id == "one"
+            assert items[3] is .Output { call_id: "one", output: "original" }
+        }
+    }
+}
+
+test "checkpoint journal cursor is independent of raw history and replay hides the handoff" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = at_capacity(163200)
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        schedule(mut app)
+        save_session(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        save_session(mut app)
+        let size = app.chat.journal.bytes
+        save_session(mut app)
+        assert app.chat.journal.saved == 2 && app.chat.journal.generation == 1 && app.chat.journal.bytes == size
+        let resumed = at_capacity(163200)
+        resumed.dir = app.dir.clone()
+        resumed.config_path = app.dir.clone()
+        schedule(mut resumed)
+        let .Some(stale) = resumed.chat.compact.queued.take() else { assert false; return }
+        let _ = resumed.chat.job.take()
+        receive(mut resumed, .Model(ai.Completion { text: "old chat", usage: .None }))
+        schedule(mut resumed)
+        submit(mut resumed, "/resume", false)
+        on_key(mut resumed, .Enter)
+        assert resumed.chat.compact.active.is_none() && resumed.chat.compact.epoch != stale.ticket.epoch
+        finish_compaction(mut resumed, handoff_result(stale.ticket))
+        assert resumed.chat.journal.saved == 2 && resumed.chat.journal.generation == 1 && resumed.chat.session.history.len() == 2
+        assert resumed.chat.transcript.contains("goal") && !resumed.chat.transcript.contains("summary only")
+        assert resumed.chat.session.context()[1] is .Message(m) && m.content.contains("summary only")
+    }
+}

@@ -1,0 +1,207 @@
+namespace coding_agent
+
+priv fn model_menu(mut app: App) {
+    app.model_filter = ""
+    show_models(mut app)
+}
+
+priv fn filter_models(mut app: App, key: tui.Key) {
+    let query = app.model_filter.clone()
+    match key {
+        .Text(text) if query.len() + text.len() <= 128 => query.push(std.text.lower(text))
+        .Backspace if !query.is_empty() => query = query[..query.floor_char_boundary(query.len() - 1)].clone()
+        _ => return
+    }
+    app.model_filter = move query
+    show_models(mut app)
+}
+
+priv fn show_models(mut app: App) {
+    let provider = active_provider(app) ?? {
+        line(mut app, "  ! ", "Use /login before selecting a model.")
+        return
+    }
+    let labels: Vec<str> = []
+    let index: u64 = 0
+    for model in provider.models() {
+        if !app.model_filter.is_empty() && !std.text.lower(model.id).contains(app.model_filter) { continue }
+        if model.id == app.settings.model { index = labels.len() }
+        labels.push(model.id.clone())
+    }
+    let title = "Select model · ${provider.id()}"
+    if labels.is_empty() { title = "No matches" }
+    if app.model_filter.is_empty() { title.push(" · Type to filter") }
+    else { title.push(" · ${tui.single_line(app.model_filter)}") }
+    choose(mut app, .Models, title, move labels, index)
+}
+
+priv fn approval_name(approval: Approval) -> str {
+    match approval { .Yolo => "YOLO", .Auto => "Auto" }
+}
+
+priv fn rendering(settings: Settings) -> tui.MarkdownOptions {
+    let options = markdown_settings(settings)
+    let mermaid: tui.MermaidMode = match options.mermaid {
+        .Streaming => .Streaming
+        .Final => .Final
+        .Off => .Off
+    }
+    tui.MarkdownOptions { mermaid, latex: options.latex }
+}
+
+priv fn settings_menu(mut app: App) {
+    let threshold = "Auto compact  ·  ${app.settings.compaction_threshold}%"
+    let approval = "Approval  ·  ${approval_name(app.settings.approval)}"
+    let options = markdown_settings(app.settings)
+    let mermaid = "Mermaid  ·  ${mermaid_name(options.mermaid)}"
+    let latex = "LaTeX  ·  ${on_off(options.latex)}"
+    let debug = "Debug mode  ·  ${on_off(app.settings.debug)}"
+    let provider = active_provider(app) ?? {
+        choose(mut app, .Settings, "Settings", ["Sign in  ·  No account connected", approval, threshold, mermaid, latex, debug], 0)
+        return
+    }
+    let method = if provider.auth() is .OAuth { "OAuth" } else { "API key" }
+    let info = "Settings  ·  ${provider.id()}  ·  $method"
+    let model = "Model  ·  ${app.settings.model}"
+    choose(mut app, .Settings, info, [model, "Sign in with another method", threshold, mermaid, latex, approval, debug], 0)
+}
+
+priv fn on_off(enabled: bool) -> str { if enabled { "On" } else { "Off" } }
+
+priv fn mermaid_name(mode: MermaidSetting) -> str {
+    match mode { .Streaming => "Streaming", .Final => "Final", .Off => "Off" }
+}
+
+priv const MERMAID_MODES: [MermaidSetting; 3] = [.Streaming, .Final, .Off]
+
+priv fn mermaid_menu(mut app: App) {
+    let labels: Vec<str> = []
+    let index: u64 = 0
+    let current = markdown_settings(app.settings).mermaid
+    for mode in MERMAID_MODES {
+        if mode == current { index = labels.len() }
+        let description = match mode {
+            .Streaming => "Render diagrams as the reply arrives"
+            .Final => "Render diagrams when the reply is complete"
+            .Off => "Show the source code"
+        }
+        labels.push("${mermaid_name(mode)}  ·  $description")
+    }
+    choose(mut app, .Mermaid, "Mermaid", move labels, index)
+}
+
+priv fn latex_menu(mut app: App) {
+    choose(mut app, .Latex, "LaTeX · Render math", ["Off", "On"], if markdown_settings(app.settings).latex { 1 } else { 0 })
+}
+
+priv fn select_markdown(mut app: App, preference: Preference) needs { std.sys.Fs } {
+    let saved = save_preference(app.dir, preference) catch {
+        e => return line(mut app, "  ! ", "Cannot save Markdown settings. ${storage_message(e)}")
+    }
+    app.settings.markdown = saved.markdown
+    let options = markdown_settings(saved)
+    line(mut app, "  markdown  ", "Mermaid: ${mermaid_name(options.mermaid)} · LaTeX: ${on_off(options.latex)}")
+}
+
+priv fn debug_menu(mut app: App) {
+    choose(mut app, .Debug, "Debug mode · ~/.bd/debug.log", ["Off", "On"], if app.settings.debug { 1 } else { 0 })
+}
+
+priv fn select_debug(mut app: App, enabled: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if (try save_preference(app.dir, .Debug(enabled))) is .Err(e) {
+        line(mut app, "  ! ", "Cannot save debug mode. ${storage_message(e)}")
+        return
+    }
+    line(mut app, "  debug  ", on_off(enabled))
+    apply_debug(mut app, enabled)
+}
+
+priv fn apply_debug(mut app: App, enabled: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if app.settings.debug == enabled { return }
+    app.settings.debug = enabled
+    if enabled {
+        app.debug_warned = false
+        log_event(mut app, .Enabled)
+    }
+}
+
+priv fn approval_menu(mut app: App) {
+    choose(mut app, .Approval, "Approval · Bash runs without a sandbox", [
+        "YOLO (default)  ·  Run Bash commands without approval."
+        "Auto  ·  Let the model approve or skip each Bash command."
+    ], if app.settings.approval is .Auto { 1 } else { 0 })
+}
+
+priv fn select_approval(mut app: App, approval: Approval) needs { std.sys.Fs } {
+    if (try save_preference(app.dir, .Approval(approval))) is .Err(e) {
+        line(mut app, "  ! ", "Cannot save approval. ${storage_message(e)}")
+        return
+    }
+    app.settings.approval = approval
+    app.chat.compact.measured = 0
+    update_percent(mut app)
+    line(mut app, "  approval  ", approval_name(approval))
+}
+
+priv fn select_model(mut app: App, id: str) needs { std.sys.Fs } {
+    let next = app.settings.clone()
+    next.model = id.clone()
+    if (try save_settings(app.dir, next)) is .Err(e) {
+        if e is .SettingsNotSynced {
+            line(mut app, "  ! ", "Model changed, but bd could not sync ~/.bd. A crash may lose this change.")
+        } else {
+            line(mut app, "  ! ", "Cannot save settings. ${storage_message(e)}")
+            return
+        }
+    }
+    if next.model != app.settings.model {
+        invalidate_compaction(mut app)
+        for peer in mut app.peers { invalidate_chat(mut peer) }
+    }
+    app.settings = move next
+    update_percent(mut app)
+    line(mut app, "  model  ", id)
+}
+
+priv fn thinking_levels(settings: Settings) -> Vec<Option<ai.Effort>> {
+    let levels: Vec<Option<ai.Effort>> = [.None]
+    let provider = settings_provider(settings) ?? return levels
+    let model = provider.model(settings.model) ?? return levels
+    for effort in model.efforts { levels.push(.Some(effort)) }
+    levels
+}
+
+priv fn effective_thinking(settings: Settings) -> Option<ai.Effort> {
+    if settings.thinking.is_none() { return .None }
+    if thinking_levels(settings).contains(settings.thinking) { settings.thinking } else { .None }
+}
+
+priv fn thinking_name(level: Option<ai.Effort>) -> str {
+    match level {
+        .None => "default"
+        .Some(.Low) => "low"
+        .Some(.Medium) => "medium"
+        .Some(.High) => "high"
+        .Some(.Xhigh) => "xhigh"
+    }
+}
+
+priv fn thinking_menu(mut app: App) {
+    let labels: Vec<str> = []
+    let index: u64 = 0
+    for level in thinking_levels(app.settings) {
+        if level == app.settings.thinking { index = labels.len() }
+        labels.push(thinking_name(level))
+    }
+    choose(mut app, .Thinking, "Thinking level", move labels, index)
+}
+
+priv fn select_thinking(mut app: App, index: u64) needs { std.sys.Fs } {
+    let level = thinking_levels(app.settings)[index]
+    if (try save_preference(app.dir, .Thinking(level))) is .Err(e) {
+        line(mut app, "  ! ", "Cannot save thinking level. ${storage_message(e)}")
+        return
+    }
+    app.settings.thinking = level
+    line(mut app, "  thinking  ", thinking_name(level))
+}

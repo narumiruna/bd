@@ -1,0 +1,68 @@
+namespace coding_agent
+
+priv struct PromptDraft {
+    text: str
+    literal: bool
+}
+
+priv struct TreeNode {
+    line: u64
+    label: str
+    children: Vec<u64> = []
+}
+
+priv fn branch_prompt(entry: SessionEntry) -> PromptDraft fails { StorageError } {
+    let .Message { role: .User, content, skill_command, attachment_at, literal, .. } = entry else { fail .StorageUnavailable }
+    if attachment_at is .Some(at) && !valid_attachment(content, at) { fail .StorageUnavailable }
+    let text = display_prompt(content, skill_command.clone(), attachment_at)
+    PromptDraft { text, literal: literal == .Some(true) }
+}
+
+priv fn tree_nodes(entries: [SessionEntry]) -> (Vec<TreeNode>, u64) fails { StorageError } {
+    let nodes: Vec<TreeNode> = [TreeNode { line: 0, label: "" }]
+    let visible: Vec<u64> = [0]
+    let tip: u64 = 0
+    let pending: u64 = 0
+    let tools: Vec<str> = []
+    for i in 1..entries.len() {
+        let label = match entries[i] {
+            .Branch { parent } => {
+                if pending != 0 { fail .StorageUnavailable }
+                tip = visible[parent]
+                ""
+            }
+            .Message { role: .User, .. } => "You: ${branch_prompt(entries[i])?.text}"
+            .Message { role: .Assistant, content, peer: .Some(true), .. } => {
+                let letter = decode_letter(content)?
+                "↙ ${letter.sender}: ${letter.message}"
+            }
+            .Message { role: .Assistant, content, .. } => "bd: $content"
+            .Message { .. } => "Turn stopped"
+            .Call { name, .. } => {
+                pending += 1
+                tools.push(name.clone())
+                ""
+            }
+            .Output { .. } | .ImageOutput { .. } => {
+                if pending == 0 { fail .StorageUnavailable }
+                pending -= 1
+                if pending == 0 {
+                    let names = std.text.join(tools, ", ")
+                    tools.clear()
+                    "Tool: $names"
+                } else { "" }
+            }
+            .Checkpoint { version: 1, .. } if pending == 0 => "Context checkpoint"
+            _ => ""
+        }
+        if !label.is_empty() {
+            if pending != 0 { fail .StorageUnavailable }
+            let child = nodes.len()
+            nodes[tip].children.push(child)
+            nodes.push(TreeNode { line: i, label })
+            tip = child
+        }
+        visible.push(tip)
+    }
+    (move nodes, tip)
+}

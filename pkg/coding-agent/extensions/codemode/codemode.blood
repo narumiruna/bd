@@ -1,10 +1,8 @@
 namespace coding_agent
 
-pub const CODEMODE_TIMEOUT_NS: u64 = codemode.host.TIMEOUT_NS
+priv fn codemode_available() -> bool needs { std.sys.Process, std.sys.Fs } { codemode.host.available() }
 
-pub fn codemode_available() -> bool needs { std.sys.Process, std.sys.Fs } { codemode.host.available() }
-
-pub fn codemode_tool(approval: Approval) -> ai.Tool {
+priv fn codemode_tool(approval: Approval) -> ai.Tool {
     let bash = if approval is .Auto { "Tools.bash(command: str, reason: str, risk: str, approved: bool) with risk low/medium/high/unknown; false skips the command" }
         else { "Tools.bash(command: str)" }
     let tool = ai.Tool {
@@ -23,12 +21,12 @@ priv fn guest_source(call: ai.Call, approval: Approval) -> Option<codemode.host.
     .Some(codemode.host.Source { code, auto: approval is .Auto })
 }
 
-pub enum CodeModeEvent {
+priv enum CodeModeEvent {
     Start { call: ai.Call, approval: Approval }
     Finish { status: ToolStatus, truncated: bool }
 }
 
-pub fn codemode_events() -> std.sync.Channel<CodeModeEvent> {
+priv fn codemode_events() -> std.sync.Channel<CodeModeEvent> {
     std.sync.Channel.new<CodeModeEvent>(2 * codemode.host.MAX_CALLS)
 }
 
@@ -39,12 +37,8 @@ priv struct GuestRun {
     failed: bool = false
 }
 
-priv fn codemode_error(reason: str) -> ToolResult {
-    ToolResult { status: .Error, output: "Error: $reason" }
-}
-
-pub fn codemode_failure(reason: str) -> ToolResult {
-    codemode_error("CodeMode: $reason. Changes may have been applied. Check before retrying.")
+priv fn codemode_failure(reason: str) -> ToolResult {
+    message_error("CodeMode: $reason. Changes may have been applied. Check before retrying.")
 }
 
 priv fn guest_action(mut run: GuestRun, call: ai.Call, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>)
@@ -59,7 +53,7 @@ priv fn guest_action(mut run: GuestRun, call: ai.Call, project: std.os.Fd, dir: 
     if result.status == .Error && std.tasks.scope_cancelled() {
         result = ToolResult { status: .Interrupted, output: agent.INTERRUPTED.clone() }
     }
-    if result.image.is_some() { result = codemode_error("CodeMode supports text only.") }
+    if result.image.is_some() { result = message_error("CodeMode supports text only.") }
     let _ = events.try_send(.Finish { status: result.status, truncated: result.truncated })
     if result.status == .Error && call.name != "read" { run.failed = true }
     move result
@@ -75,10 +69,10 @@ priv fn guest_call(request: codemode.host.Call, approval: Approval) -> Option<ai
 }
 
 priv fn dispatch_guest(mut run: GuestRun, request: codemode.host.Call, project: std.os.Fd, dir: str,
-    events: std.sync.Channel<CodeModeEvent>, config_valid: () -> bool) -> Result<codemode.host.Reply, str>
+    events: std.sync.Channel<CodeModeEvent>, config_path: str) -> Result<codemode.host.Reply, str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let call = guest_call(request, run.approval) ?? return .Err("invalid tool request or runner message")
-    if !config_valid() { return .Err("configuration directory changed") }
+    if (try check_config_path(dir, config_path)).is_err() { return .Err("configuration directory changed") }
     let result = guest_action(mut run, call, project, dir, events)
     let status: codemode.host.Status = match result.status {
         .Ok => .Ok
@@ -91,7 +85,7 @@ priv fn dispatch_guest(mut run: GuestRun, request: codemode.host.Call, project: 
 
 priv fn guest_result(move outcome: codemode.host.Outcome, failed: bool) -> ToolResult {
     match move outcome {
-        .Unavailable => codemode_error("CodeMode runner unavailable.")
+        .Unavailable => message_error("CodeMode runner unavailable.")
         .Aborted(reason) => codemode_failure(reason)
         .Done(output) => if failed { codemode_failure("an action failed") } else { ToolResult { output } }
         .Skipped => if failed { codemode_failure("an action failed") } else {
@@ -101,13 +95,23 @@ priv fn guest_result(move outcome: codemode.host.Outcome, failed: bool) -> ToolR
     }
 }
 
-pub fn run_codemode(call: ai.Call, approval: Approval, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>,
-    config_valid: () -> bool) -> ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let source = guest_source(call, approval) ?? return codemode_error("CodeMode requires language blood and 1–16384 bytes of Blood code.")
+priv fn run_codemode(call: ai.Call, approval: Approval, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>,
+    config_path: str, enabled: bool) -> ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !enabled { return message_error("CodeMode unavailable. Requires Main and the optional runner.") }
+    try {
+        with_timeout(std.time.nanos(codemode.host.TIMEOUT_NS)) {
+            run_guest(call, approval, project, dir, events, config_path)
+        }
+    } catch { std.tasks.Timeout { .. } => codemode_failure("timed out") }
+}
+
+priv fn run_guest(call: ai.Call, approval: Approval, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>,
+    config_path: str) -> ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let source = guest_source(call, approval) ?? return message_error("CodeMode requires language blood and 1–16384 bytes of Blood code.")
     let run = GuestRun { approval, deadline: 0 }
     let outcome = codemode.host.run(source) { request, deadline =>
         run.deadline = deadline
-        dispatch_guest(mut run, request, project, dir, events, config_valid)
+        dispatch_guest(mut run, request, project, dir, events, config_path)
     }
     guest_result(move outcome, run.failed)
 }
