@@ -212,16 +212,6 @@ test "MCP validates newly enabled personal and overridden servers before publish
     }
 }
 
-priv layer ReplacePublishedMcp: std.sys.Fs needs { std.sys.Fs } {
-    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
-        std.sys.Fs.rename_os(from, to)?
-        if to.ends_with_bytes("/mcp.json") {
-            std.sys.Fs.write_os(to, std.bytes.of_str(MCP_LOCAL_FIXTURE))?
-        }
-    }
-    ..
-}
-
 test "MCP concurrent replacement during a managed project edit does not receive approval" {
     provide { std.sys.SystemFs, std.sys.Env.Test } {
         let tmp = std.r#test.TempDir.new()?
@@ -232,13 +222,22 @@ test "MCP concurrent replacement during a managed project edit does not receive 
         std.sys.write_text("$cwd/.bd/mcp.json", r#"{"mcpServers":{"docs":{"command":"old"}}}"#)?
         mcp_trust(dir, cwd, true)?
         let approval = read_private("$dir/mcp-trust.json")?
-        let entry = mcp_load(dir, cwd)?.servers[0]
-        provide { ReplacePublishedMcp } {
-            assert (try mcp_update(dir, cwd, entry, false, .Hidden)) is .Err(.ConfigChanged)
-        }
-        assert std.sys.Fs.read_text("$cwd/.bd/mcp.json")? == MCP_LOCAL_FIXTURE
+        let lock = lock_dir(dir, .ExclusiveNonBlocking)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let root = directory_path(lock)?
+        let expected = mcp_input(root, cwd)?
+        assert expected.project.is_some() && expected.approval.is_some()
+        let edit = r#"{"mcpServers":{"docs":{"command":"old","enabled":false,"exposure":"hidden"}}}"#
+        expected.project = .Some(edit.clone())
+        let file = "$cwd/.bd/mcp.json"
+        write_private(file, edit)?
+        assert std.sys.Fs.read_text(file)? == edit
+        std.sys.write_text(file, MCP_LOCAL_FIXTURE)?
+        assert mcp_input(root, cwd, true)?.project == .Some(MCP_LOCAL_FIXTURE.clone())
+        assert (try mcp_confirm_project_edit(root, cwd, expected)) is .Err(.ConfigChanged)
+        assert std.sys.Fs.read_text(file)? == MCP_LOCAL_FIXTURE
         assert approval == read_private("$dir/mcp-trust.json")?
-        provide { NoProjectSecret } { assert mcp_load(dir, cwd)?.servers.is_empty() }
+        provide { NoProjectSecret } { assert mcp_settings(mcp_input(root, cwd)?)?.servers.is_empty() }
     }
 }
 
