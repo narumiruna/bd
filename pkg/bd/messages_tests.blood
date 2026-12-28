@@ -173,6 +173,7 @@ test "the router validates the sender and recipient, wakes idle peers and never 
         schedule(mut app)
         assert app.chat.paused && app.chat.job.is_none() && app.chat.session.queued() == 0
         assert app.chat.drafts.is_empty() && app.chat.transcript.contains("not delivered · Amy  second")
+        assert app.chat.session.history.len() == 1
         focus_agent(mut app, bob)
         schedule(mut app)
         assert app.chat.job.is_none() && app.chat.session.queued() == 0 && !app.chat.session.busy()
@@ -365,6 +366,37 @@ test "retrieval and resume never promote peer steers to editable user input" {
         assert restored.chat.sent == ["start", "user steer"] && restored.chat.session.next() is .Idle
         assert restored.chat.transcript.contains("↙ Main  @all peer-only") && !restored.chat.transcript.contains("not sent")
         assert restored.chat.journal.received.contains(4)
+    }
+}
+
+test "Esc before peer dispatch keeps a saved conversation stopped after resume" {
+    provide { std.sys.Host, std.os.Libc } {
+        for fresh in [true, false] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = compaction_app(home.path())?
+            if !fresh {
+                submit(mut app, "earlier", false)
+                receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+                schedule(mut app)
+            }
+            add_agent(mut app, "Bob")
+            assert communicate(mut app, direct(MAIN_ID, "pending peer")).status == .Ok
+            focus_agent(mut app, MAIN_ID)
+            if fresh { submit(mut app, "correction", false) }
+            save_session(mut app)
+            on_key(mut app, .Escape)
+            save_session(mut app)
+            assert app.chat.paused && app.chat.transcript.contains("not delivered · Bob  pending peer")
+            let id = app.chat.journal.name.strip_suffix(".jsonl")?
+            let restored = compaction_app(home.path())?
+            resume_by_id(mut restored, id)?
+            assert restored.chat.paused && !restored.chat.transcript.contains("pending peer")
+            add_agent(mut restored, "Bob")
+            assert communicate(mut restored, direct(MAIN_ID, "wake up")).status == .Error
+            submit(mut restored, "@Main continue", false)
+            assert communicate(mut restored, direct(MAIN_ID, "try again")).status == .Ok
+        }
     }
 }
 
