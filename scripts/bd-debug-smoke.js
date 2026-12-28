@@ -30,9 +30,14 @@ export default function (pi) {
 				assert.match(await call("resize", { cols: 42, rows: 12 }), /^bd 42x12/);
 				assert.match(await call("screen"), /↑↓ scroll .*Esc back/);
 				await call("send", { keys: ["Esc"] });
-				assert.match(await call("send", { text: "你好", keys: ["Enter"] }), /working.*你好/s);
+				assert.match(await call("send", { text: "你好 👩‍💻 test", keys: ["Enter"] }), /working.*你好 👩‍💻 test/s);
 				assert.match(await call("reply", { text: "**收到**", waitFor: "收到" }), /done.*收到/s);
 				assert.match(await call("log"), /model\.finish/);
+				await call("send", { text: "/new", keys: ["Enter"] });
+				await call("resize", { cols: 80, rows: 12 });
+				const picker = await call("send", { text: "/resume", keys: ["Enter", "Tab"] });
+				assert.match(picker, /→ 你好 👩‍💻 test +project  \d{4}-\d\d-\d\d \d\d:\d\dZ/);
+				await call("send", { keys: ["Esc"] });
 				await call("send", { text: "cancel me", keys: ["Enter"] });
 				await call("send", { keys: ["Esc"], waitFor: "Stopped" });
 				await assert.rejects(call("reply", { text: "too late" }), /No mock request/);

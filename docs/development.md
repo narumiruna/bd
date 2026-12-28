@@ -75,7 +75,7 @@ The [native/WASI parity test](codemode.md#run-the-cli-on-wasi) uses Node.js to r
 
 ## Debug the bd terminal from Pi
 
-Build `bin/bd` as above. On Linux, install Pi (tested with 1.12.0), uv, Python 3.11+ and Bubblewrap with user namespaces enabled. The first start can use the network to install `pyte` through uv.
+Build `bin/bd` as above. On Linux, install Pi (tested with 1.12.0), uv, Python 3.11+ and Bubblewrap with user namespaces enabled. The first start can use the network to install `pyte` and `wcwidth` through uv.
 
 Start Pi in the repository root and trust the project if you have reviewed its extensions. If Pi is already running, use **/reload in Pi** to load [`bd_debug`](../.pi/extensions/bd-debug.ts). Then ask, for example:
 
@@ -97,7 +97,7 @@ Each call controls the same terminal. For example, these are separate tool argum
 ```
 
 - `send` types text, then presses the listed keys. Only add `Enter` to submit. A model request waits for a simulated `reply` or cancellation with `Esc`.
-- `screen` returns the current text, terminal size, [program status](bd.md#activity-and-results) and cursor position without typing. Screen actions accept `waitFor` to wait up to three seconds for a substring. `log` returns the last 20 debug events (up to 32 KiB).
+- `screen` returns the current text, terminal size, [program status](bd.md#activity-and-results) and cursor position without typing. Joined emoji such as 👩‍💻 occupy one grapheme cluster, so you can check the text and alignment that follow them. Screen actions accept `waitFor` to wait up to three seconds for a substring. `log` returns the last 20 debug events (up to 32 KiB).
 - `stop` discards the terminal and temporary files. Aborting a tool call, switching Pi branches or sessions, reloading Pi, or quitting Pi also closes it. After rebuilding bd, stop and start the tool to load the new binary.
 
 Run the extension smoke test without a model:

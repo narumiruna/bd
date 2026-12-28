@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyte==0.8.2"]
+# dependencies = ["pyte==0.8.2", "wcwidth==0.9.6"]
 # ///
 """One offline bd PTY per Pi tool session. Exchange one JSON line per action."""
 
@@ -14,16 +14,48 @@ import termios
 import time
 
 import pyte
+from wcwidth import iter_graphemes, wcswidth
 
 
 smoke = runpy.run_path(str(Path(__file__).with_name("bd-smoke.py")))
+
+
+class GraphemeScreen(pyte.Screen):
+    def draw(self, data):
+        if data.isascii():
+            return super().draw(data)
+        line = self.buffer[self.cursor.y]
+        x = self.cursor.x - 1
+        while x > 0 and not line[x].data:
+            x -= 1
+        if x >= 0 and line[x].data:
+            previous = line[x].data
+            if next(iter_graphemes(previous + data)) != previous:
+                self.cursor.x = x
+                data = previous + data
+        for cluster in iter_graphemes(data):
+            if len(cluster) == 1:
+                super().draw(cluster)
+                continue
+            width = wcswidth(cluster)
+            if width <= 0:
+                continue
+            super().draw(" " * width)
+            line = self.buffer[self.cursor.y]
+            start = max(0, self.cursor.x - width)
+            for i in range(start, self.cursor.x):
+                line[i] = line[i]._replace(data=cluster if i == start else "")
+
+    @property
+    def display(self):
+        return ["".join(self.buffer[y][x].data for x in range(self.columns)) for y in range(self.lines)]
 
 
 class Display:
     def __init__(self, terminal):
         self.terminal = terminal
         rows, cols = termios.tcgetwinsize(terminal.slave)
-        self.screen = pyte.Screen(cols, rows)
+        self.screen = GraphemeScreen(cols, rows)
         self.stream = pyte.ByteStream(self.screen)
         self.state = "starting"
         self.partial = b""
