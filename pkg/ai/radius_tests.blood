@@ -34,6 +34,19 @@ test "Radius sends the normalized pi transcript with tool schemas, images and pa
     assert document(disabled)?.field("options")?.str_or("toolChoice", "")? == "none"
 }
 
+test "Radius requests use Pi reasoning names and omit an unsupported off" {
+    let p = provider("radius")?
+    let gemini = p.model("gemini-helium")?
+    let minimal = radius_body(gemini, [], [], .Some(.Minimal), .Single)?
+    assert document(minimal)?.field("options")?.field("reasoning")?.as_str()? == "minimal"
+    let gpt = p.model("gpt-5.6-luna")?
+    assert !gpt.efforts.contains(.Off)
+    let plain = radius_body(gpt, [], [], .None, .Single)?
+    assert document(plain)?.field("options")?.opt_field("reasoning")?.is_none()
+    let max = radius_body(gpt, [], [], .Some(.Max), .Single)?
+    assert document(max)?.field("options")?.field("reasoning")?.as_str()? == "max"
+}
+
 priv fn radius_feed(mut s: Stream, data: str) fails { Error } {
     radius_event(mut s, "", data) catch {
         std.json.Bad { .. } => fail .InvalidResponse
@@ -43,7 +56,7 @@ priv fn radius_feed(mut s: Stream, data: str) fails { Error } {
 
 priv const RADIUS_CALL_START: str = r#"{"type":"toolcall_start","contentIndex":0,"id":"call_1","toolName":"read"}"#
 priv const RADIUS_CALL_END: str = r#"{"type":"toolcall_end","contentIndex":0,"toolCall":{"type":"toolCall","id":"call_1","name":"read","arguments":{"path":"a"}}}"#
-priv const RADIUS_DONE: str = r#"{"type":"done","reason":"toolUse","usage":{"input":2,"output":3,"cacheRead":4,"cacheWrite":5,"totalTokens":14}}"#
+priv const RADIUS_DONE: str = r#"{"type":"done","reason":"toolUse","responseModel":"actual-model","usage":{"input":2,"output":3,"cacheRead":4,"cacheWrite":5,"totalTokens":14}}"#
 
 test "Radius seals calls at toolcall_end and completes only after done" {
     let s = Stream { previewing: true }
@@ -58,10 +71,11 @@ test "Radius seals calls at toolcall_end and completes only after done" {
     assert s.result.is_none() && s.preview == "ok"
     radius_event(mut s, "", RADIUS_DONE)?
     let result = s.result ?? fail Error.InvalidResponse
+    assert result.response_model == .Some("actual-model")
     assert result.text == "ok" && result.calls == [read_call()]
     let usage = result.usage ?? fail Error.InvalidResponse
     assert usage.input_tokens == 11 && usage.output_tokens == 3 && usage.total_tokens == .Some(14)
-    assert usage.input_tokens_details == .Some(InputDetails { cached_tokens: .Some(4) })
+    assert usage.input_tokens_details == .Some(InputDetails { cached_tokens: .Some(4), cache_write_tokens: 5 })
     assert (try radius_feed(mut s, RADIUS_CALL_START)).is_err()
 }
 

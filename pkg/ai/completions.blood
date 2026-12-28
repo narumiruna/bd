@@ -15,14 +15,18 @@ priv struct CompletionsCompat {
 }
 
 priv fn completions_level(compat: CompletionsCompat, effort: Effort) -> str {
-    let levels = ["low", "medium", "high", "xhigh", "max"]
-    let requested: u64 = match effort { .Low => 0, .Medium => 1, .High => 2, .Xhigh => 3 }
+    if effort == .Off {
+        if compat.thinking_level_map.lookup("off") is .Some(.Some(value)) { return value }
+        return if compat.thinking_format == "openrouter" { "none" } else { "" }
+    }
+    let levels = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    let requested: u64 = match effort { .Low => 1, .Medium => 2, .High => 3, .Xhigh => 4, .Max => 5, _ => 0 }
     let fallback = ""
     for i in 0..levels.len() {
         let value = match compat.thinking_level_map.lookup(levels[i]) {
             .Some(.Some(level)) => level
             .Some(.None) => continue
-            .None => if i < 3 { levels[i].clone() } else { continue }
+            .None => if i < 4 { levels[i].clone() } else { continue }
         }
         if i >= requested { return value }
         fallback = move value
@@ -31,6 +35,7 @@ priv fn completions_level(compat: CompletionsCompat, effort: Effort) -> str {
 }
 
 priv fn completions_reasoning(mut w: std.json.Writer, compat: CompletionsCompat, effort: Effort, limit: u64) {
+    let enabled = effort != .Off
     let level = completions_level(compat, effort)
     match compat.thinking_format {
         "openrouter" => {
@@ -38,17 +43,18 @@ priv fn completions_reasoning(mut w: std.json.Writer, compat: CompletionsCompat,
             return
         }
         "deepseek" | "zai" => w.field_object("thinking") { mut t =>
-            t.field("type", "enabled")
-            if compat.thinking_format == "zai" { t.field("clear_thinking", false) }
+            t.field("type", if enabled { "enabled" } else { "disabled" })
+            if enabled && compat.thinking_format == "zai" { t.field("clear_thinking", false) }
         }
-        "qwen" => w.field("enable_thinking", true)
-        "together" => w.field_object("reasoning") { mut r => r.field("enabled", true) }
-        "baseten" => w.field_object("chat_template_args") { mut t => t.field("enable_thinking", true) }
+        "qwen" => w.field("enable_thinking", enabled)
+        "together" => w.field_object("reasoning") { mut r => r.field("enabled", enabled) }
+        "baseten" => w.field_object("chat_template_args") { mut t => t.field("enable_thinking", enabled) }
         _ => {}
     }
-    if compat.supports_reasoning_effort && !level.is_empty() { w.field("reasoning_effort", level) }
-    if compat.thinking_token_budget_field == "thinking_budget" && limit > 1024 {
-        let budget: u64 = match level { "low" => 2048, "medium" => 8192, _ => 16384 }
+    let send_effort = enabled || compat.thinking_format == "openai" || compat.thinking_format == "baseten"
+    if send_effort && compat.supports_reasoning_effort && !level.is_empty() { w.field("reasoning_effort", level) }
+    if enabled && compat.thinking_token_budget_field == "thinking_budget" && limit > 1024 {
+        let budget: u64 = match level { "minimal" => 1024, "low" => 2048, "medium" => 8192, _ => 16384 }
         w.field("thinking_budget", std.num.min(budget, limit - 1024))
     }
 }
@@ -264,6 +270,7 @@ priv fn completions_event(mut s: Stream, name: str, data: str) fails { Error, st
     if data.trim() == "[DONE]" { return completions_finish(mut s)? }
     let doc = document(data)?
     if doc.opt_field("error")?.is_some() || doc.str_or("type", "")? == "error" { fail .ResponseFailed }
+    capture_model(mut s, doc)
     let usage = doc.opt_field("usage")?
     if doc.opt_field("choices")? is .Some(items) {
         let choices = items

@@ -11,10 +11,96 @@ test "Linux and WSL prefer different labels for the same physical chat shortcuts
         assert key_label(app, .Escape) == "Esc" && key_label(app, .CtrlD) == "Ctrl+D"
         for entry in app.keys.entries {
             assert bound_key(app, entry.physical) == entry.action
-            assert physical_key(key_label(app, entry.action))? == entry.physical
+            assert physical_key(entry.label)? == entry.physical
+            assert bound_key(app, physical_key(key_label(app, entry.action))?) == entry.action
         }
         for key in keyboard.feed("\x11\x1b\r") { assert bound_key(app, key) is .AltEnter }
         for key in keyboard.feed("\x1bq\x1b[1;3A") { assert bound_key(app, key) is .TakeQueue }
+    }
+}
+
+test "model keys distinguish legacy Ctrl+P from reverse cycling with a WSL friendly fallback" {
+    let app = sample_app()
+    let keyboard = tui.Keyboard.new()
+    for wsl in [false, true] {
+        app.keys = parse_keys("{}", wsl)?
+        assert key_label(app, .Shortcut("select_model")) == "Ctrl+L"
+        assert key_label(app, .Shortcut("cycle_model")) == "Ctrl+P"
+        assert key_label(app, .Shortcut("cycle_model_back")) == (if wsl { "Alt+P" } else { "Shift+Ctrl+P" })
+        assert key_label(app, .Shortcut("cycle_thinking")) == "Shift+Tab"
+        let keys = keyboard.feed("\x0c\x10\x1b[112;6u\x1bp\x1b[Z\x13\x01")
+        assert keys.len() == 7
+        assert bound_key(app, keys[0]) == .Shortcut("select_model")
+        assert bound_key(app, keys[1]) == .Shortcut("cycle_model")
+        assert bound_key(app, keys[2]) == .Shortcut("cycle_model_back")
+        assert bound_key(app, keys[3]) == .Shortcut("cycle_model_back")
+        assert bound_key(app, keys[4]) == .Shortcut("cycle_thinking")
+        assert bound_key(app, keys[5]) == .Shortcut("")
+        assert bound_key(app, keys[6]) is .Home
+        assert bound_key(app, .Paste("\x0c\x10\x13")) == .Paste("\x0c\x10\x13")
+    }
+}
+
+test "existing shortcuts win over new defaults but not over explicit model bindings" {
+    let app = sample_app()
+    for wsl in [false, true] {
+        app.keys = parse_keys(r#"{"complete":"Ctrl+L","undo":"Ctrl+P","toggle_tools":"Alt+P"}"#, wsl)?
+        assert bound_key(app, .Shortcut("Ctrl+L")) is .Tab
+        assert bound_key(app, .Shortcut("Ctrl+P")) is .Undo
+        assert bound_key(app, .Shortcut("Alt+P")) is .ToggleTools
+        assert key_label(app, .Shortcut("select_model")).is_empty()
+        assert key_label(app, .Shortcut("cycle_model")).is_empty()
+        assert key_label(app, .Shortcut("cycle_model_back")) == "Shift+Ctrl+P"
+        assert bound_key(app, .Shortcut("Shift+Ctrl+P")) == .Shortcut("cycle_model_back")
+        app.keys = parse_keys(r#"{"select_model":"Ctrl+P","cycle_model":"Ctrl+L","cycle_model_back":"Ctrl+R","cycle_thinking":"Alt+T"}"#, wsl)?
+        assert bound_key(app, .Shortcut("Ctrl+P")) == .Shortcut("select_model")
+        assert bound_key(app, .Shortcut("Ctrl+L")) == .Shortcut("cycle_model")
+        assert bound_key(app, .Shortcut("Ctrl+R")) == .Shortcut("cycle_model_back")
+        assert bound_key(app, .Shortcut("Alt+T")) == .Shortcut("cycle_thinking")
+        for label in ["Alt+P", "Shift+Ctrl+P", "Shift+Tab"] { assert bound_key(app, .Shortcut(label.clone())) == .Shortcut("") }
+    }
+}
+
+test "model pickers keep physical save and scope keys independent of chat overrides" {
+    let app = sample_app()
+    app.keys = parse_keys(r#"{"submit":"Ctrl+P","clear":"Ctrl+X","take_queue":"Ctrl+L"}"#, true)?
+    let keyboard = tui.Keyboard.new()
+    for screen in [Screen.Models, .ModelDefaults, .Thinking, .ModelThinking, .ScopedModels] {
+        app.chat.screen = screen
+        assert picker_screen(screen)
+        assert key_label(app, .Shortcut("Ctrl+S")) == "Ctrl+S"
+        assert bound_key(app, .Shortcut("Ctrl+S")) == .Shortcut("Ctrl+S")
+        assert key_label(app, .Shortcut("cycle_model")).is_empty()
+    }
+    app.chat.screen = .ScopedModels
+    let labels = ["Ctrl+A", "Ctrl+X", "Ctrl+P", "Alt+Up", "Alt+Down"]
+    let keys = keyboard.feed("\x01\x18\x10\x1b[1;3A\x1b[1;3B\x1b[H\x1bq")
+    assert keys.len() == labels.len() + 2
+    for i in 0..labels.len() {
+        let key = bound_key(app, keys[i])
+        assert key == .Shortcut(labels[i].clone()) && key_label(app, key) == labels[i]
+    }
+    assert bound_key(app, keys[5]) is .Home && bound_key(app, keys[6]) is .TakeQueue
+    app.chat.screen = .Models
+    assert bound_key(app, keys[0]) is .Home && bound_key(app, keys[3]) is .TakeQueue
+    assert key_label(app, .Shortcut("Ctrl+P")).is_empty()
+}
+
+test "model and scope controls cannot submit or change hidden input" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        app.keys = parse_keys(r#"{"submit":"Ctrl+P","clear":"Ctrl+L","follow_up":"Shift+Tab"}"#, false)?
+        let keyboard = tui.Keyboard.new()
+        for screen in [Screen.ApiKey, .Callback] {
+            app.chat.screen = screen
+            assert !picker_screen(screen) && key_label(app, .Shortcut("Ctrl+S")).is_empty()
+            for key in keyboard.feed("before\x0c\x10\x13\x18\x1bp\x1b[112;6u\x1b[Z\x1b[1;3A\x1b[1;3Bafter") {
+                let mapped = bound_key(app, key)
+                on_key(mut app, mapped)
+                assert app.chat.screen == screen
+            }
+            assert app.chat.editor.take() == "beforeafter"
+        }
     }
 }
 
@@ -117,6 +203,8 @@ test "keybinding validation rejects conflicts, macros, reserved keys and malform
         r#"{"submit":"Ctrl+M"}"#, r#"{"undo":"Ctrl+A"}"#, r#"{"undo":"Ctrl+Left"}"#, r#"{"submit":"Alt+1"}"#
         r#"{"undo":"Alt+X","undo":"Alt+Y"}"#, r#"{"submit":"Ctrl+R","complete":"Ctrl+R"}"#
         r#"{"external":"Ctrl+Q"}"#, r#"{"submit":"Alt+Q"}"#, r#"{"undo":"Alt+B"}"#, r#"{"submit":"Ctrl+J"}"#
+        r#"{"select_model":"Ctrl+S"}"#, r#"{"submit":"Ctrl+L","select_model":"Ctrl+L"}"#
+        r#"{"cycle_model":"Ctrl+P","undo":"Ctrl+P"}"#, r#"{"undo":"Ctrl+Shift+P","cycle_model_back":"Shift+Ctrl+P"}"#
     ] {
         assert (try parse_keys(json, false)) is .Err(.InvalidSettings)
     }

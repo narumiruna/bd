@@ -1,32 +1,120 @@
 namespace bd_app
 
-priv fn login_menu(mut app: App) {
-    if !app.peers.is_empty() { return line(mut app, "  ! ", "Close teammates before changing the login.") }
-    app.chat.foreground = .Idle
-    let labels: Vec<str> = ["Sign in with an account  ·  openai-codex", "Sign in with an API key  ·  openai"]
-    for p in ai.providers() {
-        if p.has_chat() && !(p is .OpenAI | .OpenAICodex) { labels.push(p.id()) }
-    }
-    choose(mut app, .Login, "Select authentication method:", move labels, 0)
+@derive(Copy, Eq)
+priv enum LoginMethod { Account, Key, Both, Logout }
+
+@derive(Copy)
+priv struct LoginRow {
+    provider: ai.Provider
+    method: LoginMethod
 }
 
-priv fn begin_login(mut app: App, index: u64) needs { std.sys.Random } {
-    if index != 0 {
-        app.key_provider = if index == 1 { ai.Provider.OpenAI } else { ai.provider(app.menu.labels[index]) ?? return }
-        app.chat.screen = .ApiKey
-        let prompt = match app.key_provider {
-            .Azure => "resource-name/API-key"
-            .CloudflareAIGateway => "account-id/gateway-id/API-token"
-            .CloudflareWorkersAI => "account-id/API-token"
-            .AmazonBedrock => "Bedrock bearer token"
-            .GoogleAIUltra => "Google AI Ultra OAuth access token"
-            .GitHubCopilot => "Copilot token"
-            _ => "API key"
+priv struct Accounts {
+    method: LoginMethod = .Both
+    provider: Option<ai.Provider> = .None
+    bindings: Map<str, [u8; 32]> = Map.new()
+    rows: Vec<LoginRow> = []
+    query: str = ""
+    nested: bool = false
+}
+
+priv fn login_menu(mut app: App) {
+    app.chat.foreground = .Idle
+    app.accounts = Accounts {}
+    choose(mut app, .Login, "Select authentication method:", ["Sign in with an account", "Sign in with an API key"], 0)
+}
+
+priv fn key_prompt(provider: ai.Provider) -> str {
+    match provider {
+        .Azure => "resource-name/API-key"
+        .CloudflareAIGateway => "account-id/gateway-id/API-token"
+        .CloudflareWorkersAI => "account-id/API-token"
+        .AmazonBedrock => "Bedrock bearer token"
+        .GoogleAIUltra => "Google AI Ultra OAuth access token"
+        .GitHubCopilot => "Copilot token"
+        .LlamaCpp => "local router"
+        _ => "API key"
+    }
+}
+
+priv fn login_rows(mut app: App) {
+    let rows: Vec<LoginRow> = []
+    let labels: Vec<str> = []
+    let mode = app.accounts.method
+    let query = std.text.lower(app.accounts.query)
+    let exact: Option<ai.Provider> = .None
+    for p in login_providers() {
+        if mode == .Account && !p.supports_account() { continue }
+        if mode == .Logout && !app.accounts.bindings.contains(p.id()) { continue }
+        if mode == .Key && p is .OpenAICodex { continue }
+        if query == p.id() || query == std.text.lower(provider_label(p)) { exact = .Some(p); break }
+    }
+    for provider in login_providers() {
+        if exact.is_some() && exact != .Some(provider) { continue }
+        if app.accounts.provider.is_some() && app.accounts.provider != .Some(provider) { continue }
+        let id = provider.id()
+        let name = provider_label(provider)
+        let configured = app.accounts.bindings.contains(id)
+        for method in [LoginMethod.Account, .Key, .Logout] {
+            if mode == .Both && method == .Logout || mode != .Both && mode != method { continue }
+            if method == .Account && !provider.supports_account() { continue }
+            if method == .Key && provider is .OpenAICodex { continue }
+            if method == .Logout && !configured { continue }
+            let label = if method == .Account { "Account" } else if method == .Key { key_prompt(provider) } else { "" }
+            let status = if configured { "configured" } else { "not configured" }
+            if match_rank(id, query) == 3 && match_rank(std.text.lower(name), query) == 3 &&
+                match_rank(std.text.lower(label), query) == 3 { continue }
+            rows.push(LoginRow { provider, method })
+            let suffix = if method == .Logout { "" } else { " · $label · $status" }
+            labels.push("$name · $id$suffix")
         }
-        line(mut app, "  login  ", "${app.key_provider.id()}: enter your $prompt. API usage may incur charges.")
+    }
+    app.accounts.rows = move rows
+    let title = if mode == .Logout { "Sign out · remove local login" } else { "Select provider" }
+    if labels.is_empty() { title.push(" · No matches") }
+    title.push(if query.is_empty() { " · Type to filter" } else { " · ${tui.single_line(app.accounts.query)}" })
+    choose(mut app, if mode == .Logout { .Logout } else { .Providers }, title, move labels, 0)
+}
+
+priv fn filter_accounts(mut app: App, key: tui.Key) {
+    let text = app.accounts.query.clone()
+    match key {
+        .Text(part) if text.len() + part.len() <= 128 => text.push(part)
+        .Paste(part) if text.len() + part.len() <= 128 => text.push(part)
+        .Backspace if !text.is_empty() => text = text[..text.floor_char_boundary(text.len() - 1)].clone()
+        .KillStart => text = ""
+        _ => return
+    }
+    app.accounts.query = move text
+    login_rows(mut app)
+}
+
+priv fn logout(mut app: App, provider: ai.Provider) needs { std.sys.Fs } {
+    let id = provider.id()
+    let expected = app.accounts.bindings.lookup(id) ?? return
+    if (try remove_login(app.dir, provider, expected)) is .Err(e) {
+        if e is .LoginUncertain || e is .LoginChanged || e is .LoginRequired { detach_login(mut app, provider) }
+        return line(mut app, "  ! ", "Cannot remove login. ${storage_message(e)}")
+    }
+    detach_login(mut app, provider)
+    let hint = if id == app.settings.provider { " Use /model or /login before sending." } else { "" }
+    line(mut app, "  logout  ", "Signed out of $id locally.$hint")
+}
+
+priv fn begin_login(mut app: App, index: u64) needs { std.sys.Random, std.sys.Fs } {
+    let row = app.accounts.rows.get_cloned(index) ?? return
+    let provider = row.provider
+    app.chat.screen = .Chat
+    if login_in_use(app, provider) { app.chat.notice = BUSY_COMMAND.clone(); return }
+    if row.method == .Logout { return logout(mut app, provider) }
+    app.key_provider = provider
+    if provider is .LlamaCpp { return llama_setup(mut app) }
+    if row.method == .Key {
+        app.chat.screen = .ApiKey
+        line(mut app, "  login  ", "${provider.id()}: enter your ${key_prompt(provider)}. API usage may incur charges.")
         return
     }
-    let login = ai.begin_login() ?? {
+    let login = provider.begin_login() ?? {
         app.chat.foreground = .Error
         line(mut app, "  ! ", "Could not start OAuth. Try /login again.")
         return
@@ -38,37 +126,66 @@ priv fn begin_login(mut app: App, index: u64) needs { std.sys.Random } {
     app.chat.screen = .Callback
 }
 
-priv fn signed_in(mut app: App, credential: ai.Credential) -> Outcome needs { std.sys.Fs } {
-    let provider: ai.Provider = if credential is .OAuth { .. } { .OpenAICodex } else { app.key_provider }
-    let model = if provider.id() == app.settings.provider && (try provider.model(app.settings.model)).is_ok() {
-        app.settings.model.clone()
-    } else {
-        match provider {
-            .OpenAICodex => "gpt-6.3-astra"
-            .OpenAI => "gpt-5.4-mini"
-            _ => provider.models()[0].id.clone()
-        }
+priv fn account_menu(mut app: App, method: LoginMethod, query: str = "") needs { std.sys.Fs, std.sys.Random } {
+    let bindings = provider_bindings(app.dir) catch {
+        e => return line(mut app, "  ! ", storage_message(e))
     }
-    let next = Settings { provider: provider.id(), model, ..app.settings }
-    if (try save_login(app.dir, next, credential)) is .Err(e) {
-        if e is .LoginUncertain {
-            app.binding = .None
-            app.settings.provider = ""
-            app.settings.model = ""
-            reset_session(mut app)
+    if method == .Logout && bindings.is_empty() { return line(mut app, "  login  ", "No saved logins.") }
+    app.accounts = Accounts { bindings, method, nested: method == .Key || method == .Account }
+    if !query.is_empty() {
+        let name = std.text.lower(query)
+        for provider in login_providers() {
+            if name == provider.id() || name == std.text.lower(provider_label(provider)) {
+                app.accounts.provider = .Some(provider)
+                break
+            }
         }
+        if app.accounts.provider.is_none() { app.accounts.query = query.clone() }
+    }
+    login_rows(mut app)
+    if app.accounts.provider.is_some() && app.accounts.rows.len() == 1 {
+        begin_login(mut app, 0)
+    }
+}
+
+priv fn account_back(mut app: App, screen: Screen) {
+    app.login = .None
+    if screen is .ApiKey | .Callback {
+        let _ = app.chat.editor.take()
+        if app.accounts.provider.is_none() || app.accounts.rows.len() > 1 {
+            if !app.accounts.rows.is_empty() { return login_rows(mut app) }
+        }
+    } else if screen is .Providers && app.accounts.nested { return login_menu(mut app) }
+    app.chat.screen = .Chat
+}
+
+priv fn signed_in(mut app: App, credential: ai.Credential) -> Outcome needs { std.sys.Fs } {
+    let provider = app.key_provider
+    if login_in_use(app, provider) { app.chat.notice = BUSY_COMMAND.clone(); return .Cancelled }
+    let id = provider.id()
+    let observed = app.accounts.bindings.lookup(id)
+    let first = app.settings.model.is_empty() && app.settings.provider.is_empty()
+    let model: Option<str> = if first { first_model(provider) } else { .None }
+    let next = Settings { provider: id.clone(), model: model.clone() ?? "", ..app.settings.clone() }
+    if (try save_login(app.dir, next, credential, .Some(observed), model.is_some())) is .Err(e) {
+        if e is .LoginUncertain || e is .LoginChanged { detach_login(mut app, provider) }
         line(mut app, "  ! ", "Could not save login. ${storage_message(e)}")
         app.chat.foreground = .Error
         return .StorageError
     }
-    app.binding = .Some(identity(credential))
-    app.settings = move next
-    reset_session(mut app)
-    if provider is .OpenAICodex { line(mut app, "  login  ", "Signed in with OpenAI.") }
-    else {
-        line(mut app, "  login  ", "Key saved for ${provider.id()}. The first request will check access.")
-        if provider != .OpenAI { model_menu(mut app) }
+    let binding: Option<[u8; 32]> = .Some(identity(credential))
+    if observed != binding { detach_login(mut app, provider) }
+    if model.is_some() {
+        install_choice(mut app, ModelChoice { provider: id.clone(), model: next.model.clone(), thinking: default_thinking(next) }, binding)
+    } else if app.settings.provider == id && app.binding.is_none() && observed.is_none() &&
+        (try provider.model(app.settings.model)).is_ok() && app.chat.session.history.len() <= 1 {
+        app.binding = binding
+        update_percent(mut app)
     }
+    if provider is .OpenAICodex { line(mut app, "  login  ", "Signed in with OpenAI.") }
+    else if provider is .LlamaCpp { line(mut app, "  login  ", "Saved local llama.cpp router.") }
+    else { line(mut app, "  login  ", "Key saved for $id. The first request will check access.") }
+    if app.binding.is_none() { line(mut app, "  login  ", "Select a chat model with /model before sending.") }
     .Ok
 }
 
@@ -76,6 +193,8 @@ priv fn submit_secret(mut app: App, secret: str) needs { std.sys.Fs, std.sys.Clo
     app.chat.screen = .Chat
     if app.login.take() is .Some(login) {
         app.chat.job = .Some(.Login { login, callback: secret.clone() })
+    } else if app.key_provider is .LlamaCpp {
+        llama_secret(mut app, secret)
     } else {
         let trace = start_trace(mut app, .Login)
         let credential = ai.Credential.ApiKey { key: secret.clone() }

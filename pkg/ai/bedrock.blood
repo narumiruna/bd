@@ -97,30 +97,31 @@ priv enum BedrockThinking { Adaptive, Enabled { budget_tokens: u64 } }
 
 priv fn bedrock_fields(model: Model, effort: Option<Effort>, compat: std.json.Cursor) -> Option<BedrockFields> fails { std.json.Bad } {
     if !model.reasoning { return .None }
+    let .Some(level) = effort else { return .None }
     let levels = compat.opt_field("thinkingLevelMap")?
     if !model.id.contains("anthropic.claude") && !model.id.contains("gpt-") {
         let .Some(map) = levels else { return .None }
-        let key = match effort {
-            .None => "off"
-            .Some(.Low) => "low"
-            .Some(.Medium) => "medium"
-            .Some(.High) => "high"
-            .Some(.Xhigh) => "xhigh"
-        }
-        let .Some(value) = map.opt_str(key)? else { return .None }
+        let .Some(value) = map.opt_str(effort_name(level))? else { return .None }
         return .Some(BedrockFields { reasoning_effort: move value })
     }
-    let .Some(level) = effort else { return .None }
+    if level == .Off { return .None }
     if model.id.contains("gpt-oss") {
-        let value = match level { .Low => "low", .Medium => "medium", _ => "high" }
+        let value = match level { .Minimal | .Low => "low", .Medium => "medium", _ => "high" }
         return .Some(BedrockFields { reasoning_effort: value })
     }
-    if model.id.contains("gpt-") { return .Some(BedrockFields { reasoning: .Some(Reasoning { effort: level }) }) }
-    if levels is .Some(map) {
-        let adjusted = if level == .Xhigh && map.opt_str("xhigh")?.is_none() { Effort.High } else { level }
-        return .Some(BedrockFields { thinking: .Some(.Adaptive), output_config: .Some(Reasoning { effort: adjusted }) })
+    if model.id.contains("gpt-") {
+        let adjusted = if level == .Minimal { Effort.Low } else { level }
+        return .Some(BedrockFields { reasoning: .Some(mapped_reasoning(compat, adjusted)?) })
     }
-    let budget: u64 = match level { .Low => 2048, .Medium => 8192, _ => 16384 }
+    if levels is .Some(map) {
+        let adjusted = match level {
+            .Minimal => Effort.Low
+            .Xhigh => if map.opt_str("xhigh")?.is_none() { Effort.High } else { level }
+            _ => level
+        }
+        return .Some(BedrockFields { thinking: .Some(.Adaptive), output_config: .Some(mapped_reasoning(compat, adjusted)?) })
+    }
+    let budget: u64 = match level { .Minimal => 1024, .Low => 2048, .Medium => 8192, _ => 16384 }
     .Some(BedrockFields { thinking: .Some(.Enabled { budget_tokens: budget }), anthropic_beta: ["interleaved-thinking-2025-05-14"] })
 }
 
@@ -260,16 +261,25 @@ priv fn bedrock_event(mut s: Stream, name: str, data: str) fails { Error, std.js
     if !s.stop.is_empty() {
         if name != "metadata" { fail .InvalidResponse }
         s.stage = .Usage
+        if doc.opt_field("trace")? is .Some(trace) && trace.opt_field("promptRouter")? is .Some(router) {
+            let id = router.str_or("invokedModelId", "") ?? ""
+            let parts = id.split(":foundation-model/")
+            if parts.len() == 2 { s.response_model = reported_model(parts[1]) }
+            else if !id.starts_with("arn:") { s.response_model = reported_model(id) }
+        }
+        capture_model(mut s, doc, "modelId")
         if doc.opt_field("usage")? is .Some(u) {
             let read = u.opt_u64("cacheReadInputTokens")?
-            let write = u.u64_or("cacheWriteInputTokens", 0)?
+            let write = u.opt_u64("cacheWriteInputTokens")?
             let input = u.field("inputTokens")?.as_u64()?.checked_add(read ?? 0) ?? fail .InvalidResponse
             let usage = Usage {
-                input_tokens: input.checked_add(write) ?? fail .InvalidResponse
+                input_tokens: input.checked_add(write ?? 0) ?? fail .InvalidResponse
                 output_tokens: u.field("outputTokens")?.as_u64()?
                 total_tokens: u.opt_u64("totalTokens")?
             }
-            if read.is_some() { usage.input_tokens_details = .Some(InputDetails { cached_tokens: read }) }
+            if read.is_some() || write.is_some() {
+                usage.input_tokens_details = .Some(InputDetails { cached_tokens: read, cache_write_tokens: write ?? 0 })
+            }
             s.usage = .Some(usage)
         }
         s.done = true

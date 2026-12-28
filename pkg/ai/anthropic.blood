@@ -75,22 +75,22 @@ priv fn anthropic_add(mut body: AnthropicBody, role: Role, move block: Anthropic
 
 priv fn anthropic_thinking(mut body: AnthropicBody, model: Model, effort: Option<Effort>) fails { std.json.Bad } {
     if !model.reasoning { return }
+    let .Some(level) = effort else { return }
     let compat = std.json.Cursor.new(model.compat)
-    let levels = compat.opt_field("thinkingLevelMap")? ?? std.json.Cursor.new("{}")
-    if effort.is_none() && !(levels.get_field("off")? is .Some(off) && off.kind()? == .Null) {
+    if level == .Off {
         body.thinking = .Some(.Disabled)
-        return
-    }
-    if compat.bool_or("forceAdaptiveThinking", false)? {
+    } else if compat.bool_or("forceAdaptiveThinking", false)? {
         body.thinking = .Some(.Adaptive)
-        if effort is .Some(level) { body.output_config = .Some(Reasoning { effort: level }) }
-    } else if model.max_tokens >= 2048 && effort is .Some(level) {
+        body.output_config = .Some(mapped_reasoning(compat, level)?)
+    } else if model.max_tokens >= 2048 {
         let ceiling = model.max_tokens - 1024
-        let budget = match level {
-            .Low => std.num.min(2048, std.num.max(1024, ceiling / 4))
-            .Medium => std.num.min(8192, ceiling / 2)
+        let budget: u64 = match level {
+            .Off => 0
+            .Minimal => 1024
+            .Low => std.num.min(2048, ceiling / 2)
+            .Medium => std.num.min(8192, ceiling * 3 / 4)
             .High => std.num.min(16384, ceiling)
-            .Xhigh => std.num.min(32768, ceiling)
+            .Xhigh | .Max => std.num.min(32768, ceiling)
         }
         body.thinking = .Some(.Enabled { budget_tokens: budget })
     }
@@ -143,10 +143,10 @@ priv fn anthropic_usage(mut s: Stream, doc: std.json.Cursor) fails { std.json.Ba
     let usage = s.usage ?? Usage { input_tokens: 0, output_tokens: 0, total_tokens: .None }
     usage.input_tokens = fields.opt_u64("input_tokens")? ?? usage.input_tokens
     usage.output_tokens = fields.opt_u64("output_tokens")? ?? usage.output_tokens
-    s.cache_write = fields.opt_u64("cache_creation_input_tokens")? ?? s.cache_write
-    if fields.opt_u64("cache_read_input_tokens")? is .Some(read) {
-        usage.input_tokens_details = .Some(InputDetails { cached_tokens: .Some(read) })
-    }
+    let details = usage.input_tokens_details ?? InputDetails { cached_tokens: .None }
+    if fields.opt_u64("cache_read_input_tokens")? is .Some(read) { details.cached_tokens = .Some(read) }
+    if fields.opt_u64("cache_creation_input_tokens")? is .Some(write) { details.cache_write_tokens = write }
+    if details.cached_tokens.is_some() || details.cache_write_tokens > 0 { usage.input_tokens_details = .Some(details) }
     s.usage = .Some(usage)
 }
 
@@ -211,9 +211,11 @@ priv fn anthropic_finish(mut s: Stream) fails { Error } {
     if s.usage is .Some(prior) {
         let usage = prior
         s.stage = .Usage
-        let read = if usage.input_tokens_details is .Some(details) { details.cached_tokens ?? 0 } else { 0 }
-        let cached = read.checked_add(s.cache_write) ?? fail .InvalidResponse
-        usage.input_tokens = usage.input_tokens.checked_add(cached) ?? fail .InvalidResponse
+        if usage.input_tokens_details is .Some(details) {
+            let read = details.cached_tokens ?? 0
+            let cached = read.checked_add(details.cache_write_tokens) ?? fail .InvalidResponse
+            usage.input_tokens = usage.input_tokens.checked_add(cached) ?? fail .InvalidResponse
+        }
         usage.total_tokens = .Some(usage.input_tokens.checked_add(usage.output_tokens) ?? fail .InvalidResponse)
         s.usage = .Some(usage)
     }
@@ -239,6 +241,7 @@ priv fn anthropic_event(mut s: Stream, name: str, data: str) fails { Error, std.
             let blocks = content
             if blocks.next_elem()?.is_some() { fail .InvalidResponse }
         }
+        capture_model(mut s, msg)
         anthropic_usage(mut s, msg)?
         s.started = true
         return

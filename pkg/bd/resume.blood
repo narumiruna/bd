@@ -92,7 +92,6 @@ priv fn chat_title(move entry: SessionEntry) -> str fails { StorageError } {
 }
 
 priv fn has_saved_chat(app: App) -> bool needs { std.sys.Fs } {
-    if app.binding.is_none() { return false }
     let chats = saved_chats(app, true) ?? return false
     !chats.is_empty()
 }
@@ -219,7 +218,6 @@ priv fn resume_key(mut app: App, key: tui.Key) -> bool needs { std.sys.Fs } {
 }
 
 priv fn resume_menu(mut app: App) needs { std.sys.Fs } {
-    if app.binding.is_none() { line(mut app, "  ! ", "Use /login to sign in first."); return }
     let chats = saved_chats(app) catch {
         e => return line(mut app, "  ! ", "Cannot list saved conversations. ${storage_message(e)}")
     }
@@ -247,6 +245,8 @@ priv struct ReviewInput {
 
 // Indices preserve submission order even though steers dispatch before follow-ups.
 priv struct Recovery {
+    choice: Option<ModelChoice> = .None
+    usage: SessionUsage = SessionUsage {}
     received: Set<u64> = Set.new()
     attachments: Map<u64, u64> = Map.new()
     skill_commands: Map<u64, str> = Map.new()
@@ -306,6 +306,7 @@ priv fn session_path(move entries: Vec<SessionEntry>) -> Vec<SessionEntry> {
         if entry is .Branch { parent } { entries.truncate(parent + 1) }
         path.push(move entry)
     }
+    if entries[0] is .Message { choice: .Some(choice), .. } { path.push(.Selection { choice: choice.clone() }) }
     path.reverse()
     move path
 }
@@ -342,9 +343,12 @@ priv fn valid_attachment(content: str, at: u64) -> bool {
 priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>, mut recovery: Recovery, move entry: SessionEntry) fails { StorageError } {
     if entry is .Branch { .. } && !pending.is_empty() { fail .StorageUnavailable }
     match move entry {
-        .Checkpoint { version, generation, boundary, summary, usage } => {
-            if version == 1 {
-                let _ = session.restore_checkpoint(agent.Checkpoint { generation, boundary, summary, usage })
+        .Selection { choice } => recovery.choice = .Some(move choice)
+        .Usage { meter } => add_usage(mut recovery.usage, meter, true)
+        .Checkpoint { version, generation, boundary, summary, usage, meter } => {
+            if version == 1 && session.restore_checkpoint(agent.Checkpoint { generation, boundary, summary, usage }) {
+                if meter is .Some(charge) { add_usage(mut recovery.usage, charge, true) }
+                else if usage.is_some() { add_usage(mut recovery.usage, Meter { usage }, true) }
             }
         }
         .Queued { content, follow, skill } => {
@@ -362,7 +366,11 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             while recovery.steers.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
             while recovery.followups.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
         }
-        .Message { role, content, images, skill_command, attachment_at, peer, literal, .. } => {
+        .Message { role, content, images, skill_command, attachment_at, peer, literal, choice, meter, .. } => {
+            if choice.is_some() { fail .StorageUnavailable }
+            if role == .Assistant && peer != .Some(true) {
+                add_usage(mut recovery.usage, meter ?? Meter {}, false)
+            } else if meter.is_some() { fail .StorageUnavailable }
             if literal == .Some(true) {
                 if role != .User || skill_command.is_some() || attachment_at.is_some() || !images.is_empty() { fail .StorageUnavailable }
                 let _ = session.literal_inputs.insert(session.history.len())
@@ -405,7 +413,11 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             for url in images { msg.images.push(decode_image(url)?) }
             session.history.push(.Message(move msg))
         }
-        .Call { call_id, name, arguments } => {
+        .Call { call_id, name, arguments, meter } => {
+            if meter is .Some(charge) { add_usage(mut recovery.usage, charge, false) }
+            else if pending.is_empty() && !(session.history[session.history.len() - 1] is .Message(m) && m.role == .Assistant) {
+                add_usage(mut recovery.usage, Meter {}, false)
+            }
             pending.push_back(call_id.clone())
             session.history.push(.Call(ai.Call { call_id, name, arguments }))
         }
@@ -434,7 +446,6 @@ priv fn resume_message(e: StorageError) -> str {
 }
 
 priv fn resume_by_id(mut app: App, id: str) needs { std.sys.Fs } fails { StorageError } {
-    if app.binding.is_none() { fail .LoginRequired }
     let chat = chat_by_id(app, id)?
     restore_chat(mut app, chat)?
     app.chat.startup_notices = true
@@ -525,6 +536,8 @@ priv fn install_chat(mut app: App, move playback: Playback, move journal: Journa
     journal.generation = session.generation()
     journal.attachments = move recovery.attachments
     journal.received = move recovery.received
+    journal.usage = move recovery.usage
+    journal.legacy = recovery.choice.is_none()
     app.chat.journal = move journal
     app.chat.tab_turn = TabTurn {}
     // Changing journals is not a new prompt. Respect both an existing stop
@@ -533,6 +546,8 @@ priv fn install_chat(mut app: App, move playback: Playback, move journal: Journa
         app.chat.paused = true
     }
     app.chat.session = move session
+    if move recovery.choice is .Some(choice) { restore_choice(mut app, choice) }
+    app.chat.journal.choice = .Some(current_choice(app))
     if !app.peers.is_empty() { app.resume_hint = has_saved_chat(app) }
     update_percent(mut app)
 }

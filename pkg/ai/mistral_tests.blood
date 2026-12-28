@@ -51,14 +51,17 @@ test "Mistral preserves indentation and line endings in tool results" {
 
 test "Mistral maps reasoning to each model's supported effort and respects disabled and single tools" {
     let small = provider("mistral")?.model("mistral-small-latest")?
-    let disabled = mistral_body(small, [], functions(), .None, .Disabled)?
+    let plain = mistral_body(small, [], [], .None, .Single)?
+    assert document(plain)?.opt_field("reasoning_effort")?.is_none()
+    let disabled = mistral_body(small, [], functions(), .Some(.Off), .Disabled)?
     assert document(disabled)?.str_or("tool_choice", "")? == "none"
     assert document(disabled)?.str_or("reasoning_effort", "")? == "none"
     let single = mistral_body(small, [], functions(), .Some(.Low), .Single)?
     assert !document(single)?.field("parallel_tool_calls")?.as_bool()?
     assert document(single)?.str_or("reasoning_effort", "")? == "high"
     let nano = provider("mistral")?.model("mistral-5-nano")?
-    let max = mistral_body(nano, [], [], .Some(.Xhigh), .Single)?
+    let max = mistral_body(nano, [], [], .Some(.Max), .Single)?
+    assert max == mistral_body(nano, [], [], .Some(.Xhigh), .Single)?
     assert document(max)?.str_or("reasoning_effort", "")? == "max"
 }
 
@@ -85,9 +88,10 @@ test "Mistral joins parallel calls, hides thinking and records prompt cache usag
 test "Mistral accepts trailing usage but not extra output or unsealed calls" {
     let s = Stream {}
     mistral_feed(mut s, r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#)?
-    mistral_feed(mut s, r#"{"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}"#)?
+    mistral_feed(mut s, r#"{"model":"mistral-actual","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}"#)?
     let result = s.result ?? fail Error.InvalidResponse
     assert result.text == "ok" && result.usage.is_some()
+    assert result.response_model == .Some("mistral-actual")
     assert (try mistral_feed(mut s, MISTRAL_STOP)).is_err()
     for data in [MISTRAL_STOP, MISTRAL_STOP.replace("stop", "tool_calls"), "[DONE]"] {
         let open = Stream {}

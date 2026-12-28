@@ -1,0 +1,88 @@
+namespace ai
+
+priv const ROUTER_CALLBACK: str = "http://localhost:1455/openrouter/callback"
+priv const ROUTER_STATE: str = "state=AAAAAAAAAAAAAAAAAAAAAA"
+
+test "OpenRouter account login exchanges a bound S256 code for a non-refreshable API key" {
+    provide { ZeroRandom, std.sys.Clock.Fixed, Endpoint(.Ok(r#"{"key":"ROUTER-KEY","user_id":"unused"}"#)) } {
+        let login = Provider.OpenRouter.begin_login()?
+        assert login.url.starts_with("https://openrouter.ai/auth?callback_url=http%3A%2F%2Flocalhost%3A1455%2Fopenrouter%2Fcallback&")
+        assert login.url.contains("&code_challenge=DwBzhbb51LfusnSGBa_hqYSgo7-j8BTQnip4TOnlzRo&code_challenge_method=S256&")
+        assert login.url.split("&").contains(ROUTER_STATE)
+        assert !login.url.contains("client_id") && !login.url.contains(login.verifier)
+        let credential = login_with(login, "$ROUTER_CALLBACK?code=A%2BB%26C%3D&$ROUTER_STATE")?
+        assert credential == Credential.ApiKey { key: "ROUTER-KEY" }
+        assert decode_credential(encode_credential(credential)?)? == credential
+        assert !credential.expired()
+        assert (try refresh_with(.OpenRouter, credential)) is .Err(.WrongCredential)
+        let calls = Probe.requests()
+        assert calls.len() == 1 && calls[0].url == "https://openrouter.ai/api/v1/auth/keys"
+        assert calls[0].headers == ["Content-Type: application/json", "Accept: application/json"]
+        assert calls[0].body == r#"{"code":"A+B&C=","code_verifier":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","code_challenge_method":"S256"}"#
+        let model = Provider.OpenRouter.model("openai/gpt-oss-120b")?
+        let reply = sse(r#"{"choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}"#)
+        reply.push(sse("[DONE]"))
+        provide { Endpoint(.Ok(move reply)) } {
+            let result = complete_with(model, credential, conversation())?
+            assert result.text == "OK"
+            let requests = Probe.requests()
+            assert requests.len() == 1 && requests[0].url == "https://openrouter.ai/api/v1/chat/completions"
+            assert requests[0].headers == ["Content-Type: application/json", "Authorization: Bearer ROUTER-KEY", "Accept: text/event-stream"]
+            assert !requests[0].body.contains("ROUTER-KEY")
+        }
+    }
+}
+
+test "OpenRouter rejects denied, incomplete and cross-provider callbacks before exchange" {
+    provide { ZeroRandom, std.sys.Clock.Fixed, Endpoint(.Ok("UNEXPECTED")) } {
+        let router = Provider.OpenRouter.begin_login()?
+        for callback in [
+            "", "CODE", "$REDIRECT?code=CODE&$ROUTER_STATE", "$ROUTER_CALLBACK?error=access_denied",
+            "$ROUTER_CALLBACK?code=CODE", "$ROUTER_CALLBACK?code=CODE&state=other",
+            "$ROUTER_CALLBACK?code=CODE&$ROUTER_STATE&error=access_denied",
+            "$ROUTER_CALLBACK?code=CODE&$ROUTER_STATE&$ROUTER_STATE",
+            "$ROUTER_CALLBACK?code=CODE&$ROUTER_STATE&%63ode=OTHER"
+        ] {
+            assert (try login_with(router, callback)) is .Err(.InvalidCallback)
+        }
+        let codex = Provider.OpenAICodex.begin_login()?
+        assert (try login_with(codex, "$ROUTER_CALLBACK?code=CODE&$ROUTER_STATE")) is .Err(.InvalidCallback)
+        assert Probe.requests().is_empty()
+    }
+}
+
+test "public account login handles cancellation and failed exchange without exposing secrets" {
+    provide { ZeroRandom, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        for p in [Provider.OpenRouter, .OpenAICodex] {
+            let login = p.begin_login()?
+            assert (try finish_login(login, "${login.redirect}?error=access_denied")) is .Err(.InvalidCallback)
+            let callback = "${login.redirect}?code=SECRET-CODE&state=${login.state}"
+            let .Err(error) = try finish_login(login, callback) else { assert false; return }
+            assert error != .InvalidCallback && !std.text.show(error).contains("SECRET")
+        }
+        assert (try Provider.OpenRouter.refresh(key())) is .Err(.WrongCredential)
+        assert (try Provider.OpenAI.refresh(oauth())) is .Err(.WrongCredential)
+    }
+}
+
+test "OpenRouter key exchange rejects malformed responses and does not retry a code" {
+    provide { ZeroRandom, std.sys.Clock.Fixed } {
+        let login = Provider.OpenRouter.begin_login()?
+        let callback = "$ROUTER_CALLBACK?code=CODE&$ROUTER_STATE"
+        for reply in [
+            "bad", "{}", r#"{"key":""}"#, r#"{"key":"!command"}"#, r#"{"key":"BAD\nKEY"}"#,
+            r#"{"key":"llama.cpp:http://localhost:9931|LOCAL"}"#, r#"{"key":"KEY","key":"OTHER"}"#
+        ] {
+            provide { Endpoint(.Ok(reply.clone())) } {
+                assert (try login_with(login, callback)) is .Err(.InvalidToken)
+                assert Probe.requests().len() == 1
+            }
+        }
+        for error in [Error.Timeout, .Http { status: 403 }] {
+            provide { Endpoint(.Err(error)) } {
+                assert (try login_with(login, callback)) is .Err(e) && e == error
+                assert Probe.requests().len() == 1
+            }
+        }
+    }
+}

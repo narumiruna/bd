@@ -1,0 +1,85 @@
+namespace ai
+
+priv const LLAMA_PREFIX: str = "llama.cpp:"
+priv const LLAMA_DEFAULT: str = "http://127.0.0.1:9931"
+
+priv fn llama_origin(value: str) -> str fails { Error } {
+    let origin = value.trim()
+    if origin.is_empty() { return LLAMA_DEFAULT.clone() }
+    if origin.ends_with("/") { origin = origin[..origin.len() - 1].clone() }
+    if origin.ends_with("/v1") { origin = origin[..origin.len() - 3].clone() }
+    let parts = origin.splitn("://", 2)
+    if parts.len() != 2 || (parts[0] != "http" && parts[0] != "https") { fail .InvalidCredential }
+    for host in ["127.0.0.1", "localhost", "[::1]"] {
+        let address = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+        if parts[1] == host { return "${parts[0]}://$address" }
+        if !parts[1].starts_with("$host:") { continue }
+        let digits = parts[1][host.len() + 1..].clone()
+        let port = std.num.parse_u64(digits) ?? fail .InvalidCredential
+        if port == 0 || port > 65535 || digits != "$port" { fail .InvalidCredential }
+        return "${parts[0]}://$address:$port"
+    }
+    fail .InvalidCredential
+}
+
+pub fn llama_credential(server: str, key: str) -> Credential fails { Error } {
+    if !key.is_empty() && !visible(key) { fail .InvalidCredential }
+    let origin = llama_origin(server)?
+    .ApiKey { key: "$LLAMA_PREFIX$origin|$key" }
+}
+
+priv fn llama_config(credential: Credential) -> (str, str) fails { Error } {
+    let .ApiKey { key } = credential else { fail .WrongCredential }
+    if !key.starts_with(LLAMA_PREFIX) { fail .WrongCredential }
+    validate(credential)?
+    let end = key.find("|") ?? fail .InvalidCredential
+    let server = key[LLAMA_PREFIX.len()..end].clone()
+    if server != llama_origin(server)? { fail .InvalidCredential }
+    (move server, key[end + 1..].clone())
+}
+
+pub fn llama_server(credential: Credential) -> str fails { Error } {
+    let (server, _) = llama_config(credential)?
+    server
+}
+
+priv fn llama_router(credential: Credential, path: str, body: str = "") -> Request fails { Error } {
+    let (server, key) = llama_config(credential)?
+    let headers: Vec<str> = []
+    if !key.is_empty() { headers.push("Authorization: Bearer $key") }
+    if !body.is_empty() { headers.push("Content-Type: application/json") }
+    Request { url: "$server$path", headers, body: body.clone(), get: body.is_empty(), local: true, timeout_s: 15 }
+}
+
+priv fn llama_request(credential: Credential, stream: bool) -> Request fails { Error } {
+    let req = llama_router(credential, "/v1")?
+    req.get = false
+    req.headers.push("Content-Type: application/json")
+    req.headers.push(if stream { "Accept: text/event-stream" } else { "Accept: application/json" })
+    req.api = "openai-completions"
+    req.timeout_s = 600
+    req
+}
+
+priv fn llama_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 512 || id.trim() != id || id == "*" { return false }
+    if id.contains("://") || id.contains("?") || id.starts_with("sk-") || id.starts_with("hf_") || id.starts_with(LLAMA_PREFIX) { return false }
+    for i in 0..id.len() {
+        if id.byte(i) < 32 || id.byte(i) > 126 { return false }
+    }
+    true
+}
+
+pub fn llama_model(id: str, context_window: u64 = 128000, images: bool = false) -> Model fails { Error } {
+    if !llama_id(id) || context_window == 0 || context_window > 2147483647 { fail .UnknownModel }
+    Model {
+        provider: .LlamaCpp, id: id.clone(), name: id.clone(), context_window, max_tokens: context_window,
+        images, api: "openai-completions", compat: r#"{"maxTokensField":"max_tokens","supportsReasoningEffort":false}"#
+    }
+}
+
+priv fn checked_llama_model(model: Model) -> Model fails { Error } {
+    let canonical = llama_model(model.id, model.context_window, model.images)?
+    if model != canonical { fail .UnknownModel }
+    canonical
+}

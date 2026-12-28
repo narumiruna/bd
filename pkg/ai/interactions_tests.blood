@@ -24,6 +24,17 @@ test "Interactions sends stateless typed steps with function arguments, signatur
     assert document(disabled)?.field("generation_config")?.field("tool_choice")?.as_str()? == "none"
 }
 
+test "Interactions sends the mapped minimal level only when selected" {
+    let model = provider("google-ai-ultra")?.model("gemini-helium")?
+    assert !model.efforts.contains(.Off)
+    let plain = interactions_body(model, [], [], .None, .Single)?
+    assert document(plain)?.field("generation_config")?.opt_field("thinking_level")?.is_none()
+    let minimal = interactions_body(model, [], [], .Some(.Minimal), .Single)?
+    let config = document(minimal)?.field("generation_config")?
+    assert config.field("thinking_level")?.as_str()? == "minimal"
+    assert config.field("thinking_summaries")?.as_str()? == "auto"
+}
+
 priv fn interactions_feed(mut s: Stream, data: str) fails { Error } {
     interactions_event(mut s, "", data) catch { std.json.Bad { .. } => fail .InvalidResponse, _ => ? }
 }
@@ -55,9 +66,10 @@ test "Interactions streams only visible text and counts cached input and thought
     interactions_feed(mut s, r#"{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"hello"}}"#)?
     interactions_feed(mut s, r#"{"event_type":"step.stop","index":1}"#)?
     assert s.preview == "hello" && s.result.is_none()
-    interactions_feed(mut s, r#"{"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_input_tokens":8,"total_cached_tokens":2,"total_output_tokens":4,"total_thought_tokens":3,"total_tokens":15}}}"#)?
+    interactions_feed(mut s, r#"{"event_type":"interaction.completed","interaction":{"status":"completed","model":"gemini-actual","usage":{"total_input_tokens":8,"total_cached_tokens":2,"total_output_tokens":4,"total_thought_tokens":3,"total_tokens":15}}}"#)?
     assert (try interactions_feed(mut s, INTERACTIONS_CALL)) is .Err(.InvalidResponse)
     let result = s.result.take() ?? fail Error.InvalidResponse
+    assert result.response_model == .Some("gemini-actual")
     assert result.text == "hello" && result.usage == .Some(Usage { input_tokens: 8, output_tokens: 7, total_tokens: .Some(15),
         input_tokens_details: .Some(InputDetails { cached_tokens: .Some(2) }) })
 }

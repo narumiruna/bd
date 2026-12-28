@@ -13,6 +13,8 @@ priv fn diagram_links() -> bool needs { std.sys.Env } {
 
 priv fn bootstrap(dir: str, home: str, move settings: Settings, binding: Option<[u8; 32]>) -> App needs { std.sys.Env } {
     let app = App { dir: dir.clone(), config_path: std.path.join(home, ".bd"), home: home.clone(), settings, binding }
+    app.chat.scope = app.settings.enabled_models.clone()
+    app.settings.thinking = default_thinking(app.settings)
     app.diagram_links = diagram_links()
     app.file_links = std.sys.Env.var_non_empty("BD_FILE_LINKS") == .Some("1")
     let density = std.sys.Env.var_non_empty("BD_DENSITY")
@@ -37,17 +39,14 @@ priv fn request_reload(mut app: App) needs { std.sys.Fs } {
         StorageError.StorageBusy => return line(mut app, "  ! ", BUSY_MESSAGE)
         e => return line(mut app, "  ! ", "Cannot reload settings. ${storage_message(e)} Settings unchanged.")
     }
-    if next.provider != app.settings.provider {
-        return line(mut app, "  ! ", "Provider changed. Settings unchanged. Restart bd to use the new provider.")
-    }
     let keys = reload_keys(app) catch {
         StorageError.InvalidSettings => return line(mut app, "  ! ", "Invalid ~/.bd/keybindings.json. Settings unchanged.")
         e => return line(mut app, "  ! ", "Cannot reload keybindings. ${storage_message(e)} Settings unchanged.")
     }
-    let binding = saved_identity(app.dir, next.provider) catch {
+    let binding = saved_identity(app.dir, app.settings.provider) catch {
         e => return line(mut app, "  ! ", storage_message(e))
     }
-    if binding != app.binding {
+    if app.binding.is_some() && binding != app.binding {
         app.binding = .None
         invalidate_compaction(mut app)
         return line(mut app, "  ! ", storage_message(.LoginChanged))
@@ -61,6 +60,11 @@ priv fn rebuild(mut app: App, mut pins: coding_agent.SkillPins, move cwd: str, a
     let next = bootstrap(app.dir, app.home, move settings, app.binding)
     let old = std.mem.replace(mut app, move next)
     app.lifecycle = .ReviewingSkills
+    app.settings.provider = move old.settings.provider
+    app.settings.model = move old.settings.model
+    app.settings.thinking = old.settings.thinking
+    app.local_models = move old.local_models
+    app.local_binding = old.local_binding
     app.chat = move old.chat
     app.peers = move old.peers
     app.next_id = old.next_id

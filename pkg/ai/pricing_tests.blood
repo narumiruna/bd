@@ -1,0 +1,51 @@
+namespace ai
+
+test "chat prices follow the exact reported provider and model" {
+    let usage = Usage { input_tokens: 1000, output_tokens: 1000, total_tokens: .Some(2000) }
+    assert estimate_cost("openai", "gpt-4o", usage) is .Some(cost) && cost == 0.0125
+    assert estimate_cost("cloudflare-ai-gateway", "gpt-4o", usage) is .Some(cost) && cost == 0.00625
+    assert estimate_cost("openrouter", "openai/gpt-5.4-mini", usage) is .Some(cost) && cost == 0.00525
+    assert estimate_cost("openrouter", "gpt-5.4-mini", usage).is_none()
+    assert estimate_cost("openai", "gpt-4o-unknown-snapshot", usage).is_none()
+    assert estimate_cost("unknown", "gpt-4o", usage).is_none()
+    assert estimate_cost("google", "gemma-4-26b-a4b-it", usage).is_none()
+    assert estimate_cost("openrouter", "scaledown/toolcall-fast", usage).is_none()
+}
+
+test "cached input uses separate read and write rates without double counting" {
+    let usage = Usage {
+        input_tokens: 1000, output_tokens: 100, total_tokens: .Some(1100)
+        input_tokens_details: .Some(InputDetails { cached_tokens: .Some(250), cache_write_tokens: 150 })
+    }
+    assert estimate_cost("anthropic", "claude-opus-5-5", usage) is .Some(cost) && cost == 0.0052
+    assert estimate_cost("openai", "gpt-5.4-mini", usage).is_none()
+    usage.input_tokens_details = .Some(InputDetails { cached_tokens: .Some(250) })
+    assert estimate_cost("openai", "gpt-5.2-pro", usage).is_none()
+    usage.input_tokens_details = .Some(InputDetails { cached_tokens: .Some(950), cache_write_tokens: 100 })
+    assert estimate_cost("anthropic", "claude-opus-5-5", usage).is_none()
+}
+
+test "the highest strictly exceeded price tier uses all input including cache hits" {
+    let usage = Usage {
+        input_tokens: 272000, output_tokens: 1000, total_tokens: .None
+        input_tokens_details: .Some(InputDetails { cached_tokens: .Some(1000) })
+    }
+    assert estimate_cost("openai", "gpt-5.4", usage) is .Some(cost) && cost == 0.69275
+    usage.input_tokens += 1000
+    assert estimate_cost("openai", "gpt-5.4", usage) is .Some(cost) && cost == 1.383
+    usage = Usage { input_tokens: 40000, output_tokens: 0, total_tokens: .None }
+    assert estimate_cost("openrouter", "qwen/qwen3-coder-flash", usage) is .Some(cost) && cost == 0.013
+    usage.input_tokens = 200000
+    assert estimate_cost("openrouter", "qwen/qwen3-coder-flash", usage) is .Some(cost) && cost == 0.104
+}
+
+test "inconsistent usage does not yield a partial price or overflow" {
+    let usage = Usage { input_tokens: 1, output_tokens: 1, total_tokens: .Some(3) }
+    assert estimate_cost("openai", "gpt-4o", usage).is_none()
+    usage.input_tokens = std.u64.MAX
+    usage.total_tokens = .None
+    assert estimate_cost("openai", "gpt-4o", usage).is_none()
+    usage.output_tokens = 0
+    usage.input_tokens_details = .Some(InputDetails { cached_tokens: .Some(std.u64.MAX), cache_write_tokens: 1 })
+    assert estimate_cost("anthropic", "claude-opus-5-5", usage).is_none()
+}

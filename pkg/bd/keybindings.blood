@@ -17,8 +17,12 @@ priv fn binding(move name: str, move action: tui.Key, move label: str) -> Keybin
     Keybinding { name, action, physical, label }
 }
 
-// Keyboard.feed already groups equivalent encodings. Moving an action frees
-// its entire chord, not just the alias chosen for the hint.
+priv fn model_binding(move name: str, move label: str) -> Keybinding {
+    let action = tui.Key.Shortcut(name.clone())
+    let physical = tui.Key.Shortcut(label.clone())
+    Keybinding { name, action, physical, label }
+}
+
 priv fn chat_bindings(wsl: bool) -> Vec<Keybinding> {
     [
         binding("submit", .Enter, "Enter")
@@ -35,42 +39,54 @@ priv fn chat_bindings(wsl: bool) -> Vec<Keybinding> {
         binding("kill_start", .KillStart, "Ctrl+U")
         binding("kill_end", .KillEnd, "Ctrl+K")
         binding("clear", .Interrupt, "Ctrl+C")
+        model_binding("select_model", "Ctrl+L")
+        model_binding("cycle_model", "Ctrl+P")
+        model_binding("cycle_model_back", if wsl { "Alt+P" } else { "Shift+Ctrl+P" })
+        model_binding("cycle_model_back", if wsl { "Shift+Ctrl+P" } else { "Alt+P" })
+        model_binding("cycle_thinking", "Shift+Tab")
     ]
 }
 
 priv fn physical_key(label: str) -> tui.Key fails { StorageError } {
     // Only spare chords and the actions in the table are assignable. An
     // alias must not mask a fixed control such as Ctrl+D or navigation.
+    if label == "Ctrl+A" || label == "Ctrl+S" { fail .InvalidSettings }
     let letter = tui.Key.letter_chord(label)
     if letter is .Some(.CtrlQ) { return .AltEnter }
     if letter is .Some(.Shortcut(name)) { return .Shortcut(name.clone()) }
     for entry in chat_bindings(false) {
-        if entry.label == label || (letter is .Some(key) && key == entry.action) { return entry.action.clone() }
+        if entry.label == label || (letter is .Some(key) && key == entry.physical) { return entry.physical.clone() }
     }
     fail .InvalidSettings
 }
 
 priv fn parse_keys(json: str, wsl: bool) -> Keybindings fails { StorageError } {
-    let entries = chat_bindings(wsl)
+    let defaults = chat_bindings(wsl)
+    let entries: Vec<Keybinding> = []
+    let assigned: Vec<tui.Key> = []
     let seen = Set.new<str>()
     let cursor = std.json.Cursor.new(json)
     while (cursor.next_field() ?? fail .InvalidSettings) is .Some(field) {
         let name = field.key_str() ?? fail .InvalidSettings
         let label = field.value.decode<str>() ?? fail .InvalidSettings
         if !seen.insert(name.clone()) { fail .InvalidSettings }
-        for entry in mut entries {
+        let physical = physical_key(label)?
+        if assigned.contains(physical) { fail .InvalidSettings }
+        assigned.push(physical.clone())
+        for entry in defaults {
             if entry.name != name { continue }
-            entry.physical = physical_key(label)?
-            entry.label = label.clone()
+            entries.push(Keybinding { name: name.clone(), action: entry.action.clone(), physical, label: label.clone() })
             break
         } else { fail .InvalidSettings }
     }
     if !cursor.at_end() { fail .InvalidSettings }
-    // Validate the final table so swaps work in either order.
-    for i in 0..entries.len() {
-        for j in 0..i {
-            if entries[i].physical == entries[j].physical { fail .InvalidSettings }
+    for entry in move defaults {
+        if seen.contains(entry.name) { continue }
+        if assigned.contains(entry.physical) {
+            if entry.action is .Shortcut(_) { continue }
+            fail .InvalidSettings
         }
+        entries.push(move entry)
     }
     Keybindings { wsl, entries }
 }
@@ -96,7 +112,15 @@ priv fn use_chat_keys(app: App) -> bool {
     app.chat.screen is .Chat && (app.chat.working.is_empty() || app.chat.session.busy())
 }
 
+priv fn picker_screen(screen: Screen) -> bool {
+    screen is .Models | .ScopedModels | .ModelDefaults | .Thinking | .ModelThinking
+}
+
 priv fn bound_key(app: App, key: tui.Key) -> tui.Key {
+    if key is .Shortcut(label) && app.chat.screen != .ScopedModels {
+        if label == "Ctrl+A" { return .Home }
+        if label == "Alt+Up" { return bound_key(app, .TakeQueue) }
+    }
     if !use_chat_keys(app) { return key.clone() }
     // Only chat aliases Ctrl+Q to Alt+Enter. Hidden input accepts Alt+Enter.
     if key is .CtrlQ { return bound_key(app, .AltEnter) }
@@ -110,7 +134,7 @@ priv fn bound_key(app: App, key: tui.Key) -> tui.Key {
         if entry.physical == key { return entry.action.clone() }
         if entry.action == key { replaced = true }
     }
-    if replaced { return .Shortcut("") }
+    if replaced || key is .Shortcut(_) { return .Shortcut("") }
     key.clone()
 }
 
@@ -118,6 +142,13 @@ priv fn key_label(app: App, key: tui.Key) -> str {
     if key is .Escape { return "Esc" }
     if key is .CtrlD { return "Ctrl+D" }
     if !use_chat_keys(app) {
+        if key is .Shortcut(label) {
+            if picker_screen(app.chat.screen) && label == "Ctrl+S" { return label.clone() }
+            if app.chat.screen is .ScopedModels && (label == "Ctrl+A" || label == "Ctrl+X" || label == "Ctrl+P" || label == "Alt+Up" || label == "Alt+Down") {
+                return label.clone()
+            }
+            return ""
+        }
         for entry in chat_bindings(app.keys.wsl) {
             if entry.action == key { return entry.label.clone() }
         }

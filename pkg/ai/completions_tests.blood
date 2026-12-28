@@ -64,9 +64,30 @@ test "completions applies provider thinking fields and tool mode" {
     assert document(budget)?.get_field("reasoning_effort")?.is_none()
 }
 
+test "completions uses explicit switches, budgets and mapped effort fields" {
+    let qwen = provider("qwen-token-plan")?.model("qwen3.6-plus")?
+    let off = completions_body(qwen, [], [], .Some(.Off), .Single)?
+    assert !document(off)?.field("enable_thinking")?.as_bool()?
+    assert document(off)?.opt_field("thinking_budget")?.is_none()
+    let minimal = completions_body(qwen, [], [], .Some(.Minimal), .Single)?
+    assert document(minimal)?.field("thinking_budget")?.as_u64()? == 1024
+    let deepseek = provider("deepseek")?.model("deepseek-flash")?
+    let disabled = completions_body(deepseek, [], [], .Some(.Off), .Single)?
+    assert document(disabled)?.field("thinking")?.field("type")?.as_str()? == "disabled"
+    assert document(disabled)?.opt_field("reasoning_effort")?.is_none()
+    let max = completions_body(deepseek, [], [], .Some(.Max), .Single)?
+    assert document(max)?.field("reasoning_effort")?.as_str()? == "max"
+    let router = provider("openrouter")?.model("particle-ai/particle-1")?
+    let none = completions_body(router, [], [], .Some(.Off), .Single)?
+    assert document(none)?.field("reasoning")?.field("effort")?.as_str()? == "none"
+    let flat = provider("cerebras")?.model("inkling-2-small")?
+    let low = completions_body(flat, [], [], .Some(.Minimal), .Single)?
+    assert document(low)?.field("reasoning_effort")?.as_str()? == "minimal"
+}
+
 test "completions waits for DONE after a tool finish and reads trailing usage" {
     let s = Stream { previewing: true }
-    completions_event(mut s, "", r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"private","content":null},"finish_reason":null}]}"#)?
+    completions_event(mut s, "", r#"{"model":"actual/model","choices":[{"delta":{"role":"assistant","reasoning_content":"private","content":null},"finish_reason":null}]}"#)?
     completions_event(mut s, "", r#"{"choices":[{"delta":{"content":"Hi","tool_calls":[{"index":1,"id":"b","function":{"name":"second","arguments":"{"}},{"index":0,"id":"a","function":{"name":"first","arguments":"{"}}]}}]}"#)?
     completions_event(mut s, "", r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"k\":1}"}},{"index":1,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#)?
     assert s.preview == "Hi" && s.result.is_none()
@@ -74,6 +95,7 @@ test "completions waits for DONE after a tool finish and reads trailing usage" {
     completions_event(mut s, "", r#"{"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11,"prompt_cache_hit_tokens":4}}"#)?
     completions_event(mut s, "", " [DONE]\n")?
     let reply = s.result.take() ?? fail Error.InvalidResponse
+    assert reply.response_model == .Some("actual/model")
     assert reply.text == "Hi" && reply.calls.len() == 2
     assert reply.calls[0] == Call { call_id: "a", name: "first", arguments: r#"{"k":1}"# }
     assert reply.calls[1] == Call { call_id: "b", name: "second", arguments: "{}" }

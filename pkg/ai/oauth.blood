@@ -6,6 +6,8 @@ priv const REDIRECT: str = "http://localhost:1455/auth/callback"
 /// Keep this value private while the browser is open. Only the URL goes to the browser.
 pub struct Login {
     pub url: str
+    priv provider: Provider
+    priv redirect: str
     priv state: str
     priv verifier: str
 }
@@ -17,14 +19,25 @@ priv fn form(value: str) -> str {
 }
 
 pub fn begin_login() -> Login needs { std.sys.Random } fails { Error } {
+    Provider.OpenAICodex.begin_login()?
+}
+
+pub fn Provider.begin_login(provider: Provider) -> Login needs { std.sys.Random } fails { Error } {
+    if !provider.supports_account() { fail .WrongCredential }
     let verifier = std.enc.base64_str(std.sys.Random.bytes(32) ?? fail .RandomFailed, .UrlNoPad)
     let state = std.enc.base64_str(std.sys.Random.bytes(16) ?? fail .RandomFailed, .UrlNoPad)
     let challenge = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    if provider is .OpenRouter {
+        let redirect = "http://localhost:1455/openrouter/callback"
+        let url = "https://openrouter.ai/auth?callback_url=${form(redirect)}&key_label=bd"
+        url.push("&code_challenge=$challenge&code_challenge_method=S256&state=$state")
+        return Login { url, provider, redirect, state, verifier }
+    }
     let url = "https://auth.openai.com/oauth/authorize?response_type=code&client_id=$CLIENT_ID"
     url.push("&redirect_uri=${form(REDIRECT)}&scope=openid+profile+email+offline_access")
     url.push("&code_challenge=$challenge&code_challenge_method=S256&state=$state")
     url.push("&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=bd")
-    Login { url, state, verifier }
+    Login { url, provider, redirect: REDIRECT.clone(), state, verifier }
 }
 
 priv fn unform(value: str) -> str fails { Error } {
@@ -34,12 +47,12 @@ priv fn unform(value: str) -> str fails { Error } {
 }
 
 priv fn callback_code(login: Login, callback: str) -> str fails { Error } {
-    if !callback.starts_with("$REDIRECT?") || callback.contains("#") || !visible(callback) {
+    if !callback.starts_with("${login.redirect}?") || callback.contains("#") || !visible(callback) {
         fail .InvalidCallback
     }
     let code = ""
     let matched = false
-    for pair in callback[REDIRECT.len() + 1..callback.len()].clone().split("&") {
+    for pair in callback[login.redirect.len() + 1..].clone().split("&") {
         let eq = pair.find("=") ?? fail .InvalidCallback
         let name = unform(pair[0..eq])?
         let value = unform(pair[eq + 1..pair.len()])?
@@ -82,7 +95,7 @@ priv fn account_id(access: str) -> str fails { Error } {
     claims.auth.chatgpt_account_id.clone()
 }
 
-priv fn exchange(body: str) -> Credential needs { Transport, std.sys.Clock } fails { Error } {
+priv fn codex_exchange(body: str) -> Credential needs { Transport, std.sys.Clock } fails { Error } {
     let raw = post_text(Request {
         url: "https://auth.openai.com/oauth/token"
         headers: ["Content-Type: application/x-www-form-urlencoded"]
@@ -97,28 +110,37 @@ priv fn exchange(body: str) -> Credential needs { Transport, std.sys.Clock } fai
         refresh: token.refresh_token.clone()
         expires: now + token.expires_in * 1000
     }
-    validate(credential) ?? fail .InvalidToken
+    Provider.OpenAICodex.check_credential(credential) ?? fail .InvalidToken
     credential
 }
 
 priv fn login_with(login: Login, callback: str) -> Credential needs { Transport, std.sys.Clock } fails { Error } {
     let code = callback_code(login, callback)?
+    if login.provider is .OpenRouter { return openrouter_exchange(code, login.verifier)? }
+    if !(login.provider is .OpenAICodex) { fail .WrongCredential }
     let body = "grant_type=authorization_code&code=${form(code)}&code_verifier=${login.verifier}"
-    body.push("&redirect_uri=${form(REDIRECT)}")
-    exchange(body)?
+    body.push("&redirect_uri=${form(login.redirect)}")
+    codex_exchange(body)?
 }
 
 pub fn finish_login(login: Login, callback: str) -> Credential needs { std.sys.Process, std.sys.Clock } fails { Error } {
     provide { Curl } { login_with(login, callback)? }
 }
 
-priv fn refresh_with(credential: Credential) -> Credential needs { Transport, std.sys.Clock } fails { Error } {
-    let .OAuth { refresh, .. } = credential else { fail .WrongCredential }
-    validate(credential)?
-    exchange("grant_type=refresh_token&refresh_token=${form(refresh)}")?
+priv fn refresh_with(provider: Provider, credential: Credential) -> Credential needs { Transport, std.sys.Clock } fails { Error } {
+    if !(provider is .OpenAICodex) { fail .WrongCredential }
+    let .OAuth { refresh, account_id, .. } = credential else { fail .WrongCredential }
+    provider.check_credential(credential)?
+    let updated = codex_exchange("grant_type=refresh_token&refresh_token=${form(refresh)}")?
+    if !(updated is .OAuth { account_id: id, .. } && id == account_id) { fail .InvalidToken }
+    updated
+}
+
+pub fn Provider.refresh(provider: Provider, credential: Credential) -> Credential needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    provide { Curl } { refresh_with(provider, credential)? }
 }
 
 /// Persist the returned record, including the rotated refresh token.
 pub fn refresh(credential: Credential) -> Credential needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    provide { Curl } { refresh_with(credential)? }
+    Provider.OpenAICodex.refresh(credential)?
 }

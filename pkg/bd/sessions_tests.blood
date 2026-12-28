@@ -115,8 +115,10 @@ test "resuming by ID continues only the selected journal and never falls back to
         let original = std.sys.Fs.read_text(other)?
 
         let resumed = App { dir: app.dir.clone(), config_path: app.config_path.clone(), settings: app.settings.clone() }
-        assert (try resume_by_id(mut resumed, id)) is .Err(.LoginRequired)
-        assert resumed.chat.sent.is_empty() && resume_command(resumed).is_none()
+        resume_by_id(mut resumed, id)?
+        assert resumed.chat.sent == ["first"] && resumed.binding.is_none() && resumed.chat.transcript.contains("/model")
+        assert resumed.chat.session.next() is .Idle && resumed.chat.job.is_none()
+        save_login(app.dir, app.settings, fake_key())?
         resumed.binding = app.binding
         resumed.cwd = "/elsewhere"
         let first = std.sys.Fs.read_text(path)?
@@ -203,9 +205,7 @@ test "/resume restores idle history and appends only new messages" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
-        let app = sample_app()
-        app.dir = open_dir(home.path())?
-        app.config_path = app.dir.clone()
+        let app = compaction_app(home.path())?
         assert !has_saved_chat(app)
         let root = "${app.dir}/sessions"
         std.sys.Fs.create_dir_mode(root, 0o700)?
@@ -509,9 +509,7 @@ test "/resume lists UUIDv7 and legacy journals and appends to the selected legac
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
-        let app = sample_app()
-        app.dir = open_dir(home.path())?
-        app.config_path = app.dir.clone()
+        let app = compaction_app(home.path())?
         let root = "${app.dir}/sessions"
         submit(mut app, "Recent chat", false)
         app.chat.session.reply(ai.Completion { text: "done", usage: .None })
@@ -539,13 +537,16 @@ test "/resume lists UUIDv7 and legacy journals and appends to the selected legac
         on_key(mut app, .Enter)
         assert app.chat.journal.name == legacy && app.chat.journal.file == file && app.chat.sent == ["Legacy chat"]
         assert resume_command(app) == .Some("bd -r q3J9Xk_2mN8vL0aBcD-eFg")
+        save_session(mut app)
+        assert std.sys.Fs.read_text("$root/$legacy")? == original && app.binding.is_some()
         submit(mut app, "continue", false)
         provide { UnavailableRandom } { save_session(mut app) }
         assert std.sys.Fs.lstat("$root/$legacy")?.file_id() == file
         let updated = std.sys.Fs.read_text("$root/$legacy")?
         let lines = updated.lines()
-        assert updated.starts_with(original) && lines.len() == 3
-        assert std.json.decode<SessionEntry>(lines[2])? is .Message { role: .User, content, .. } && content == "continue"
+        assert updated.starts_with(original) && lines.len() == 4
+        assert std.json.decode<SessionEntry>(lines[2])? is .Selection { choice } && choice == current_choice(app)
+        assert std.json.decode<SessionEntry>(lines[3])? is .Message { role: .User, content, .. } && content == "continue"
         assert std.sys.Fs.read_text(recent)? == untouched && std.sys.Fs.list(root)?.len() == 2
         submit(mut app, "/new", false)
         resume_by_id(mut app, "q3J9Xk_2mN8vL0aBcD-eFg")?
@@ -597,7 +598,7 @@ priv fn recovery_read(i: u64) -> ai.Call {
 }
 
 priv fn oversized_session(home: str, kind: OversizedResults) -> App
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { StorageError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc } fails { StorageError } {
     save_login(open_dir(home)?, sample_app().settings, fake_key())?
     let app = open_recovery_app(home)?
     submit(mut app, "inspect", false)

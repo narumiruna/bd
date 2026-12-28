@@ -59,17 +59,20 @@ priv struct MistralBody {
 }
 
 priv fn mistral_reasoning(mut body: MistralBody, model: Model, effort: Option<Effort>) fails { std.json.Bad } {
+    let .Some(level) = effort else { return }
     if !model.reasoning { return }
     let .Some(levels) = std.json.Cursor.new(model.compat).opt_field("thinkingLevelMap")? else {
-        if effort.is_some() { body.prompt_mode = "reasoning" }
+        if level != .Off { body.prompt_mode = "reasoning" }
         return
     }
-    body.reasoning_effort = match effort {
-        .None => levels.opt_str("off")? ?? ""
-        .Some(.Low) => levels.opt_str("low")? ?? levels.opt_str("medium")? ?? "high"
-        .Some(.Medium) => levels.opt_str("medium")? ?? "high"
-        .Some(.High) => levels.opt_str("high")? ?? "high"
-        .Some(.Xhigh) => levels.opt_str("xhigh")? ?? levels.opt_str("max")? ?? "high"
+    body.reasoning_effort = match level {
+        .Off => levels.opt_str("off")? ?? ""
+        .Minimal => levels.opt_str("minimal")? ?? levels.opt_str("low")? ?? "high"
+        .Low => levels.opt_str("low")? ?? levels.opt_str("medium")? ?? "high"
+        .Medium => levels.opt_str("medium")? ?? "high"
+        .High => levels.opt_str("high")? ?? "high"
+        .Xhigh => levels.opt_str("xhigh")? ?? levels.opt_str("max")? ?? "high"
+        .Max => levels.opt_str("max")? ?? "high"
     }
 }
 
@@ -244,6 +247,7 @@ priv fn mistral_event(mut s: Stream, name: str, data: str) fails { Error, std.js
     let doc = document(data)?
     if doc.opt_field("error")?.is_some() || doc.str_or("type", "")? == "error" { fail .ResponseFailed }
     if doc.opt_field("refusal")?.is_some() { fail .Refused }
+    capture_model(mut s, doc)
     let choices = doc.field("choices")?
     let first = choices.next_elem()?
     if s.result.is_some() {
@@ -252,6 +256,7 @@ priv fn mistral_event(mut s: Stream, name: str, data: str) fails { Error, std.js
         let result = s.result.take() ?? fail .InvalidResponse
         s.usage = .Some(mistral_usage(doc.field("usage")?)?)
         result.usage = s.usage
+        if result.response_model.is_none() { result.response_model = s.response_model.clone() }
         s.result = .Some(move result)
         return
     }

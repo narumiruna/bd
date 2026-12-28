@@ -1,0 +1,185 @@
+namespace bd_app
+
+priv fn metered_response(text: str, model: str, input: u64) -> ai.Completion {
+    ai.Completion {
+        text: text.clone(), response_model: .Some(model.clone())
+        usage: .Some(ai.Usage {
+            input_tokens: input, output_tokens: 2, total_tokens: .Some(input + 2)
+            input_tokens_details: .Some(ai.InputDetails { cached_tokens: .Some(4) })
+        })
+    }
+}
+
+priv fn metered_turn(mut app: App, prompt: str, response: ai.Completion) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    submit(mut app, prompt, false)
+    assert receive(mut app, .Model(response.clone())) is .Ok
+    schedule(mut app)
+    save_session(mut app)
+}
+
+test "journal selections use effective thinking and omit unchecked settings and local response aliases" {
+    let app = sample_app()
+    app.settings.thinking = .Some(.Max)
+    assert journal_choice(app).thinking == effective_thinking(app.settings)
+    app.settings.model = "http://localhost/callback?code=private"
+    assert journal_choice(app) == ModelChoice {}
+    app.settings.provider = "llama.cpp"
+    assert journal_choice(app) == ModelChoice {}
+    app.settings.model = "local-gguf"
+    record_usage(mut app, metered_response("hello", "untrusted-router-value", 10), false)
+    assert app.chat.journal.usage.by_model.get("llama.cpp/unknown")?.tokens == 12
+}
+
+test "selection changes are idle journal events and tree and fork restore usage only on the selected path" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.settings.thinking = .Some(.Low)
+        let initial = current_choice(app)
+        let saved = load_settings(app.dir)?
+        let other = Settings { provider: "anthropic", model: "claude-opus-5-5" }
+        let key = ai.Credential.ApiKey { key: "sk-FAKE-private-second" }
+        save_login(app.dir, other, key, .None, false)?
+        metered_turn(mut app, "shared", metered_response("first", "gpt-4o", 10))
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        let file = "${app.dir}/sessions/$id.jsonl"
+        let next = ModelChoice { provider: other.provider.clone(), model: other.model.clone(), thinking: .Some(.High) }
+        apply_choice(mut app, next, false, .Some(identity(key)))
+        save_session(mut app)
+        save_session(mut app)
+        let prefix = std.sys.Fs.read_text(file)?
+        assert prefix.lines().len() == 4 && app.chat.session.history.len() == 3
+        assert !prefix.contains("sk-FAKE") && !prefix.contains("\"binding\":") && !prefix.contains("\"credential\":")
+        assert std.json.decode<SessionEntry>(prefix.lines()[3])? is .Selection { choice } && choice == next
+        let fresh = open_recovery_app(home.path())?
+        assert fresh.settings.provider == initial.provider && fresh.settings.model == initial.model
+        resume_by_id(mut fresh, id)?
+        assert current_choice(fresh) == next && fresh.binding == .Some(identity(key))
+        assert !fresh.chat.session.busy() && fresh.chat.job.is_none() && fresh.chat.sent == ["shared"]
+        metered_turn(mut fresh, "alternate", metered_response("second", other.model, 12))
+        let usage: view SessionUsage = fresh.chat.journal.usage
+        assert usage.total.requests == 2 && usage.total.tokens == 26 && usage.total.cached == 8
+        assert usage.by_model.get("openai/gpt-4o")?.input == 10 && usage.by_model.get("anthropic/claude-opus-5-5")?.input == 12
+        session_info(mut fresh)
+        assert fresh.chat.transcript.contains("Total · 2 requests") && fresh.chat.transcript.contains("26 tokens")
+        submit(mut fresh, "/tree", false)
+        assert fresh.menu.labels.len() == 4
+        fresh.menu.index = 1
+        on_key(mut fresh, .Enter)
+        assert current_choice(fresh) == initial && fresh.chat.journal.usage.total.tokens == 12
+        metered_turn(mut fresh, "new branch", metered_response("third", "gpt-5.4", 20))
+        let restored = reopen(fresh.dir)
+        assert restored.chat.sent == ["shared", "new branch"] && restored.chat.journal.usage.total.tokens == 34
+        submit(mut restored, "/fork", false)
+        on_key(mut restored, .Text("alternate"))
+        on_key(mut restored, .Enter)
+        assert current_choice(restored) == next && restored.chat.editor.text == "alternate"
+        assert restored.chat.sent == ["shared"] && restored.chat.journal.usage.total.tokens == 12
+        let child = restored.chat.journal.name.strip_suffix(".jsonl")?
+        assert child != id
+        resume_by_id(mut app, child)?
+        assert current_choice(app) == next && app.chat.journal.usage.total.tokens == 12
+        assert load_settings(app.dir)? == saved
+        remove_login(app.dir, .Anthropic, identity(key))?
+        let logged_out = open_recovery_app(home.path())?
+        resume_by_id(mut logged_out, child)?
+        assert logged_out.binding.is_none() && logged_out.chat.transcript.contains("/model")
+        submit(mut logged_out, "do not redirect", false)
+        assert logged_out.chat.sent == ["shared"] && !logged_out.chat.session.busy() && logged_out.chat.job.is_none()
+    }
+}
+
+test "completed retries, call batches and summaries count once without debug logging" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        submit(mut app, std.text.repeat("goal ", 100), false)
+        let answer = metered_response("", "gpt-4o", 10)
+        answer.calls = [recovery_read(0), recovery_read(1)]
+        assert receive(mut app, .Model(move answer), 2) is .Ok
+        app.chat.session.result("first")
+        app.chat.session.result("second")
+        let final_reply = metered_response("done", "sk-FAKE-http://localhost/callback?code=private", 20)
+        assert receive(mut app, .Model(move final_reply)) is .Ok
+        schedule(mut app)
+        save_session(mut app)
+        submit(mut app, "/compact", false)
+        let .Some(ticket) = app.chat.compact.active else { assert false; return }
+        let summary = metered_response("handoff", "gpt-5.4", 30)
+        finish_compaction(mut app, Summary { ticket: ticket.clone(), response: .Some(summary.clone()) })
+        finish_compaction(mut app, Summary { ticket: ticket.clone(), response: .Some(summary.clone()) })
+        assert app.chat.session.generation() == 1 && app.chat.journal.usage.total.requests == 3
+        save_session(mut app)
+        let text = std.sys.Fs.read_text("${app.dir}/sessions/${app.chat.journal.name}")?
+        assert !text.contains("sk-FAKE") && !text.contains("callback?code") && !std.sys.Fs.exists("${app.dir}/debug.log")?
+        let resumed = reopen(app.dir)
+        assert resumed.chat.journal.usage.total.requests == 3 && resumed.chat.journal.usage.total.summaries == 1
+        assert resumed.chat.journal.usage.total.tokens == 66 && resumed.chat.journal.usage.total.cached == 12
+        assert resumed.chat.journal.usage.by_model.get("openai/unknown")?.tokens == 22
+        assert resumed.chat.journal.usage.total.cost.is_none()
+        session_info(mut resumed)
+        assert resumed.chat.transcript.contains("cost unknown") && resumed.chat.transcript.contains("1 summary")
+        assert resumed.chat.session.history.len() == 7 && resumed.chat.session.next() is .Idle
+        submit(mut resumed, "/tree", false)
+        assert resumed.menu.labels.len() == 4
+        resumed.menu.index = 1
+        on_key(mut resumed, .Enter)
+        assert resumed.chat.journal.usage.total.tokens == 12 && resumed.chat.journal.usage.total.summaries == 0
+        assert resumed.chat.journal.usage.total.cost.is_some()
+    }
+}
+
+test "a completed but oversized summary has usage without a checkpoint or model history" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        metered_turn(mut app, "goal", metered_response("answer", "gpt-4o", 10))
+        manual_compact(mut app)
+        let .Some(ticket) = app.chat.compact.active else { assert false; return }
+        let reply = metered_response(std.text.repeat("large", 8192), "gpt-4o", 20)
+        finish_compaction(mut app, Summary { ticket, response: .Some(move reply) })
+        save_session(mut app)
+        save_session(mut app)
+        let restored = reopen(app.dir)
+        assert restored.chat.session.history.len() == 3 && restored.chat.session.generation() == 0
+        assert restored.chat.journal.usage.total.tokens == 34 && restored.chat.journal.usage.total.summaries == 1
+        assert restored.chat.journal.usage.total.cost.is_some() && !restored.chat.transcript.contains("large")
+    }
+}
+
+test "unknown legacy usage, cached writes and a retired selection never assume the startup model" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        let root = "${app.dir}/sessions"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let developer = r#"{"type":"message","role":"developer","content":"old","images":[]}"#
+        let user = r#"{"type":"message","role":"user","content":"hello","images":[]}"#
+        let reply = r#"{"type":"message","role":"assistant","content":"world","images":[]}"#
+        let usage = ai.Usage {
+            input_tokens: 10, output_tokens: 2, total_tokens: .None
+            input_tokens_details: .Some(ai.InputDetails { cached_tokens: .Some(4), cache_write_tokens: 3 })
+        }
+        let cp = std.json.encode(SessionEntry.Checkpoint { version: 1, generation: 1, boundary: 3, summary: "summary", usage: .Some(usage) })
+        let choice = ModelChoice { provider: "openai", model: "retired-snapshot", thinking: .Some(.High) }
+        let selection = std.json.encode(SessionEntry.Selection { choice })
+        let text = "$developer\n$user\n$reply\n$cp\n$selection\n"
+        let id = "q3J9Xk_2mN8vL0aBcD-eFg"
+        let path = "$root/$id.jsonl"
+        write_private(path, text)?
+        resume_by_id(mut app, id)?
+        assert app.binding.is_none() && app.chat.sent == ["hello"] && app.chat.transcript.contains("/model")
+        let totals = app.chat.journal.usage.by_model.get("unknown/unknown")?
+        assert totals.missing == 1 && totals.tokens == 12 && totals.writes == 3 && totals.cached == 4 && totals.cost.is_none()
+        assert app.chat.session.generation() == 1 && app.chat.session.history.len() == 3
+        save_session(mut app)
+        assert std.sys.Fs.read_text(path)? == text
+        std.sys.write_text(path, "$text{\"type\":\"selection\"")?
+        assert (try resume_by_id(mut app, id)) is .Err(.StorageUnavailable)
+        assert app.chat.journal.usage.total.tokens == 12 && app.chat.sent == ["hello"]
+    }
+}

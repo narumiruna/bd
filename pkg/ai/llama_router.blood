@@ -1,0 +1,145 @@
+namespace ai
+
+pub struct LlamaEntry {
+    pub id: str
+    pub status: str
+    pub source: str = ""
+    pub failed: bool = false
+    pub done: u64 = 0
+    pub total: u64 = 0
+}
+
+pub struct LlamaCatalog {
+    pub autoload: bool = false
+    pub entries: Vec<LlamaEntry> = []
+    pub models: Vec<Model> = []
+}
+
+priv fn llama_context(item: std.json.Cursor, status: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let trained = item.u64_or("context_length", 0)?
+    if item.opt_field("meta")? is .Some(meta) {
+        let runtime = meta.u64_or("n_ctx", 0)?
+        if runtime > 0 { return runtime }
+        trained = meta.u64_or("n_ctx_train", trained)?
+    }
+    if status.opt_field("args")? is .Some(args) {
+        let flags = args.decode<Vec<str>>()?
+        for i in 1..flags.len() {
+            if flags[i - 1] is "--ctx-size" | "-c" | "-ctx" {
+                let size = std.num.parse_u64(flags[i]) ?? continue
+                if size > 0 { return size }
+            }
+        }
+    }
+    if trained > 0 { trained } else { 128000 }
+}
+
+priv fn llama_progress(mut entry: LlamaEntry, progress: std.json.Cursor) fails { std.json.Bad, Error } {
+    if progress.kind()? != .Object { return }
+    let files = progress.opt_field("progress")? ?? progress
+    while files.next_field()? is .Some(file) {
+        if file.value.kind()? != .Object { continue }
+        let done = file.value.opt_u64("done")? ?? continue
+        let total = file.value.opt_u64("total")? ?? continue
+        if done > total || total > std.u64.MAX - entry.total { fail .InvalidResponse }
+        entry.done += done
+        entry.total += total
+    }
+}
+
+priv fn llama_loaded(status: str) -> bool { status == "loaded" || status == "sleeping" }
+
+priv fn llama_rank(entry: LlamaEntry) -> u64 {
+    let rank: u64 = if llama_loaded(entry.status) { 0 } else { 2 }
+    if entry.source == "hf cache" { rank += 1 }
+    rank
+}
+
+priv fn llama_catalog(raw: str, autoload: bool) -> LlamaCatalog fails { std.json.Bad, Error } {
+    let items = document(raw)?.field("data")?
+    let seen = Set.new<str>()
+    let chats = Map.new<str, Model>()
+    let result = LlamaCatalog { autoload }
+    while items.next_elem()? is .Some(item) {
+        let id = item.field("id")?.as_str()?
+        let status = item.field("status")?
+        let value = status.field("value")?.as_str()?
+        if !llama_id(id) || !seen.insert(id.clone()) || !visible(value) || value.len() > 32 { fail .InvalidResponse }
+        let source = match item.str_or("source", "")? {
+            "preset" => "preset"
+            "models_dir" => "models-dir"
+            "cache" => "hf cache"
+            _ => ""
+        }
+        let failed = status.bool_or("failed", false)?
+        let entry = LlamaEntry { id: id.clone(), status: value.clone(), source, failed }
+        if value == "downloading" && status.opt_field("progress")? is .Some(progress) {
+            llama_progress(mut entry, progress)?
+        }
+        result.entries.push(move entry)
+        if failed || !(llama_loaded(value) || (autoload && value == "unloaded")) { continue }
+        let images = false
+        if item.opt_field("architecture")? is .Some(arch) {
+            if arch.opt_field("output_modalities")? is .Some(output) && !output.decode<Vec<str>>()?.contains("text") { continue }
+            if arch.opt_field("input_modalities")? is .Some(input) {
+                let modes = input.decode<Vec<str>>()?
+                if !modes.contains("text") { continue }
+                images = modes.contains("image")
+            }
+        }
+        let model = llama_model(id, llama_context(item, status)?, images) ?? fail .InvalidResponse
+        chats.insert(move id, move model)
+    }
+    result.entries.sort_by { a, b =>
+        let left = llama_rank(a)
+        let right = llama_rank(b)
+        if left == right { a.id.cmp(b.id) } else { left.cmp(right) }
+    }
+    for entry in result.entries {
+        if chats.remove(entry.id) is .Some(model) { result.models.push(move model) }
+    }
+    result
+}
+
+priv fn llama_list_with(credential: Credential, reload: bool) -> LlamaCatalog needs { Transport } fails { Error } {
+    let path = if reload { "/models?reload=1" } else { "/models" }
+    let raw = post_text(llama_router(credential, path)?)?
+    let props = post_text(llama_router(credential, "/props")?) catch {
+        Error.Http { status: 404 } => "{}"
+        _ => ?
+    }
+    let config = document(props) ?? fail .InvalidResponse
+    let autoload = config.bool_or("models_autoload", false) ?? fail .InvalidResponse
+    llama_catalog(raw, autoload) ?? fail .InvalidResponse
+}
+
+pub fn llama_list(credential: Credential, reload: bool = false) -> LlamaCatalog needs { std.sys.Process } fails { Error } {
+    provide { Curl } { llama_list_with(credential, reload)? }
+}
+
+priv fn llama_action(credential: Credential, path: str, id: str) needs { Transport } fails { Error } {
+    if !llama_id(id) { fail .UnknownModel }
+    if path == "/models" && !llama_download_id(id) { fail .UnknownModel }
+    let raw = post_text(llama_router(credential, path, "{\"model\":${std.json.encode(id)}}")?)?
+    if raw.trim().is_empty() { return }
+    let result = document(raw) ?? fail .InvalidResponse
+    if (result.opt_field("error") ?? fail .InvalidResponse).is_some() || !(result.bool_or("success", true) ?? fail .InvalidResponse) {
+        fail .ResponseFailed
+    }
+}
+
+pub fn llama_load(credential: Credential, id: str) needs { std.sys.Process } fails { Error } {
+    provide { Curl } { llama_action(credential, "/models/load", id)? }
+}
+
+pub fn llama_unload(credential: Credential, id: str) needs { std.sys.Process } fails { Error } {
+    provide { Curl } { llama_action(credential, "/models/unload", id)? }
+}
+
+pub fn llama_cancel(credential: Credential, id: str) needs { std.sys.Process } fails { Error } {
+    llama_unload(credential, id)?
+}
+
+pub fn llama_download(credential: Credential, id: str) needs { std.sys.Process } fails { Error } {
+    provide { Curl } { llama_action(credential, "/models", id)? }
+}

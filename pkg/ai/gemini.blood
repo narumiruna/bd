@@ -50,13 +50,13 @@ priv struct GeminiCompat {
     thinking_level_map: Map<str, Option<str>> = Map.new()
 }
 
-priv fn gemini_level(compat: GeminiCompat, effort: Option<Effort>) -> str {
+priv fn gemini_level(compat: GeminiCompat, effort: Effort) -> str {
     let requested: u64 = match effort {
-        .None => 0
-        .Some(.Low) => 1
-        .Some(.Medium) => 2
-        .Some(.High) => 3
-        .Some(.Xhigh) => 4
+        .Off | .Minimal => 0
+        .Low => 1
+        .Medium => 2
+        .High => 3
+        .Xhigh | .Max => 4
     }
     let levels = ["minimal", "low", "medium", "high", "xhigh"]
     let fallback = "high"
@@ -79,14 +79,17 @@ priv struct GeminiThinking {
 }
 
 priv fn gemini_thinking(model: Model, compat: GeminiCompat, effort: Option<Effort>) -> Option<GeminiThinking> {
-    if !model.reasoning || effort.is_none() { return .None }
+    let .Some(level) = effort else { return .None }
+    if !model.reasoning { return .None }
     if compat.thinking_config == "level" {
-        return .Some(GeminiThinking { thinking_level: std.text.ascii_upper_str(gemini_level(compat, effort)) })
+        return .Some(GeminiThinking { thinking_level: std.text.ascii_upper_str(gemini_level(compat, level)) })
     }
-    let budget: i64 = match effort {
+    let budget: i64 = match level {
+        .Off => 0
         _ if !model.id.contains("2.5-") => -1
-        .Some(.Low) => 2048
-        .Some(.Medium) => 8192
+        .Minimal => if model.id.contains("2.5-flash-lite") { 512 } else { 128 }
+        .Low => 2048
+        .Medium => 8192
         _ => if model.id.contains("2.5-pro") { 32768 } else { 24576 }
     }
     .Some(GeminiThinking { thinking_budget: .Some(budget) })
@@ -291,6 +294,7 @@ priv fn gemini_event(mut s: Stream, name: str, data: str) fails { Error, std.jso
         fail .Refused
     }
     if s.result.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
+    capture_model(mut s, doc, "modelVersion")
     let finished = gemini_candidate(mut s, doc)?
     if doc.opt_field("usageMetadata")? is .Some(usage) {
         s.stage = .Usage

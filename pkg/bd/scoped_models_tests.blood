@@ -1,0 +1,72 @@
+namespace bd_app
+
+test "scoping supports filtered groups, provider toggles and stable cycle order" {
+    let app = sample_app()
+    app.picker = picker_fixture()?
+    show_models(mut app, .ScopedModels)
+    scope_action(mut app, .ClearAll)
+    assert app.chat.scope.is_empty() && app.menu.labels[0].starts_with("[ ]")
+    filter_models(mut app, .Text("openai/gpt-5.4-mini"))
+    scope_action(mut app, .Provider)
+    assert app.chat.scope == ["openai/gpt-5.4", "openai/gpt-5.4-mini"]
+    scope_action(mut app, .Up)
+    assert app.chat.scope == ["openai/gpt-5.4-mini", "openai/gpt-5.4"]
+    assert app.picker.visible[app.menu.index] == "openai/gpt-5.4-mini"
+    scope_action(mut app, .Down)
+    assert app.chat.scope == ["openai/gpt-5.4", "openai/gpt-5.4-mini"]
+    scope_action(mut app, .ClearAll)
+    assert app.chat.scope == ["openai/gpt-5.4"]
+    scope_action(mut app, .EnableAll)
+    assert app.chat.scope.len() == 2
+    scope_action(mut app, .Provider)
+    assert app.chat.scope.is_empty() && app.picker.cleared
+    scope_action(mut app, .Toggle)
+    assert app.chat.scope == ["openai/gpt-5.4-mini"]
+    filter_models(mut app, .KillStart)
+    scope_action(mut app, .EnableAll)
+    assert app.chat.scope.is_empty() && !app.picker.cleared && app.menu.labels[0].starts_with("[x]")
+    assert scoped_ids(app.picker.rows, app.chat.scope).len() == 4
+}
+
+test "a stale scope falls back to all available models until a selected provider returns" {
+    let picker = picker_fixture()?
+    let scope: Vec<str> = ["retired/missing", "azure/gpt-5.4"]
+    assert scoped_ids(picker.rows, scope) == ["azure/gpt-5.4"]
+    let logged_out = picker.rows.clone()
+    let _ = logged_out.remove("azure/gpt-5.4")
+    assert scoped_ids(logged_out, scope) == logged_out.keys_view().to_vec()
+    assert scoped_ids(picker.rows, scope) == ["azure/gpt-5.4"]
+}
+
+test "scope changes take effect before saving, restrict direct commands and cycle in both directions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        scoped_models_menu(mut app)
+        scope_action(mut app, .ClearAll)
+        filter_models(mut app, .Text("openai/gpt-5.4"))
+        for i in 0..app.picker.visible.len() {
+            if app.picker.visible[i] == "openai/gpt-5.4" { app.menu.index = i; break }
+        }
+        picker_select(mut app, false)
+        assert app.chat.scope == ["openai/gpt-5.4"] && load_settings(app.dir)?.enabled_models.is_empty()
+        app.chat.screen = .Chat
+        cycle_model(mut app, true)
+        assert app.settings.model == "gpt-5.4"
+        cycle_model(mut app, false)
+        assert app.settings.model == "gpt-5.4" && !app.chat.notice.is_empty()
+        select_model(mut app, "openai/gpt-5.4-mini")
+        assert app.chat.screen is .Models && app.menu.labels.is_empty()
+        app.chat.screen = .Chat
+        scoped_models_menu(mut app)
+        picker_select(mut app, true)
+        assert app.chat.screen is .ScopedModels && load_settings(app.dir)?.enabled_models == app.chat.scope
+        app.chat.scope = ["openai/gpt-5.4", "openai/gpt-4o", "openai/gpt-5.4-mini"]
+        app.chat.screen = .Chat
+        cycle_model(mut app, true)
+        assert app.settings.model == "gpt-5.4-mini"
+        cycle_model(mut app, false)
+        assert app.settings.model == "gpt-5.4" && load_settings(app.dir)?.enabled_models == ["openai/gpt-5.4"]
+    }
+}

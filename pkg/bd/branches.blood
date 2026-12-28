@@ -162,7 +162,6 @@ priv fn open_branches(mut app: App, screen: Screen) needs { std.sys.Fs } fails {
 }
 
 priv fn branch_menu(mut app: App, screen: Screen) needs { std.sys.Fs } {
-    if app.binding.is_none() { return line(mut app, "  ! ", "Use /login to sign in first.") }
     if !has_session_input(app.chat) { return line(mut app, "  bd  ", "No messages in this session.") }
     if has_draft(app.chat) { app.chat.notice = "Review drafts and detach shell output first."; return }
     open_branches(mut app, screen) catch {
@@ -183,7 +182,6 @@ priv fn write_branch(mut app: App, move journal: Journal, record: str) -> Journa
 }
 
 priv fn fork_by_id(mut app: App, id: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StorageError } {
-    if app.binding.is_none() { fail .LoginRequired }
     let text = read_journal(app, chat_by_id(app, id)?)?
     let playback = replay_chat(app, session_path(decode_journal(text)?))?
     let journal = write_branch(mut app, Journal {}, text)?
@@ -192,25 +190,33 @@ priv fn fork_by_id(mut app: App, id: str) needs { std.sys.Fs, std.sys.Random, st
 }
 
 priv fn fork_prefix(app: App, mut path: Vec<SessionEntry>) -> str {
-    let first = session_entry(app, 0)
-    let text = "${std.json.encode(first)}\n"
+    let text = ""
+    let choice: Option<ModelChoice> = .None
     let leading_stops: u64 = 0
     for entry in move std.mem.take(mut path) {
         let copied = match move entry {
             .Queued { .. } | .Discard {} | .Branch { .. } => continue
-            .Message { role: .Developer, .. } if path.is_empty() => { leading_stops += 1; continue }
-            .Message { role, content, images, skill_command, attachment_at, peer, literal, .. } =>
-                SessionEntry.Message { role, content, images, skill_command, attachment_at, peer, literal }
-            .Checkpoint { version, generation, boundary, summary, usage } => {
-                if path.is_empty() || boundary <= leading_stops || version != 1 { continue }
-                SessionEntry.Checkpoint { version, generation, boundary: boundary - leading_stops, summary, usage }
+            .Selection { choice: initial } if text.is_empty() => {
+                choice = .Some(initial.clone())
+                path.push(.Selection { choice: initial })
+                continue
+            }
+            .Message { role: .Developer, .. } if text.is_empty() => { leading_stops += 1; continue }
+            .Message { role, content, images, skill_command, attachment_at, peer, literal, meter, .. } =>
+                SessionEntry.Message { role, content, images, skill_command, attachment_at, peer, literal, meter }
+            .Checkpoint { version, generation, boundary, summary, usage, meter } => {
+                if text.is_empty() || boundary <= leading_stops || version != 1 { continue }
+                SessionEntry.Checkpoint { version, generation, boundary: boundary - leading_stops, summary, usage, meter }
             }
             other => move other
+        }
+        if text.is_empty() {
+            let first = session_entry(app, 0, .None, choice.take())
+            text.push("${std.json.encode(first)}\n")
         }
         text.push("${std.json.encode(copied)}\n")
         path.push(move copied)
     }
-    if path.is_empty() { return "" }
     move text
 }
 

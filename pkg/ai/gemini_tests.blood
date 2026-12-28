@@ -60,8 +60,27 @@ test "Gemini keeps normalized IDs unique for parallel calls and their results" {
     }
 }
 
+test "Gemini distinguishes minimal budgets, disabled thinking and named levels" {
+    let google = provider("google")?
+    let flash = google.model("gemini-2.5-flash")?
+    let off = gemini_body(flash, [], [], .Some(.Off), .Single)?
+    assert document(off)?.field("generationConfig")?.field("thinkingConfig")?.field("thinkingBudget")?.as_u64()? == 0
+    let minimal = gemini_body(flash, [], [], .Some(.Minimal), .Single)?
+    assert document(minimal)?.field("generationConfig")?.field("thinkingConfig")?.field("thinkingBudget")?.as_u64()? == 128
+    let lite = google.model("gemini-2.5-flash-lite")?
+    let budget = gemini_body(lite, [], [], .Some(.Minimal), .Single)?
+    assert document(budget)?.field("generationConfig")?.field("thinkingConfig")?.field("thinkingBudget")?.as_u64()? == 512
+    for id in ["google", "google-vertex"] {
+        let model = provider(id)?.model("gemini-3-flash-preview")?
+        let named = gemini_body(model, [], [], .Some(.Minimal), .Single)?
+        let config = document(named)?.field("generationConfig")?.field("thinkingConfig")?
+        assert config.field("thinkingLevel")?.as_str()? == "MINIMAL"
+    }
+}
+
 test "Gemini 2.5 Pro leaves the default thinking budget dynamic" {
     let model = provider("google")?.model("gemini-2.5-pro")?
+    assert !model.efforts.contains(.Off)
     let body = gemini_body(model, [], [], .None, .Single)?
     assert document(body)?.field("generationConfig")?.opt_field("thinkingConfig")?.is_none()
     let low = gemini_body(model, [], [], .Some(.Low), .Single)?
@@ -85,11 +104,12 @@ priv fn gemini_feed(mut s: Stream, data: str) fails { Error } {
 
 test "Gemini suppresses thoughts and waits for STOP before releasing calls and token counts" {
     let s = Stream { previewing: true }
-    gemini_feed(mut s, r#" {"candidates":[{"content":{"parts":[{"thought":true,"text":"hidden"},{"text":"hi","thoughtSignature":"abcd"},{"functionCall":{"name":"read","args":{"path":"a"}}}]}}]}"#)?
+    gemini_feed(mut s, r#" {"modelVersion":"gemini-actual","candidates":[{"content":{"parts":[{"thought":true,"text":"hidden"},{"text":"hi","thoughtSignature":"abcd"},{"functionCall":{"name":"read","args":{"path":"a"}}}]}}]}"#)?
     assert s.preview == "hi" && s.result.is_none() && !s.calls.get(0)?.complete
     gemini_feed(mut s, r#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":3,"candidatesTokenCount":2,"thoughtsTokenCount":4,"totalTokenCount":16}}"#)?
     assert (try gemini_feed(mut s, r#"{"candidates":[{"content":{"parts":[{"text":"late"}]}}]}"#)) is .Err(.InvalidResponse)
     let result = s.result.take() ?? fail Error.InvalidResponse
+    assert result.response_model == .Some("gemini-actual")
     assert result.text == "hi" && result.calls.len() == 1
     assert result.calls[0] == Call { call_id: "gemini_0", name: "read", arguments: r#"{"path":"a"}"# }
     assert result.usage == .Some(Usage { input_tokens: 10, output_tokens: 6, total_tokens: .Some(16),

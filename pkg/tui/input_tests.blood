@@ -42,7 +42,7 @@ test "a paste arriving after Escape cancelled a field cannot enter the next fiel
 test "keyboard maps line editing and control keys, with just one Enter for CRLF" {
     let k = Keyboard {}
     let bytes: Vec<u8> = [1, 5, 8, 127, 21, 3, 4, 13]
-    assert k.feed(bytes) == [Key.Home, .End, .Backspace, .Backspace, .KillStart, .Interrupt, .CtrlD, .Enter]
+    assert k.feed(bytes) == [Key.Shortcut("Ctrl+A"), .End, .Backspace, .Backspace, .KillStart, .Interrupt, .CtrlD, .Enter]
     assert k.feed("\n\n") == [Key.ShiftEnter]
     assert k.feed("\r\n\n\r") == [Key.Enter, .ShiftEnter, .Enter]
     assert k.feed("\x0f") == [Key.ToggleTools]
@@ -110,7 +110,7 @@ test "Shift Enter decodes across reads in CSI u and modifyOtherKeys" {
 
 test "keyboard disambiguation preserves Ctrl shortcuts" {
     let k = Keyboard.new()
-    assert k.feed("\x1b[97;5u\x1b[101;5u\x1b[117;5u") == [Key.Home, .End, .KillStart]
+    assert k.feed("\x1b[97;5u\x1b[101;5u\x1b[117;5u") == [Key.Shortcut("Ctrl+A"), .End, .KillStart]
     assert k.feed("\x1b[99;5u\x1b[100;5u\x1b[111;5u") == [Key.Interrupt, .CtrlD, .ToggleTools]
 }
 
@@ -158,11 +158,49 @@ test "queue aliases consume Alt prefixes across reads without emitting Escape" {
     let k = Keyboard.new()
     assert k.feed("\x11\x1bq\x1b\r") == [Key.CtrlQ, .TakeQueue, .AltEnter]
     assert k.feed("\n\x1b\n") == [Key.AltEnter]
-    for input in ["\x1bq", "\x1b[1;3A", "\x1b[57352;3u", "\x1b[113;67u", "\x1b[27;3;113~"] { split_key(input, .TakeQueue) }
+    for input in ["\x1bq", "\x1b[113;67u", "\x1b[27;3;113~"] { split_key(input, .TakeQueue) }
     split_key("\x1b\r", .AltEnter)
     for input in ["\x1b[113;5u", "\x1b[27;5;113~"] { split_key(input, .CtrlQ) }
     assert k.feed("\x1b[1;3:2A\x1b[1;3:3A\x1b[113;3:3u\x1b[113;5:2u").is_empty()
     assert k.feed("\x1b!\x1b?\x1b[1;8A").is_empty()
+}
+
+test "model shortcuts keep their physical labels in legacy, Kitty and modifyOtherKeys input" {
+    let k = Keyboard.new()
+    let inputs: Vec<(str, u64, str)> = [
+        ("\x01", 97, "Ctrl+A"), ("\x0c", 108, "Ctrl+L"), ("\x10", 112, "Ctrl+P")
+        ("\x13", 115, "Ctrl+S"), ("\x18", 120, "Ctrl+X")
+    ]
+    for (raw, code, label) in inputs {
+        assert Key.letter_chord(label) == .Some(.Shortcut(label.clone()))
+        assert k.feed(raw) == [Key.Shortcut(label.clone())]
+        split_key("\x1b[$code;5u", .Shortcut(label.clone()))
+        split_key("\x1b[27;5;$code~", .Shortcut(label.clone()))
+    }
+    for input in ["\x1bp", "\x1b[112;3u", "\x1b[27;3;112~"] { split_key(input, .Shortcut("Alt+P")) }
+    for input in ["\x1b[112;6u", "\x1b[112:80;198:1u", "\x1b[27;6;112~", "\x1b[27;6;80~"] {
+        split_key(input, .Shortcut("Shift+Ctrl+P"))
+    }
+    for input in ["\x1b[Z", "\x1b[1;2Z", "\x1b[9;2u", "\x1b[27;2;9~"] { split_key(input, .Shortcut("Shift+Tab")) }
+    for input in ["\x1b[1;3A", "\x1b[57352;3u"] { split_key(input, .Shortcut("Alt+Up")) }
+    for input in ["\x1b[1;3B", "\x1b[57353;67u"] { split_key(input, .Shortcut("Alt+Down")) }
+    assert Key.letter_chord("Ctrl+Shift+P") == .Some(.Shortcut("Shift+Ctrl+P"))
+    assert Key.letter_chord("Shift+Ctrl+P") == .Some(.Shortcut("Shift+Ctrl+P"))
+    assert Key.letter_chord("Ctrl+Shift+L").is_none()
+}
+
+test "coalesced model shortcuts preserve adjacent text and do not replay paste, repeat or release" {
+    let k = Keyboard.new()
+    let chords = "\x0c\x10\x1bp\x1b[112;6u\x1b[Z\x13"
+    assert k.feed("abc${chords}界") == [
+        Key.Text("abc"), .Shortcut("Ctrl+L"), .Shortcut("Ctrl+P"), .Shortcut("Alt+P")
+        .Shortcut("Shift+Ctrl+P"), .Shortcut("Shift+Tab"), .Shortcut("Ctrl+S"), .Text("界")
+    ]
+    assert k.feed("\x1b[200~${chords}\x01\x18\x1b[1;3B\x1b[201~") == [Key.Paste("${chords}\x01\x18\x1b[1;3B")]
+    for event in [2u64, 3] {
+        assert k.feed("\x1b[112;6:${event}u\x1b[9;2:${event}u\x1b[115;5:${event}u\x1b[112;3:${event}u").is_empty()
+        assert k.feed("\x1b[1;3:${event}B\x1b[57352;3:${event}u\x1b[1;2:${event}Z").is_empty()
+    }
 }
 
 test "editing and external shortcuts share raw and extended encodings" {

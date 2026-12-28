@@ -4,12 +4,14 @@ priv enum Job {
     Model { model: ai.Model, effort: Option<ai.Effort>, input: Vec<ai.Item>, tools: Vec<ai.Tool>, binding: Option<[u8; 32]>, approval: coding_agent.Approval }
     Tool { call: ai.Call, approval: coding_agent.Approval }
     Login { login: ai.Login, callback: str }
+    Router(RouterJob)
 }
 
 priv enum Reply {
     Model(ai.Completion)
     Tool(coding_agent.ToolResult)
     Login(Result<ai.Credential, ai.Error>)
+    Router(Result<RouterReply, ai.Error>)
     Storage(StorageError)
     Error(ai.StreamDiagnostic)
 }
@@ -54,6 +56,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
             .Tool(approval.run_with_skill(call, project, dir, skill))
         }
         .Login { login, callback } => .Login(try ai.finish_login(login, callback))
+        .Router(task) => .Router(try llama_work(task))
     }
 }
 
@@ -89,10 +92,12 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
             stop(mut app, reason)
             .Provider(failure.error)
         }
+        .Router(result) => llama_receive(mut app, move result)
         .Login(.Ok(credential)) => signed_in(mut app, credential)
         .Login(.Err(e)) => {
             let reason = match e {
-                .Http { status } => "OpenAI sign-in failed (HTTP $status). Check your account and try /login again."
+                .Http { status } => if app.key_provider is .OpenRouter { "OpenRouter sign-in failed (HTTP $status). Try /login again." }
+                    else { "OpenAI sign-in failed (HTTP $status). Check your account and try /login again." }
                 _ => explain(e)
             }
             stop(mut app, reason)
@@ -109,6 +114,7 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
             if response.calls.is_empty() && !response.text.is_empty() && app.chat.tab_turn.outcome is .None {
                 app.chat.tab_turn.outcome = .Answered
             }
+            record_usage(mut app, response, false)
             app.chat.session.reply(move response)
             app.chat.action_failed = false
             update_percent(mut app)
@@ -117,7 +123,7 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
         .Tool(result) => {
             let display = active ?? Activity { tool: "Tool", literal: "Tool" }
             if result.image.is_some() && (try active_provider(app)) is .Ok(provider) &&
-                (try provider.model(app.settings.model)) is .Ok(model) && !model.images {
+                (try selected_model(app, provider, app.settings.model, app.binding)) is .Ok(model) && !model.images {
                 result = coding_agent.ToolResult { status: .Error, output: "Error: The current model cannot accept images." }
             }
             if result.status == .Error && display.tool != "Read" { app.chat.action_failed = true }
@@ -175,7 +181,7 @@ priv fn schedule(mut app: App) {
                 stop(mut app, "Use /login to sign in.")
                 return
             }
-            let model = provider.model(app.settings.model) ?? {
+            let model = selected_model(app, provider, app.settings.model, app.binding) ?? {
                 stop(mut app, "Unknown model. Use /model to select another.")
                 return
             }

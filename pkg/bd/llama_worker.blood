@@ -1,0 +1,144 @@
+namespace bd_app
+
+priv enum RouterAction { List, Refresh, Load(str), Unload(str), Cancel(str), Download(str) }
+
+priv enum RouterJob {
+    Validate(ai.Credential)
+    Local { credential: ai.Credential, action: RouterAction }
+    Search(str)
+    Details(str)
+}
+
+priv enum RouterReply {
+    Validated { credential: ai.Credential, catalog: ai.LlamaCatalog }
+    Catalog(ai.LlamaCatalog)
+    Repos(Vec<ai.LlamaRepo>)
+    Details(ai.LlamaDetails)
+}
+
+priv fn llama_work(job: RouterJob) -> RouterReply needs { std.sys.Process } fails { ai.Error } {
+    match job {
+        .Validate(credential) => {
+            let catalog = ai.llama_list(credential)?
+            .Validated { credential: credential.clone(), catalog }
+        }
+        .Local { credential, action } => {
+            match action {
+                .Load(id) => ai.llama_load(credential, id)?
+                .Unload(id) => ai.llama_unload(credential, id)?
+                .Download(id) => ai.llama_download(credential, id)?
+                .Cancel(id) => {
+                    let current = ai.llama_list(credential)?
+                    for entry in current.entries {
+                        if entry.id == id && (entry.status is "loading" | "downloading") {
+                            ai.llama_cancel(credential, id)?
+                            break
+                        }
+                    }
+                }
+                .List | .Refresh => {}
+            }
+            .Catalog(ai.llama_list(credential, action is .Refresh)?)
+        }
+        .Search(query) => .Repos(ai.llama_search(query)?)
+        .Details(id) => .Details(ai.llama_details(id)?)
+    }
+}
+
+priv fn llama_storage(mut app: App, error: StorageError) {
+    app.chat.screen = .Chat
+    app.llama = Router {}
+    if error is .LoginRequired | .LoginChanged { detach_login(mut app, .LlamaCpp) }
+    let message = if error is .LoginRequired { "Configure the local router with /login llama.cpp." } else { storage_message(error) }
+    line(mut app, "  ! ", message)
+}
+
+priv fn llama_request(mut app: App, move action: RouterAction) needs { std.sys.Fs } {
+    let credential = bound_login(app.dir, .LlamaCpp, app.llama.binding) catch {
+        e => return llama_storage(mut app, e)
+    }
+    if !(action is .List | .Refresh) {
+        app.local_binding = .None
+        app.local_models.clear()
+    }
+    app.chat.screen = .Chat
+    app.chat.job = .Some(.Router(.Local { credential, action }))
+}
+
+priv fn llama_check(app: App) needs { std.sys.Fs } fails { StorageError } {
+    let current = saved_identity(app.dir, "llama.cpp")? ?? fail .LoginRequired
+    if app.llama.binding != .Some(current) { fail .LoginChanged }
+}
+
+priv fn llama_public(mut app: App, move job: RouterJob) needs { std.sys.Fs } {
+    llama_check(app) catch { e => return llama_storage(mut app, e) }
+    app.chat.screen = .Chat
+    app.chat.job = .Some(.Router(move job))
+}
+
+priv fn llama_error(mut app: App, error: ai.Error) {
+    let reason = match error {
+        .Http { status } => "HTTP $status"
+        .InvalidResponse => "invalid response"
+        .TransportFailed | .Timeout => "connection failed"
+        _ => "request failed"
+    }
+    match app.llama.page {
+        .Setup => {
+            app.chat.foreground = .Error
+            line(mut app, "  ! ", "Could not verify llama.cpp ($reason). Check the router and try /login llama.cpp again.")
+        }
+        .Search | .Results => {
+            line(mut app, "  ! ", "Public Hugging Face request failed ($reason). Check repository access or try another search.")
+            llama_search(mut app, reason)
+        }
+        _ => {
+            app.local_binding = .None
+            app.local_models.clear()
+            app.llama.page = .Retry
+            choose(mut app, .Llama, "llama.cpp · $reason", ["Retry · refresh status only", "Close"], 0)
+        }
+    }
+}
+
+priv fn llama_receive(mut app: App, move result: Result<RouterReply, ai.Error>) -> Outcome needs { std.sys.Fs } {
+    let login = app.llama.page is .Setup
+    let reply = match move result {
+        .Ok(value) => move value
+        .Err(e) => {
+            llama_error(mut app, e)
+            return .Provider(e)
+        }
+    }
+    if reply is .Validated { credential, .. } {
+        if !login || !(app.key_provider is .LlamaCpp) { return .Skipped }
+        let outcome = signed_in(mut app, credential)
+        if !(outcome is .Ok) { return outcome }
+        app.llama.binding = .Some(identity(credential))
+    } else if login { return .Skipped }
+    llama_check(app) catch {
+        e => { llama_storage(mut app, e); return .StorageError }
+    }
+    match move reply {
+        .Validated { catalog, .. } | .Catalog(catalog) => {
+            app.local_models = move catalog.models
+            app.local_binding = app.llama.binding
+            if login {
+                app.llama = Router {}
+                if app.local_models.is_empty() { line(mut app, "  login  ", "No chat models available. Manage models with /llama.") }
+            } else {
+                app.llama = Router { binding: app.local_binding, autoload: catalog.autoload, entries: move catalog.entries }
+                llama_manage(mut app)
+            }
+        }
+        .Repos(repos) => {
+            app.llama.repos = move repos
+            llama_results(mut app)
+        }
+        .Details(details) => {
+            app.llama.details = move details
+            llama_quants(mut app)
+        }
+    }
+    .Ok
+}
