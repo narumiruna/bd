@@ -255,22 +255,24 @@ priv fn mistral_event(mut s: Stream, name: str, data: str) fails { Error, std.js
         s.result = .Some(move result)
         return
     }
+    let reason = ""
+    if first is .Some(choice) {
+        if choices.next_elem()?.is_some() || (choice.opt_u64("index")? ?? 0) != 0 { fail .InvalidResponse }
+        if choice.opt_field("error")?.is_some() { fail .ResponseFailed }
+        if choice.opt_field("refusal")?.is_some() { fail .Refused }
+        reason = choice.opt_str("finish_reason")? ?? ""
+        match reason {
+            "length" | "model_length" => { s.stage = .ProviderIncomplete; fail .Incomplete }
+            "refusal" | "content_filter" => fail .Refused
+            "" | "stop" | "tool_calls" => {}
+            _ => fail .ResponseFailed
+        }
+        if choice.opt_field("delta")? is .Some(delta) { mistral_delta(mut s, delta)? }
+    }
     if doc.opt_field("usage")? is .Some(usage) {
         s.stage = .Usage
         s.usage = .Some(mistral_usage(usage)?)
     }
-    let .Some(choice) = first else { return }
-    if choices.next_elem()?.is_some() || (choice.opt_u64("index")? ?? 0) != 0 { fail .InvalidResponse }
-    if choice.opt_field("error")?.is_some() { fail .ResponseFailed }
-    if choice.opt_field("refusal")?.is_some() { fail .Refused }
-    let reason = choice.opt_str("finish_reason")? ?? ""
-    match reason {
-        "length" | "model_length" => { s.stage = .ProviderIncomplete; fail .Incomplete }
-        "refusal" | "content_filter" => fail .Refused
-        "" | "stop" | "tool_calls" => {}
-        _ => fail .ResponseFailed
-    }
-    if choice.opt_field("delta")? is .Some(delta) { mistral_delta(mut s, delta)? }
     if reason.is_empty() { return }
     if reason == "tool_calls" {
         s.stage = .ToolCall

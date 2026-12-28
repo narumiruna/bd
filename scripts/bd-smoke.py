@@ -799,8 +799,9 @@ def provider_round(t):
     t.expect("→ anthropic")
     t.send(ENTER)
     t.expect("anthropic API key (hidden)")
-    t.send("dummy-anthropic-secret\r")
+    t.send("dummy-anthropic-secret\rprivate-tail")
     t.expect("Select model · anthropic")
+    assert b"private-tail" not in t.transcript
     t.send("SONNET-4-6")
     t.expect("→ claude-sonnet-4-6")
     t.send(ENTER)

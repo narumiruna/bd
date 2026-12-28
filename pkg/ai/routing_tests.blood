@@ -79,6 +79,21 @@ test "chat routing uses canonical metadata and validates the same SSE in buffere
     }
 }
 
+test "explicit Mistral and Gemini stops take precedence over malformed usage" {
+    for (api, data, refused) in [
+        ("mistral-conversations", r#"{"usage":{},"choices":[{"finish_reason":"content_filter"}]}"#, true),
+        ("mistral-conversations", r#"{"usage":{},"choices":[{"finish_reason":"length"}]}"#, false),
+        ("google-generative-ai", r#"{"usageMetadata":{"promptTokenCount":-1},"candidates":[{"finishReason":"SAFETY"}]}"#, true),
+        ("google-vertex", r#"{"usageMetadata":{"totalTokenCount":"bad"},"candidates":[{"finishReason":"MAX_TOKENS"}]}"#, false)
+    ] {
+        let events = Events { stream: Stream { api: api.clone() } }
+        let outcome = try feed_events(mut events, sse(data))
+        if refused { assert outcome is .Err(.Refused) }
+        else { assert outcome is .Err(.Incomplete) && events.stream.stage == .ProviderIncomplete }
+        assert events.stream.result.is_none()
+    }
+}
+
 test "Anthropic and Mistral use neutral user turns for summaries and initial peer messages" {
     for (provider_id, model_id) in [("anthropic", "claude-sonnet-4-6"), ("mistral", "mistral-large-latest")] {
         let model = provider(provider_id)?.model(model_id)?

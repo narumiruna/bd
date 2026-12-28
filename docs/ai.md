@@ -155,7 +155,7 @@ A text event's explicit output index must agree with its item ID and type. Witho
 
 When `response.output_item.added` introduces a message with `status: "completed"` and `content: []`, the parser keeps it open for the first part. A later item snapshot or the final response must confirm the message before the parser returns text or tool calls. A completed message with content still fixes the part count immediately.
 
-If a text position or snapshot fails validation, the parser publishes no further text and cannot return a successful completion. It still checks the rejected event and later events for a provider stop, so callers can avoid retrying a refusal or cancellation.
+If an event fails validation, the parser publishes no further text and cannot return a successful completion. While the stream framing remains valid, it still checks the rejected event and later events for a provider stop. An explicit refusal or output limit takes precedence over malformed token counts so callers can avoid retrying the request.
 
 For a JSON boolean or a restricted set of strings, include the parameter name in `parameters` and specify its type in `types`:
 

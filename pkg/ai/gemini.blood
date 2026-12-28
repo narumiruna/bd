@@ -260,25 +260,11 @@ priv fn gemini_part(mut s: Stream, part: std.json.Cursor) fails { Error, std.jso
     })
 }
 
-priv fn gemini_event(mut s: Stream, name: str, data: str) fails { Error, std.json.Bad } {
-    s.stage = .Event
-    if name == "error" { fail .ResponseFailed }
-    let doc = document(data)?
-    if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
-    if doc.opt_field("promptFeedback")? is .Some(feedback) && feedback.opt_str("blockReason")?.is_some() {
-        s.stage = .Refusal
-        fail .Refused
-    }
-    if s.result.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
-    if doc.opt_field("usageMetadata")? is .Some(usage) {
-        s.stage = .Usage
-        s.usage = .Some(gemini_usage(usage.u64_or("promptTokenCount", 0)?, usage.u64_or("candidatesTokenCount", 0)?,
-            usage.u64_or("thoughtsTokenCount", 0)?, usage.opt_u64("cachedContentTokenCount")?, usage.opt_u64("totalTokenCount")?)?)
-    }
+priv fn gemini_candidate(mut s: Stream, doc: std.json.Cursor) -> bool fails { Error, std.json.Bad } {
     s.stage = .OutputItem
-    let .Some(candidates) = doc.opt_field("candidates")? else { return }
+    let .Some(candidates) = doc.opt_field("candidates")? else { return false }
     let items = candidates
-    let .Some(candidate) = items.next_elem()? else { return }
+    let .Some(candidate) = items.next_elem()? else { return false }
     if items.next_elem()?.is_some() || candidate.u64_or("index", 0)? != 0 { fail .InvalidResponse }
     let reason = candidate.str_or("finishReason", "")?
     match reason {
@@ -292,7 +278,26 @@ priv fn gemini_event(mut s: Stream, name: str, data: str) fails { Error, std.jso
         let blocks = parts
         while blocks.next_elem()? is .Some(part) { gemini_part(mut s, part)? }
     }
-    if reason == "STOP" {
+    reason == "STOP"
+}
+
+priv fn gemini_event(mut s: Stream, name: str, data: str) fails { Error, std.json.Bad } {
+    s.stage = .Event
+    if name == "error" { fail .ResponseFailed }
+    let doc = document(data)?
+    if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
+    if doc.opt_field("promptFeedback")? is .Some(feedback) && feedback.opt_str("blockReason")?.is_some() {
+        s.stage = .Refusal
+        fail .Refused
+    }
+    if s.result.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
+    let finished = gemini_candidate(mut s, doc)?
+    if doc.opt_field("usageMetadata")? is .Some(usage) {
+        s.stage = .Usage
+        s.usage = .Some(gemini_usage(usage.u64_or("promptTokenCount", 0)?, usage.u64_or("candidatesTokenCount", 0)?,
+            usage.u64_or("thoughtsTokenCount", 0)?, usage.opt_u64("cachedContentTokenCount")?, usage.opt_u64("totalTokenCount")?)?)
+    }
+    if finished {
         s.calls.for_each_mut { _, mut call => call.complete = true }
         finish_chat(mut s, "gemini")?
     }
