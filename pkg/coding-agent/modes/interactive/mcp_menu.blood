@@ -15,6 +15,7 @@ priv struct McpMenu {
     page: McpPage = .Servers
     changed: bool = false
     server: u64 = 0
+    edit: Option<(bool, McpExposure)> = .None
     signed_in: bool = false
     login: Option<mcp_client.Login> = .None
     callback: tui.Editor = tui.Editor.new()
@@ -82,6 +83,19 @@ priv fn mcp_reload(mut app: App) needs { std.sys.Fs } {
     request_reload(mut app)
 }
 
+priv fn mcp_apply_edit(mut app: App) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some((enabled, exposure)) = app.mcp_menu.edit.take() else { return false }
+    let selected = app.mcp_menu.server
+    mcp_reload(mut app)
+    if !(app.lifecycle is .Reload { .. }) { return true }
+    if (try mcp_update(app.dir, app.cwd, app.mcp.settings.servers[selected], enabled, exposure)) is .Err(e) {
+        app.lifecycle = .Running
+        app.chat.notice = if e is .InvalidSettings { "MCP settings unchanged. Check mcp.json and environment variables." }
+            else { MCP_STALE.clone() }
+    }
+    true
+}
+
 priv fn mcp_select(mut app: App) needs { std.sys.Fs } {
     let index = app.menu.index
     if app.mcp_menu.page is .Servers {
@@ -98,9 +112,8 @@ priv fn mcp_select(mut app: App) needs { std.sys.Fs } {
         let exposure = MCP_EXPOSURES[index]
         if app.mcp.settings.servers[selected].exposure == exposure { return mcp_back(mut app) }
         if !mcp_can_change(mut app) { return }
-        let server = app.mcp.settings.servers[selected]
-        mcp_update(app.dir, app.cwd, server, server.enabled, exposure) ?? return mcp_close_menu(mut app, MCP_STALE)
-        return mcp_reload(mut app)
+        app.mcp_menu.edit = .Some((app.mcp.settings.servers[selected].enabled, exposure))
+        return
     }
     let choices = mcp_choices(app.mcp.settings.servers[selected], app.mcp_menu.signed_in)
     let choice = choices.get_cloned(index) ?? return
@@ -113,7 +126,7 @@ priv fn mcp_select(mut app: App) needs { std.sys.Fs } {
     if !mcp_can_change(mut app) { return }
     let server = app.mcp.settings.servers[selected]
     match choice {
-        .Toggle => mcp_update(app.dir, app.cwd, server, !server.enabled, server.exposure) ?? return mcp_close_menu(mut app, MCP_STALE)
+        .Toggle => { app.mcp_menu.edit = .Some((!server.enabled, server.exposure)); return }
         .Reconnect => ()
         .SignIn => return mcp_show(mut app, .SigningIn)
         .SignOut => mcp_logout(app.dir, server) ?? return mcp_close_menu(mut app, "Cannot sign out. Check MCP credential storage.")

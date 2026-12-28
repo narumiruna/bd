@@ -126,6 +126,7 @@ test "/mcp saves only an explicit default selection, preserves overrides and rel
         on_key(mut app, .Down)
         on_key(mut app, .Down)
         on_key(mut app, .Enter)
+        assert mcp_apply_edit(mut app)
         assert app.lifecycle is .Reload { .. } && app.chat.screen is .Chat
         let next = mcp_load(app.dir, app.cwd)?
         assert next.servers[0].exposure == .Direct && mcp_exposure(next.servers[0], "private_record") == .Hidden
@@ -163,6 +164,7 @@ test "/mcp toggles the trusted project entry and refuses stale or invisible acti
             assert app.lifecycle is .Running && mcp_current(app)
             let _ = frame(mut app, 80, 24)
             on_key(mut app, .Enter)
+            assert mcp_apply_edit(mut app)
             assert app.lifecycle is .Reload { .. } && mcp_load(app.dir, app.cwd)?.servers[0].enabled != enabled
             assert read_private("${app.dir}/mcp.json")? == .Some(raw.clone())
         }
@@ -175,6 +177,54 @@ test "/mcp toggles the trusted project entry and refuses stale or invisible acti
         on_key(mut app, .Enter)
         assert app.lifecycle is .Running && app.chat.screen is .Chat && app.chat.notice.contains("/reload")
         assert std.sys.Fs.read_text("$project/mcp.json")? == stored && !mcp_load(app.dir, app.cwd)?.servers[0].project
+    }
+}
+
+test "/mcp checks the rest of the reload before saving a valid change" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let raw = r#"{"mcpServers":{"docs":{"command":"fixture","enabled":false}}}"#
+        let app = mcp_test_menu(home.path(), raw)?
+        write_private("${app.dir}/settings.json", "{}")?
+        mcp_test_actions(mut app)
+        on_key(mut app, .End)
+        on_key(mut app, .Enter)
+        assert mcp_apply_edit(mut app)
+        assert app.lifecycle is .Running && mcp_current(app) && app.chat.transcript.contains("Cannot reload settings")
+        assert read_private("${app.dir}/mcp.json")? == .Some(raw)
+    }
+}
+
+test "/mcp rejects an invalid Enable without invalidating another server's live tools" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let child = link_fixture(home.join("requests")?)?
+        defer child.abort()
+        let raw = r#"{"mcpServers":{
+            "off":{"command":"fixture","enabled":false,"env":{"KEY":"${FAKE_MISSING}"}},
+            "working":{"url":"BASE/working","exposure":"direct"}}}"#.replace("BASE", link_line(mut child)?)
+        let app = mcp_test_menu(home.path(), raw)?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        assert links.len() == 1
+        link_refresh(links[0], app.dir, app.config_path, deadline)?
+        assert mcp_collect(mut app, links) && app.mcp.catalog.tools.len() == 1
+        let offered = app.mcp.catalog.tools[0].clone()
+        mcp_test_actions(mut app)
+        on_key(mut app, .End)
+        assert app.menu.labels[app.menu.index] == "Enable server"
+        on_key(mut app, .Enter)
+        assert mcp_apply_edit(mut app)
+        assert app.chat.screen is .Chat && app.lifecycle is .Running && app.mcp.pending.is_none()
+        assert app.chat.notice.contains("unchanged") && !app.chat.notice.contains("FAKE")
+        assert read_private("${app.dir}/mcp.json")? == .Some(raw) && mcp_current(app)
+        assert !app.mcp.settings.servers[0].enabled && app.mcp.catalog.tools[0] == offered
+        let result = mcp_invoke(links[0], offered, r#"{"page":42}"#, app.dir, app.config_path, deadline)?
+        assert result.content.contains("index from /working")
     }
 }
 

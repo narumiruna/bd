@@ -108,21 +108,22 @@ priv fn mcp_refresh(dir: str, server: McpServer, token: mcp_client.OAuthToken, d
     updated
 }
 
-priv fn mcp_authorize(dir: str, server: McpServer, deadline: u64) -> mcp_client.Config
+priv fn mcp_access(dir: str, server: McpServer, deadline: u64, refresh: bool) -> (mcp_client.Config, str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     mcp_auth_check(deadline)?
     if !server.enabled || !server.problem.is_empty() { fail .InvalidConfig }
     let config = server.config.clone()
-    if !mcp_oauth_server(server) { return config }
+    if !mcp_oauth_server(server) { return (move config, "") }
     let saved = mcp_auth_read(dir, server) ?? fail .Unauthorized
     mcp_auth_check(deadline)?
-    let .Some(token) = saved else { return config }
+    let .Some(token) = saved else { return (move config, "") }
     if !token.client.matches(server.name, config.url, server.client_id) || !token.valid() { fail .Unauthorized }
-    if token.expired() { token = mcp_refresh(dir, server, token, std.num.min(deadline, mcp_auth_deadline(server)))? }
+    if refresh && token.expired() { token = mcp_refresh(dir, server, token, std.num.min(deadline, mcp_auth_deadline(server)))? }
     mcp_auth_check(deadline)?
     if token.expired() { fail .Unauthorized }
     config.headers.insert("Authorization", "Bearer ${token.access}")
-    config
+    let login_id = if token.login_id.is_empty() { mcp_digest(token.access) } else { token.login_id.clone() }
+    (move config, move login_id)
 }
 
 priv fn mcp_login_cli(dir: str, server: McpServer) -> u8

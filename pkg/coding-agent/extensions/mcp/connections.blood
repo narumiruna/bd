@@ -2,7 +2,7 @@ namespace coding_agent
 
 priv struct McpReport {
     serial: u64 = 0
-    signed_in: bool = false
+    login_id: str = ""
     problem: str = ""
     catalog: McpCatalog = McpCatalog {}
 }
@@ -40,6 +40,31 @@ priv fn mcp_store(mut live: McpLive, move client: mcp_client.Client) needs { std
     if std.mem.replace(mut live.client, .Some(move client)) is .Some(previous) { mcp_client.Client.close(move previous) }
 }
 
+priv fn mcp_shutdown(links: [McpLink], dir: str, path: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + 500_000_000
+    for i in 0..links.len() {
+        let link: view McpLink = links[i]
+        if link.server.config.url.is_empty() { continue }
+        if (try mcp_guard(link, dir, path, deadline)).is_err() { continue }
+        let (config, login_id) = mcp_access(dir, link.server, deadline, false) ?? continue
+        let auth = mcp_connection_key(config, login_id)
+        link.live.with { mut live =>
+            if live.auth == auth && live.client.take() is .Some(client) { client.close() }
+        }
+    }
+}
+
+priv fn mcp_connection_key(config: mcp_client.Config, login_id: str) -> str {
+    mcp_digest("$login_id:${std.json.encode(config.headers)}")
+}
+
+priv fn mcp_check_access(dir: str, server: McpServer, deadline: u64, auth: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    if server.config.url.is_empty() { return }
+    let (config, login_id) = mcp_access(dir, server, deadline, false)?
+    if mcp_connection_key(config, login_id) != auth { fail .Unauthorized }
+}
+
 priv fn mcp_release(move links: Vec<McpLink>) needs { std.sys.Process, std.sys.Clock } {
     links.drain_with { move link =>
         let McpLink { server: _, cwd: _, live, report } = move link
@@ -72,11 +97,11 @@ priv fn mcp_guard(link: McpLink, dir: str, config_path: str, deadline: u64)
     if input.revision != link.server.revision { fail .InvalidConfig }
 }
 
-priv fn mcp_publish(link: McpLink, move catalog: McpCatalog, problem: str = "", signed_in: bool = false) {
+priv fn mcp_publish(link: McpLink, move catalog: McpCatalog, problem: str = "", login_id: str = "") {
     link.report.with { mut report =>
-        if report.serial > 0 && report.catalog == catalog && report.problem == problem && report.signed_in == signed_in { return }
+        if report.serial > 0 && mcp_same_catalog(report.catalog, catalog) && report.problem == problem && report.login_id == login_id { return }
         report.serial += 1
-        report.signed_in = signed_in
+        report.login_id = login_id.clone()
         report.problem = problem.clone()
         report.catalog = catalog.clone()
     }
@@ -85,9 +110,8 @@ priv fn mcp_publish(link: McpLink, move catalog: McpCatalog, problem: str = "", 
 priv fn mcp_refresh_tools(link: McpLink, mut live: McpLive, dir: str, path: str, deadline: u64)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { mcp_client.Error } {
     mcp_guard(link, dir, path, deadline)?
-    let config = if link.server.config.url.is_empty() { link.server.config.clone() }
-        else { mcp_authorize(dir, link.server, deadline)? }
-    let auth = mcp_digest(std.json.encode(config.headers))
+    let (config, login_id) = mcp_access(dir, link.server, deadline, true)?
+    let auth = mcp_connection_key(config, login_id)
     if auth != live.auth { mcp_disconnect(mut live) }
     mcp_guard(link, dir, path, deadline)?
     let client = match live.client.take() {
@@ -95,12 +119,15 @@ priv fn mcp_refresh_tools(link: McpLink, mut live: McpLive, dir: str, path: str,
         .None => mcp_client.connect(config, deadline)?
     }
     errdefer mcp_client.Client.abort(move client)
+    mcp_guard(link, dir, path, deadline)?
+    mcp_check_access(dir, link.server, deadline, auth)?
     let tools = client.list_tools(deadline)?
     let updated = mcp_catalog(link.server, tools)
     mcp_guard(link, dir, path, deadline)?
+    mcp_check_access(dir, link.server, deadline, auth)?
     live.auth = move auth
     mcp_store(mut live, move client)
-    mcp_publish(link, move updated, "", mcp_oauth_server(link.server) && config.headers.contains("Authorization"))
+    mcp_publish(link, move updated, "", login_id)
 }
 
 priv fn mcp_watch(link: McpLink, dir: str, path: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
@@ -140,10 +167,7 @@ priv fn mcp_send(link: McpLink, mut live: McpLive, entry: McpEntry, arguments: s
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     mcp_refresh_tools(link, mut live, dir, path, deadline)?
     if !link.report.with(|mut report| mcp_matches(report, entry)) { fail .InvalidConfig }
-    if !link.server.config.url.is_empty() {
-        let config = mcp_authorize(dir, link.server, deadline)?
-        if mcp_digest(std.json.encode(config.headers)) != live.auth { fail .Unauthorized }
-    }
+    mcp_check_access(dir, link.server, deadline, live.auth)?
     mcp_guard(link, dir, path, deadline)?
     let .Some(client) = live.client.take() else { fail .Unavailable }
     let response = try client.call(entry.tool.name, arguments, deadline)

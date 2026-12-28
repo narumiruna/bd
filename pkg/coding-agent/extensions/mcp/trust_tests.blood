@@ -175,6 +175,43 @@ test "MCP managed project edits keep overrides partial and cannot approve unrela
     }
 }
 
+test "MCP validates newly enabled personal and overridden servers before publishing settings or approval" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = open_dir(tmp.path())?
+        let cwd = tmp.join("project")?
+        std.sys.Fs.make_dir_all("$cwd/.bd")?
+        let personal = r#"{"mcpServers":{
+            "local":{"command":"fixture","enabled":false,"env":{"KEY":"${PROJECT_KEY}"}},
+            "remote":{"url":"https://user.invalid","headers":{"X-Key":"${PROJECT_KEY}"}}}}"#
+        let project = r#"{"mcpServers":{"remote":{"enabled":false}}}"#
+        write_private("$dir/mcp.json", personal)?
+        std.sys.write_text("$cwd/.bd/mcp.json", project)?
+        mcp_trust(dir, cwd, true)?
+        let approval = read_private("$dir/mcp-trust.json")?
+        let settings = provide { NoProjectSecret } { mcp_load(dir, cwd)? }
+        assert !settings.servers[0].project && settings.servers[1].project
+        for server in settings.servers {
+            assert !server.enabled && server.problem.is_empty()
+            assert (try mcp_update(dir, cwd, server, true, server.exposure)) is .Err(.InvalidSettings)
+            assert read_private("$dir/mcp.json")? == .Some(personal.clone())
+            assert std.sys.Fs.read_text("$cwd/.bd/mcp.json")? == project
+            assert read_private("$dir/mcp-trust.json")? == approval && mcp_revision(dir, cwd)? == settings.revision
+        }
+        std.sys.Env.Test.set("PROJECT_KEY", "invalid\nheader")
+        assert (try mcp_update(dir, cwd, settings.servers[1], true, .Direct)) is .Err(.InvalidSettings)
+        std.sys.Env.Test.set("PROJECT_KEY", "fake-key")
+        mcp_update(dir, cwd, settings.servers[1], true, .Direct)?
+        let next = mcp_load(dir, cwd)?
+        assert next.servers[1].enabled && next.servers[1].config.headers.get("X-Key")? == "fake-key"
+        assert !std.sys.Fs.read_text("$cwd/.bd/mcp.json")?.contains("fake-key")
+        std.sys.Env.Test.set("PROJECT_KEY", "")
+        assert (try mcp_update(dir, cwd, next.servers[0], false, .Direct)) is .Err(.InvalidSettings)
+        assert mcp_revision(dir, cwd)? == next.revision
+    }
+}
+
 priv layer ReplacePublishedMcp: std.sys.Fs needs { std.sys.Fs } {
     fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         std.sys.Fs.rename_os(from, to)?

@@ -19,6 +19,7 @@ pub struct OAuthClient {
 @std.Json(deny_unknown_fields)
 pub struct OAuthToken {
     pub client: OAuthClient
+    pub login_id: str = ""
     pub access: str
     pub refresh: str
     pub expires_ms: u64
@@ -179,7 +180,7 @@ priv struct TokenResponse {
     expires_in: u64 = 3600
 }
 
-priv fn oauth_token(client: OAuthClient, grant: str, refresh: str, deadline: u64) -> OAuthToken
+priv fn oauth_token(client: OAuthClient, grant: str, refresh: str, login_id: str, deadline: u64) -> OAuthToken
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let _ = remaining(deadline)?
     if !oauth_valid_client(client) { fail .Unauthorized }
@@ -190,7 +191,7 @@ priv fn oauth_token(client: OAuthClient, grant: str, refresh: str, deadline: u64
     if !std.text.eq_ignore_ascii_case(response.token_type, "Bearer") || response.expires_in == 0 ||
         response.expires_in > (std.u64.MAX - now) / 1000 { fail .Unauthorized }
     let token = OAuthToken {
-        client: client.clone(), access: response.access_token.clone(), expires_ms: now + response.expires_in * 1000,
+        client: client.clone(), login_id: login_id.clone(), access: response.access_token.clone(), expires_ms: now + response.expires_in * 1000,
         refresh: if response.refresh_token.is_empty() { refresh.clone() } else { response.refresh_token.clone() }
     }
     let _ = remaining(deadline)?
@@ -204,10 +205,10 @@ pub fn Login.finish(login: Login, callback: str, deadline: u64) -> OAuthToken
     let _ = remaining(end)?
     let code = oauth_code(login, callback)?
     let grant = "grant_type=authorization_code&code=${oauth_form(code)}&code_verifier=${login.verifier}&redirect_uri=${oauth_form(OAUTH_REDIRECT)}"
-    oauth_token(login.binding, grant, "", end)?
+    oauth_token(login.binding, grant, "", std.enc.hex_32(std.crypto.sha256(login.state)), end)?
 }
 
 pub fn OAuthToken.renew(token: OAuthToken, deadline: u64) -> OAuthToken needs { std.sys.Process, std.sys.Clock } fails { Error } {
     if !token.valid() || token.refresh.is_empty() { fail .Unauthorized }
-    oauth_token(token.client, "grant_type=refresh_token&refresh_token=${oauth_form(token.refresh)}", token.refresh, deadline)?
+    oauth_token(token.client, "grant_type=refresh_token&refresh_token=${oauth_form(token.refresh)}", token.refresh, token.login_id, deadline)?
 }

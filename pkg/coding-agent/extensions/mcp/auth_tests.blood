@@ -1,5 +1,11 @@
 namespace coding_agent
 
+priv fn mcp_authorize(dir: str, server: McpServer, deadline: u64) -> mcp_client.Config
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    let (config, _) = mcp_access(dir, server, deadline, true)?
+    move config
+}
+
 priv const MCP_AUTH_FIXTURE: str = r#"
 use strict;
 use IO::Socket::INET;
@@ -128,7 +134,8 @@ test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, register
         assert mcp_logged_in(dir, server) && !mcp_logged_in(dir, alias)
         let deadline: u64 = 60_000_000_000
         assert !mcp_authorize(dir, alias, deadline)?.headers.contains("Authorization")
-        let config = mcp_authorize(dir, server, deadline)?
+        let (config, login_id) = mcp_access(dir, server, deadline, true)?
+        assert login_id.len() == 64 && !login_id.contains("FAKE")
         assert config.headers.get("Authorization")? == "Bearer FAKE-first" && config.headers.get("X-Private")? == "FAKE-private"
         assert !server.config.headers.contains("Authorization")
         let fallback = server.clone()
@@ -140,7 +147,8 @@ test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, register
         mcp_finish(dir, fallback, registered, mcp_auth_callback(registered, "read list")?)?
         for i in 1..=2 {
             std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
-            let fresh = mcp_authorize(dir, server, deadline)?
+            let (fresh, renewed) = mcp_access(dir, server, deadline, true)?
+            assert renewed == login_id
             assert fresh.headers.get("Authorization")? == "Bearer FAKE-rotated-$i"
             let stored = read_private("$dir/mcp-auth.json")? ?? ""
             assert stored.contains("FAKE+refresh/$i") && !stored.contains("FAKE+refresh/${i - 1}")

@@ -346,7 +346,7 @@ Each of up to 32 servers needs a name of 1–128 ASCII letters, digits, undersco
 - `command` with optional `args` and `env` starts the executable directly. No shell expands the arguments. Specify the environment explicitly. Use absolute paths.
 - `url` with optional `headers` uses Streamable HTTP over HTTPS or loopback HTTP. Redirects, proxy environment variables and the old HTTP+SSE transport are not supported. Do not put credentials in a URL.
 
-The optional `type` must match: `stdio`, `http` or `streamable-http`. Set `enabled: false` to prevent connection. The optional `timeout` is an idle limit in seconds (1–86400, default 60). Only `env` and `headers` values expand `${NAME}`. Missing or empty variables and `!command` values are errors. A bad server entry does not authorize another server in its place.
+The optional `type` must match: `stdio`, `http` or `streamable-http`. Set `enabled: false` to prevent connection. The optional `timeout` is an idle limit in seconds (1–86400, default 60). Only `env` and `headers` values expand `${NAME}`. `bd` resolves variables for enabled servers only. Missing or empty variables and `!command` values are errors. If enabling a server in `/mcp` would make the configuration invalid, `bd` keeps the previous settings. A bad server entry does not authorize another server in its place.
 
 A project's `.bd/mcp.json` requires a **separate** approval. Review the file in the directory where you start `bd`, including executable paths, network destinations and variable references. Run `bd mcp trust` there only if you approve them. Use `bd mcp untrust` to revoke access. Neither `-p` nor `--trust-project-skills` approves MCP. The private `~/.bd/mcp-trust.json` binds approval to the project, directory, file and contents. Review and approve external changes again.
 
@@ -365,6 +365,8 @@ For each original tool name, an exact match wins, then the first matching `*` pa
 
 The first request waits up to **10 seconds total** for servers with direct tools or direct overrides. Other servers load in the background. A registered deferred tool enables `tool_search`. Both search and an updated CodeMode guest can find non-hidden tools, including those in the other indirect mode. Model search selects up to eight matches. Guest search never loads declarations. Without a compatible runner, use `direct` or `deferred`. `bd` never promotes a tool automatically.
 
+To leave room for conversation, `bd` adds MCP declarations only while the estimated total for all tools fits within half the model's context window or 262,144 tokens, whichever is smaller. Direct tools have priority, followed by saved selections in loading order. `tool_search` reports when matches do not fit. Switching models or resuming a branch applies the budget again. This limit does not restrict guest discovery.
+
 Search selections follow the conversation branch. They are not permissions. A different project, changed definition or revoked server can make a saved selection unusable. The host validates each call against the current registration and the original [input schema](development.md#mcp-client-and-offline-tests). Unsupported schemas are skipped. A model can also have [stricter limits](ai.md#function-calls).
 
 ### Sign in to an HTTP server
@@ -373,7 +375,7 @@ Use `bd mcp login NAME` in a terminal or **Sign in** in `/mcp`. Do not set an Au
 
 This flow requires OAuth with PKCE S256 and a public client. For an existing registration, set `"oauth": {"clientId":"your-public-client-id"}` and register `http://127.0.0.1:8765/callback`. Otherwise the service must support dynamic registration. Endpoints must match the authorization server's origin. Use a resource URL without a query or fragment.
 
-`~/.bd/mcp-auth.json` contains **plaintext tokens** bound to the server name and URL. This login is separate from the model login. A failed or interrupted refresh can require a new login. `bd mcp logout NAME` removes the local login. It does not revoke the grant at the service.
+`~/.bd/mcp-auth.json` contains **plaintext tokens** bound to the server name and URL. This login is separate from the model login. Signing in again or signing out invalidates outstanding calls from the previous login. A failed or interrupted refresh can require a new login. `bd mcp logout NAME` removes the local login. It does not revoke the grant at the service.
 
 ### Results and interruptions
 

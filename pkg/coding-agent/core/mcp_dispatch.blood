@@ -9,19 +9,40 @@ priv fn mcp_definition(entry: McpEntry) -> ai.Tool {
     }
 }
 
-priv fn mcp_declare(mut offered: Vec<ai.Tool>, catalog: McpCatalog, model: ai.Model, loaded: Vec<str>, guest: bool)
-    -> McpSnapshot {
-    let snapshot = McpSnapshot { catalog: catalog.clone(), guest }
-    for entry in catalog.tools {
-        if entry.exposure == .Deferred { snapshot.search = true }
-        if entry.exposure == .Hidden || (entry.exposure != .Direct && !loaded.contains(entry.identity)) { continue }
+priv fn mcp_allocate(catalog: McpCatalog, model: ai.Model, loaded: Vec<str>, reserved: u64) -> (Map<str, str>, bool) {
+    let remaining = std.num.min(model.context_window / 2, 262144).saturating_sub(reserved)
+    let names: Map<str, str> = Map.new()
+    let pending: Map<str, u64> = Map.new()
+    let priority: Vec<u64> = []
+    for i in 0..catalog.tools.len() {
+        let entry = catalog.tools[i]
+        if entry.exposure == .Direct { priority.push(i) }
+        else if entry.exposure != .Hidden && !loaded.is_empty() { pending.insert(entry.identity.clone(), i) }
+    }
+    for id in loaded { if pending.remove(id) is .Some(i) { priority.push(i) } }
+    let limited = false
+    for i in priority {
+        let entry = catalog.tools[i]
         let tool = mcp_definition(entry)
         if !ai.supports_tool(model, tool) { continue }
-        snapshot.direct.insert(entry.name.clone(), entry.identity.clone())
-        offered.push(move tool)
+        let size = ai.tool_tokens([move tool])
+        if size > remaining { limited = true; continue }
+        remaining -= size
+        names.insert(entry.name.clone(), entry.identity.clone())
     }
-    if snapshot.search { offered.push(mcp_search_tool()) }
-    move snapshot
+    (move names, limited)
+}
+
+priv fn mcp_declare(mut offered: Vec<ai.Tool>, catalog: McpCatalog, model: ai.Model, loaded: Vec<str>, guest: bool)
+    -> McpSnapshot {
+    let search = catalog.tools.any { entry => entry.exposure == .Deferred }
+    let reserved = ai.tool_tokens(offered) + if search { ai.tool_tokens([mcp_search_tool()]) } else { 0 }
+    let (direct, limited) = mcp_allocate(catalog, model, loaded, reserved)
+    for entry in catalog.tools {
+        if direct.contains(entry.name) { offered.push(mcp_definition(entry)) }
+    }
+    if search { offered.push(mcp_search_tool()) }
+    McpSnapshot { catalog: catalog.clone(), guest, direct, search, reserved, limited }
 }
 
 priv fn mcp_registered(catalog: McpCatalog, name: str) -> Option<view McpEntry> from { catalog } {
@@ -40,7 +61,7 @@ priv fn mcp_target(snapshot: McpSnapshot, call: ai.Call, main: bool, guest: bool
     .Some(entry)
 }
 
-priv fn mcp_selected(snapshot: McpSnapshot, catalog: McpCatalog, call: ai.Call, model: ai.Model, main: bool)
+priv fn mcp_selected(snapshot: McpSnapshot, catalog: McpCatalog, call: ai.Call, model: ai.Model, main: bool, loaded: Vec<str> = [])
     -> (ToolResult, Vec<str>) {
     if !main || !snapshot.search { return (message_error("Tool search unavailable."), []) }
     let args = ai.validate_call([mcp_search_tool()], call) ?? return (failed(INVALID.clone()), [])
@@ -55,10 +76,16 @@ priv fn mcp_selected(snapshot: McpSnapshot, catalog: McpCatalog, call: ai.Call, 
         }
     }
     let found = mcp_find(eligible, query)
-    let output = mcp_tools_json(found)
+    let proposed = loaded.clone()
+    for entry in found {
+        if entry.exposure != .Direct { mcp_remember(mut proposed, [entry.identity.clone()]) }
+    }
+    let (allocated, _) = mcp_allocate(catalog, model, proposed, snapshot.reserved)
+    let accepted = found.filter { entry => allocated.get_view(entry.name) == .Some(entry.identity) }
+    let output = mcp_tools_json(accepted, accepted.len() < found.len())
     if output.len() > OUTPUT_LIMIT { return (message_error("Tool search results too large. Narrow the query."), []) }
     let ids: Vec<str> = []
-    for entry in found { if entry.exposure != .Direct { ids.push(entry.identity.clone()) } }
+    for entry in accepted { if entry.exposure != .Direct { ids.push(entry.identity.clone()) } }
     (ToolResult { output }, move ids)
 }
 

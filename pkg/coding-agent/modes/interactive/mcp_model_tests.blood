@@ -111,6 +111,46 @@ test "MCP model switches re-filter loaded schemas and account for exactly the of
     }
 }
 
+test "MCP search, resume and model switches budget the combined size of tool schemas" {
+    let app = sample_app()
+    let server = McpServer { name: "docs", identity: "large", exposure: .Deferred }
+    app.mcp.settings.servers = [server.clone()]
+    let padding = std.text.repeat("x", 120 * 1024)
+    let tools: Vec<mcp_client.Tool> = []
+    for i in 0..8 {
+        let page = registry_tool("page_$i")
+        page.input_schema = "{\"type\":\"object\",\"description\":\"$padding\"}"
+        tools.push(move page)
+    }
+    app.mcp.catalog = mcp_catalog(server, tools)
+    assert app.mcp.catalog.tools.len() == 8
+    let provider = ai.provider("openai")?
+    let small = provider.model("gpt-4o")?
+    let large = provider.model("gpt-4.1")?
+    let (_, search) = model_tools(app, small)
+    let (result, ids) = mcp_selected(search, app.mcp.catalog, page_query(), small, true)
+    assert result.status == .Ok && result.output.contains("budget") && ids.len() == 1
+    let json = std.json.Cursor.new(result.output)
+    assert json.field("tools")?.decode<Vec<McpToolLabel>>()?.len() == 1
+    app.chat.journal.loaded = ids.clone()
+    let (_, next) = model_tools(app, small)
+    assert next.direct.len() == 1 && !next.limited
+    app.chat.journal.loaded = [entry.identity.clone() for entry in app.mcp.catalog.tools]
+    let _ = app.chat.session.submit("read", false)
+    for model in [large, small.clone()] {
+        let (offered, snapshot) = model_tools(app, model)
+        assert snapshot.limited && snapshot.direct.len() == (if model.id == small.id { 1 } else { 6 })
+        assert ai.tool_tokens(offered) <= std.num.min(model.context_window / 2, 262144)
+        ai.check_fit(model, agent_context(app, app.chat.session), offered, .None, .Parallel)?
+    }
+    assert app.chat.journal.loaded.len() == 8
+    app.mcp.catalog.tools[7].exposure = .Direct
+    let (_, direct) = model_tools(app, small)
+    assert direct.direct.len() == 1 && direct.direct.contains("mcp__docs__page_7")
+    let (_, rejected) = mcp_selected(direct, app.mcp.catalog, page_query(), small, true, ids)
+    assert rejected.is_empty()
+}
+
 test "MCP tool calls in a disabled summary cannot load, dispatch or commit" {
     let app = at_capacity(163200)
     offer_docs(mut app)

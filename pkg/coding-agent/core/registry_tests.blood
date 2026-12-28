@@ -105,6 +105,56 @@ test "MCP version digests bind the effective exposure, original metadata, schema
     }
 }
 
+test "MCP registry keeps saved selections across equivalent schema serializations without rewriting either schema" {
+    let server = registry_docs()
+    let page = registry_tool("get_page")
+    page.input_schema = r#"{"type":"object","properties":{"page":{"type":"integer","minimum":9007199254740993}},"required":["page"]}"#
+    page.output_schema = .Some(r#"{"type":"object","examples":[{"title":"雪/","text":null}]}"#)
+    let original = mcp_catalog(server, [page.clone(), registry_tool("search")])
+    let saved = original.tools[0].identity.clone()
+    page.input_schema = r#"{
+        "required": ["page"], "properties": {"\u0070age": {"minimum": 9007199254740993, "type": "integer"}},
+        "type": "object"
+    }"#
+    page.output_schema = .Some(r#"{"examples": [ {"text":null, "title":"\u96ea\/"} ], "type":"object"}"#)
+    let refreshed = mcp_catalog(server, [registry_tool("search"), page.clone()])
+    refreshed.tools[0].generation = 8
+    assert mcp_same_catalog(original, refreshed) && refreshed.tools[0].identity == saved
+    assert refreshed.tools[0].tool == page
+    let tools: Vec<ai.Tool> = []
+    let snapshot = mcp_declare(mut tools, refreshed, ai.Provider.OpenAI.model("gpt-5.4")?, [saved], true)
+    assert tools[0].schema == page.input_schema
+    let call = ai.Call { name: "mcp__docs__get_page", call_id: "p", arguments: r#"{"page":9007199254740993}"# }
+    assert mcp_target(snapshot, call, true, false).is_some() && mcp_target(snapshot, call, true, true).is_some()
+    call.arguments = r#"{"page":9007199254740992}"#
+    assert mcp_target(snapshot, call, true, false).is_none() && mcp_target(snapshot, call, true, true).is_none()
+}
+
+test "MCP catalog comparison detects schema, membership, exposure and unsupported count changes" {
+    let server = registry_docs()
+    let page = registry_tool("get_page")
+    page.input_schema = r#"{"type":"object","const":{"items":[1,2]}}"#
+    page.output_schema = .Some(r#"{"properties":{"value":{"minimum":0.10000000000000000001}}}"#)
+    let base = mcp_catalog(server, [page.clone()])
+    let input = page.clone()
+    input.input_schema = r#"{"type":"object","const":{"items":[2,1]}}"#
+    let output = page.clone()
+    output.output_schema = .Some(r#"{"properties":{"value":{"minimum":0.10000000000000000002}}}"#)
+    for changed in [input, output] {
+        let current = mcp_catalog(server, [changed.clone()])
+        assert current.tools[0].identity != base.tools[0].identity && !mcp_same_catalog(base, current)
+    }
+    assert !mcp_same_catalog(base, McpCatalog {})
+    assert !mcp_same_catalog(base, mcp_catalog(server, [registry_tool("search")]))
+    let invalid = mcp_client.Tool { name: "invalid", input_schema: "null" }
+    assert !mcp_same_catalog(base, mcp_catalog(server, [page.clone(), invalid]))
+    let direct = server.clone()
+    direct.overrides.insert("get_page", .Direct)
+    assert !mcp_same_catalog(base, mcp_catalog(direct, [page.clone()]))
+    server.description = "Updated namespace"
+    assert !mcp_same_catalog(base, mcp_catalog(server, [page]))
+}
+
 test "MCP registry rejects every ambiguous duplicate and invalid schema but counts no hidden tools" {
     let server = registry_docs()
     let invalid = mcp_client.Tool { name: "invalid", input_schema: r#"{"type":"string"}"# }

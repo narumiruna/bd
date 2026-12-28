@@ -1,0 +1,58 @@
+namespace mcp_client
+
+pub fn Tool.schema_keys(tool: Tool) -> Option<(str, str)> {
+    let rules = schema_rules(tool.input_schema) ?? return .None
+    let input = schema_key(rules) ?? return .None
+    let .Some(schema) = tool.output_schema else { return .Some((move input, "")) }
+    if schema.len() > SCHEMA_BYTES { return .None }
+    let doc = std.json.Doc.parse_with(schema, std.json.ParseOptions { surrogates: .Reject }) ?? return .None
+    if !doc.root().is_object() { return .None }
+    .Some((move input, schema_key(doc) ?? return .None))
+}
+
+priv fn schema_key(doc: std.json.Doc) -> str fails { SchemaError } {
+    let out = std.bytes.Bytes.with_capacity(doc.raw().len())
+    schema_write_key(doc.root(), mut out)?
+    out.to_str() ?? fail .Invalid
+}
+
+priv fn schema_write_key(node: std.json.DocNode, mut out: std.bytes.Bytes) fails { SchemaError } {
+    match node.kind() {
+        .Object => {
+            let fields = Vec.with_capacity<std.json.DocField>(node.len())
+            let it = node.fields()
+            while it.next(node) is .Some(field) { fields.push(field) }
+            fields.sort_by(|a, b| std.bytes.cmp(a.key(), b.key()))
+            out.push_byte('{')
+            for i in 0..fields.len() {
+                if i > 0 {
+                    if std.bytes.eq(fields[i - 1].key(), fields[i].key()) { fail .Invalid }
+                    out.push_byte(',')
+                }
+                std.json.push_str_bytes(mut out, fields[i].key())
+                out.push_byte(':')
+                schema_write_key(fields[i].value, mut out)?
+            }
+            out.push_byte('}')
+        }
+        .Array => {
+            let it = node.elems()
+            out.push_byte('[')
+            for i in 0..node.len() {
+                if i > 0 { out.push_byte(',') }
+                schema_write_key(it.next(node) ?? fail .Invalid, mut out)?
+            }
+            out.push_byte(']')
+        }
+        .Number => {
+            let raw = node.raw_bytes()
+            let n = schema_decimal(raw) ?? return out.push_bytes(raw)
+            if n.digits.is_empty() { return out.push_byte('0') }
+            if n.negative { out.push_byte('-') }
+            out.push_str(n.digits)
+            if n.exponent != 0 { out.push_byte('e'); out.push_i64(n.exponent) }
+        }
+        .Str => std.json.push_str_bytes(mut out, node.as_str_bytes() ?? fail .Invalid)
+        .Null | .Bool => out.push_bytes(node.raw_bytes())
+    }
+}
