@@ -199,7 +199,7 @@ test "MCP startup waits only for enabled direct servers and overrides on one ten
             McpServer { name: "off", identity: "o", exposure: .Direct, enabled: false }
             McpServer { name: "invalid", identity: "i", exposure: .Direct, problem: "invalid" }
         ] })
-        let links = mcp_links(app.mcp.settings, app.cwd)
+        let links = mcp_discovery(mut app)
         defer mcp_release(move links)
         let pool = links.view_linear()
         assert !mcp_ready(app, start) && pool.len() == 4
@@ -216,6 +216,40 @@ test "MCP startup waits only for enabled direct servers and overrides on one ten
         assert mcp_collect(mut app, pool) && mcp_ready(app, start)
         let _ = app.mcp.versions.remove("direct")
         assert !mcp_ready(app, start)
+    }
+}
+
+test "MCP reload starts the direct server wait after a long project skill review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc, std.sys.Clock.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = SkillPins.new()
+        defer pins.close()
+        save_login(app.dir, app.settings, fake_key())?
+        let _ = project_guide(app.cwd, "review-first")?
+        submit(mut app, "/reload", false)
+        let cwd = app.cwd.clone()
+        rebuild(mut app, mut pins, move cwd, true)
+        mcp_start(mut app, McpSettings { servers: [registry_docs()] })
+        assert app.lifecycle is .ReviewingSkills && app.chat.screen is .TrustSkills
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 15_000_000_000 })
+        chat_key(mut app, pins, .Escape)
+        assert app.lifecycle is .Running
+        let links = mcp_discovery(mut app)
+        defer mcp_release(move links)
+        let pool = links.view_linear()
+        submit(mut app, "use the index", false)
+        app.chat.compact.now = std.sys.Clock.now()
+        schedule(mut app)
+        assert app.chat.job.is_none() && !mcp_ready(app, std.sys.Clock.now())
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 9_000_000_000 })
+        app.chat.compact.now = std.sys.Clock.now()
+        assert !mcp_ready(app, app.chat.compact.now)
+        mcp_publish(pool[0], model_docs(registry_docs()))
+        assert mcp_collect(mut app, pool)
+        schedule(mut app)
+        assert app.chat.job is .Some(.Model { tools, .. }) && declared_mcp(tools).contains("mcp__docs__get_index")
     }
 }
 
