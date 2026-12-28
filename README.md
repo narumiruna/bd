@@ -6,7 +6,7 @@
 
 ## Quick start
 
-On Linux, install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and Clang 16 or later. `bd` also needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`.
+On Linux, install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16 or later. `bd` also needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`.
 
 The CodeMode host and workspace integration tests also require `prlimit` from util-linux. For `./bin/codemode-worker` and `./bin/host`, see [Build the CodeMode worker and example host](#development).
 
