@@ -292,6 +292,41 @@ test "a steer that wakes an idle agent stays ahead of user input submitted befor
     }
 }
 
+test "cancelling a peer wake before dispatch journals user input but not the undelivered peer" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        focus_agent(mut app, MAIN_ID)
+        assert communicate(mut app, direct(bob, "pending peer")).status == .Ok
+        focus_agent(mut app, bob)
+        submit(mut app, "my correction", false)
+        save_session(mut app)
+        assert app.chat.journal.file.is_some() && app.chat.session.history.len() == 1
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?.clone()
+        let restored = compaction_app(home.path())?
+        resume_menu(mut restored)
+        assert restored.resumes.len() == 1 && restored.resumes[0].title.contains("my correction")
+        on_key(mut restored, .Enter)
+        assert restored.chat.transcript.contains("not sent · steer  my correction")
+        assert restored.chat.sent.is_empty() && restored.chat.session.next() is .Idle
+        focus_agent(mut app, MAIN_ID)
+        assert control_agents(mut app, agent_control("agent_cancel", [bob]), lanes.view_linear())?.status == .Ok
+        focus_agent(mut app, bob)
+        assert app.chat.drafts.len() == 1 && app.chat.drafts[0].text == "my correction"
+        assert app.chat.transcript.contains("not delivered · Main  pending peer")
+        let journal = std.sys.Fs.read_text("${app.dir}/sessions/$id.jsonl")?
+        assert !journal.contains("pending peer") && journal.lines().len() == 3
+        assert std.json.decode<SessionEntry>(journal.lines()[2])? is .Discard {}
+        resume_by_id(mut restored, id)?
+        assert restored.chat.session.history.len() == 1 && !restored.chat.transcript.contains("not sent")
+    }
+}
+
 test "retrieval and resume never promote peer steers to editable user input" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?

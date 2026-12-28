@@ -123,8 +123,8 @@ test "capacity wait retains the model step, handles input, and stops safely when
         assert app.chat.session.queued() == 1 && app.chat.session.history.len() == 2
         finish_compaction(mut app, handoff_result(snapshot.ticket))
         schedule(mut app)
-        assert app.chat.job.take() is .Some(.Model { input, .. }) && input.len() == 2
-        assert !app.chat.compact.waiting && app.chat.session.queued() == 1
+        assert app.chat.job.take() is .Some(.Model { input, .. }) && input.len() == 3 && input[2] is .Message(m) && m.content == "steer"
+        assert !app.chat.compact.waiting && app.chat.session.queued() == 0
         let interrupted = at_capacity(260000)
         schedule(mut interrupted)
         on_key(mut interrupted, .Escape)
@@ -137,6 +137,29 @@ test "capacity wait retains the model step, handles input, and stops safely when
         schedule(mut off)
         assert off.chat.job.is_none() && off.chat.compact.active.is_none() && off.chat.transcript.contains("disabled")
         assert program_status(off) == .Error
+    }
+}
+
+test "the first request after a capacity wait includes peer and user steers before follow-ups" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = at_capacity(260000)
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        assert app.chat.compact.waiting && app.chat.job.is_none()
+        submit(mut app, "later", true)
+        add_agent(mut app, "Bob")
+        assert communicate(mut app, direct(MAIN_ID, "peer update")).status == .Ok
+        focus_agent(mut app, MAIN_ID)
+        submit(mut app, "correction", false)
+        schedule(mut app)
+        assert app.chat.session.queued() == 3 && app.chat.job.is_none()
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        schedule(mut app)
+        let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
+        assert input.len() == 4 && input[1] is .Message(m) && m.content.contains("summary only")
+        assert input[2] is .Message(m) && m.role == .Assistant && m.content.contains("peer update")
+        assert input[3] is .Message(m) && m.role == .User && m.content == "correction"
+        assert app.chat.session.queued() == 1 && app.chat.session.queued_input(0) is .Some(item) && item.follow
     }
 }
 

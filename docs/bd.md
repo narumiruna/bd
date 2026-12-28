@@ -308,7 +308,7 @@ Local recovery replaces older context with a bounded excerpt of earlier prompts 
 
 **/settings → Auto compact** sets `compaction_threshold` in `~/.bd/settings.json` (integer percent, default `60`, `0` disables, maximum `100`). At the threshold, bd sends the current model a separate background request for a handoff. It may start earlier to reserve room for output. The header shows estimated context use and **Compacting**. This extra request can incur charges, and switching to the summary may invalidate cached input. Changing the threshold affects future decisions, not a running request.
 
-After a successful handoff, new requests use the fixed instructions, one summary and every message since the snapshot. The visible transcript and original journal records are unchanged. `/resume` restores the latest valid checkpoint. Esc can stop a turn waiting for capacity.
+After a successful handoff, new requests use the fixed instructions, one summary and every message since the snapshot. If a request was waiting for space, it includes any user or agent steers that arrived during the wait. Follow-ups stay queued. The visible transcript and original journal records are unchanged. `/resume` restores the latest valid checkpoint. Esc can stop a turn waiting for capacity.
 
 ## Settings and saved conversations
 
@@ -334,7 +334,7 @@ If you don't have the ID, enter `/resume` while idle to pick a conversation. Bot
 
 `/new`, signing in and starting `bd` without `-r` start fresh conversations without deleting old files. An empty conversation has no session ID.
 
-The journal contains model history (messages including developer instructions, tool calls and results, including images as base64 data URLs) and separate queue and summary checkpoint records. Your submitted steers and follow-ups are saved immediately, even if later cancelled. Agent messages enter the recipient’s journal on delivery, not when queued. Login forms and unsubmitted drafts are excluded. These files are **plaintext**, even with debug mode off. They can contain sensitive project data and command output. Remove old files when you no longer need them.
+The journal contains model history (messages including developer instructions, tool calls and results, including images as base64 data URLs) and separate queue and summary checkpoint records. Your submitted steers and follow-ups are saved immediately, even if later cancelled. Agent messages enter the recipient’s journal on delivery, not when queued. If you submit a prompt after an agent wakes a new tab but before its first message arrives, your queue record comes first. Use this version or later to resume those journals. Login forms and unsubmitted drafts are excluded. These files are **plaintext**, even with debug mode off. They can contain sensitive project data and command output. Remove old files when you no longer need them.
 
 ## Debug logging
 
