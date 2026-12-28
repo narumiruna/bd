@@ -252,14 +252,40 @@ priv fn collect_page(doc: std.json.Doc, mut tools: Vec<Tool>, mut names: Set<str
     .None
 }
 
+priv fn rpc_binary(item: std.json.DocNode, field: str) fails { Error } {
+    let data = rpc_string(item, field)?
+    let _ = std.enc.base64_decode_vec(data, .Standard) ?? fail .Protocol
+}
+
+priv fn rpc_content(item: std.json.DocNode) fails { Error } {
+    match rpc_string(item, "type")? {
+        "text" => { let _ = rpc_string(item, "text")? }
+        "image" | "audio" => {
+            if rpc_string(item, "mimeType")?.trim().is_empty() { fail .Protocol }
+            rpc_binary(item, "data")?
+        }
+        "resource_link" => {
+            let _ = rpc_string(item, "name")?
+            if rpc_string(item, "uri")?.trim().is_empty() { fail .Protocol }
+        }
+        "resource" => {
+            let resource = item.get("resource") ?? fail .Protocol
+            if rpc_string(resource, "uri")?.trim().is_empty() { fail .Protocol }
+            if resource.get("text").is_some() {
+                if resource.get("blob").is_some() { fail .Protocol }
+                let _ = rpc_string(resource, "text")?
+            } else { rpc_binary(resource, "blob")? }
+        }
+        _ => fail .Protocol
+    }
+}
+
 priv fn call_result(doc: std.json.Doc) -> CallResult fails { Error } {
     let result = doc.root().get("result") ?? fail .Protocol
     let content = result.get("content") ?? fail .Protocol
     if !content.is_array() { fail .Protocol }
     let items = content.elems()
-    while items.next(content) is .Some(item) {
-        if rpc_string(item, "type")? == "text" { let _ = rpc_string(item, "text")? }
-    }
+    while items.next(content) is .Some(item) { rpc_content(item)? }
     let call = CallResult { content: rpc_raw(content)?, is_error: rpc_flag(result, "isError")? }
     if result.get("structuredContent") is .Some(data) { call.structured_content = .Some(rpc_raw(data)?) }
     call

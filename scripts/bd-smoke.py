@@ -3218,6 +3218,50 @@ def mcp_untrusted(t):
     assert not (t.root / "started").exists() and (t.root / "curl-count").read_bytes() == b"xxx"
 
 
+def mcp_initial_review(t):
+    mcp_settings(t)
+    skill = t.root / "project/.agents/skills/guide/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: guide\ndescription: Project guide\n---\nBody\n")
+    t.start()
+    t.expect("Trust project skills?")
+    t.expect("Skip for now")
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        t.read(0.05)
+        assert not (t.root / "mcp.jsonl").exists()
+    t.send(ESC)
+    t.chat_frame("/login to sign in")
+    t.send("/mcp\r")
+    t.expect("MCP servers")
+    t.expect("3 tools")
+    t.send(ESC)
+    t.chat_frame("/login to sign in")
+    t.close()
+
+
+def mcp_malformed_content(t):
+    mcp_settings(t)
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.send("Invalid tool result\r")
+    _, tools = mcp_request(t)
+    assert MCP_INDEX in tools
+    args = {"case": "badimage"}
+    _, (output, skipped) = mcp_exchange(t, call(MCP_INDEX, "invalid", **args), call(MCP_INDEX, "later"))
+    assert "outcome unknown" in output.lower() and skipped.startswith("Skipped:")
+    assert mcp_calls(t) == [("docs", "get_index", args)]
+    t.respond(result(message("Check the server")))
+    t.chat_frame("Check the server")
+    t.send("/mcp\r")
+    t.expect("MCP servers")
+    t.expect("docs  ·  failed")
+    t.send(ESC)
+    t.chat_frame("Check the server")
+    t.close()
+
+
 def mcp_reconnect_error(t):
     mcp_settings(t)
     path = t.root / "home/.bd/mcp.json"
@@ -3332,6 +3376,11 @@ def mcp_round(t, mode="direct"):
         mcp_failures(t, wat, expected)
         t.respond(result(message("MCP checks complete")))
         t.chat_frame("MCP checks complete")
+        t.send("/mcp\r")
+        t.expect("MCP servers")
+        t.expect("docs  ·  failed")
+        t.send(ESC)
+        t.chat_frame("MCP checks complete")
     t.close()
     if not guest:
         t.start("/mock/project", "-r", journal.stem, "-p", "Check saved tools")
@@ -3422,6 +3471,8 @@ def default_smoke():
     smoke(skills_round)
     smoke(mounted_skills_round)
     smoke(mcp_untrusted)
+    smoke(mcp_initial_review)
+    smoke(mcp_malformed_content)
     smoke(mcp_reconnect_error)
     smoke(mcp_manage)
     smoke(mcp_round)

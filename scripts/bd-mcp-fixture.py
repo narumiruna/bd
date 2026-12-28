@@ -78,6 +78,9 @@ def serve(server, log):
                     error(uid, -32602, "Unknown tool")
                     continue
                 case = args.get("case")
+                if case == "badimage":
+                    send(uid, result={"content": [{"type": "image"}]})
+                    continue
                 if case == "drop":
                     return
                 if case == "wait":
