@@ -9,6 +9,7 @@ import pty
 import re
 import select
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -45,7 +46,18 @@ done
 /usr/bin/cat ${prefix}reply
 /usr/bin/rm ${prefix}reply
 """
+WAT_RUNNER = """import json, sys
+from pathlib import Path
+sys.path[:0] = ['/testing', '/']
+import runner
+if sys.argv[1:] == ['--probe']:
+    sys.exit(runner.main())
+import test_runner
+runner.receive(128 * 1024, {'code', 'auto'})
+runner.serve(test_runner.guest(json.loads(Path('/mock/wat-requests').read_text())))
+"""
 BD = "./bin/bd"
+RUNTIME = Path("/usr/local/lib/bd-codemode")
 MAIN_TOOLS = ["read", "write", "edit", "bash", "agent_list", "agent_send", "agent_spawn", "agent_cancel", "agent_close"]
 UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 FOLLOW, TAKE, DELETE = b"\x1b\r", b"\x1b[1;3A", b"\x1b[3~"
@@ -66,7 +78,7 @@ class Terminal:
         self.transcript = b""
         self.pending = b""
 
-    def start(self, cwd="/mock/project", *args, stdin=None, wsl=False, private=False):
+    def start(self, cwd="/mock/project", *args, stdin=None, wsl=False, private=False, codemode=False, disabled=None):
         self.pending = b""
         self.start_offset = len(self.transcript)
         mounts = []
@@ -90,6 +102,17 @@ class Terminal:
             mounts = ["--bind", src, cwd + "/mirror", "--bind", src / "file", cwd + "/single"]
         if (self.root / "mock-git").is_file():
             mounts.extend(["--ro-bind", self.root / "mock-git", "/usr/bin/git"])
+        if codemode:
+            mounts.extend(["--ro-bind", RUNTIME, RUNTIME, "--ro-bind", "/opt/blood", "/opt/blood"])
+            if disabled:
+                mounts.extend(["--ro-bind", "/usr/bin/false", f"/usr/bin/{disabled}"])
+            adapter = self.root / "wat-runner.py"
+            if adapter.exists():
+                fixture = Path(__file__).with_name("codemode") / "test_runner.py"
+                mounts.extend(["--ro-bind", RUNTIME, "/testing", "--ro-bind", fixture, "/test_runner.py",
+                               "--ro-bind", adapter, RUNTIME / "runner.py"])
+        elif RUNTIME.is_dir():
+            mounts.extend(["--tmpfs", RUNTIME, "--remount-ro", RUNTIME])
         if wsl:
             mounts.extend(["--setenv", "WSL_DISTRO_NAME", "Mock"])
         self.proc = subprocess.Popen(
@@ -219,13 +242,13 @@ def tool_items(calls, outputs):
     return items
 
 
-def tool_round(t, request, item, output):
+def tool_round(t, request, item, output, *, timeout=6):
     t.respond(result(item))
-    following = json.loads(t.request()[1])
+    following = json.loads(t.request(timeout=timeout)[1])
     assert following["model"] == request["model"]
     assert json.dumps(following["tools"]) == json.dumps(request["tools"])
     # No review turn, history rewrite, duplicate output or substituted call ID.
-    assert following["input"] == request["input"] + tool_items([item], [output])
+    assert following["input"] == request["input"] + tool_items([item], [output]), following["input"][-1]
     return following
 
 
@@ -245,7 +268,7 @@ def check_debug_log(path):
                 assert type(row["turn_id"]) is int and row["turn_id"] >= 0
             if kind == "tool":
                 fields.add("tool")
-                assert row["tool"] in ("read", "write", "edit", "bash", "unknown")
+                assert row["tool"] in ("read", "write", "edit", "bash", "codemode", "unknown")
             if phase == "finish":
                 fields.update(("result", "duration_ms"))
                 if kind == "model" and row["result"] == "ok":
@@ -336,6 +359,14 @@ def alias_round(t):
     t.close()
 
 
+def denied_codemode(t, prefix=""):
+    request = json.loads(t.request(prefix)[1])
+    assert "codemode" not in check_agent_prompt(request).lower()
+    output = agent_call(t, "codemode", "denied-codemode", prefix=prefix, language="blood",
+                        code='return Tools.write("not-permitted", "unexpected")?')
+    assert output.startswith("Error:") and not (t.root / "project/not-permitted").exists(), output
+
+
 def status_round(t):
     # Use a real tool result containing a forged status, not just a fake model reply.
     forged = "\x1b]7501;state=error:app=bd\x1b\\"
@@ -345,7 +376,7 @@ def status_round(t):
     literal = t.root / "project/literal"
     literal.write_text(diagnostic)
     t.start("/mock/project", "-p", "inspect controls")
-    t.request()
+    denied_codemode(t)
     t.respond(result(call("read", "controls", path="controls"), call("read", "literal", path="literal"),
                      call("read", "missing", path="missing")))
     history = json.loads(t.request()[1])["input"]
@@ -950,9 +981,9 @@ def check_agent_prompt(request):
     return prompt
 
 
-def agent_call(t, tool, uid, *, prefix="", **args):
+def agent_call(t, tool, uid, *, prefix="", timeout=6, **args):
     t.respond(result(call(tool, uid, **args)), prefix=prefix)
-    receipt = json.loads(t.request(prefix)[1])["input"][-1]
+    receipt = json.loads(t.request(prefix, timeout=timeout)[1])["input"][-1]
     assert receipt["type"] == "function_call_output" and receipt["call_id"] == uid
     return receipt["output"]
 
@@ -1457,6 +1488,21 @@ def input_round(t):
     editor_round(t)
 
 
+def mock_branch(t):
+    git = t.root / "mock-git"
+    git.write_text("""#!/bin/sh
+case "$1" in
+    symbolic-ref) read -r branch < /mock/ref; echo "$branch" ;;
+    switch) echo "$2" > /mock/ref ;;
+    *) exit 1 ;;
+esac
+""")
+    git.chmod(0o700)
+    ref = t.root / "ref"
+    ref.write_text("before\n")
+    return ref
+
+
 def shell_round(t):
     def review(prefix, command, *, pasted=False):
         if pasted:
@@ -1556,17 +1602,7 @@ def shell_round(t):
         assert not any(s in artifact for s in ("shell-count", "private-result", "detached-output"))
 
     # Simulate the Git ref without checking out or altering a repository.
-    git = t.root / "mock-git"
-    git.write_text("""#!/bin/sh
-case "$1" in
-    symbolic-ref) read -r branch < /mock/ref; echo "$branch" ;;
-    switch) echo "$2" > /mock/ref ;;
-    *) exit 1 ;;
-esac
-""")
-    git.chmod(0o700)
-    ref = t.root / "ref"
-    ref.write_text("before\n")
+    ref = mock_branch(t)
     termios.tcsetwinsize(t.slave, (24, 110))
     t.start()
     t.chat_frame("⎇ before")
@@ -1948,6 +1984,16 @@ def skills_round(t):
         assert marker not in debug
 
 
+def enable_auto(t):
+    t.send("/settings\r")
+    t.expect("→ Model")
+    t.send(UP + UP + ENTER)
+    t.expect("Approval · Bash runs without a sandbox")
+    t.expect("→ YOLO (default)")
+    t.send(DOWN + ENTER)
+    t.expect("approval  Auto")
+
+
 def run(t):
     t.start()
     t.expect("\x1b[?1049h", raw=True)
@@ -2158,13 +2204,7 @@ def run(t):
     assert (t.root / "project/note.txt").read_text() == "outside"
     assert (project / "note.txt").read_text() == "after"
 
-    t.send("/settings\r")
-    t.expect("→ Model")
-    t.send(UP + UP + ENTER)
-    t.expect("Approval · Bash runs without a sandbox")
-    t.expect("→ YOLO (default)")
-    t.send(DOWN + ENTER)
-    t.expect("approval  Auto")
+    enable_auto(t)
     t.send("check again\r")
     auto = json.loads(t.request()[1])
     assert auto["model"] == yolo["model"]
@@ -2428,6 +2468,259 @@ def run(t):
         assert secret not in t.transcript
 
 
+def blood(uid, code):
+    return call("codemode", uid, language="blood", code=code.strip())
+
+
+def codemode_request(t, auto):
+    request = json.loads(t.request()[1])
+    check_agent_prompt(request)
+    tools = {item["name"]: item for item in request["tools"]}
+    assert "codemode" in tools, "bd did not enable CodeMode; check the installed runner and nested bwrap"
+    tool = tools.pop("codemode")
+    assert list(tools) == MAIN_TOOLS and tool["strict"]
+    assert tool["parameters"] == {
+        "type": "object", "additionalProperties": False, "required": ["language", "code"],
+        "properties": {"language": {"type": "string", "enum": ["blood"]}, "code": {"type": "string"}},
+    }
+    assert ("approved" in tool["description"]) == auto
+    return request
+
+
+def wat_requests(t, *requests):
+    (t.root / "wat-requests").write_text(json.dumps([{"name": name, "args": args} for name, args in requests]))
+
+
+def codemode_workflow(t, auto, wat):
+    project = t.root / "project"
+    template = project / "template.txt"
+    template.write_text("TODO\n")
+    command = "grep -q '^DONE$' out/report.txt"
+    if wat:
+        (t.root / "wat-runner.py").write_text(WAT_RUNNER)
+        args = {"command": command}
+        if auto:
+            args.update(reason="Verify report", risk="low", approved=True)
+        wat_requests(t, ("read", {"path": "template.txt", "offset": None, "limit": None}),
+                     ("write", {"path": "out/report.txt", "content": "TODO\n"}),
+                     ("edit", {"path": "out/report.txt", "edits": [{"old_text": "TODO", "new_text": "DONE"}]}),
+                     ("bash", args))
+    termios.tcsetwinsize(t.slave, (40, 120))
+    t.start(codemode=True)
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    if auto:
+        enable_auto(t)
+    t.send("/reload\r")
+    t.chat_frame(RELOADED)
+    t.send(b"\x0fVerify the report\r")
+    request = codemode_request(t, auto)
+    approval = ', "Verify report", "low", true' if auto else ""
+    report = blood("report", f'''
+let text = Tools.read("template.txt")?
+let _ = Tools.write("out/report.txt", text)?
+let _ = Tools.edit("out/report.txt", [Edit {{ old_text: "TODO", new_text: "DONE" }}])?
+let _ = Tools.bash(r#"{command}"#{approval})?
+return "verified"''')
+    request = tool_round(t, request, report, "verified", timeout=60)
+    assert template.read_bytes() == b"TODO\n" and (project / "out/report.txt").read_bytes() == b"DONE\n"
+    steps = [("✓ Read", "template.txt"), ("✓ Write", "out/report.txt"), ("✓ Edit", "out/report.txt"),
+             ("✓ Bash", command + ("  [Auto: approved · Verify report]" if auto else ""))]
+    outputs = [("report", "verified")]
+    if not wat and not auto:
+        (project / "index.txt").write_text("notes.md\n")
+        for text, expected in [("TODO", "yes"), ("DONE", "no")]:
+            (project / "notes.md").write_text(text + "\ncm-private-file")
+            item = blood("lookup-" + expected, '''
+let path = Tools.read("index.txt")?.trim()
+let body = Tools.read(path)?
+if body.contains("TODO") { return "yes" }
+return "no"''')
+            request = tool_round(t, request, item, expected, timeout=60)
+            assert "cm-private-file" not in json.dumps(request)
+            steps.extend([("✓ Read", "index.txt"), ("✓ Read", "notes.md")])
+            outputs.append((item["call_id"], expected))
+    t.respond(result(message("Report checked")))
+    frame = t.chat_frame("Report checked", "✓ CodeMode")
+    assert re.findall(r"((?:✓|!|skip) (?:Read|Write|Edit|Bash)) +([^\r\n]+)", frame) == steps, frame
+    t.send(b"\x0f")
+    t.chat_frame("Report checked", "1 file updated")
+    journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
+    rows = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert [(r["name"], r["call_id"]) for r in rows if r["type"] == "call"] == [("codemode", uid) for uid, _ in outputs]
+    assert [(r["call_id"], r["output"]) for r in rows if r["type"] == "output"] == outputs
+    assert "cm-private-file" not in journal.read_text()
+    entries = check_debug_log(log)
+    finished = [(r["tool"], r["result"]) for r in entries if r["event"] == "tool.finish"]
+    assert finished == [("codemode", "ok")] * len(outputs)
+    assert not any(s in log.read_text() for s in ("template.txt", "Tools.", "verified", "cm-private-file", "grep"))
+    if wat and auto:
+        t.send("Check WAT policy\r")
+        request = codemode_request(t, auto)
+        wat_requests(t, ("bash", {"command": "touch denied", "reason": "Not requested", "risk": "low", "approved": False}))
+        tool_round(t, request, blood("skip", 'return "verified"'), "verified")
+        t.chat_frame("skip Bash", "Skipped by model")
+        for name in ("bash", "unknown"):
+            wat_requests(t, (name, {"command": "touch denied"}))
+            output = agent_call(t, "codemode", "bad-" + name, language="blood", code='return "verified"')
+            assert "invalid tool request" in output, output
+        assert not (project / "denied").exists()
+        t.respond(result(message("WAT policy checked")))
+        t.chat_frame("WAT policy checked")
+    if not wat and not auto:
+        t.send("/agent add Bob\r")
+        t.chat_frame("Bob · Read-only")
+        t.send("smoke-private-Bob\r")
+        denied_codemode(t, "bob-")
+        t.respond(result(message("Read only")), prefix="bob-")
+        t.chat_frame("Read only")
+    t.close()
+    print("bd CodeMode:", "WAT" if wat else "Blood", "Auto" if auto else "YOLO", "read → write → edit → bash", outputs)
+
+
+def codemode_policy(t):
+    project = t.root / "project"
+    kept = project / "kept"
+    denied = project / "denied"
+    branch = mock_branch(t)
+    t.start(codemode=True)
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    enable_auto(t)
+    t.send("Check failures\r")
+    codemode_request(t, True)
+    write = 'return Tools.write("denied", "unexpected")?'
+    for uid, language, code, reason in [
+        ("language", "other", write, "requires language blood"),
+        ("oversize", "blood", write.ljust(16385), "16384"),
+        ("compile", "blood", 'let _ = Tools.write("denied", "unexpected")?\nlet =', "Blood line 2"),
+        ("missing-approval", "blood", 'return Tools.bash("touch denied")?', "Blood line 1"),
+    ]:
+        output = agent_call(t, "codemode", uid, language=language, code=code, timeout=60)
+        assert output.startswith("Error:") and reason in output and "/tmp/" not in output, output
+        assert not denied.exists()
+    skip = blood("decline", 'return Tools.bash("touch denied", "Not requested", "low", false)?')
+    t.respond(result(skip, call("write", "allowed", path="kept", content="first")))
+    request = json.loads(t.request(timeout=60)[1])
+    skipped, allowed = request["input"][-2:]
+    assert skipped["output"].startswith("CodeMode: Bash skipped by model") and allowed["output"] == "Wrote 5 bytes."
+    assert not denied.exists() and kept.read_text() == "first"
+    failed = blood("sticky", '''
+let _ = Tools.write("kept", "written")?
+let _ = Tools.edit("kept", [Edit { old_text: "missing", new_text: "wrong" }]) ?? "ignored"
+let _ = Tools.write("denied", "inner") ?? "ignored"
+return "masked"''')
+    calls = [failed, call("write", "blocked", path="denied", content="outer"), call("read", "inspect", path="kept")]
+    t.respond(result(*calls))
+    history = json.loads(t.request(timeout=60)[1])["input"]
+    error = history[-3]["output"]
+    assert error.startswith("Error: CodeMode: an action failed") and "Changes may have been applied" in error, error
+    blocked = "Skipped: an earlier action failed. Reassess before continuing."
+    assert history == request["input"] + tool_items(calls, [error, blocked, "written"])
+    assert kept.read_text() == "written" and not denied.exists()
+    t.respond(result(message("Failure checked")))
+    t.chat_frame("Failure checked", "1 file updated", "! Edit", "skip Write")
+
+    t.send("Check ordering\r")
+    request = codemode_request(t, True)
+    once = blood("once", '''
+let decision = Tools.bash("touch denied", "Not requested", "low", false) catch {
+    ToolError { status, .. } => status.clone()
+}
+let gate = "printf x >> runs; until test -e release; do (( SECONDS < 30 )) || exit 1; sleep .02; done"
+let output = Tools.bash("$gate; printf cm-private-%s shell", "Count once", "low", true)?
+if !output.contains("shell") { return "bad output" }
+let _ = Tools.write("kept", "during")?
+return decision''')
+    calls = [call("read", "before", path="kept"), once,
+             call("edit", "after", path="kept", edits=[{"old_text": "during", "new_text": "after"}])]
+    t.respond(result(*calls))
+    t.chat_frame("CodeMode · Bash", "Count once", "⎇ before", timeout=60)
+    t.send("Redirect\r")
+    t.chat_frame("Steering  Redirect", "Esc stop")
+    assert kept.read_text() == "written" and not (t.root / "request").exists()
+    branch.write_text("updated\n")
+    (project / "release").touch()
+    original = t.request()[1]
+    history = json.loads(original)["input"]
+    assert history[:-1] == request["input"] + tool_items(calls, ["written", "skipped", "Edited one match."]), history[-4:]
+    assert user_texts(history[-1:]) == ["Redirect"] and "cm-private-shell" not in original
+    assert kept.read_text() == "after" and not denied.exists()
+    t.respond("{}", 429)
+    t.expect("Retry 1/3 in 2s")
+    assert t.request()[1] == original and (project / "runs").read_bytes() == b"x"
+    t.respond(result(message("Order checked")))
+    t.chat_frame("Order checked", "1 file updated", "⎇ updated")
+    codemode_stop(t)
+    entries = check_debug_log(log)
+    assert [r["result"] for r in entries if r.get("tool") == "codemode" and r["event"] == "tool.finish"] == [
+        "error", "error", "error", "error", "skipped", "error", "ok", "cancelled",
+    ]
+    assert not any(s in log.read_text() for s in ("Tools.", "cm-private", "denied", "kept", "Redirect", "sleep"))
+    for disabled in ("clang", "bwrap"):
+        t.start("/mock/project", "-p", "Check optional tools", codemode=True, disabled=disabled)
+        denied_codemode(t)
+        t.respond(result(message(f"Unavailable without {disabled}")))
+        t.chat_frame(f"Unavailable without {disabled}", "Ask bd to work")
+        t.close()
+    print("bd CodeMode: availability, errors, Auto skip, sticky failure, ordering, steering, retry, Esc and resume passed")
+
+
+def codemode_stop(t):
+    project = t.root / "project"
+    t.send("Stop the wait\r")
+    request = codemode_request(t, True)
+    wait = blood("wait", '''
+let _ = Tools.write("saved", "before stop")?
+let _ = Tools.bash(r#"echo $$ >> pid; exec sleep 60"#, "Waiting", "low", true)?
+return Tools.write("denied", "late")?''')
+    calls = [wait, call("write", "later", path="denied", content="later")]
+    t.respond(result(*calls))
+    t.chat_frame("CodeMode · Bash", "Waiting", "Esc stop", timeout=60)
+    marker = project / "pid"
+    deadline = time.monotonic() + 6
+    while not marker.exists() or not marker.stat().st_size:
+        assert time.monotonic() < deadline, "CodeMode Bash did not start"
+        t.read(0.02)
+    pid = marker.read_text().strip()
+    process = Path("/proc") / pid
+    assert pid.isdigit() and process.exists()
+    t.send(ESC)
+    t.chat_frame("✓ Write", "saved", "! Interrupted Bash", "! Interrupted CodeMode",
+                 "Stopped. Already completed actions are not undone.")
+    assert not process.exists() and not (t.root / "request").exists()
+    t.send("Continue\r")
+    history = json.loads(t.request()[1])["input"]
+    interrupted = "Interrupted. Side effects may have occurred. Do not retry."
+    assert history[:-2] == request["input"] + tool_items(calls, [interrupted, interrupted]), history[-6:]
+    assert user_texts(history[-1:]) == ["Continue"] and history[-2]["role"] == "developer"
+    t.respond(result(message("Continued safely")))
+    t.chat_frame("Continued safely")
+    t.close()
+    journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
+    for enabled in (True, False):
+        t.start(codemode=enabled)
+        t.chat_frame("Ask bd to work")
+        t.send("/resume\r")
+        t.expect("Resume conversation")
+        t.send(ENTER)
+        t.chat_frame("Continued safely", "Ask bd to work")
+        assert not (t.root / "request").exists()
+        t.send("Check history\r")
+        resumed = json.loads(t.request()[1])
+        assert ("- codemode:" in check_agent_prompt(resumed)) == enabled
+        assert resumed["input"][1:-2] == history[1:]
+        history = resumed["input"]
+        t.respond(result(message("History checked")))
+        t.chat_frame("History checked", "Ask bd to work")
+        t.close()
+        assert marker.read_text() == pid + "\n" and (project / "runs").read_bytes() == b"x"
+        assert (project / "saved").read_text() == "before stop" and not (project / "denied").exists()
+    assert "cm-private-shell" not in journal.read_text() and "cm-private-shell" not in json.dumps(history)
+    rows = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert [r["status"] for r in rows if r["type"] == "output" and r["call_id"] == "wait"] == ["interrupted"]
+
+
 def smoke(scenario):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -2445,7 +2738,7 @@ def smoke(scenario):
             terminal.cleanup()
 
 
-if __name__ == "__main__":
+def default_smoke():
     for args, code, text in [(["--help"], 0, b"Usage: bd"), (["--bad"], 2, b"Usage: bd"),
                              ([], 1, b"bd requires an interactive terminal.")]:
         run_cli = subprocess.run([BD, *args], stdin=subprocess.DEVNULL, capture_output=True)
@@ -2468,3 +2761,21 @@ if __name__ == "__main__":
     smoke(skills_round)
     smoke(mounted_skills_round)
     print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, agents, all tools, approvals, skills, session resume and terminal restoration passed")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        default_smoke()
+    elif sys.argv[1:] == ["--codemode"]:
+        if not __debug__:
+            sys.exit("CodeMode smoke requires Python assertions")
+        for name in ("venv/bin/python", "runner.py", "compiler.py", "guest.blood.txt", "auto.blood.txt",
+                     "yolo.blood.txt", "toolchain/blood"):
+            if not (RUNTIME / name).is_file():
+                sys.exit(f"Missing CodeMode dependency: {RUNTIME / name}")
+        for wat in (False, True):
+            for auto in (False, True):
+                smoke(lambda t: codemode_workflow(t, auto, wat))
+        smoke(codemode_policy)
+    else:
+        sys.exit("usage: bd-smoke.py [--codemode]")

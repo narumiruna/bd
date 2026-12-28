@@ -2,7 +2,9 @@
 
 [`cmd/bd`](../cmd/bd/) sets up the runtime and passes the command-line arguments to `bd_app.run` in [`pkg/bd`](../pkg/bd/). Keep `bd` behavior and its tests in `pkg/bd`.
 
-[`cmd/codemode`](../cmd/codemode/) implements the worker’s JSON Lines protocol. The interpreter lives in [`pkg/codemode`](../pkg/codemode/).
+For the optional `bd` tool, [`pkg/bd/codemode.blood`](../pkg/bd/codemode.blood) runs the host side of the [guest bridge](codemode.md#guest-abi-v1). The compiler adapter, templates and Wasmtime runner live in [`scripts/codemode/`](../scripts/codemode/).
+
+The standalone worker is separate. [`cmd/codemode`](../cmd/codemode/) implements its JSON Lines protocol. The interpreter lives in [`pkg/codemode`](../pkg/codemode/).
 
 ## Check the workspace
 
@@ -31,6 +33,31 @@ If Blood warns that it ignores the workspace's `.blood/` directory, move that le
 [`agent.Session`](../pkg/agent/) returns pending tools before queued input. `peek_steer()` borrows the next eligible message without removing it. `bd` uses that message to check the request size, then calls `next_named` to record it only after the worker accepts the request. A retry reuses the original input.
 
 After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The offline terminal tests check the requests, file changes, queue and tab states for user and teammate messages.
+
+## Verify bd CodeMode
+
+Build `bin/bd` as above and [install the optional Linux runtime](bd.md#install-the-optional-runtime). The installation under `/usr/local/lib/bd-codemode/` contains:
+
+- `venv/bin/python` with the `wasmtime` Python package at `51.0.0`.
+- `toolchain`, a symlink to the unpacked Blood 0.0.25 release at `/opt/blood`.
+- Copies of `compiler.py`, `runner.py`, `guest.blood.txt`, `auto.blood.txt` and `yolo.blood.txt` from `scripts/codemode/`. Reinstall after changing these files. `bd` does not load scripts from the current project.
+
+At startup and on `/reload`, `bd` runs the installed `runner.py --probe` with `venv/bin/python -I -B`, an empty environment and `/` as the working directory. It requires exit status zero and no output on either stream within three seconds. The probe checks Wasmtime, both sets of bindings, the isolated compiler version and a Wasm link. It does not run a model program.
+
+Run these checks from the repository root as a non-root user:
+
+```sh
+uv run --no-project --python /usr/local/lib/bd-codemode/venv/bin/python python -B scripts/codemode/test_runner.py
+uv run --no-project --python /usr/local/lib/bd-codemode/venv/bin/python python -B scripts/codemode/test_compiler.py /opt/blood
+uv run --no-project scripts/bd-smoke.py
+uv run --no-project scripts/bd-smoke.py --codemode
+```
+
+The first two commands test the runner and compiler in the checkout. The offline terminal tests use a disposable project and scripted provider responses. The default run hides the optional runtime. `--codemode` requires the installation and runs Bubblewrap inside the test's own Bubblewrap environment. It fails if `bd` does not offer the tool.
+
+The [four-tool example](codemode.md#read-write-edit-and-verify) runs in Auto and YOLO with both a compiled Blood guest and a WebAssembly text format (WAT) fixture. Each run must return one `verified` result, leave `template.txt` unchanged and write `DONE` to `out/report.txt`. WAT tests the same bridge and permissions, not a second model language. The Blood guest also tests both branches of the dependent reads: `yes` and `no` without the intermediate file contents in the next request or journal.
+
+The [native/WASI parity test](codemode.md#run-the-cli-on-wasi) uses Node.js to run the standalone interpreter. It does not compile the model's program or test the `bd` bridge. Run it separately.
 
 ## Debug the bd terminal from Pi
 
@@ -67,7 +94,7 @@ pi -ne -e ./scripts/bd-debug-smoke.js --offline --no-session -p /bd-debug-smoke
 
 ## Measure startup, restart, and reply latency
 
-Run `./bin/host measure` after building. These are example medians of 21 runs on Linux x86-64 with a Ryzen 9 7950X3D, Blood 0.0.22, Clang 21.1.8, and util-linux 2.41.3.
+For the standalone CodeMode worker, run `./bin/host measure` after building. These are example medians of 21 runs on Linux x86-64 with a Ryzen 9 7950X3D, Blood 0.0.22, Clang 21.1.8, and util-linux 2.41.3.
 
 | Script / pause ID | Cold check | First call | Restart to ready | Reply to next event | Total tool time | Snapshot |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -77,6 +104,8 @@ Run `./bin/host measure` after building. These are example medians of 21 runs on
 Cold check and first call each start a fresh worker and include compilation. Restart includes closing the old worker, starting the new one, recompiling, and restoring. The [measurement code](../examples/host/measure.blood) includes local protocol overhead and reports in-memory tool time separately. It excludes build time and does not flush OS caches.
 
 ## Why does CodeMode use its own interpreter?
+
+Only the standalone worker uses this interpreter. The `bd` tool compiles each program with Blood 0.0.25 and does not support snapshots.
 
 Blood 0.0.23 does not expose a way to save a running script and resume it in another process. Its [compiler test path](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/check/try_catch_join_e2e_tests.blood#L212) checks and links source into Blood's intermediate representation. [`eval_run`](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/eval/interp.blood#L2314) returns an answer or a failure, while the [private execution loop](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/eval/interp.blood#L2772) owns the instruction position and stack. CodeMode keeps that state in its own `Run` so it can save it at a tool call.
 

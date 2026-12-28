@@ -8,7 +8,7 @@
 
 On Linux, install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16 or later. `bd` also needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`.
 
-The CodeMode host and workspace integration tests also require `prlimit` from util-linux. For `./bin/codemode-worker` and `./bin/host`, see [Build the CodeMode worker and example host](#development).
+The separate CodeMode example host and workspace integration tests also require `prlimit` from util-linux. For `./bin/codemode-worker` and `./bin/host`, see [Development](#development).
 
 > [!WARNING]
 > `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Only use `bd` in projects you can share with your model provider. Read [what `bd` can access](docs/bd.md#what-bd-can-access) before signing in.
@@ -29,6 +29,8 @@ blood build bd.main -o bin/bd
    > Trace `/model` from the command handler to the model picker. Show me the relevant files without changing them.
 
 `bd` works in the directory where you start it. To use it in another project, [install `bd` on your `PATH`](docs/bd.md) and run `bd` from that project.
+
+**Optional on Linux:** [Set up CodeMode](docs/bd.md#codemode-for-main) to let Main chain `read`, `write`, `edit` and `bash` in one Blood program and return only the selected text. Blood 0.0.25 compiles the program to WebAssembly. Wasmtime runs it, but **Bash still runs on the host with your permissions**. The four direct tools work without this setup.
 
 ## Working with bd
 
@@ -53,7 +55,7 @@ Type `/` to find commands and skills. Skills can steer or queue work. Local comm
 See the [development guide](docs/development.md) for workspace checks, integration tests, and release notes. The workspace also includes:
 
 - [AI library](docs/ai.md) — call OpenAI models, stream replies, and handle tool calls in a Blood application.
-- [CodeMode](docs/codemode.md) — pause a script at a tool call and resume it in another process without repeating earlier calls. This experimental interpreter is separate from `bd` and is not a security sandbox.
+- [CodeMode worker](docs/codemode.md#examples) — pause a script at a tool call and resume it in another process without repeating earlier calls. This experimental interpreter is separate from [the compiled guest in `bd`](docs/codemode.md#blood-guests-in-bd) and is not a security sandbox.
 
 <details>
 <summary>Build the CodeMode worker and example host</summary>
