@@ -23,7 +23,8 @@ priv fn http_annotations(schema: std.json.Cursor, reachable: bool, depth: u64, m
         }
         .Object => {
             while (cursor.next_field() ?? return false) is .Some(field) {
-                if field.key_eq("x-mcp-header") {
+                let key = field.key_str() ?? return false
+                if key == "x-mcp-header" {
                     if !reachable || spec.path.is_empty() || spec.fields.len() >= 64 { return false }
                     let name = field.value.as_str() ?? return false
                     let kind = schema.str_or("type", "") ?? return false
@@ -33,14 +34,23 @@ priv fn http_annotations(schema: std.json.Cursor, reachable: bool, depth: u64, m
                     for key in spec.path { spec.bytes += key.len() + std.mem.size_of<str>() }
                     if spec.bytes > RPC_LIMIT { return false }
                     spec.fields.push(HttpParameter { name, kind, path: spec.path.clone() })
-                } else if reachable && field.key_eq("properties") {
+                } else if key == "properties" || key == "dependentSchemas" || key == r"$defs" {
+                    let direct = reachable && key == "properties"
                     let properties = field.value
                     while (properties.next_field() ?? return false) is .Some(prop) {
-                        spec.path.push(prop.key_str() ?? return false)
-                        if !http_annotations(prop.value, true, depth + 1, mut spec) { return false }
-                        let _ = spec.path.pop() ?? return false
+                        if direct { spec.path.push(prop.key_str() ?? return false) }
+                        if !http_annotations(prop.value, direct, depth + 1, mut spec) { return false }
+                        if direct { let _ = spec.path.pop() ?? return false }
                     }
-                } else if !http_annotations(field.value, false, depth + 1, mut spec) { return false }
+                } else {
+                    match key {
+                        "allOf" | "anyOf" | "oneOf" | "prefixItems" | "additionalProperties" |
+                        "items" | "contains" | "not" | "if" | "then" | "else" => {
+                            if !http_annotations(field.value, false, depth + 1, mut spec) { return false }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         _ => {}

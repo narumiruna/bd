@@ -74,6 +74,36 @@ test "MCP modern HTTP filters invalid tool header annotations and mirrors only s
     assert state.parameters.is_empty()
 }
 
+test "MCP HTTP distinguishes header annotations from literal data and property names" {
+    let state = Http {}
+    for schema in [
+        r#"{"type":"object","examples":[{"x-mcp-header":"sample"}]}"#
+        r#"{"type":"object","default":{"x-mcp-header":null}}"#
+        r#"{"type":"object","properties":{"item":{"const":{"x-mcp-header":true}}}}"#
+        r#"{"type":"object","allOf":[{"enum":[{"x-mcp-header":1}]}]}"#
+        r#"{"type":"object","$defs":{"x-mcp-header":{}},"dependentRequired":{"x-mcp-header":["title"]}}"#
+        r#"{"type":"object","dependentSchemas":{"x-mcp-header":{"properties":{"x-mcp-header":{}}}}}"#
+    ] {
+        assert supported_schema(schema)
+        let tools: Vec<Tool> = [Tool { name: "literal", input_schema: schema.clone() }]
+        http_set_tools(mut state, mut tools)
+        assert tools.len() == 1 && state.parameters.is_empty()
+    }
+    let named = r#"{"type":"object","properties":{"examples":{"type":"string","x-mcp-header":"Title"}}}"#
+    let tools: Vec<Tool> = [Tool { name: "named", input_schema: named }]
+    for bad in [
+        r#"{"type":"object","$defs":{"a":{"type":"string","x-mcp-header":"A"}}}"#
+        r#"{"type":"object","dependentSchemas":{"default":{"type":"string","x-mcp-header":"A"}}}"#
+        r#"{"type":"object","allOf":[{"properties":{"enum":{"type":"string","x-mcp-header":"A"}}}]}"#
+    ] { tools.push(Tool { name: "unreachable", input_schema: bad.clone() }) }
+    http_set_tools(mut state, mut tools)
+    assert tools.len() == 1 && tools[0].name == "named"
+    let headers: Map<str, str> = Map.new()
+    let params = r#"{"name":"named","arguments":{"examples":"actual"}}"#
+    http_tool_headers(state, std.json.Cursor.new(params), mut headers)?
+    assert headers.get("Mcp-Param-Title")? == "actual"
+}
+
 test "MCP SSE handles byte splits, UTF-8, CR, CRLF, comments, priming, and multiple data fields" {
     provide { std.sys.Clock.Fixed } {
         let stream = HttpStream { deadline: 100, idle: 100, rpc: true }
