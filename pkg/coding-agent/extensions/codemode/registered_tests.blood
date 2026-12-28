@@ -50,7 +50,8 @@ test "guest operations preserve argument bytes and full MCP results within their
         let error = mcp_output(result, guest)
         assert error.status == .Error && error.output.contains(r#""isError":true"#) && !error.output.contains("structuredContent")
         result.content = "[{\"type\":\"text\",\"text\":\"${std.text.repeat("x", 330000)}\"}]"
-        let overflow = mcp_output(result, guest)
+        let raw = mcp_output(result, guest)
+        let overflow = if guest { guest_payload(1, move raw) } else { move raw }
         assert overflow.status == .Error && overflow.truncated
         if guest { assert !overflow.output.contains("isError") }
     }
@@ -61,6 +62,19 @@ test "guest operations preserve argument bytes and full MCP results within their
         r#"{"name":"read","name":"bash","arguments":{}}"#
         r#"{"name":"read","arguments":{},"arguments":{}}"#
     ] { assert guest_target(registry_request("call_tool", input)).is_none() }
+}
+
+test "guest replies count JSON escaping before returning complete results or errors" {
+    for text in ["\"", "\\"] {
+        let content = "[{\"type\":\"text\",\"text\":${std.json.encode(std.text.repeat(text, 100000))}}]"
+        for is_error in [false, true] {
+            let raw = mcp_output(mcp_client.CallResult { content: content.clone(), is_error }, true)
+            assert raw.output.len() < 327680 && std.json.str_encoded_len(raw.output) > 327680
+            let result = guest_payload(32, move raw)
+            assert result.status == .Error && result.truncated && result.output.contains("Do not retry")
+            assert codemode.host.reply_fits(32, .Error, result.output, result.truncated)
+        }
+    }
 }
 
 test "guest admission sees initial background discovery but never a replacement from a newer generation" {

@@ -144,7 +144,7 @@ For `read`, `write`, `edit` and `bash`, `args` uses the binding's parameter name
 | `describe_tool` | `{"name":"mcp__docs__get_page"}` | `{"name":"mcp__docs__get_page","description":"Get page","inputSchema":{"type":"object"},"outputSchema":{"type":"object"}}` |
 | `call_tool` | `{"name":"mcp__docs__get_page","arguments":{"page":"intro"}}` | `{"content":[{"type":"text","text":"Intro"}],"structuredContent":{"text":"Intro"},"isError":false}` |
 
-`outputSchema` and `structuredContent` are optional. A complete tool error uses `status: "error"` and JSON with `isError: true`. Other errors carry a message, not a tool result. A string starting with `Error:` does not determine status. A truncated reply is never a successful structured result.
+`outputSchema` and `structuredContent` are optional. A complete tool error uses `status: "error"` and JSON with `isError: true`. Other errors carry a message, not a tool result. A string starting with `Error:` does not determine status. If the encoded reply to a registered operation exceeds 320 KiB, `bd` sends a short error with `truncated: true` instead of partial JSON. The guest can catch this error. The server may already have acted. Do not repeat the call.
 
 The runner rejects duplicate JSON keys at any level of the request. It forwards the original number tokens without rounding. Use `std.json.Value` for exact numbers; converting one to `f64` can lose precision. Omitted properties and explicit `null` are different.
 

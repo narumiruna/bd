@@ -80,6 +80,12 @@ priv fn guest_snapshot(snapshot: McpSnapshot, links: [McpLink], dir: str) -> Mcp
     move current
 }
 
+priv fn guest_payload(id: u64, move result: ToolResult) -> ToolResult {
+    let status = guest_status(result.status) ?? return move result
+    if codemode.host.reply_fits(id, status, result.output, result.truncated) { return move result }
+    ToolResult { output: "Error: MCP result too large. Do not retry.", status: .Error, truncated: true }
+}
+
 priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project: std.os.Fd, dir: str,
     events: std.sync.Channel<CodeModeEvent>, path: str, snapshot: McpSnapshot, links: [McpLink])
     -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
@@ -89,7 +95,7 @@ priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project
         if run.failed { return ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() } }
         let current = guest_snapshot(snapshot, links, dir)
         let output = guest_lookup(request, current.catalog) ?? return failed(INVALID.clone())
-        return ToolResult { output }
+        return guest_payload(request.id, ToolResult { output })
     }
     let call = guest_target(request) ?? return failed(INVALID.clone())
     if !call.name.starts_with("mcp__") {
@@ -98,10 +104,10 @@ priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project
         let result = guest_action(mut run, project_call, project, dir, events)
         if result.status != .Ok || result.truncated { return move result }
         let content = "[{\"type\":\"text\",\"text\":${std.json.encode(result.output)}}]"
-        return mcp_output(mcp_client.CallResult { content }, true)
+        return guest_payload(request.id, mcp_output(mcp_client.CallResult { content }, true))
     }
     let _ = events.try_send(.Start { call: ai.Call { name: call.name.clone(), call_id: call.call_id.clone(), arguments: "{}" }, approval: run.approval })
-    let result = if run.failed { ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() } }
+    let action = if run.failed { ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() } }
         else {
             let current = guest_snapshot(snapshot, links, dir)
             mcp_perform(current, links, call, true, true, dir, path, run.deadline) catch {
@@ -112,6 +118,7 @@ priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project
                 }
             }
         }
+    let result = guest_payload(request.id, move action)
     let _ = events.try_send(.Finish { status: result.status, truncated: result.truncated })
     move result
 }

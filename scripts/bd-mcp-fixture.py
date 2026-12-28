@@ -97,6 +97,8 @@ def serve(server, log):
                 text = f"{server} {name}: {args.get('query', args.get('page', ''))}"
                 if name == "get_index":
                     text = "Fixture refused" if case == "error" else "Error: docs index"
+                if case == "quoted":
+                    text = '"' * 50_000
                 data = {"server": server, "tool": name, "text": text}
                 send(uid, result={"content": [{"type": "text", "text": text}], "structuredContent": data,
                                   "isError": case == "error"})

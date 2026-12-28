@@ -3118,6 +3118,13 @@ def mcp_failures(t, wat, expected):
         wat_requests(t, *[("list_namespaces", {})] * 32, ("call_tool", {"name": MCP_INDEX, "arguments": {}}))
         _, outputs = mcp_exchange(t, blood("budget", 'return "verified"'))
         assert "tool request limit exceeded" in outputs[0], outputs
+        quoted = {"case": "quoted"}
+        _, outputs = mcp_exchange(t, attempt("quoted", MCP_INDEX, quoted))
+        expected.append(("docs", "get_index", quoted))
+        assert "an action failed" in outputs[0], outputs
+        failure, after = [json.loads(line) for line in (t.root / "wat-replies").read_text().splitlines()[-2:]]
+        assert failure["id"] == 1 and failure["status"] == "error" and failure["truncated"]
+        assert "Do not retry" in failure["output"] and after["id"] == 2 and after["status"] == "skipped"
     else:
         tools, outputs = mcp_exchange(t, call("tool_search", "lookup-hidden", query="delete_page"))
         assert MCP_HIDDEN not in outputs[0] and MCP_PAGE not in outputs[0] and MCP_HIDDEN not in tools
