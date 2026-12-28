@@ -108,12 +108,8 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
             app.chat.streaming = ""
             if !response.text.is_empty() { app.chat.transcript.push_markdown(ASSISTANT, response.text, rendering(app.settings)) }
             else { app.chat.transcript.dismiss_preview() }
-            // Steering continues this turn; only a follow-up starts a new clock.
-            if response.calls.is_empty() {
-                if !response.text.is_empty() && app.chat.tab_turn.outcome is .None {
-                    app.chat.tab_turn.outcome = .Answered
-                }
-                if !app.chat.session.has_steering() { finish_turn(mut app) }
+            if response.calls.is_empty() && !response.text.is_empty() && app.chat.tab_turn.outcome is .None {
+                app.chat.tab_turn.outcome = .Answered
             }
             app.chat.session.reply(move response)
             app.chat.action_failed = false
@@ -140,8 +136,11 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
 
 priv fn next_step(mut app: App) -> agent.Step {
     let i = app.chat.session.history.len()
+    let steering = app.chat.session.has_steering()
     let step = app.chat.session.next_named(mut app.chat.skill_commands)
-    if i < app.chat.session.history.len() && app.chat.session.history[i] is .Message(msg) {
+    let dispatched = i < app.chat.session.history.len()
+    if step is .Idle || (dispatched && !steering) { finish_turn(mut app) }
+    if dispatched && app.chat.session.history[i] is .Message(msg) {
         if msg.role == .User {
             app.chat.transcript.push_prompt(app.chat.skill_commands.get_view(i) ?? msg.content, "", rendering(app.settings))
         } else if msg.role == .Assistant && (try decode_letter(msg.content)) is .Ok(letter) {
@@ -167,7 +166,6 @@ priv fn schedule(mut app: App) {
         .Idle => {
             app.chat.compact.waiting = false
             if app.chat.notice == BUSY_COMMAND || app.chat.notice == BUSY_EXIT { app.chat.notice = "" }
-            if app.chat.turn_start.is_some() { finish_turn(mut app) }
             app.chat.foreground = .Done
         }
         .Model => {

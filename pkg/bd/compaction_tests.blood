@@ -214,14 +214,24 @@ test "capacity waits keep the selected steer verbatim outside the handoff" {
     }
 }
 
-test "withdrawing the only steer while compacting a finished task leaves no model work" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
-        for delivered in [false, true] {
-            let app = sample_app()
+test "withdrawing the last steer during compaction ends the turn even if a follow-up arrives" {
+    provide { std.sys.Host, std.os.Libc } {
+        for scenario in ["local", "delivered", "follow-up"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = compaction_app(home.path())?
+            let project = std.sys.Fs.open(home.path(), .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let lanes = new_lanes()
+            defer release_lanes(move lanes)
+            let slots = lanes.view_linear()
+            let summaries = std.sync.Channel.new<Snapshot>(1)
+            defer std.sync.Channel.release(move summaries)
+            let current: Option<Ticket> = .None
             add_agent(mut app, "Bob")
             let bob = app.chat.id
             submit(mut app, std.text.repeat("goal ", 100), false)
-            if delivered {
+            if scenario != "local" {
                 assert communicate(mut app, direct(MAIN_ID, "result")).status == .Ok
                 focus_agent(mut app, MAIN_ID)
                 schedule(mut app)
@@ -235,13 +245,23 @@ test "withdrawing the only steer while compacting a finished task leaves no mode
             let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
             assert app.chat.compact.waiting && tab_status(app.chat).icon == "●"
             withdraw(mut app)
+            if scenario == "follow-up" { submit(mut app, "next task", true) }
             app.chat.elapsed = 2_000_000_000
             finish_compaction(mut app, handoff_result(snapshot.ticket))
-            schedule(mut app)
-            assert !app.chat.session.busy() && !app.chat.compact.waiting && app.chat.job.is_none()
-            assert app.chat.drafts[0].text == "withdraw" && app.chat.session.history.len() == 3
-            assert tab_status(app.chat).icon == (if delivered { "↙" } else { "✓" })
+            assert advance(mut app, slots, project, summaries, mut current)?
+            assert !app.chat.compact.waiting && app.chat.drafts[0].text == "withdraw"
             assert app.chat.transcript.contains("Completed in 2s")
+            if scenario == "follow-up" {
+                assert app.chat.turn_start.is_some() && app.chat.elapsed == 0 && app.chat.tab_turn.first_to_main.is_none()
+                let lane: view Lane = slots[app.chat.lane]
+                let .Ok(batch) = lane.start.try_recv() else { assert false; return }
+                assert batch.jobs[0] is .Model { input, .. } && input.len() == 3 && input[2] is .Message(m) && m.content == "next task"
+                reply_on_lane(lane, move batch, .Model(ai.Completion { text: "local reply", usage: .None }))
+                assert advance(mut app, slots, project, summaries, mut current)?
+                assert app.chat.session.history.len() == 5
+            } else { assert app.chat.session.history.len() == 3 }
+            assert !app.chat.session.busy() && app.chat.flight.is_none() && app.chat.job.is_none()
+            assert tab_status(app.chat).icon == (if scenario == "delivered" { "↙" } else { "✓" })
         }
     }
 }
