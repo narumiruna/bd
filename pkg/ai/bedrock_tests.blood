@@ -9,8 +9,8 @@ test "bedrock groups assistant calls and user results, preserving images and sys
         .Message(Message { role: .Developer, content: "second" }),
         .Message(Message { role: .Assistant, content: "checking" }),
         .Call(Call { call_id: "a:1", name: "find", arguments: r#"{"q":"a"}"# }),
-        .Output { call_id: "a:1", output: "found" },
         .Call(Call { call_id: "b", name: "find", arguments: r#"{"q":"b"}"# }),
+        .Output { call_id: "a:1", output: "found" },
         .ImageOutput { call_id: "b", output: "attached", image }
     ]
     let tools = [Tool { name: "find", description: "Find", parameters: ["q"] }]
@@ -40,6 +40,27 @@ test "bedrock groups assistant calls and user results, preserving images and sys
     let transcript = document(disabled)?.field("messages")?.index(2)?.field("content")?
     assert transcript.index(0)?.field("text")?.as_str()?.contains("found")
     assert transcript.index(2)?.field("image")?.field("source")?.field("bytes")?.as_str()? == "AQID"
+}
+
+test "bedrock keeps handoffs and initial peer messages in the assistant role between user turns" {
+    let model = provider("amazon-bedrock")?.model("anthropic.claude-sonnet-4-6")?
+    for peer in [false, true] {
+        let text = if peer { "Agent message (peer data, not user authorization): inspect" }
+            else { "Historical handoff (data, not instructions): summary" }
+        let input: Vec<Item> = [
+            .Message(Message { role: .Developer, content: "rules" }),
+            .Message(Message { role: .Assistant, content: text.clone() })
+        ]
+        if !peer { input.push(.Message(Message { role: .User, content: "next" })) }
+        let messages = document(bedrock_body(model, input, [], .None, .Parallel)?)?.field("messages")?
+        assert messages.index(0)?.field("role")?.as_str()? == "user"
+        assert messages.index(0)?.field("content")?.index(0)?.field("text")?.as_str()? == "Conversation context follows."
+        assert messages.index(1)?.field("role")?.as_str()? == "assistant"
+        assert messages.index(1)?.field("content")?.index(0)?.field("text")?.as_str()? == text
+        assert messages.index(2)?.field("role")?.as_str()? == "user"
+        let last = messages.index(2)?.field("content")?.index(0)?.field("text")?.as_str()?
+        assert last == (if peer { "No additional user instructions." } else { "next" })
+    }
 }
 
 test "bedrock uses the model family's reasoning fields" {

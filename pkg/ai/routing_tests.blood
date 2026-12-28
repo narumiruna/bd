@@ -72,10 +72,58 @@ test "chat routing uses canonical metadata and validates the same SSE in buffere
     }
     provide { std.sys.SystemProcess } {
         let preview = ""
-        let result = stream_chat(std.sys.command("/usr/bin/cat"), "${body}200", "openai-completions", 0) { part =>
+        let result = stream_chat(std.sys.command("/usr/bin/cat"), "${body}200", "openai-completions", Set.new()) { part =>
             preview.push(part)
         }?
         assert result.text == "Hello" && preview == "Hello"
+    }
+}
+
+test "chat protocols preserve the order of sequential tool-only rounds and group parallel calls" {
+    let apis = Set.new<str>()
+    let first = Item.Call(read_call())
+    let second = Item.Call(Call { call_id: "call_2", name: "read", arguments: r#"{"path":"second_path"}"# })
+    let result = Item.Output { call_id: "call_1", output: "first_result" }
+    let last = Item.Output { call_id: "call_2", output: "second_result" }
+    let prompt = Item.Message(Message { role: .User, content: "look" })
+    let sequential = [prompt.clone(), first.clone(), result.clone(), second.clone(), last.clone()]
+    let parallel = [prompt, first, second, result, last]
+    provide { std.sys.Clock.Fixed } {
+        for p in providers() {
+            for model in p.models() {
+                if !apis.insert(model.api.clone()) { continue }
+                let (ordered, _, _) = request(model, catalog_key(p), sequential, functions(), false, .None, .Parallel)?
+                let (grouped, _, _) = request(model, catalog_key(p), parallel, functions(), false, .None, .Parallel)?
+                assert ordered.body.find("first_result")? < ordered.body.find("second_path")?
+                assert grouped.body.find("second_path")? < grouped.body.find("first_result")?
+            }
+        }
+    }
+    assert apis.len() == 11
+}
+
+test "missing tool IDs skip retained and concurrent IDs but reused explicit IDs still fail" {
+    let gemini = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}},{"functionCall":{"id":"gemini_2","name":"read","args":{}}}]},"finishReason":"STOP"}]}"#
+    let mistral = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":{}}},{"index":1,"id":"mistral_2","function":{"name":"read","arguments":{}}}]},"finish_reason":"tool_calls"}]}"#
+    for (p, id, prefix, chunk) in [
+        ("google", "gemini-3.5-flash", "gemini", gemini),
+        ("mistral", "mistral-large-latest", "mistral", mistral)
+    ] {
+        let model = provider(p)?.model(id)?
+        let retained = "${prefix}_1"
+        let supplied = "${prefix}_2"
+        let history: Vec<Item> = [
+            .Message(Message { role: .User, content: "look" }),
+            .Call(Call { call_id: retained.clone(), name: "read", arguments: "{}" }),
+            .Output { call_id: retained.clone(), output: "first" }
+        ]
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(sse(chunk))) } {
+            let result = respond_with(model, key(), history, functions(), false, .None, .Parallel)?
+            assert result.calls.len() == 2 && result.calls[0].call_id == "${prefix}_3" && result.calls[1].call_id == supplied
+        }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(sse(chunk.replace(supplied, retained)))) } {
+            assert (try respond_with(model, key(), history, functions(), false, .None, .Parallel)) is .Err(.InvalidResponse)
+        }
     }
 }
 

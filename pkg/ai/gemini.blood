@@ -26,7 +26,7 @@ priv fn gemini_history(input: [Item]) -> GeminiHistory {
             }
             .Call(call) => {
                 let n = history.turns.len()
-                if n == 0 || history.turns[n - 1].message.role != .Assistant {
+                if n == 0 || history.turns[n - 1].message.role != .Assistant || starts_next_round(input, i) {
                     history.turns.push(GeminiTurn { message: Message { role: .Assistant, content: "" } })
                 }
                 let last = history.turns.len() - 1
@@ -79,12 +79,11 @@ priv struct GeminiThinking {
 }
 
 priv fn gemini_thinking(model: Model, compat: GeminiCompat, effort: Option<Effort>) -> Option<GeminiThinking> {
-    if !model.reasoning { return .None }
+    if !model.reasoning || effort.is_none() { return .None }
     if compat.thinking_config == "level" {
         return .Some(GeminiThinking { thinking_level: std.text.ascii_upper_str(gemini_level(compat, effort)) })
     }
     let budget: i64 = match effort {
-        .None => 0
         _ if !model.id.contains("2.5-") => -1
         .Some(.Low) => 2048
         .Some(.Medium) => 8192
@@ -262,7 +261,7 @@ priv fn gemini_part(mut s: Stream, part: std.json.Cursor) fails { Error, std.jso
     s.stage = .ToolCall
     if call.bool_or("willContinue", false)? || call.opt_field("partialArgs")?.is_some() { fail .Incomplete }
     let index = s.calls.len()
-    let id = call.opt_str("id")? ?? "gemini_${s.prior_calls + index}"
+    let id = call.opt_str("id")? ?? ""
     let .Some(obj) = call.get_field("args")? else { fail .Incomplete }
     if obj.kind()? != .Object { fail .InvalidResponse }
     s.calls.insert(index, PendingCall {
@@ -304,6 +303,6 @@ priv fn gemini_event(mut s: Stream, name: str, data: str) fails { Error, std.jso
     }
     if reason == "STOP" {
         s.calls.for_each_mut { _, mut call => call.complete = true }
-        finish_chat(mut s)?
+        finish_chat(mut s, "gemini")?
     }
 }

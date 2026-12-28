@@ -26,7 +26,7 @@ The same ID can have different limits or APIs. For example, OpenAI lists `gpt-6-
 
 If you previously matched only `.OpenAI` and `.OpenAICodex`, add cases for other `ai.Provider` variants or a fallback. Use `provider.has_chat()` to exclude classifier-only providers from a chat picker.
 
-Check `model.images` for image input, `model.text_input` and `model.text_output` for text, and `model.efforts` for selectable reasoning levels. The catalog does not guarantee account access or tool support. A model that cannot use tools may work with `ai.complete` but not with the coding agent.
+Check `model.images` for image input, `model.text_input` and `model.text_output` for text, and `model.efforts` for selectable reasoning levels. The list excludes levels that would send an unchanged request. For example, the Gemini 2.5 Pro default leaves its thinking budget to the provider. The catalog does not guarantee account access or tool support. A model that cannot use tools may work with `ai.complete` but not with the coding agent.
 
 ## Provider credentials
 
@@ -139,7 +139,7 @@ Use the same `ai.ToolMode` in `ai.fits(model, input, tools, effort, mode)` and `
 | `false, true` | `.Parallel` | Allow multiple tool calls. |
 | `true` with either value of the second flag | `.Disabled` | Prohibit calls and require the full history. |
 
-Some protocols cannot request a single call. Outside the Responses APIs, `.Single` rejects replies with multiple calls. Bedrock omits tool definitions in `.Disabled` mode and represents past calls and results as text. The common history format keeps visible text, tool calls and results, not private reasoning or signatures. Providers that require signed reasoning on later turns can reject that history.
+Some protocols cannot request a single call. Outside the Responses APIs, `.Single` rejects replies with multiple calls. Bedrock omits tool definitions in `.Disabled` mode and represents past calls and results as text. When a history starts or ends with assistant content, Bedrock adds a neutral user message at that boundary. Handoffs and peer messages keep their assistant role. The common history format keeps visible text, tool calls and results, not private reasoning or signatures. Providers that require signed reasoning on later turns can reject that history.
 
 For a local size check, use `ai.check_fit(model, input, tools, effort, mode)?`. It checks the full input without trimming or sending a request. Unlike the boolean `ai.fits`, it distinguishes `.RequestTooLarge` from errors such as `.InvalidImage` and `.InvalidResponse`. It uses the transport serializer and reserves 16 KiB for the URL and headers. Pass `.Some(credential)` as the last argument to account for larger headers. This check does not verify access, refresh credentials, or check the model's token window. The transport still checks the actual authenticated curl configuration before dispatch.
 
@@ -169,4 +169,4 @@ tool.types.insert("apply", .Boolean)
 
 For an array of positive integers, use `tool.types.insert("to", .PositiveIntegerArray)` with `to` in `parameters`. Each item must be a JSON integer greater than zero that fits in a `u64`. Decode the returned JSON text with `std.json.decode<Vec<u64>>(raw)?`. Check length and uniqueness in the tool if required.
 
-A reply can contain text, calls, or both. Keep assistant text in the history and append each `.Call` with one matching `.Output { call_id, output }` or `.ImageOutput { call_id, output, image }`. Before dispatch, use `ai.validate_call(tools, call)` to check the name, argument types, and exact keys. Return a tool error for invalid arguments or a denied call. The library does not execute tools. See [the agent loop](../pkg/agent/loop.blood) and [the coding tools](../pkg/coding-agent/tools.blood).
+A reply can contain text, calls, or both. Keep assistant text in the history. For one reply, append all `.Call` items first, then one matching `.Output { call_id, output }` or `.ImageOutput { call_id, output, image }` per call. A new call after a result starts a separate tool round. Gemini and Mistral can omit IDs; use the IDs returned in `Completion.calls` for the results. Before dispatch, use `ai.validate_call(tools, call)` to check the name, argument types, and exact keys. Return a tool error for invalid arguments or a denied call. The library does not execute tools. See [the agent loop](../pkg/agent/loop.blood) and [the coding tools](../pkg/coding-agent/tools.blood).

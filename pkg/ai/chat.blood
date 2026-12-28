@@ -44,6 +44,10 @@ priv fn validate_history(model: Model, input: [Item]) -> (Set<str>, u64) fails {
     (move previous, latest)
 }
 
+priv fn starts_next_round(input: [Item], i: u64) -> bool {
+    i > 0 && input[i] is .Call(_) && input[i - 1] is .Output { .. } | .ImageOutput { .. }
+}
+
 priv fn responses_api(api: str) -> bool {
     api == "openai-responses" || api == "openai-codex-responses" || api == "azure-openai-responses"
 }
@@ -103,14 +107,26 @@ priv fn append_text(mut s: Stream, delta: str) {
     if s.previewing { s.preview.push(delta) }
 }
 
-priv fn finish_chat(mut s: Stream) fails { Error } {
+priv fn finish_chat(mut s: Stream, id_prefix: str = "") fails { Error } {
     if s.result.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
     s.stage = .ToolCall
     let calls = finished_calls(mut s)?
     let ids = Set.new<str>()
     for call in calls {
-        if call.call_id.trim().is_empty() || call.name.trim().is_empty() || call.arguments.trim().is_empty() ||
-            !ids.insert(call.call_id.clone()) { fail .InvalidResponse }
+        if call.name.trim().is_empty() || call.arguments.trim().is_empty() { fail .InvalidResponse }
+        if call.call_id.is_empty() && !id_prefix.is_empty() { continue }
+        if call.call_id.trim().is_empty() || !ids.insert(call.call_id.clone()) { fail .InvalidResponse }
+    }
+    let next = s.prior_calls.len()
+    for call in mut calls {
+        if !call.call_id.is_empty() { continue }
+        loop {
+            let id = "${id_prefix}_$next"
+            next += 1
+            if s.prior_calls.contains(id) || ids.contains(id) { continue }
+            call.call_id = move id
+            break
+        }
     }
     if s.text.is_empty() && calls.is_empty() { s.stage = .EmptyOutput; fail .InvalidResponse }
     s.result = .Some(Completion { text: std.mem.take(mut s.text), usage: s.usage, calls })

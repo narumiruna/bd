@@ -24,6 +24,24 @@ const flags = [
     'imageInput', 'sendImageOptInHeader',
 ];
 const profiles = new Map();
+function selectableEfforts(m) {
+    if (m.type !== 'chat' || !m.reasoning) return [];
+    const levels = getSupportedThinkingLevels(m).filter(level => ['low', 'medium', 'high', 'xhigh'].includes(level));
+    if (m.api === 'bedrock-converse-stream' && !m.id.includes('anthropic.claude') && !m.id.includes('gpt-')) {
+        return levels.filter(level => m.thinkingLevelMap?.[level]);
+    }
+    if (m.api === 'google-generative-ai' && m.compat?.thinkingConfig === 'budget' && !m.id.includes('2.5-')) return [];
+    if (m.compat?.supportsReasoningEffort === false) {
+        if (m.api !== 'openai-completions') return [];
+        if (m.compat.thinkingTokenBudgetField === 'thinking_budget' || m.compat.thinkingFormat === 'openrouter') return levels;
+        if (['deepseek', 'zai', 'baseten', 'qwen', 'together'].includes(m.compat.thinkingFormat)) {
+            return levels.filter(level => level === 'high');
+        }
+        return [];
+    }
+    return levels;
+}
+
 function row(m) {
     assert(m.id && m.name && m.api);
     assert(m.baseUrl.startsWith('https://') || (m.provider === 'azure' && m.baseUrl === ''));
@@ -32,7 +50,7 @@ function row(m) {
     if (m.type === 'classifier') compat.maxImages = m.inputLimits?.images?.maxPerRequest;
     const profile = JSON.stringify(compat);
     if (!profiles.has(profile)) profiles.set(profile, profiles.size);
-    const efforts = getSupportedThinkingLevels(m).filter(level => ['low', 'medium', 'high', 'xhigh'].includes(level));
+    const efforts = selectableEfforts(m);
     const line = JSON.stringify({
         id: m.id, name: m.name, api: m.api, base_url: m.baseUrl, context_window: m.contextWindow ?? 0,
         max_tokens: m.maxTokens ?? 0, reasoning: m.reasoning || undefined, images: m.input.includes('image') || undefined,

@@ -135,6 +135,9 @@ priv fn bedrock_text(move text: str) -> BedrockBlock {
 }
 
 priv fn bedrock_add(mut body: BedrockBody, role: Role, move block: BedrockBlock) {
+    if body.messages.is_empty() && role == .Assistant {
+        body.messages.push(BedrockMessage { role: .User, content: [bedrock_text("Conversation context follows.")] })
+    }
     let count = body.messages.len()
     if count == 0 || body.messages[count - 1].role != role {
         body.messages.push(BedrockMessage { role, content: [move block] })
@@ -170,7 +173,6 @@ priv fn bedrock_body(model: Model, input: [Item], tools: [Tool], effort: Option<
         }
         body.tool_config = .Some(move config)
     }
-    let results: Vec<BedrockBlock> = []
     let ids: Set<str> = Set.new()
     for item in input {
         match item {
@@ -179,7 +181,6 @@ priv fn bedrock_body(model: Model, input: [Item], tools: [Tool], effort: Option<
                     if !msg.content.trim().is_empty() { body.system.push(BedrockMedia { text: msg.content.clone() }) }
                     continue
                 }
-                if !results.is_empty() { body.messages.push(BedrockMessage { role: .User, content: std.mem.take(mut results) }) }
                 if !msg.content.trim().is_empty() { bedrock_add(mut body, msg.role, bedrock_text(msg.content.clone())) }
                 else if msg.images.is_empty() && msg.role == .User { bedrock_add(mut body, msg.role, bedrock_text("<empty>")) }
                 for image in msg.images { bedrock_add(mut body, msg.role, BedrockBlock { media: bedrock_image(image) }) }
@@ -195,8 +196,8 @@ priv fn bedrock_body(model: Model, input: [Item], tools: [Tool], effort: Option<
             .Output { call_id, output } | .ImageOutput { call_id, output, .. } => {
                 let id = bedrock_id(call_id)
                 if !use_tools {
-                    results.push(bedrock_text("Tool result $id:\n$output"))
-                    if item is .ImageOutput { image, .. } { results.push(BedrockBlock { media: bedrock_image(image) }) }
+                    bedrock_add(mut body, .User, bedrock_text("Tool result $id:\n$output"))
+                    if item is .ImageOutput { image, .. } { bedrock_add(mut body, .User, BedrockBlock { media: bedrock_image(image) }) }
                     continue
                 }
                 let content: Vec<BedrockMedia> = []
@@ -204,11 +205,13 @@ priv fn bedrock_body(model: Model, input: [Item], tools: [Tool], effort: Option<
                 if item is .ImageOutput { image, .. } { content.push(bedrock_image(image)) }
                 if content.is_empty() { content.push(BedrockMedia { text: "<empty>" }) }
                 let result = BedrockResult { tool_use_id: move id, content }
-                results.push(BedrockBlock { media: BedrockMedia {}, tool_result: .Some(move result) })
+                bedrock_add(mut body, .User, BedrockBlock { media: BedrockMedia {}, tool_result: .Some(move result) })
             }
         }
     }
-    if !results.is_empty() { body.messages.push(BedrockMessage { role: .User, content: move results }) }
+    if !body.messages.is_empty() && body.messages[body.messages.len() - 1].role == .Assistant {
+        bedrock_add(mut body, .User, bedrock_text("No additional user instructions."))
+    }
     std.json.encode(body)
 }
 

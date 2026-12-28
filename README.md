@@ -32,8 +32,8 @@ bd
 ```
 
 1. If **Trust project skills?** appears, press **Enter** to skip. If you trust the listed [Agent Skills](docs/bd.md#agent-skills) sources, choose **Trust (this run only)** or **Trust (remember)**. Use `/trust` to change a saved decision.
-2. Enter `/login` and choose a [chat provider](docs/ai-models.md). Sign in with OpenAI Codex or enter the provider's [key or token](docs/ai.md#provider-credentials). Use `/model` to filter and select a model. Requests can incur charges.
-3. Enter `/model` to choose a model.
+2. Enter `/login` and choose a [chat provider](docs/ai-models.md). Sign in with OpenAI Codex or enter the provider's [key or token](docs/ai.md#provider-credentials). Requests can incur charges.
+3. Enter `/model`, type part of a model ID to filter the list, and select a model that supports tool calls.
 4. Try a task in your project:
 
    > How do I run this project's tests? Show me the relevant files without changing them.
