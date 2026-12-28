@@ -14,7 +14,7 @@ priv struct Lane {
     finish: std.sync.Channel<bool>
     joined: std.sync.Channel<Batch>
     replies: std.sync.Channel<Finished>
-    events: std.sync.Channel<InnerEvent>
+    events: std.sync.Channel<codemode.host.Event>
     pending: std.sync.Mutex<str>
 }
 
@@ -24,7 +24,7 @@ priv fn new_lanes() -> Vec<Lane> {
         lanes.push_linear(Lane {
             start: std.sync.Channel.new<Batch>(1), finish: std.sync.Channel.new<bool>(1)
             joined: std.sync.Channel.new<Batch>(1), replies: std.sync.Channel.new<Finished>(GROUP_LIMIT)
-            events: std.sync.Channel.new<InnerEvent>(2 * CODEMODE_CALLS)
+            events: codemode.host.event_channel()
             pending: std.sync.Mutex.new<str>("")
         })
     }
@@ -51,11 +51,17 @@ priv fn run_lane(lane: Lane, project: std.os.Fd, dir: str, config_path: str, gat
             let worker = fork {
                 if batch.jobs[0] is .Tool { call, approval } && call.name == "codemode" {
                     let start = std.sys.Clock.now()
-                    let result = try {
-                        with_timeout(std.time.nanos(CODEMODE_TIMEOUT)) {
-                            run_codemode(call, approval, project, dir, config_path, batch.codemode && !batch.read_only, lane.events)
-                        }
-                    } catch { std.tasks.Timeout { .. } => guest_failure("timed out") }
+                    let result = if !batch.codemode || batch.read_only {
+                        message_error("CodeMode unavailable. Requires Main and the optional runner.")
+                    } else {
+                        try {
+                            with_timeout(std.time.nanos(codemode.host.TIMEOUT_NS)) {
+                                codemode.host.run(call, approval, project, dir, lane.events) {
+                                    (try check_config_path(dir, config_path)).is_ok()
+                                }
+                            }
+                        } catch { std.tasks.Timeout { .. } => codemode.host.failure("timed out") }
+                    }
                     let duration_ms = (std.sys.Clock.now() - start) / 1_000_000
                     let _ = lane.replies.try_send(Finished { index: 0, reply: .Tool(move result), duration_ms })
                 } else { work_group(batch.jobs, project, dir, lane.pending, lane.replies, gate, batch.grants, batch.read_only) }

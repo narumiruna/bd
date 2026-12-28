@@ -1,10 +1,12 @@
 # Development
 
-[`cmd/bd`](../cmd/bd/) sets up the runtime and passes the command-line arguments to `bd_app.run` in [`pkg/bd`](../pkg/bd/). Keep `bd` behavior and its tests in `pkg/bd`.
+[`cmd/bd`](../cmd/bd/) sets up the runtime and passes the command-line arguments to `bd_app.run` in [`pkg/bd`](../pkg/bd/). Keep application state, scheduling and terminal output in `pkg/bd`.
 
-For the optional `bd` tool, [`pkg/bd/codemode.blood`](../pkg/bd/codemode.blood) runs the host side of the [guest bridge](codemode.md#guest-abi-v1). The compiler adapter, templates and Wasmtime runner live in [`scripts/codemode/`](../scripts/codemode/).
+[CodeMode](../pkg/codemode/) has three parts:
 
-The standalone worker is separate. [`cmd/codemode`](../cmd/codemode/) implements its JSON Lines protocol. The interpreter lives in [`pkg/codemode`](../pkg/codemode/).
+- [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It defines the optional `bd` tool, probes the runner, validates [guest requests](codemode.md#guest-abi-v1) and dispatches project tools. `bd` selects Main, checks the configuration directory before each call and displays activity.
+- [`runtime/`](../pkg/codemode/runtime/) contains the installer, compiler adapter, guest bindings and Wasmtime runner.
+- The [`codemode` package](../pkg/codemode/package.blood) at the directory root is the standalone interpreter. It requires no capabilities. [`cmd/codemode`](../cmd/codemode/) implements the worker's JSON Lines protocol without depending on `codemode.host` or the optional runtime.
 
 ## Check the workspace
 
@@ -22,9 +24,9 @@ blood lint
 
 The integration tests launch `./bin/codemode-worker` and `./bin/host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
 
-On Apple silicon Macs, build the binaries as above and run `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/bd pkg/coding-agent` instead of the full Linux suite. These tests check the configuration directory, project tools, skills, and session storage. On macOS, `bd` uses volume and file IDs to access open files and directories on APFS. It checks each ID before use. On Linux, it uses `/proc/self/fd`. Blood callers of `coding_agent.local_bash` must provide both `std.sys.Fs` and `std.sys.Process`.
+On Apple silicon Macs, build the binaries as above and run `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/bd pkg/coding-agent pkg/codemode/host` instead of the full Linux suite. These tests check the configuration directory, project tools, CodeMode host, skills and session storage. On macOS, `bd` uses volume and file IDs to access open files and directories on APFS. It checks each ID before use. On Linux, it uses `/proc/self/fd`. Blood callers of `coding_agent.local_bash` must provide both `std.sys.Fs` and `std.sys.Process`.
 
-For core tests only, run `blood test pkg/codemode --engine vm`. This does not require either executable.
+To run only the standalone interpreter tests, use `blood test pkg/codemode/*_tests.blood --engine vm`. This does not require either executable. `blood test pkg/codemode` also selects the native host tests.
 
 Run `prek install` once from the repository root to run `blood check` and `blood lint` on the whole workspace before each commit. Both hooks block the commit on any `warning` or `advice`, even if Blood exits successfully. Run `prek run --all-files` to apply the same checks manually.
 
@@ -52,15 +54,15 @@ Build `bin/bd` as above and [install the optional Linux runtime](bd.md#install-t
 
 - `venv/bin/python` with the `wasmtime` Python package at `51.0.0`.
 - `toolchain`, a symlink to the unpacked Blood 0.0.25 release at `/opt/blood`.
-- Copies of `compiler.py`, `runner.py`, `guest.blood.txt`, `auto.blood.txt` and `yolo.blood.txt` from `scripts/codemode/`. Reinstall after changing these files. `bd` does not load scripts from the current project.
+- Copies of `compiler.py`, `runner.py`, `guest.blood.txt`, `auto.blood.txt` and `yolo.blood.txt` from `pkg/codemode/runtime/`. Reinstall after changing these files. `bd` does not load scripts from the current project.
 
 At startup and on `/reload`, `bd` runs the installed `runner.py --probe` with `venv/bin/python -I -B`, an empty environment and `/` as the working directory. It requires exit status zero and no output on either stream within three seconds. The probe checks Wasmtime, both sets of bindings, the isolated compiler version and a Wasm link. It does not run a model program.
 
 Run these checks from the repository root as a non-root user:
 
 ```sh
-uv run --no-project --python /usr/local/lib/bd-codemode/venv/bin/python python -B scripts/codemode/test_runner.py
-uv run --no-project --python /usr/local/lib/bd-codemode/venv/bin/python python -B scripts/codemode/test_compiler.py /opt/blood
+uv run --no-project --python /usr/local/lib/bd-codemode/venv/bin/python python -B pkg/codemode/runtime/test_runner.py
+uv run --no-project --python /usr/local/lib/bd-codemode/venv/bin/python python -B pkg/codemode/runtime/test_compiler.py /opt/blood
 uv run --no-project scripts/bd-smoke.py
 uv run --no-project scripts/bd-smoke.py --codemode
 ```
