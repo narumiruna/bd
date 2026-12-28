@@ -76,7 +76,8 @@ priv fn index_skill(source: SkillSource, path: str, dir: std.os.Fd, ids: [std.sy
     let location = "$path/SKILL.md"
     if !skill_path(location) { return .None }
     let directory = (std.sys.Fs.stat_fd(dir) ?? return .None).file_id() ?? return .None
-    let fd = std.sys.Fs.open("${fd_path(dir)}/SKILL.md", .ReadNonBlockNoFollow) ?? return .None
+    let anchor = fd_path(dir) ?? return .None
+    let fd = std.sys.Fs.open("$anchor/SKILL.md", .ReadNonBlockNoFollow) ?? return .None
     defer std.sys.Fs.close_quiet(move fd)
     let file = std.sys.Fs.stat_fd(fd) ?? return .None
     if file.kind != .File || file.nlink != 1 || protected(file, ids) || file.len > SKILL_LIMIT ||
@@ -128,7 +129,7 @@ priv fn Skills.register(mut skills: Skills, move skill: Skill) {
 // Fs.list materializes the entire directory. Stop after the first excess
 // entry instead, and reject the whole page rather than trusting kernel order.
 priv fn skill_entries(dir: std.os.Fd, mut remaining: u64) -> Option<Vec<str>> needs { std.os.Libc, std.sys.Fs } {
-    let anchor = fd_path(dir)
+    let anchor = fd_path(dir) ?? return .None
     let listing = std.os.DirFd.open_dir_nofollow_bytes("$anchor/.") ?? return .None
     defer std.os.DirFd.close_quiet(move listing)
     let buf = std.bytes.Bytes.zeroed(16384)
@@ -156,11 +157,12 @@ priv fn scan_skills(mut skills: Skills, source: SkillSource, path: str, dir: std
         skills.warn(if remaining == 0 { "Skill scan limit reached at $path." } else { "Cannot list skills in $path." })
         return
     }
+    let anchor = fd_path(dir) ?? return
     let limited = false
     for entry in entries {
         if entry == "SKILL.md" {
             if depth == 0 { continue }
-            if (try std.sys.Fs.lstat("${fd_path(dir)}/SKILL.md")) is .Ok(st) && st.kind == .File &&
+            if (try std.sys.Fs.lstat("$anchor/SKILL.md")) is .Ok(st) && st.kind == .File &&
                 index_skill(source, path, dir, ids) is .Some(skill) { skills.register(move skill) }
             else { skills.warn("Invalid, unsafe or oversized skill: $path/SKILL.md.") }
             continue
@@ -168,7 +170,7 @@ priv fn scan_skills(mut skills: Skills, source: SkillSource, path: str, dir: std
         if depth >= 16 || remaining == 0 { limited = true; continue }
         let name = entry[..entry.len() - 1].clone()
         if excluded(source, "$path/$name") { continue }
-        let child = walk_dir(fd_path(dir), name, ids, .Some(source.root.mount), source.boundaries) ?? continue
+        let child = walk_dir(anchor, name, ids, .Some(source.root.mount), source.boundaries) ?? continue
         defer std.sys.Fs.close_quiet(move child)
         scan_skills(mut skills, source, "$path/$name", child, ids, depth + 1, mut remaining)
     }

@@ -6,7 +6,7 @@
 
 ## Check the workspace
 
-Install the [quick start prerequisites](../README.md#quick-start). Run these commands from the repository root on Linux. Use `-o` to put the binaries in `bin/` instead of the repository root:
+Install the [build prerequisites](../README.md#build-from-source) and check the [runtime requirements](../README.md#quick-start). Run these commands from the repository root on Linux. Use `-o` to put the binaries in `bin/` instead of the repository root:
 
 ```sh
 blood pkg fetch
@@ -19,6 +19,8 @@ blood lint
 ```
 
 The integration tests launch `./bin/codemode-worker` and `./bin/host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
+
+On Apple silicon Macs, build the binaries as above and run `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/bd pkg/coding-agent` instead of the full Linux suite. These tests check the configuration directory, project tools, skills, and session storage. On macOS, `bd` uses volume and file IDs to access open files and directories on APFS. It checks each ID before use. On Linux, it uses `/proc/self/fd`. Blood callers of `coding_agent.local_bash` must provide both `std.sys.Fs` and `std.sys.Process`.
 
 For core tests only, run `blood test pkg/codemode --engine vm`. This does not require either executable.
 

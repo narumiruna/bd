@@ -6,6 +6,28 @@ priv fn fake_key() -> ai.Credential { .ApiKey { key: "sk-FAKE" } }
 priv fn fake_account() -> ai.Credential { .OAuth { access: "OLD", refresh: "BEFORE", expires: 1, account_id: "A" } }
 priv fn rotated_account() -> ai.Credential { .OAuth { access: "NEW", refresh: "AFTER", expires: 60_001, account_id: "A" } }
 
+test "startup loads settings and keeps the pinned config separate from project files" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let project = std.sys.Fs.open(home.path(), .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move project)
+        let config = std.sys.Fs.open(open_dir(home.path())?, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move config)
+        let dir = "${directory_path(config)?}/."
+        assert load_settings(dir)? == Settings {}
+        let _ = load_keys(dir)?
+        save_preference(dir, .Debug(true))?
+        assert load_settings(dir)?.debug
+        assert project_location(project) == home.path()
+        let read = ai.Call { call_id: "r", name: "read", arguments: r#"{"path":".bd/settings.json"}"# }
+        assert coding_agent.Approval.Yolo.run(read, project, dir).status == .Error
+        let write = ai.Call { call_id: "w", name: "write", arguments: r#"{"path":"src/note","content":"ok"}"# }
+        assert coding_agent.Approval.Yolo.run(write, project, dir).status == .Ok
+        assert std.sys.Fs.read_text(home.join("src/note")?)? == "ok"
+    }
+}
+
 test "private storage starts empty and remembers independent provider records" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Process.Test } {
         let home = std.r#test.TempDir.new()?

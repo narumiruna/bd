@@ -65,7 +65,9 @@ priv fn lock_dir(dir: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.
     move fd
 }
 
-priv fn directory_path(fd: std.os.Fd) -> str { "/proc/self/fd/${fd.borrow().raw_fd()}" }
+priv fn directory_path(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { StorageError } {
+    coding_agent.fd_path(fd) ?? fail .StorageUnavailable
+}
 
 priv fn check_private(st: std.sys.Stat) fails { StorageError } {
     if st.kind != .File || st.nlink != 1 || (st.mode & 0o7777) != 0o600 { fail .UnsafePermissions }
@@ -131,7 +133,7 @@ priv fn read_settings(root: str) -> Settings needs { std.sys.Fs } fails { Storag
 priv fn load_settings(dir: str) -> Settings needs { std.sys.Fs } fails { StorageError } {
     let lock = lock_dir(dir, .SharedNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
-    read_settings(directory_path(lock))?
+    read_settings(directory_path(lock)?)?
 }
 
 // Change only the selection. Another session may have updated any preference.
@@ -144,7 +146,7 @@ priv fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails {
     let _ = settings_provider(settings)?
     let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
-    let root = directory_path(lock)
+    let root = directory_path(lock)?
     let old = read_settings(root)?
     if !old.provider.is_empty() && old.provider != settings.provider { fail .InvalidSettings }
     let next = merge_selection(old, settings)?
@@ -164,7 +166,7 @@ priv enum Preference {
 priv fn save_preference(dir: str, preference: Preference) -> Settings needs { std.sys.Fs } fails { StorageError } {
     let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
-    let root = directory_path(lock)
+    let root = directory_path(lock)?
     let old = read_settings(root)?
     let next = old.clone()
     match preference {
@@ -228,7 +230,7 @@ priv fn saved_identity(dir: str, provider: str) -> Option<[u8; 32]> needs { std.
     if provider.is_empty() { return .None }
     let lock = lock_dir(dir, .SharedNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
-    let auth = read_auth(directory_path(lock))?
+    let auth = read_auth(directory_path(lock)?)?
     let .Some(saved) = auth.get_view(provider) else { return .None }
     .Some(identity(saved))
 }
@@ -237,7 +239,7 @@ priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) need
     check_credential(settings_provider(settings)?, credential)?
     let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
-    let root = directory_path(lock)
+    let root = directory_path(lock)?
     let old = read_settings(root)?
     let next = merge_selection(old, settings)?
     let auth = read_auth(root)?
@@ -276,7 +278,7 @@ priv fn current_credential_with(dir: str, provider: ai.Provider, binding: Option
     -> ai.Credential needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
     let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
-    let root = directory_path(lock)
+    let root = directory_path(lock)?
     let auth = read_auth(root)?
     let old = auth.remove(provider.id()) ?? fail .LoginRequired
     if binding != .Some(identity(old)) { fail .LoginChanged }
@@ -305,7 +307,7 @@ priv fn private_append_fd(path: str, pin: std.os.Fd) -> std.os.Fd needs { std.sy
     check_private(st)?
     let id = st.file_id() ?? fail .UnsafePermissions
     // Append follows links. Reopen only the pinned regular file, never the original name.
-    let fd = std.sys.Fs.open(directory_path(pin), .Append) ?? fail .StorageUnavailable
+    let fd = std.sys.Fs.open(directory_path(pin)?, .Append) ?? fail .StorageUnavailable
     errdefer std.sys.Fs.close_quiet(move fd)
     let target = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
     check_private(target)?
