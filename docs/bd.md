@@ -199,13 +199,13 @@ Changes apply immediately. **Esc** closes the list without undoing changes or sa
 
 **Downloads use the network.** In `/llama`, choose **Download model…** and search by model name. The search and repository lookup go to Hugging Face, not just the router. Select a repository and a GGUF quantization (the model's numeric precision). Check the size, available disk space and license before confirming the router download. For gated models, obtain access and configure `HF_TOKEN` on the router, not in chat.
 
-Use **Refresh status** to check progress in bytes when available. Select a loading or downloading entry and confirm cancellation to stop it. Before loading, unloading or cancelling, bd checks that the same action still applies to that ID. If it changed, bd refreshes the list without acting. The router does not make the check and action atomic. Esc backs out of menus; it does not cancel a router download. bd does not delete model files. Offline tests use simulated services, not real downloads.
+Use **Refresh status** to check progress in bytes when available. Select a loading or downloading entry and confirm cancellation to stop it. Before loading, unloading or cancelling, bd checks that the same action still applies to that ID. If it changed, bd refreshes the list without acting. The router does not make the check and action atomic. Esc backs out of menus. Ctrl+C interrupts a pending bd request. Neither cancels a download that the router has already started. bd does not delete model files. Offline tests use simulated services, not real downloads.
 
 ### Session usage
 
 Enter `/session` to see the session ID and usage by provider and model on the active branch. It counts completed replies and model summaries, not failed attempts or individual tool calls. It works with debug logging off. A fork includes usage from the copied history.
 
-bd uses the reported model when recognized, the requested model only if the response omits it, and `unknown` for invalid or unrecognized IDs. Cache counts are part of input, not extra tokens. A reported zero counts as a report. A cache count marked `partial` is missing data from at least one request. If a response omits the input or output count, bd does not assume zero. Missing or partial data, including older journal entries, can leave counts or costs unknown. A total cost requires an estimate for every included request. [USD estimates](ai.md#usage-and-cost-estimates) use snapshot prices, not your plan, credits or invoice.
+bd uses the last reported model when recognized, the requested model only if the response omits it, and `unknown` for invalid or unrecognized IDs. Cache counts are part of input, not extra tokens. A reported zero counts as a report. A cache count marked `partial` is missing data from at least one request. If a response omits the input or output count, bd does not assume zero. Missing or partial data, including older journal entries, can leave counts or costs unknown. A total cost requires an estimate for every included request. [USD estimates](ai.md#usage-and-cost-estimates) use snapshot prices, not your plan, credits or invoice.
 
 ### Keyboard shortcuts
 
@@ -229,7 +229,7 @@ bd uses the reported model when recognized, the requested model only if the resp
 | Ctrl+- or Alt+Z | Undo an edit, including completion, paste and clear. The current draft keeps up to 100 edits and 2 MiB of deleted text and paste metadata. A larger deletion resets undo. |
 | Ctrl+G | Edit the full draft in an external editor while idle. |
 | PgUp / PgDn or mouse wheel | Navigate the open picker or suggestions; otherwise scroll the conversation. |
-| Ctrl+C | Clear the current chat input without stopping or exiting. After clearing a recalled message, ↓ still returns to your unfinished draft. In sign-in or a picker, cancel. |
+| Ctrl+C | Clear the current chat input without stopping or exiting. After clearing a recalled message, ↓ still returns to your unfinished draft. In sign-in or a picker, cancel. Cancelling a sign-in or a llama.cpp request does not stop the conversation or discard queued teammate messages. |
 | Esc | Close suggestions or a picker first. In chat, stop the current task and retrieve pending inputs. Completed actions are not undone. |
 | Ctrl+O | Toggle all tool details, including commands in the active group and previous text results. |
 | Ctrl+D | Delete the character under the cursor. Exit only at an empty, idle chat prompt with no pending drafts or shell output. Terminal disconnection still interrupts work. |

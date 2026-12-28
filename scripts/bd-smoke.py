@@ -829,6 +829,50 @@ def capacity_round(t):
     assert not (t.root / "request").exists()
 
 
+def cancelled_provider_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    auth = log.parent / "auth.json"
+    original = auth.read_bytes()
+    t.send("/agent add Bob\r")
+    t.chat_frame("Bob · Read-only")
+    t.send("smoke-private-Bob\r")
+    t.request("bob-")
+    t.send(ESC + b"1")
+    t.chat_frame("● Bob", "openai · gpt-5.4-mini")
+    t.send("/login openrouter\r")
+    t.highlight("Account")
+    t.send(ENTER)
+    t.expect("Paste redirect URL")
+    url = re.findall(rb"https://openrouter.ai/auth\?[^\r\n]+", t.transcript)[-1].decode()
+    query = parse_qs(urlsplit(url).query)
+    t.send(f"{query['callback_url'][0]}?code=dummy-cancel&state={query['state'][0]}\r")
+    assert "openrouter.ai/api/v1/auth/keys" in t.request()[0]
+    t.send(CLEAR)
+    t.chat_frame("Cancelled.", "● Bob")
+    for i, text in enumerate(["after cancellation", "during router lookup"], 1):
+        if i == 2:
+            t.send("/login llama.cpp\r")
+            t.expect("Local router (hidden)")
+            t.send(ENTER)
+            assert "127.0.0.1:9931/models" in t.request(get=True)[0]
+        receipt = agent_call(t, "agent_send", f"send-{i}", prefix="bob-", to=[1], message=text)
+        assert receipt == f"Queued #{i} for Main."
+        if i == 2:
+            t.send(CLEAR)
+        raw, body = t.request()
+        assert "api.openai.com" in raw and "dummy-cancel" not in raw
+        assert letters(json.loads(body)["input"])[-1]["message"] == text
+        t.respond(result(message(f"received {i}")))
+        t.chat_frame(f"received {i}", "✓ Main", "● Bob")
+    t.respond(result(message("done")), prefix="bob-")
+    t.chat_frame("✓ Main  ↙ Bob")
+    t.close()
+    assert auth.read_bytes() == original
+    assert b"dummy-cancel" not in log.read_bytes() and b"dummy-cancel" not in t.transcript
+
+
 def refused_login_round(t):
     t.start()
     t.expect("/login to sign in")
@@ -3411,6 +3455,7 @@ def default_smoke():
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(run)
     smoke(openrouter_round)
+    smoke(cancelled_provider_round)
     smoke(refused_login_round)
     smoke(model_argument_round)
     smoke(llama_router_round)

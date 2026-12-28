@@ -113,16 +113,27 @@ test "completions preserves an explicitly reported zero write count without cach
     assert (try cache_writes(over, "cache_write_tokens")).is_err()
 }
 
+test "completions keeps usage through empty stop deltas but not subsequent reasoning" {
+    for tail in [r#"{"content":""}"#, r#"{"content":null}"#, r#"{"role":"assistant","tool_calls":[]}"#, r#"{"reasoning_content":"more"}"#] {
+        let s = Stream {}
+        completions_event(mut s, "", r#"{"choices":[{"delta":{"content":"answer"}}],"usage":{"prompt_tokens":10,"completion_tokens":1}}"#)?
+        completions_event(mut s, "", "{\"choices\":[{\"delta\":$tail,\"finish_reason\":\"stop\"}]}")?
+        completions_event(mut s, "", "[DONE]")?
+        let result = s.result ?? fail Error.InvalidResponse
+        assert result.text == "answer" && result.usage.is_some() == !tail.contains("more")
+    }
+}
+
 test "completions invalidates earlier counts on new output and accepts trailing usage" {
     for trailing in [false, true] {
         let s = Stream {}
-        completions_event(mut s, "", r#"{"choices":[{"delta":{"role":"assistant"}}],"usage":{"prompt_tokens":10,"completion_tokens":0}}"#)?
+        completions_event(mut s, "", r#"{"model":"alias","choices":[{"delta":{"role":"assistant"}}],"usage":{"prompt_tokens":10,"completion_tokens":0}}"#)?
         assert s.usage.is_some()
-        completions_event(mut s, "", r#"{"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}"#)?
+        completions_event(mut s, "", r#"{"model":"actual","choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}"#)?
         if trailing { completions_event(mut s, "", r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#)? }
         completions_event(mut s, "", "[DONE]")?
         let result = s.result ?? fail Error.InvalidResponse
-        assert result.text == "answer" && result.usage.is_some() == trailing
+        assert result.text == "answer" && result.usage.is_some() == trailing && result.response_model == .Reported("actual")
         if result.usage is .Some(u) { assert u.output_tokens == 2 }
     }
 }

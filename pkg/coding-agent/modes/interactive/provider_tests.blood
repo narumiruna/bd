@@ -201,6 +201,37 @@ test "a pending account exchange owns the terminal and keeps the original provid
     }
 }
 
+test "cancelling provider work preserves an existing stop and never discards peer input" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        metered_turn(mut app, "keep", metered_response("reply", "gpt-5.4", 12))
+        let count = app.chat.session.history.len()
+        add_agent(mut app, "Bob")
+        focus_agent(mut app, MAIN_ID)
+        app.chat.paused = true
+        submit(mut app, "/login llama.cpp", false)
+        submit_secret(mut app, "")
+        assert app.chat.job is .Some(.Router(_))
+        on_key(mut app, .Interrupt)
+        assert app.chat.job.is_none() && app.chat.paused && app.chat.session.history.len() == count
+        app.chat.paused = false
+        submit(mut app, "/login openrouter", false)
+        on_key(mut app, .Enter)
+        submit_secret(mut app, "dummy-redirect")
+        assert app.chat.job is .Some(.Login { .. })
+        swap_chat(mut app, 0)
+        assert communicate(mut app, direct(MAIN_ID, "pending")).status == .Ok
+        swap_chat(mut app, 0)
+        on_key(mut app, .Interrupt)
+        assert app.chat.job.is_none() && !app.chat.paused && app.chat.session.has_steering()
+        assert app.chat.session.history.len() == count && app.binding == .Some(identity(fake_key()))
+        schedule(mut app)
+        assert app.chat.job is .Some(.Model { .. })
+    }
+}
+
 test "failed browser sign-in preserves peer work and the current conversation" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
