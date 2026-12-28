@@ -3,14 +3,14 @@ namespace bd_app
 priv enum Job {
     Model { model: ai.Model, effort: Option<ai.Effort>, input: Vec<ai.Item>, tools: Vec<ai.Tool>, binding: Option<[u8; 32]>, approval: coding_agent.Approval }
     Tool { call: ai.Call, approval: coding_agent.Approval }
-    Login { login: ai.Login, callback: str }
+    Login { target: LoginTarget, login: ai.Login, callback: str }
     Router(RouterJob)
 }
 
 priv enum Reply {
     Model(ai.Completion)
     Tool(coding_agent.ToolResult)
-    Login(Result<ai.Credential, ai.Error>)
+    Login { target: LoginTarget, result: Result<ai.Credential, ai.Error> }
     Router(Result<RouterReply, ai.Error>)
     Storage(StorageError)
     Error(ai.StreamDiagnostic)
@@ -55,7 +55,7 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
             if read_only && call.name != "read" { return .Tool(message_error("Read-only agent. Only Main can change files or run Bash.")) }
             .Tool(approval.run_with_skill(call, project, dir, skill))
         }
-        .Login { login, callback } => .Login(try ai.finish_login(login, callback))
+        .Login { target, login, callback } => .Login { target, result: try ai.finish_login(login, callback) }
         .Router(task) => .Router(try llama_work(task))
     }
 }
@@ -93,10 +93,10 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
             .Provider(failure.error)
         }
         .Router(result) => llama_receive(mut app, move result)
-        .Login(.Ok(credential)) => signed_in(mut app, credential)
-        .Login(.Err(e)) => {
+        .Login { target, result: .Ok(credential) } => publish_login(mut app, target, credential)
+        .Login { target, result: .Err(e) } => {
             let reason = match e {
-                .Http { status } => if app.key_provider is .OpenRouter { "OpenRouter sign-in failed (HTTP $status). Try /login again." }
+                .Http { status } => if target.provider is .OpenRouter { "OpenRouter sign-in failed (HTTP $status). Try /login again." }
                     else { "OpenAI sign-in failed (HTTP $status). Check your account and try /login again." }
                 _ => explain(e)
             }

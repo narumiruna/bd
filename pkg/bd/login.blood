@@ -9,6 +9,20 @@ priv struct LoginRow {
     method: LoginMethod
 }
 
+@derive(Copy)
+priv struct LoginTarget {
+    provider: ai.Provider
+    observed: Option<[u8; 32]>
+}
+
+priv fn login_target(app: App) -> LoginTarget {
+    LoginTarget { provider: app.key_provider, observed: app.accounts.bindings.lookup(app.key_provider.id()) }
+}
+
+priv fn account_screen(screen: Screen) -> bool {
+    screen is .Login | .Providers | .Logout | .ApiKey | .Callback
+}
+
 priv struct Accounts {
     method: LoginMethod = .Both
     provider: Option<ai.Provider> = .None
@@ -160,10 +174,14 @@ priv fn account_back(mut app: App, screen: Screen) {
 }
 
 priv fn signed_in(mut app: App, credential: ai.Credential) -> Outcome needs { std.sys.Fs } {
-    let provider = app.key_provider
+    publish_login(mut app, login_target(app), credential)
+}
+
+priv fn publish_login(mut app: App, target: LoginTarget, credential: ai.Credential) -> Outcome needs { std.sys.Fs } {
+    let provider = target.provider
     if login_in_use(app, provider) { app.chat.notice = BUSY_COMMAND.clone(); return .Cancelled }
     let id = provider.id()
-    let observed = app.accounts.bindings.lookup(id)
+    let observed = target.observed
     let first = app.settings.model.is_empty() && app.settings.provider.is_empty()
     let model: Option<str> = if first { first_model(provider) } else { .None }
     let next = Settings { provider: id.clone(), model: model.clone() ?? "", ..app.settings.clone() }
@@ -192,7 +210,7 @@ priv fn signed_in(mut app: App, credential: ai.Credential) -> Outcome needs { st
 priv fn submit_secret(mut app: App, secret: str) needs { std.sys.Fs, std.sys.Clock } {
     app.chat.screen = .Chat
     if app.login.take() is .Some(login) {
-        app.chat.job = .Some(.Login { login, callback: secret.clone() })
+        app.chat.job = .Some(.Login { target: login_target(app), login, callback: secret.clone() })
     } else if app.key_provider is .LlamaCpp {
         llama_secret(mut app, secret)
     } else {

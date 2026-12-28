@@ -112,7 +112,7 @@ let message = ai.Message {
 
 ### Usage and cost estimates
 
-`Completion.response_model` is the optional model ID from the response. It can differ from the requested ID. When supplied, use the reported ID for pricing. `Usage.input_tokens` includes cache reads and writes. Do not add `input_tokens_details.cached_tokens` or `cache_write_tokens` to it again.
+`Completion.response_model` is `.Reported(id)` for a valid model ID, `.Omitted` when the provider omits it, or `.Unknown` when bd rejects it. Use the requested model as a fallback only for `.Omitted`. Do not assign a price to `.Unknown`. `Usage.input_tokens` includes cache reads and writes. Do not add `input_tokens_details.cached_tokens` or `cache_write_tokens` to it again.
 
 Call `ai.estimate_cost(provider.id(), model_id, usage)` **per completed chat request**. It returns an optional USD estimate using the [snapshot rates](development.md#update-the-ai-model-catalog), including applicable input tiers and reported cache counts. Missing cache details are treated as zero cache tokens. Unknown models, missing rates for billed tokens or inconsistent totals can return `.None`. Do not treat this as zero cost. [Session estimates](bd.md#session-usage) are not invoices.
 

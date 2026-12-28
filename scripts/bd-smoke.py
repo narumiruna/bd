@@ -854,8 +854,23 @@ def openrouter_round(t):
     raw, data = t.request()
     assert 'url = "https://openrouter.ai/api/v1/chat/completions"' in raw
     assert "Authorization: Bearer dummy-router-account" in raw and json.loads(data)["model"] == "openai/gpt-oss-120b"
-    t.respond('data: {"choices":[{"index":0,"delta":{"content":"router response"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+    chunk = {"model": "other+variant", "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+             "choices": [{"index": 0, "delta": {"content": "router response"}, "finish_reason": "stop"}]}
+    t.respond(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
     t.chat_frame("router response", "Ctrl+D exit")
+    t.send("/session\r")
+    t.chat_frame("openrouter/unknown", "12 tokens", "cost unknown")
+    t.send("/logout\r\rprivate-tail")
+    t.expect("Sign out · remove local login")
+    t.expect("→ OpenRouter")
+    t.send(ESC)
+    t.chat_frame("openrouter · openai/gpt-oss-120b")
+    assert set(json.loads(auth.read_text())) == {"openrouter"}
+    t.send("/login\r\rprivate-tail")
+    t.expect("→ Sign in with an account")
+    t.send(ESC)
+    t.chat_frame("openrouter · openai/gpt-oss-120b")
+    assert b"private-tail" not in t.transcript
     t.send("/login openrouter\r")
     t.highlight("API key")
     t.send(ENTER)
@@ -869,7 +884,7 @@ def openrouter_round(t):
     t.close()
     assert json.loads(auth.read_text()) == {}
     journal, = (log.parent / "sessions").glob("*.jsonl")
-    for secret in (b"dummy-router-code", b"dummy-router-account", b"dummy-router-replacement", grant["code_verifier"].encode()):
+    for secret in (b"dummy-router-code", b"dummy-router-account", b"dummy-router-replacement", b"other+variant", grant["code_verifier"].encode()):
         assert all(secret not in data for data in (t.transcript, journal.read_bytes(), log.read_bytes()))
 
 
@@ -1079,7 +1094,7 @@ def model_controls_round(t):
     t.send("/login\r")
     t.expect("Select authentication method")
     t.send(DOWN + ENTER)
-    t.expect("→ ")
+    t.expect("Select provider")
     t.send("no-such-provider")
     t.expect("No matches")
     t.send(ESC)

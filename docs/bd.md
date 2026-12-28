@@ -69,7 +69,7 @@ Main is always `1`. IDs belong to the current `bd` run, not to a saved session o
 
 Each message must contain non-whitespace text and fit in 8,192 UTF-8 bytes. A queue confirmation means bd added the message to the recipient’s steering queue. It does not mean the recipient has read the message or finished the work. Look for `↗ Bob` when sending and `↙ Main` when receiving. A normal final answer stays in its own tab. Agents use `agent_send` for both requests and replies.
 
-Changing providers or login identities in a tab with history stops automatic wake-ups. Send a prompt to that tab to allow agent messages again. If any addressed tab has no active login, bd rejects the whole delivery.
+Changing providers or login identities in a tab with history stops automatic wake-ups. Restoring a conversation with history also pauses these wake-ups, even when the saved model matches the startup default. Send a prompt to that tab to allow agent messages again. If any addressed tab has no active login, bd rejects the whole delivery.
 
 **Agent messages steer the recipient.** An idle agent starts work, even while you read `/help`. In `/resume`, `/tree` and `/fork`, messages wait until you leave the picker. If one arrives, bd keeps the current conversation instead of switching. A busy agent finishes all tool calls from the current response, even if they run in several groups. Your corrections and agent messages share one queue. Each new model request takes the oldest pending correction or agent message, ahead of any follow-ups. Several messages can therefore require several requests. To wait for a reply, an agent can end its turn. A new message starts work again.
 
@@ -205,7 +205,7 @@ Use **Refresh status** to check progress in bytes when available. Select a loadi
 
 Enter `/session` to see the session ID and usage by provider and model on the active branch. It counts completed replies and model summaries, not failed attempts or individual tool calls. It works with debug logging off. A fork includes usage from the copied history.
 
-bd uses the reported model when recognized, the requested model if the response omits it, and `unknown` for unrecognized IDs. Cache counts are part of input, not extra tokens. Missing or partial data, including older journal entries, can leave counts or costs unknown. A total cost requires an estimate for every included request. [USD estimates](ai.md#usage-and-cost-estimates) use snapshot prices, not your plan, credits or invoice.
+bd uses the reported model when recognized, the requested model only if the response omits it, and `unknown` for invalid or unrecognized IDs. Cache counts are part of input, not extra tokens. Missing or partial data, including older journal entries, can leave counts or costs unknown. A total cost requires an estimate for every included request. [USD estimates](ai.md#usage-and-cost-estimates) use snapshot prices, not your plan, credits or invoice.
 
 ### Keyboard shortcuts
 

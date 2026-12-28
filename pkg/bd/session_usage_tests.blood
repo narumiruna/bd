@@ -2,7 +2,7 @@ namespace bd_app
 
 priv fn metered_response(text: str, model: str, input: u64) -> ai.Completion {
     ai.Completion {
-        text: text.clone(), response_model: .Some(model.clone())
+        text: text.clone(), response_model: .Reported(model.clone())
         usage: .Some(ai.Usage {
             input_tokens: input, output_tokens: 2, total_tokens: .Some(input + 2)
             input_tokens_details: .Some(ai.InputDetails { cached_tokens: .Some(4) })
@@ -56,7 +56,7 @@ test "selection changes are idle journal events and tree and fork restore usage 
         assert fresh.settings.provider == initial.provider && fresh.settings.model == initial.model
         resume_by_id(mut fresh, id)?
         assert current_choice(fresh) == next && fresh.binding == .Some(identity(key))
-        assert !fresh.chat.session.busy() && fresh.chat.job.is_none() && fresh.chat.sent == ["shared"]
+        assert !fresh.chat.session.busy() && fresh.chat.job.is_none() && fresh.chat.sent == ["shared"] && fresh.chat.paused
         metered_turn(mut fresh, "alternate", metered_response("second", other.model, 12))
         let usage: view SessionUsage = fresh.chat.journal.usage
         assert usage.total.requests == 2 && usage.total.tokens == 26 && usage.total.cached == 8
@@ -67,14 +67,14 @@ test "selection changes are idle journal events and tree and fork restore usage 
         assert fresh.menu.labels.len() == 4
         fresh.menu.index = 1
         on_key(mut fresh, .Enter)
-        assert current_choice(fresh) == initial && fresh.chat.journal.usage.total.tokens == 12
+        assert current_choice(fresh) == initial && fresh.chat.journal.usage.total.tokens == 12 && fresh.chat.paused
         metered_turn(mut fresh, "new branch", metered_response("third", "gpt-5.4", 20))
         let restored = reopen(fresh.dir)
         assert restored.chat.sent == ["shared", "new branch"] && restored.chat.journal.usage.total.tokens == 34
         submit(mut restored, "/fork", false)
         on_key(mut restored, .Text("alternate"))
         on_key(mut restored, .Enter)
-        assert current_choice(restored) == next && restored.chat.editor.text == "alternate"
+        assert current_choice(restored) == next && restored.chat.editor.text == "alternate" && restored.chat.paused
         assert restored.chat.sent == ["shared"] && restored.chat.journal.usage.total.tokens == 12
         let child = restored.chat.journal.name.strip_suffix(".jsonl")?
         assert child != id
@@ -88,6 +88,53 @@ test "selection changes are idle journal events and tree and fork restore usage 
         submit(mut logged_out, "do not redirect", false)
         assert logged_out.chat.sent == ["shared"] && !logged_out.chat.session.busy() && logged_out.chat.job.is_none()
     }
+}
+
+test "a switched branch restored on the new startup provider still needs an explicit prompt before peer wakeup" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        save_login(app.dir, account_settings(), fake_account(), .None, false)?
+        select_model(mut app, "openai/gpt-6.2-sol")
+        metered_turn(mut app, "private history", metered_response("reply", "gpt-6.2-sol", 12))
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        select_model(mut app, "openai-codex/gpt-6.2-sol", true)
+        save_session(mut app)
+        let resumed = open_recovery_app(home.path())?
+        assert resumed.settings.provider == "openai-codex"
+        resume_by_id(mut resumed, id)?
+        assert resumed.chat.paused && resumed.binding == .Some(identity(fake_account()))
+        assert footer(resumed, 110).contains("openai-codex · gpt-6.2-sol")
+        assert footer(resumed, 42).contains("openai-codex")
+        add_agent(mut resumed, "Bob")
+        assert communicate(mut resumed, direct(MAIN_ID, "wake")).status == .Error
+        select_model(mut resumed, "openai/gpt-6.2-sol")
+        assert footer(resumed, 110).contains("openai · gpt-6.2-sol")
+        assert footer(resumed, 42).contains("openai · gpt-6.2-sol")
+        focus_agent(mut resumed, MAIN_ID)
+        assert !resumed.chat.session.busy() && resumed.chat.job.is_none()
+        assert footer(resumed, 110).contains("openai-codex · gpt-6.2-sol")
+        submit(mut resumed, "continue", false)
+        assert !resumed.chat.paused && resumed.chat.session.busy()
+    }
+}
+
+test "legacy peer delivery followed by parallel calls counts one unknown model request" {
+    let app = sample_app()
+    let letter = Letter { id: 1, sender: "Bob", sender_id: .Some(2), message: "question" }
+    let entries: Vec<SessionEntry> = [
+        .Message { role: .Assistant, content: "$PEER_PREFIX${std.json.encode(letter)}", images: [], peer: .Some(true) }
+        .Call { call_id: "a", name: "read", arguments: "{}" }
+        .Call { call_id: "b", name: "read", arguments: "{}" }
+        .Output { call_id: "a", output: "one" }
+        .Output { call_id: "b", output: "two" }
+        .Message { role: .Assistant, content: "done", images: [], meter: .Some(Meter { provider: "openai", model: "gpt-4o", usage: metered_response("ok", "gpt-4o", 6).usage }) }
+    ]
+    let restored = replay_chat(app, move entries)?
+    let usage = restored.recovery.usage
+    assert usage.total.requests == 2 && usage.total.missing == 1 && usage.total.cost.is_none()
+    assert usage.by_model.get("unknown/unknown")?.requests == 1 && usage.by_model.get("openai/gpt-4o")?.tokens == 8
 }
 
 test "completed retries, call batches and summaries count once without debug logging" {

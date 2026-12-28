@@ -138,6 +138,56 @@ test "configured providers share one filtered chat picker without changing the r
     }
 }
 
+test "a pending account exchange owns the terminal and keeps the original provider and observed login" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        add_key(mut app, "anthropic", "original")
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        focus_agent(mut app, MAIN_ID)
+        submit(mut app, "/login openrouter", false)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Callback
+        submit_secret(mut app, "dummy-redirect")
+        let .Some(.Login { target, .. }) = app.chat.job.take() else { assert false; return }
+        assert target.provider == .OpenRouter && target.observed.is_none()
+        app.chat.working = "Signing in"
+        app.chat.flight = .Some(Flight { traces: [Trace { operation: .Login }] })
+        swap_chat(mut app, 0)
+        assert app.chat.id == bob && communicate(mut app, direct(MAIN_ID, "hello")).status == .Ok
+        swap_chat(mut app, 0)
+        assert app.chat.session.busy() && !use_chat_keys(app)
+        on_key(mut app, .AltDigit(2))
+        assert app.chat.id == MAIN_ID && stops_work(app, .Interrupt)
+        app.key_provider = .Anthropic
+        app.accounts.bindings = provider_bindings(app.dir)?
+        let _ = app.chat.flight.take()
+        let key = ai.Credential.ApiKey { key: "router-test" }
+        assert receive(mut app, .Login { target, result: .Ok(key.clone()) }) is .Ok
+        assert saved_identity(app.dir, "openrouter")? == .Some(identity(key))
+        assert saved_identity(app.dir, "anthropic")? == .Some(identity(.ApiKey { key: "original" }))
+        app.accounts.bindings = provider_bindings(app.dir)?
+        assert receive(mut app, .Login { target, result: .Ok(.ApiKey { key: "outdated" }) }) is .StorageError
+        assert saved_identity(app.dir, "openrouter")? == .Some(identity(key)) && app.settings.provider == "openai"
+    }
+}
+
+test "first login and the next startup both resolve a preferences-only thinking setting" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        save_preference(dir, .Thinking(.Some(.High)))?
+        let app = open_recovery_app(home.path())?
+        add_key(mut app, "anthropic", "test-only")
+        assert effective_thinking(app.settings) == .Some(.High)
+        let restart = open_recovery_app(home.path())?
+        assert current_choice(app) == current_choice(restart)
+    }
+}
+
 test "peer traffic cannot authorize a provider change or deliver to a disconnected tab" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
