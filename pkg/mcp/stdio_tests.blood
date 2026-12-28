@@ -216,6 +216,24 @@ test "MCP stdio drops an in-flight page when a tool change invalidates its conti
     }
 }
 
+test "MCP stdio rechecks permission for each partial write and reports an unknown outcome after sending bytes" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let pipe = stdio_open(Config { command: "/usr/bin/perl", args: ["-e", "sleep 5"] })?
+        let body = "x"
+        for _ in 0..21 { body.push(body.clone()) }
+        let until = stdio_deadline()
+        let request = Exchange { method: "tools/call", id: 1, idle: until, deadline: until }
+        let protocol = Protocol {}
+        let checks: u64 = 0
+        let result = try stdio_exchange(mut pipe, mut protocol, mut request, body) { _ =>
+            checks += 1
+            if checks == 1 { .Ok(()) } else { .Err(.InvalidConfig) }
+        }
+        stdio_close(move pipe, 0)
+        assert checks == 2 && result is .Err(.UnknownOutcome)
+    }
+}
+
 test "MCP stdio stops writing when a child never reads stdin and reaps it on close" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live } {
         let pipe = stdio_open(Config { command: "/usr/bin/perl", args: ["-e", "sleep 5"] })?
@@ -224,7 +242,7 @@ test "MCP stdio stops writing when a child never reads stdin and reaps it on clo
         for _ in 0..21 { body.push(body.clone()) }
         let until = std.sys.Clock.now() + 100_000_000
         let request = Exchange { method: "tools/list", id: 1, idle: until, deadline: until }
-        let result = try stdio_exchange(mut pipe, mut protocol, mut request, body)
+        let result = try stdio_exchange(mut pipe, mut protocol, mut request, body) { _ => .Ok(()) }
         stdio_close(move pipe, 0)
         assert result is .Err(.Timeout)
         assert std.sys.Clock.now() < until + 2_000_000_000

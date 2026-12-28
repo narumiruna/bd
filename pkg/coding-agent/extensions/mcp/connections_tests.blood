@@ -131,14 +131,19 @@ priv fn link_line(mut child: std.sys.IoChild) -> str fails { std.sys.IoError, st
 
 priv fn link_app(home: str, base: str, names: [str]) -> App
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, StorageError } {
+    let servers: Vec<str> = []
+    for name in names { servers.push("\"$name\":{\"url\":\"$base/$name\",\"exposure\":\"direct\"}") }
+    link_configured_app(home, std.text.join(servers, ","))?
+}
+
+priv fn link_configured_app(home: str, servers: str) -> App
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, StorageError } {
     let app = sample_app()
     app.dir = open_dir(home)?
     app.config_path = app.dir.clone()
     app.cwd = "${std.sys.Fs.resolve(home)?}/project"
     std.sys.Fs.make_dir_all("${app.cwd}/.bd")?
-    let servers: Vec<str> = []
-    for name in names { servers.push("\"$name\":{\"url\":\"$base/$name\",\"exposure\":\"direct\"}") }
-    std.sys.write_text("${app.cwd}/.bd/mcp.json", "{\"mcpServers\":{${std.text.join(servers, ",")}}}")?
+    std.sys.write_text("${app.cwd}/.bd/mcp.json", "{\"mcpServers\":{$servers}}")?
     mcp_trust(app.dir, app.cwd, true)?
     let settings = mcp_load(app.dir, app.cwd)?
     mcp_start(mut app, move settings)
@@ -170,6 +175,78 @@ priv fn link_declarations(mut app: App, links: [McpLink], deadline: u64) -> McpS
 
 priv fn link_call(server: str) -> ai.Call {
     ai.Call { call_id: "index", name: "mcp__${server}__get_index", arguments: r#"{"page":42}"# }
+}
+
+priv const MCP_SPLIT_FIXTURE: str = r#"
+use strict;
+use JSON::PP;
+$| = 1;
+alarm 20;
+my ($path, $phase) = @ARGV;
+open my $log, '>', $path or die;
+$log->autoflush(1);
+my $lists = 0;
+while (my $line = <STDIN>) {
+    my $req = decode_json($line);
+    my $method = $req->{method};
+    print $log "$method\n";
+    my $result = {content=>[]};
+    my $pause = 0;
+    if ($method eq 'server/discover') {
+        $result = {supportedVersions=>['2026-07-28'], capabilities=>{tools=>{}}};
+    } elsif ($method eq 'tools/list') {
+        $result = {tools=>[{name=>'get_index', inputSchema=>{type=>'object'}}]};
+        $pause = ++$lists == 2;
+        $result->{nextCursor} = 'next' if $pause && $phase eq 'page';
+    }
+    my $reply = encode_json({jsonrpc=>'2.0', id=>$req->{id}, result=>$result})."\n";
+    if (!$pause) { print $reply; next }
+    $reply .= '{"jsonrpc":"2.0","method":"notifications/message","params":{';
+    die unless syswrite(STDOUT, $reply) == length($reply);
+    print ' ' x 1048576;
+    open my $ready, '>', "$path.ready" or die;
+    close $ready;
+    until (-e "$path.resume") { select undef, undef, undef, 0.001 }
+    print "}}\n";
+}
+"#
+
+test "MCP stdio rechecks project approval after a split notification before a call or another page" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for phase in ["call", "guest", "page", "unchanged"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let log = home.join("requests")?
+            let args: Vec<str> = ["-e", MCP_SPLIT_FIXTURE, log.clone(), phase.clone()]
+            let app = link_configured_app(home.path(), "\"docs\":{\"command\":\"/usr/bin/perl\",\"args\":${std.json.encode(args)},\"exposure\":\"direct\"}")?
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            let offered = link_declarations(mut app, links, deadline)?
+            offered.guest = phase == "guest"
+            scope {
+                let worker = fork { try mcp_perform(offered, links, link_call("docs"), true, offered.guest, app.dir, app.config_path, deadline) }
+                errdefer worker.cancel()
+                let stop = std.tasks.scope_token()
+                while !std.sys.Fs.exists("$log.ready")? {
+                    assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
+                }
+                if phase != "unchanged" { mcp_trust(app.dir, app.cwd, false)? }
+                std.sys.write_text("$log.resume", "")?
+                let result = worker.join_ok()
+                let requests = std.sys.Fs.read_text(log) ?? ""
+                let listed = "server/discover\ntools/list\ntools/list\n"
+                if phase == "unchanged" {
+                    assert requests == "${listed}tools/call\n"
+                    assert result is .Ok(output) && output.status == .Ok
+                } else {
+                    assert requests == listed
+                    assert result is .Err(.InvalidConfig)
+                }
+            }
+        }
+    }
 }
 
 test "MCP HTTP dispatch isolates a 401 and requires a fresh declaration after logout even for public tools" {

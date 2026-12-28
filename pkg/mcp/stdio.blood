@@ -36,7 +36,9 @@ priv fn stdio_close(move pipe: Stdio, subscription: i64) needs { std.sys.Clock, 
     pipe.child.abort()
 }
 
-priv fn Stdio.write_chunk(mut pipe: Stdio, bytes: [u8], deadline: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+priv fn Stdio.write_chunk(mut pipe: Stdio, bytes: [u8], deadline: u64, check: (u64) -> Result<(), Error>) -> u64
+    needs { std.sys.Clock } fails { Error } {
+    check(deadline)?
     let left = remaining(deadline)?
     pipe.child.write_some(bytes) catch {
         std.sys.IoError { kind: .WouldBlock, .. } => {
@@ -47,14 +49,15 @@ priv fn Stdio.write_chunk(mut pipe: Stdio, bytes: [u8], deadline: u64) -> u64 ne
     }
 }
 
-priv fn Stdio.send(mut pipe: Stdio, body: str, request: Exchange) needs { std.sys.Clock } fails { Error } {
+priv fn Stdio.send(mut pipe: Stdio, body: str, request: Exchange, check: (u64) -> Result<(), Error>)
+    needs { std.sys.Clock } fails { Error } {
     if body.len() > STDIO_LIMIT { fail .TooLarge }
     if body.contains("\n") || body.contains("\r") { fail .Protocol }
     let line = "$body\n"
     let bytes: [u8] = line
     let sent: u64 = 0
     while sent < bytes.len() {
-        let step = pipe.write_chunk(bytes[sent..bytes.len()], request.idle) catch {
+        let step = pipe.write_chunk(bytes[sent..bytes.len()], request.idle, check) catch {
             e => {
                 if sent > 0 && request.method == "tools/call" { fail .UnknownOutcome }
                 fail e
@@ -103,7 +106,7 @@ priv fn Stdio.read(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchang
     }
 }
 
-priv fn stdio_exchange(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchange, body: str)
+priv fn stdio_exchange(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchange, body: str, check: (u64) -> Result<(), Error>)
     needs { std.sys.Clock } fails { Error } {
     if request.method.is_empty() {
         pipe.read(mut protocol, mut request, true)?
@@ -114,7 +117,7 @@ priv fn stdio_exchange(mut pipe: Stdio, mut protocol: Protocol, mut request: Exc
         pipe.read(mut protocol, mut pending, false)?
     }
     if protocol.changed && request.method == "tools/call" { fail .Unavailable }
-    pipe.send(body, request)?
+    pipe.send(body, request, check)?
     if request.id == 0 || request.method == "subscriptions/listen" { return }
     pipe.read(mut protocol, mut request, false) catch {
         e => {

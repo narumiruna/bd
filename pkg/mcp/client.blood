@@ -10,16 +10,17 @@ pub struct Client {
     priv broken: bool = false
 }
 
-priv fn Client.transfer(mut client: Client, mut request: Exchange, body: str)
+priv fn Client.transfer(mut client: Client, mut request: Exchange, body: str, check: (u64) -> Result<(), Error>)
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
     let stdio = move client.stdio
     if move stdio is .Some(pipe) {
         defer { client.stdio = .Some(move pipe) }
-        stdio_exchange(mut pipe, mut client.protocol, mut request, body)?
+        stdio_exchange(mut pipe, mut client.protocol, mut request, body, check)?
         return
     }
     client.stdio = .None
     if request.method.is_empty() { return }
+    check(request.deadline)?
     let messages = http_rpc(mut client.http, client.config, client.protocol.version, request.method, body, request.deadline)?
     for message in messages {
         let reply = rpc_receive(mut client.protocol, mut request, message) catch {
@@ -32,14 +33,14 @@ priv fn Client.transfer(mut client: Client, mut request: Exchange, body: str)
     }
 }
 
-priv fn Client.send(mut client: Client, method: str, fields: str, deadline: u64) -> Exchange
+priv fn Client.send(mut client: Client, method: str, fields: str, deadline: u64, check: (u64) -> Result<(), Error>) -> Exchange
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
     if client.broken { fail .Unavailable }
     let _ = remaining(deadline)?
     let request = Exchange { method: method.clone(), deadline, timeout: client.config.timeout_ms.saturating_mul(1_000_000) }
     reset_idle(mut request)
     let body = rpc_begin(mut client.protocol, mut request, fields)?
-    client.transfer(mut request, body) catch {
+    client.transfer(mut request, body, check) catch {
         e => {
             let _ = client.protocol.rpc.cancel(.Int(request.id))
             if e != .Remote { client.broken = true }
@@ -49,9 +50,9 @@ priv fn Client.send(mut client: Client, method: str, fields: str, deadline: u64)
     request
 }
 
-priv fn Client.request(mut client: Client, method: str, fields: str, deadline: u64) -> std.json.Doc
+priv fn Client.request(mut client: Client, method: str, fields: str, deadline: u64, check: (u64) -> Result<(), Error>) -> std.json.Doc
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
-    let request = client.send(method, fields, deadline)?
+    let request = client.send(method, fields, deadline, check)?
     let doc = std.json.Doc.new()
     doc.parse_into(request.reply) ?? fail .Protocol
     rpc_result(doc, method, client.stdio.is_some())?
@@ -65,16 +66,14 @@ priv fn Client.negotiate(mut client: Client, deadline: u64, check: (u64) -> Resu
     let probe = if client.stdio.is_some() {
         std.num.min(deadline, std.sys.Clock.now().saturating_add(std.num.min(2_000_000_000, budget / 2)))
     } else { deadline }
-    let discovery = client.request("server/discover", "", probe) catch {
+    let discovery = client.request("server/discover", "", probe, check) catch {
         Error.Remote => {
-            check(deadline)?
             client.protocol.version = ""
-            let initialized = client.request("initialize", "", deadline)?
+            let initialized = client.request("initialize", "", deadline, check)?
             let (tools, _) = capabilities(initialized, false)?
             client.tools = tools
             client.protocol.version = LEGACY
-            check(deadline)?
-            let _ = client.send("notifications/initialized", "", deadline)?
+            let _ = client.send("notifications/initialized", "", deadline, check)?
             return
         }
         _ => ?
@@ -82,8 +81,7 @@ priv fn Client.negotiate(mut client: Client, deadline: u64, check: (u64) -> Resu
     let (tools, changes) = capabilities(discovery, true)?
     client.tools = tools
     if client.stdio.is_some() && changes {
-        check(deadline)?
-        let listen = client.send("subscriptions/listen", r#""notifications":{"toolsListChanged":true}"#, deadline)?
+        let listen = client.send("subscriptions/listen", r#""notifications":{"toolsListChanged":true}"#, deadline, check)?
         client.protocol.subscription = listen.id
     }
 }
@@ -96,9 +94,9 @@ pub fn connect_checked(config: Config, deadline: u64, check: (u64) -> Result<(),
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
     if config.timeout_ms == 0 || config.command.is_empty() == config.url.is_empty() { fail .InvalidConfig }
     let _ = remaining(deadline)?
-    check(deadline)?
     let stdio: Option<Stdio> = if config.url.is_empty() {
         if !config.headers.is_empty() { fail .InvalidConfig }
+        check(deadline)?
         .Some(stdio_open(config)?)
     } else {
         if !valid_url(config.url) || !config.args.is_empty() || !config.env.is_empty() { fail .InvalidConfig }
@@ -118,7 +116,7 @@ pub fn Client.poll(mut client: Client) -> bool needs { std.sys.Clock, std.sys.Pr
     if client.stdio.is_some() {
         let idle = Exchange {}
         errdefer { client.broken = true }
-        client.transfer(mut idle, "")?
+        client.transfer(mut idle, "") { _ => .Ok(()) }?
     }
     client.changed()
 }
@@ -131,8 +129,7 @@ priv fn Client.pages(mut client: Client, deadline: u64, check: (u64) -> Result<(
     let fields = ""
     let bytes: u64 = 0
     for _ in 0..128 {
-        check(deadline)?
-        let doc = client.request("tools/list", fields, deadline)?
+        let doc = client.request("tools/list", fields, deadline, check)?
         bytes += doc.raw().len()
         if bytes > RPC_LIMIT { fail .TooLarge }
         let .Some(next) = collect_page(doc, mut tools, mut names)? else { return tools }
@@ -173,6 +170,11 @@ pub fn Client.list_tools_checked(mut client: Client, deadline: u64, check: (u64)
 
 pub fn Client.call(mut client: Client, name: str, arguments: str, deadline: u64) -> CallResult
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    client.call_checked(name, arguments, deadline) { _ => .Ok(()) }?
+}
+
+pub fn Client.call_checked(mut client: Client, name: str, arguments: str, deadline: u64, check: (u64) -> Result<(), Error>) -> CallResult
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
     let _ = remaining(deadline)?
     if client.broken || client.changed() { fail .Unavailable }
     let schema = client.schemas.get(name) ?? fail .Unavailable
@@ -180,7 +182,7 @@ pub fn Client.call(mut client: Client, name: str, arguments: str, deadline: u64)
     if client.poll()? { fail .Unavailable }
     let args = arguments.replace("\n", "").replace("\r", "")
     let fields = "\"name\":${std.json.encode(name)},\"arguments\":$args"
-    let doc = client.request("tools/call", fields, deadline)?
+    let doc = client.request("tools/call", fields, deadline, check)?
     let result = call_result(doc)?
     let _ = remaining(deadline) ?? {
         client.broken = true
