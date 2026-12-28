@@ -78,6 +78,8 @@ class Bridge:
     def __init__(self):
         self.started = False
         self.output = None
+        self.last_skipped = False
+        self.skipped = False
         self.calls = 0
         self.request_bytes = 0
 
@@ -103,6 +105,7 @@ class Bridge:
                 or reply["status"] not in ("ok", "error", "skipped", "interrupted")
                 or not isinstance(reply["output"], str) or not isinstance(reply["truncated"], bool)):
             raise Failure("invalid host reply")
+        self.last_skipped = reply["status"] == "skipped"
         data = encode(reply)
         if len(data) > MAX_REPLY:
             raise Failure("host reply too large")
@@ -113,6 +116,14 @@ class Bridge:
         if length > MAX_OUTPUT:
             raise Failure("guest output too large")
         self.output = read(caller, ptr, length).decode("utf-8")
+        return 0
+
+    def skip(self, caller):
+        self.active()
+        if not self.last_skipped:
+            raise Failure("no skipped call to propagate")
+        self.skipped = True
+        self.output = ""
         return 0
 
     def proc_exit(self, caller, code):
@@ -153,7 +164,7 @@ def engine():
     return w.Engine(config)
 
 
-def run_guest(wasm: bytes) -> str:
+def run_guest(wasm: bytes) -> str | None:
     import wasmtime as w
 
     if len(wasm) > MAX_MODULE or not wasm.startswith(b"\0asm\x01\0\0\0"):
@@ -166,6 +177,7 @@ def run_guest(wasm: bytes) -> str:
         for namespace, name, params, results, callback in (
             ("env", "bd_call_v1", 4, 1, bridge.call),
             ("env", "bd_finish_v1", 2, 1, bridge.finish),
+            ("env", "bd_skip_v1", 0, 1, bridge.skip),
             (wasi, "proc_exit", 1, 0, bridge.proc_exit),
             (wasi, "fd_write", 4, 1, bridge.fd_write),
         ):
@@ -189,7 +201,7 @@ def run_guest(wasm: bytes) -> str:
                 raise Failure("guest trapped") from None
     if bridge.output is None:
         raise Failure("guest did not finish")
-    return bridge.output
+    return None if bridge.skipped else bridge.output
 
 
 def serve(wasm: bytes):
@@ -200,7 +212,7 @@ def serve(wasm: bytes):
     except Exception:
         send({"op": "error", "output": "invalid guest module or message"})
     else:
-        send({"op": "done", "output": output})
+        send({"op": "skipped" if output is None else "done", "output": output or ""})
 
 
 def limit_resources():

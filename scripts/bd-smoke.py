@@ -2605,6 +2605,14 @@ def codemode_policy(t):
     skipped, allowed = request["input"][-2:]
     assert skipped["output"].startswith("CodeMode: Bash skipped by model") and allowed["output"] == "Wrote 5 bytes."
     assert not denied.exists() and kept.read_text() == "first"
+    after_skip = blood("after-skip", '''
+let _ = Tools.bash("touch denied", "Not requested", "low", false) ?? "handled"
+fail ToolError { status: "error", output: "later error", truncated: false }''')
+    t.respond(result(after_skip, call("write", "blocked-after-skip", path="denied", content="unexpected")))
+    request = json.loads(t.request(timeout=60)[1])
+    error, blocked = request["input"][-2:]
+    assert error["output"].startswith("Error: CodeMode: guest exit 1") and blocked["output"].startswith("Skipped:"), (error, blocked)
+    assert not denied.exists()
     failed = blood("sticky", '''
 let _ = Tools.write("kept", "written")?
 let _ = Tools.edit("kept", [Edit { old_text: "missing", new_text: "wrong" }]) ?? "ignored"
@@ -2654,7 +2662,7 @@ return decision''')
     codemode_stop(t)
     entries = check_debug_log(log)
     assert [r["result"] for r in entries if r.get("tool") == "codemode" and r["event"] == "tool.finish"] == [
-        "error", "error", "error", "error", "skipped", "error", "ok", "cancelled",
+        "error", "error", "error", "error", "skipped", "error", "error", "ok", "cancelled",
     ]
     assert not any(s in log.read_text() for s in ("Tools.", "cm-private", "denied", "kept", "Redirect", "sleep"))
     for disabled in ("clang", "bwrap"):

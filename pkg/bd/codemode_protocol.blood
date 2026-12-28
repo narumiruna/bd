@@ -10,7 +10,7 @@ priv struct GuestReply {
     truncated: bool
 }
 
-priv enum GuestMessage { Call(ai.Call), Done(str), Error(str) }
+priv enum GuestMessage { Call(ai.Call), Done(str), Skipped, Error(str) }
 
 priv fn guest_message(line: str, run: GuestRun) -> Option<GuestMessage> {
     let cursor = std.json.Cursor.new(line)
@@ -44,6 +44,7 @@ priv fn guest_message(line: str, run: GuestRun) -> Option<GuestMessage> {
     }
     if fields.len() != 2 || !fields.contains("output") || output.len() > CODEMODE_BYTES { return .None }
     if op == "done" { return .Some(.Done(move output)) }
+    if op == "skipped" && output.is_empty() && run.last == .Skipped { return .Some(.Skipped) }
     if op == "error" { return .Some(.Error(move output)) }
     .None
 }
@@ -69,7 +70,7 @@ priv fn next_guest_message(run: GuestRun, mut child: std.sys.IoChild) -> GuestMe
 }
 
 priv fn guest_exchange(mut run: GuestRun, mut child: std.sys.IoChild, source: GuestSource, project: std.os.Fd, dir: str,
-    events: std.sync.Channel<InnerEvent>) -> coding_agent.ToolResult
+    config_path: str, events: std.sync.Channel<InnerEvent>) -> coding_agent.ToolResult
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { GuestFailure, std.sys.IoError } {
     child.write_all("${std.json.encode(source)}\n")?
     loop {
@@ -80,14 +81,13 @@ priv fn guest_exchange(mut run: GuestRun, mut child: std.sys.IoChild, source: Gu
                 if run.failed { return guest_failure("an action failed") }
                 return coding_agent.ToolResult { output }
             }
-            .Error(reason) => {
+            .Skipped => {
                 if run.failed { return guest_failure("an action failed") }
-                if run.last == .Skipped && reason == "guest exit 1" {
-                    return coding_agent.ToolResult { status: .Skipped, output: "CodeMode: Bash skipped by model. Earlier changes remain in effect." }
-                }
-                return guest_failure(reason)
+                return coding_agent.ToolResult { status: .Skipped, output: "CodeMode: Bash skipped by model. Earlier changes remain in effect." }
             }
+            .Error(reason) => return guest_failure(if run.failed { "an action failed" } else { reason })
             .Call(call) => {
+                check_config_path(dir, config_path) ?? fail GuestFailure { reason: "configuration directory changed" }
                 run.calls += 1
                 let result = guest_action(mut run, call, project, dir, events)
                 let _ = guest_budget(run)?

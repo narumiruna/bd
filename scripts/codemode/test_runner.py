@@ -21,6 +21,7 @@ END = OUT + CAP
 EXIT = '(import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))'
 CALL = '(import "env" "bd_call_v1" (func $call (param i32 i32 i32 i32) (result i32)))'
 FINISH = '(import "env" "bd_finish_v1" (func $finish (param i32 i32) (result i32)))'
+SKIP = '(import "env" "bd_skip_v1" (func $skip (result i32)))'
 WRITE = '(import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))'
 
 
@@ -139,6 +140,18 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(runner.run_guest(module(finish() + " (call $exit (i32.const 0)) unreachable")), "")
         self.assertEqual(self.rejected(module(finish() + " (call $exit (i32.const 1))")), "guest exit 1")
         self.assertEqual(self.rejected(module("(loop $spin (br $spin))" + call(len(compact(READ))), compact(READ))), "guest fuel exhausted")
+
+    def test_skip_requires_explicit_terminal_after_skipped_call(self):
+        request = compact({"name": "bash", "args": {"command": "true", "reason": "skip", "risk": "low", "approved": False}})
+        action = call(len(request))
+        skip = "(drop (call $skip))"
+        declined = reply(status="skipped")
+        self.assertEqual(exchange(module(action + skip, request, SKIP), declined)[-1], {"op": "skipped", "output": ""})
+        self.rejected(module(skip, imports=SKIP))
+        self.rejected(module(action + skip, request, SKIP), reply(), calls=1)
+        for suffix in [skip + skip, skip + action, skip + finish(), finish() + skip, skip + " unreachable",
+                       skip + "(call $exit (i32.const 1))", "(call $exit (i32.const 1))"]:
+            self.rejected(module(action + suffix, request, SKIP), declined, calls=1)
 
     def test_no_guest_stdio(self):
         fake = compact({"op": "call", "id": 1, **READ}) + b"\n"

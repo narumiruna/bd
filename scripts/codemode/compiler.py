@@ -13,7 +13,7 @@ _TIMEOUT = 45
 _PACKAGE = b'''Package {
     name: "guest"
     entry: "guest.main"
-    ffi: Ffi { symbols: ["bd_call_v1", "bd_finish_v1"], common: Link { ld_flags: ["--allow-undefined", "--export-memory"] } }
+    ffi: Ffi { symbols: ["bd_call_v1", "bd_finish_v1", "bd_skip_v1"], common: Link { ld_flags: ["--allow-undefined", "--export-memory"] } }
     caps: [.Stdio]
 }
 '''

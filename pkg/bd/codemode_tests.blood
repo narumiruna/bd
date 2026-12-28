@@ -31,8 +31,8 @@ test "only a supported Main advertises and schedules CodeMode" {
             defer std.sys.Fs.close_quiet(move project)
             let events = std.sync.Channel.new<InnerEvent>(2)
             defer std.sync.Channel.release(move events)
-            assert run_codemode(call, .Auto, project, root, false, events).status == .Error
-            assert run_codemode(forged, .Auto, project, root, true, events).status == .Error
+            assert run_codemode(call, .Auto, project, root, root, false, events).status == .Error
+            assert run_codemode(forged, .Auto, project, root, root, true, events).status == .Error
             assert events.try_recv().is_err()
         }?
     }
@@ -57,7 +57,12 @@ test "runner calls are strictly sequential and cannot substitute tools, roles or
         r#"{"op":"call","id":1,"name":"read","args":{"path":"f","offset":0}}"#
         r#"{"op":"done","output":"a","output":"b"}"#
     ] { assert guest_message(bad, run).is_none() }
+    let skipped = r#"{"op":"skipped","output":""}"#
+    assert guest_message(skipped, run).is_none()
     run.calls = 1
+    run.last = .Skipped
+    assert guest_message(skipped, run) is .Some(.Skipped)
+    assert guest_message(r#"{"op":"error","output":"guest exit 1"}"#, run) is .Some(.Error(_))
     assert guest_message(valid, run).is_none()
     run.calls = CODEMODE_CALLS - 1
     assert guest_message(valid.replace(":1,", ":32,"), run).is_some()
@@ -192,6 +197,7 @@ test "the private channel cannot replay a completed action on duplicate ID or di
             defer std.sys.Fs.close_quiet(move project)
             let events = std.sync.Channel.new<InnerEvent>(8)
             defer std.sync.Channel.release(move events)
+            let dir = open_dir(root)?
             let request = r#"{"op":"call","id":1,"name":"bash","args":{"command":"printf x >> count"}}"#
             for again in ["", "echo '$request'"] {
                 std.sys.write_text("$root/count", "")?
@@ -200,11 +206,37 @@ test "the private channel cannot replay a completed action on duplicate ID or di
                 let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
                 let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + 3_000_000_000 }
                 let source = GuestSource { code: "fixture", auto: false }
-                let result: Option<coding_agent.ToolResult> = try guest_exchange(mut run, mut child, source, project, "$root/.bd", events)
+                let result: Option<coding_agent.ToolResult> = try guest_exchange(mut run, mut child, source, project, dir, dir, events)
                 child.abort()
                 assert result.is_none() && run.calls == 1
                 assert std.sys.Fs.read_text("$root/count")? == "x"
             }
+        }?
+    }
+}
+
+test "CodeMode stops between calls if the configuration directory is replaced" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-guest-config") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let path = open_dir(root)?
+            let pin = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move pin)
+            let dir = "${directory_path(pin)}/."
+            let events = std.sync.Channel.new<InnerEvent>(4)
+            defer std.sync.Channel.release(move events)
+            let swap = r#"{"op":"call","id":1,"name":"bash","args":{"command":"mv .bd retired && mkdir -m 700 .bd"}}"#
+            let write = r#"{"op":"call","id":2,"name":"write","args":{"path":".bd/marker","content":"unexpected"}}"#
+            let cmd = std.sys.argv_command(["/bin/bash", "-c", "read -r source; echo '$swap'; read -r reply; echo '$write'; read -r reply"])
+            cmd.timeout_ns = 3_000_000_000
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + 3_000_000_000 }
+            let source = GuestSource { code: "fixture", auto: false }
+            let result: Option<coding_agent.ToolResult> = try guest_exchange(mut run, mut child, source, project, dir, path, events)
+            child.abort()
+            assert result.is_none() && std.sys.Fs.exists("$root/retired")? && std.sys.Fs.exists(path)?
+            assert !std.sys.Fs.exists("$path/marker")? && run.calls == 1
         }?
     }
 }

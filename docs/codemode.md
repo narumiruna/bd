@@ -81,6 +81,7 @@ The [Python runner](../scripts/codemode/runner.py) uses Wasmtime 51.0.0. The mod
 | --- | --- | --- |
 | `env.bd_call_v1` | `(i32, i32, i32, i32) -> i32` | Pass request pointer, length, reply pointer and capacity. Wait for one tool and return the number of reply bytes written. |
 | `env.bd_finish_v1` | `(i32, i32) -> i32` | Pass the final text pointer and length. Return zero on success. |
+| `env.bd_skip_v1` | `() -> i32` | Propagate a skipped call instead of returning text. Return zero on success. |
 | `wasi_snapshot_preview1.fd_write` | `(i32, i32, i32, i32) -> i32` | Accept and discard writes to stdout and stderr. Neither stream can issue a tool call or supply the result. |
 | `wasi_snapshot_preview1.proc_exit` | `(i32) -> ()` | Exit the guest. A nonzero status fails the run. |
 
@@ -100,7 +101,7 @@ The guest owns the buffers. Before dispatch, the runner checks the memory ranges
 
 The runner assigns consecutive call IDs starting at 1 on its [private channel to `bd`](../pkg/bd/codemode_protocol.blood). IDs are not guest fields. `bd` validates each request against the current tool schema and uses the same `Approval.run` path as a direct call. The guest cannot choose a role, approval mode or project root, manage agents or nest `codemode`.
 
-`bd_finish_v1` takes raw UTF-8 text, not JSON. Submit it exactly once, even for an empty string, then return normally or exit with zero. A missing result, repeated submission, call after submission, trap or timeout fails the run.
+`bd_finish_v1` takes raw UTF-8 text, not JSON. Submit it exactly once, even for an empty string. To propagate a skip instead, call `bd_skip_v1` once when the last tool reply was `skipped`. In either case, return normally or exit with zero. A nonzero exit is an error even after a skip. A missing result, repeated submission, call after submission, trap or timeout fails the run.
 
 ### Guest limits
 

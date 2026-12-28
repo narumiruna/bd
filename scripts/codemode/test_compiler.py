@@ -95,6 +95,7 @@ return std.json.encode(ToolError { status: "ok", output: body, truncated: false 
             self.assertTrue(wasm.startswith(b"\0asm\1\0\0\0"))
             self.assertIn(b"bd_call_v1", wasm)
             self.assertIn(b"bd_finish_v1", wasm)
+            self.assertIn(b"bd_skip_v1", wasm)
 
     def test_public_diagnostics(self):
         for auto in (False, True):
