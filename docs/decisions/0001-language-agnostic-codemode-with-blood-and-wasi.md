@@ -18,19 +18,31 @@ The [current interpreter](../../pkg/codemode/) supports a subset of Blood syntax
 
 Choose **WebAssembly (Wasm) with the WebAssembly System Interface (WASI)**. For Blood, compile the **model's program** with the official compiler targeting `wasm32-wasip1`. Blood is the first supported language, not the definition of CodeMode.
 
-- **Language adapter:** Prepare the program entry point, provide typed tool bindings, build the guest module, and report compiler diagnostics. Blood syntax and types stay here.
-- **WASI runtime:** Run the guest with a private standard input and output channel. Do not grant direct access to project directories, host environment variables, or the network.
-- **`bd` host:** Define the language-neutral messages for tool requests, replies, errors, and final results. Validate every request against the calling agent's permissions and tool schemas before dispatch. Own cancellation, resource limits, and tool activity reporting.
+### Use host functions for tool calls
 
-WASI provides the I/O interface, not the tool API. For example, `Tools.read` is a Blood binding that sends a request to `bd`. Another language can use a different function name or error model without changing how `bd` authorizes or executes `read`.
+Keep WASI for standard runtime services. Use **custom Wasm host functions** for tool requests, replies, errors, and the final result. These are functions that `bd` supplies to the guest when it creates the Wasm instance.
+
+This replaces the [original choice of a private stdin/stdout channel](https://github.com/narumiruna/bd/pull/68) for new guests. Standard streams are easy to connect across languages, but using stdout for the protocol requires every guest to keep ordinary output separate from messages. With host functions, printing a line that looks like a tool request cannot trigger a call. The existing worker keeps its [JSON Lines protocol](../codemode.md#try-the-json-lines-protocol).
+
+- **Language adapter:** Prepare the entry point, build the guest, and report compiler diagnostics. Map typed tool bindings to the shared host functions. Keep language-specific types and error handling out of the host interface.
+- **Wasm runtime:** Expose only the approved WASI and `bd` imports. Do not grant direct access to project directories, host environment variables, or the network.
+- **`bd` host:** Validate each request against the tool schema and the calling agent's permissions before dispatch. Enforce resource limits, handle cancellation, and report tool activity.
+
+For example, the Blood binding `Tools.read` submits a request through the bridge. `bd` checks the path and calls its existing `read` tool. The binding converts the reply into a Blood value or error. Other languages can use the same bridge without adopting Blood syntax or types.
 
 ## Consequences
 
 - A new language must supply a compatible guest and pass the same host protocol tests. It must not require a separate tool dispatcher or permission system. This decision does not commit us to a second language.
 - Treat both source and compiled modules as untrusted. Isolate compilation separately from execution. Bound compilation time, guest memory, execution time, tool calls, and output. WASI alone does not enforce these limits.
 - A guest can wait for a tool reply while its instance stays alive. This does not preserve the existing interpreter's cross-process snapshots. Do not replay interrupted programs automatically: a tool may already have run.
-- The production runtime, message format, and initial tool list remain open. The [WASI smoke test](../../scripts/wasi-smoke.mjs) is a test harness, not a runtime selection.
+- The bridge needs a shared binary interface. The exact function signatures, data encoding, buffer ownership, and handling of asynchronous replies remain open. The host must check guest memory ranges and payload sizes before reading or writing data.
+- The production runtime and initial tool list remain open. The [WASI smoke test](../../scripts/wasi-smoke.mjs) tests the existing worker, not the new bridge.
 
 ## Confirmation
 
-Verify that a Blood guest can use one project read to select a second read and return only the computed result. Repeat the same protocol test with a fixture guest built without Blood. Both must receive the same authorization decisions, reject disallowed operations before dispatch, and stop on cancellation or budget exhaustion.
+Run the same checks with a Blood guest and a fixture guest built without Blood:
+
+1. Use one project read to select a second read. Return only the computed result to the model.
+2. Print a valid-looking tool request to stdout. Verify that `bd` dispatches no tool.
+3. Submit a disallowed request or an invalid memory range through the bridge. Verify that `bd` rejects it before dispatch, regardless of the guest language.
+4. Cancel a run or exhaust its budget. Verify that `bd` stops the guest and dispatches no further calls.
