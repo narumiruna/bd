@@ -55,6 +55,8 @@ uv run --no-project scripts/bd-smoke.py
 uv run --no-project scripts/bd-smoke.py --codemode
 ```
 
+CI checks that `/usr/bin/bwrap` can create namespaces before starting the PTY tests. If the check fails and Ubuntu restricts unprivileged user namespaces, CI loads an AppArmor profile for the system Bubblewrap executable on the disposable runner and repeats the check. The installer does not change host policy.
+
 The first two commands test the runner and compiler in the checkout. The offline terminal tests use a disposable project and scripted provider responses. The default run hides the optional runtime. `--codemode` requires the installation and runs Bubblewrap inside the test's own Bubblewrap environment. It fails if `bd` does not offer the tool.
 
 The [four-tool example](codemode.md#read-write-edit-and-verify) runs in Auto and YOLO with both a compiled Blood guest and a WebAssembly text format (WAT) fixture. Each run must return one `verified` result, leave `template.txt` unchanged and write `DONE` to `out/report.txt`. WAT tests the same bridge and permissions, not a second model language. The Blood guest also tests both branches of the dependent reads: `yes` and `no` without the intermediate file contents in the next request or journal.
