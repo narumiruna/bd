@@ -1,6 +1,20 @@
 namespace bd_app
 
-priv enum RouterAction { List, Refresh, Load(str), Unload(str), Cancel(str), Download(str) }
+@derive(Eq)
+priv enum RouterAction {
+    List, Refresh, Load(str), Unload(str), CancelLoad(str), CancelDownload(str)
+    Download { id: str, size: u64 }
+}
+
+priv fn llama_entry_action(entry: ai.LlamaEntry) -> Option<RouterAction> {
+    match entry.status {
+        "loaded" | "sleeping" => .Some(.Unload(entry.id.clone()))
+        "unloaded" => .Some(.Load(entry.id.clone()))
+        "loading" if !entry.failed => .Some(.CancelLoad(entry.id.clone()))
+        "downloading" if !entry.failed => .Some(.CancelDownload(entry.id.clone()))
+        _ => .None
+    }
+}
 
 priv enum RouterJob {
     Validate { credential: ai.Credential, target: LoginTarget }
@@ -23,19 +37,18 @@ priv fn llama_work(job: RouterJob) -> RouterReply needs { std.sys.Process } fail
             .Validated { credential: credential.clone(), target, catalog }
         }
         .Local { credential, action } => {
+            if !(action is .List | .Refresh | .Download { .. }) {
+                let current = ai.llama_list(credential)?
+                let matches = for entry in current.entries {
+                    if llama_entry_action(entry) is .Some(now) && now == action { break true }
+                } else { false }
+                if !matches { return .Catalog(move current) }
+            }
             match action {
                 .Load(id) => ai.llama_load(credential, id)?
                 .Unload(id) => ai.llama_unload(credential, id)?
-                .Download(id) => ai.llama_download(credential, id)?
-                .Cancel(id) => {
-                    let current = ai.llama_list(credential)?
-                    for entry in current.entries {
-                        if entry.id == id && (entry.status is "loading" | "downloading") {
-                            ai.llama_cancel(credential, id)?
-                            break
-                        }
-                    }
-                }
+                .Download { id, .. } => ai.llama_download(credential, id)?
+                .CancelLoad(id) | .CancelDownload(id) => ai.llama_cancel(credential, id)?
                 .List | .Refresh => {}
             }
             .Catalog(ai.llama_list(credential, action is .Refresh)?)

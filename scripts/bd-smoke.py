@@ -201,13 +201,16 @@ class Terminal:
         os.close(self.master)
         os.close(self.slave)
 
-    def request(self, prefix="", *, timeout=6):
+    def request(self, prefix="", *, timeout=6, get=False):
         path = self.root / (prefix + "request")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if path.exists():
                 raw = path.read_text()
                 path.unlink()
+                if get:
+                    assert "data-raw = " not in raw
+                    return raw, None
                 data = next(s for s in raw.splitlines() if s.startswith("data-raw = "))
                 body = json.loads(data.split(" = ", 1)[1])
                 if prefix != "summary-" and "/responses" in raw.splitlines()[0]:
@@ -824,6 +827,46 @@ def capacity_round(t):
     t.chat_frame("Stopped.")
     t.close()
     assert not (t.root / "request").exists()
+
+
+def llama_router_round(t):
+    server = "http://127.0.0.1:9931"
+    model = "owner/repo:Q4_K_M"
+
+    def refresh(state):
+        for path, payload in (("/models", {"data": [{"id": model, "status": {"value": state}}]}), ("/props", {})):
+            raw, _ = t.request(get=True)
+            assert f'url = "{server}{path}"' in raw and "Authorization:" not in raw
+            t.respond(json.dumps(payload))
+
+    t.start()
+    t.expect("/login to sign in")
+    t.send("/login llama.cpp\r")
+    t.expect("Local router (hidden)")
+    t.send(ENTER)
+    refresh("downloading")
+    t.chat_frame("Saved local llama.cpp router.")
+    t.send("/llama\r")
+    refresh("downloading")
+    for current, observed, action in (("downloading", "loading", "Cancel download"),
+                                      ("loading", "downloading", "Cancel load"),
+                                      ("downloading", "downloading", "Cancel download")):
+        t.expect(f"{current} · {model}")
+        t.send(DOWN + DOWN + ENTER + DOWN + ENTER)
+        t.expect("Confirm llama.cpp action")
+        t.expect(model)
+        t.expect("→ Back")
+        t.expect(action)
+        t.send(DOWN + ENTER)
+        refresh(observed)
+    raw, body = t.request()
+    assert f'url = "{server}/models/unload"' in raw and json.loads(body) == {"model": model}
+    t.respond('{"success":true}')
+    refresh("unloaded")
+    t.expect(f"unloaded · {model}")
+    t.send(ESC)
+    t.chat_frame("/login to sign in")
+    t.close()
 
 
 def openrouter_round(t):
@@ -3297,6 +3340,7 @@ def default_smoke():
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(run)
     smoke(openrouter_round)
+    smoke(llama_router_round)
     smoke(provider_round)
     smoke(model_controls_round)
     smoke(lambda t: recovery_round(t, images=True))

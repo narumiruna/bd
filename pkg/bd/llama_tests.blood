@@ -79,6 +79,7 @@ test "llama.cpp load and unload use the selected ID, a fresh confirmation and re
         assert !llama_confirming(app) && app.chat.job.is_none()
         app.menu.index = 2
         llama_select(mut app)
+        assert frame(mut app, 60, 8).contains("owner/one")
         app.menu.index = 1
         llama_select(mut app)
         assert app.chat.job.take() is .Some(.Router(.Local { action: .Unload("owner/one"), .. }))
@@ -89,6 +90,7 @@ test "llama.cpp load and unload use the selected ID, a fresh confirmation and re
         assert llama_receive(mut app, .Ok(.Catalog(llama_fixture()?))) is .Ok
         app.menu.index = 3
         llama_select(mut app)
+        assert frame(mut app, 60, 8).contains("owner/two")
         app.menu.index = 1
         llama_select(mut app)
         assert app.chat.job.take() is .Some(.Router(.Local { action: .Load("owner/two"), .. }))
@@ -119,9 +121,11 @@ test "llama.cpp separates public search, gated quantization, download consent, p
         llama_back(mut app)
         assert app.llama.page is .Quants && app.chat.job.is_none()
         llama_select(mut app)
+        let confirmation = frame(mut app, 32, 6)
+        assert confirmation.contains("HF_TOKEN") && confirmation.contains("owner/repo:Q4_K_M") && confirmation.contains("5 MiB")
         app.menu.index = 1
         llama_select(mut app)
-        assert app.chat.job.take() is .Some(.Router(.Local { action: .Download("owner/repo:Q4_K_M"), .. }))
+        assert app.chat.job.take() is .Some(.Router(.Local { action: .Download { id: "owner/repo:Q4_K_M", size: 5242880 }, .. }))
         let entry = ai.LlamaEntry { id: "owner/repo:Q4_K_M", status: "downloading", done: 4, total: 10 }
         let progress = ai.LlamaCatalog { entries: [move entry] }
         assert llama_receive(mut app, .Ok(.Catalog(progress.clone()))) is .Ok
@@ -131,13 +135,40 @@ test "llama.cpp separates public search, gated quantization, download consent, p
         assert llama_receive(mut app, .Ok(.Catalog(move progress))) is .Ok
         app.menu.index = 2
         llama_select(mut app)
-        assert llama_confirming(app) && app.menu.labels[1].contains("Cancel download")
+        assert llama_confirming(app) && frame(mut app, 40, 8).contains("Cancel download")
         app.menu.index = 1
         llama_select(mut app)
-        assert app.chat.job.take() is .Some(.Router(.Local { action: .Cancel("owner/repo:Q4_K_M"), .. }))
+        assert app.chat.job.take() is .Some(.Router(.Local { action: .CancelDownload("owner/repo:Q4_K_M"), .. }))
         assert llama_receive(mut app, .Ok(.Catalog(llama_fixture()?))) is .Ok
         llama_back(mut app)
         assert app.chat.screen is .Chat && app.local_models.len() == 2
+    }
+}
+
+test "router confirmation shows the entire model, quantization and size before enabling a download" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = llama_app(home.path())?
+        let id = "owner/a-long-repository-name-shared-by-several-local-models"
+        app.llama.details = ai.LlamaDetails { id: id.clone(), quants: [ai.LlamaQuant { name: "Q4_K_M", size: 5242880 }] }
+        llama_quants(mut app)
+        llama_select(mut app)
+        assert app.menu.labels == ["Back"]
+        let page = frame(mut app, 26, 10)
+        assert page.replace("\r\n", "").contains("$id:Q4_K_M") && page.contains("5 MiB") && page.contains("Download")
+        app.menu.index = 1
+        assert frame(mut app, 26, 6).contains("Resize to review")
+        assert app.menu.index == 0 && app.menu.labels == ["Back"]
+        app.menu.index = 1
+        llama_select(mut app)
+        assert app.llama.page is .Quants && app.chat.job.is_none()
+        for suffix in ["-one", "-two"] {
+            llama_confirm(mut app, .Unload("$id$suffix"))
+            let rendered = frame(mut app, 26, 6)
+            assert rendered.replace("\r\n", "").contains("$id$suffix") && rendered.contains("Unload")
+            assert frame(mut app, 0, 0).contains("Resize to review") && app.menu.labels == ["Back"]
+        }
     }
 }
 
@@ -148,6 +179,7 @@ test "llama.cpp rejects changed credentials before a mutation and before publish
         let app = llama_app(home.path())?
         app.menu.index = 2
         llama_select(mut app)
+        assert frame(mut app, 60, 8).contains("Unload")
         let config = Settings { provider: "llama.cpp" }
         save_login(app.dir, config, ai.llama_credential("", "fake-other")?, .None, false)?
         app.menu.index = 1

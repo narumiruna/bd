@@ -194,12 +194,12 @@ Changes apply immediately. **Esc** closes the list without undoing changes or sa
 ### Local models with llama.cpp
 
 1. Start a trusted llama.cpp router separately. Enter `/login llama.cpp`. In the hidden field, press Enter for `http://127.0.0.1:9931` without a key, or enter a loopback URL followed by a space and an optional **router** key. Only `127.0.0.1`, `localhost` and `[::1]` are accepted. bd checks the router before saving and does not send cloud credentials to it.
-2. Enter `/llama` to refresh the list. Select an unloaded model to load it or a loaded or sleeping model to unload it. Confirm the action for that ID. **Retry** refreshes status without repeating the action.
+2. Enter `/llama` to refresh the list. Select an unloaded model to load it or a loaded or sleeping model to unload it. Review the full ID on the confirmation page. If the details do not fit, resize the terminal before you confirm. **Retry** refreshes status without repeating the action.
 3. Use `/model` to select a local chat model. Loaded and sleeping models are available. With autoload enabled on the router, unloaded models can also appear. After restarting bd, run `/llama` to refresh the list and image capabilities. Before refresh, a saved local model can still accept text by ID, but image input is unavailable.
 
 **Downloads use the network.** In `/llama`, choose **Download model…** and search by model name. The search and repository lookup go to Hugging Face, not just the router. Select a repository and a GGUF quantization (the model's numeric precision). Check the size, available disk space and license before confirming the router download. For gated models, obtain access and configure `HF_TOKEN` on the router, not in chat.
 
-Use **Refresh status** to check progress in bytes when available. Select a loading or downloading entry and confirm cancellation to stop it. Esc backs out of menus; it does not cancel a router download. bd does not delete model files. Offline tests use simulated services, not real downloads.
+Use **Refresh status** to check progress in bytes when available. Select a loading or downloading entry and confirm cancellation to stop it. Before loading, unloading or cancelling, bd checks that the same action still applies to that ID. If it changed, bd refreshes the list without acting. The router does not make the check and action atomic. Esc backs out of menus; it does not cancel a router download. bd does not delete model files. Offline tests use simulated services, not real downloads.
 
 ### Session usage
 

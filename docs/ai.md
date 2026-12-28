@@ -112,7 +112,7 @@ let message = ai.Message {
 
 ### Usage and cost estimates
 
-`Completion.response_model` is `.Reported(id)` for a valid model ID, `.Omitted` when the provider omits it, or `.Unknown` when bd rejects it. For a Responses stream, the terminal event takes priority. If it omits the ID, bd keeps the earlier response metadata. Use the requested model as a fallback only for `.Omitted`. Do not assign a price to `.Unknown`. `Usage.input_tokens` includes cache reads and writes. Do not add `input_tokens_details.cached_tokens` or `cache_write_tokens` to it again.
+`Completion.response_model` is `.Reported(id)` for a valid model ID, `.Omitted` when the provider omits it, or `.Unknown` when bd rejects it. For Responses and Google Interactions streams, the terminal event takes priority. If it omits the ID, bd keeps the earlier response metadata. Anthropic output counts at message start are preliminary. Without an output count in the final message delta, usage is unknown. Use the requested model as a fallback only for `.Omitted`. Do not assign a price to `.Unknown`. `Usage.input_tokens` includes cache reads and writes. Do not add `input_tokens_details.cached_tokens` or `cache_write_tokens` to it again.
 
 Call `ai.estimate_cost(provider.id(), model_id, usage)` **per completed chat request**. It returns an optional USD estimate using the [snapshot rates](development.md#update-the-ai-model-catalog), including applicable input tiers and reported cache counts. Missing cache details are treated as zero cache tokens. Unknown models, missing rates for billed tokens or inconsistent totals can return `.None`. Do not treat this as zero cost. [Session estimates](bd.md#session-usage) are not invoices.
 

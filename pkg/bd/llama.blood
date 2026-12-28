@@ -108,19 +108,48 @@ priv fn llama_confirming(app: App) -> bool {
     app.chat.screen is .Llama && app.llama.page is .Confirm(_)
 }
 
-priv fn llama_confirm(mut app: App, move action: RouterAction, label: str) {
-    let gated = action is .Download(_) && app.llama.details.gated
-    let title = if gated { "Gated · Requires access and router HF_TOKEN" } else { "Confirm llama.cpp action" }
+priv fn llama_confirm(mut app: App, move action: RouterAction) {
+    let gated = action is .Download { .. } && app.llama.details.gated
+    let title = if gated { "Gated: HF_TOKEN required" } else { "Confirm llama.cpp action" }
     if gated {
         line(mut app, "  ! ", "Request access at https://huggingface.co/${app.llama.details.id} and set HF_TOKEN on the router before downloading.")
     }
     app.llama.page = .Confirm(move action)
-    choose(mut app, .Llama, title, ["Back", label.clone()], 0)
+    choose(mut app, .Llama, title, ["Back"], 0)
+}
+
+priv fn llama_page(mut app: App, cols: u64, rows: u64) -> str {
+    let .Confirm(action) = app.llama.page else { return "" }
+    let (verb, target) = match action {
+        .Load(id) => ("Load", id.clone())
+        .Unload(id) => ("Unload", id.clone())
+        .CancelLoad(id) => ("Cancel load", id.clone())
+        .CancelDownload(id) => ("Cancel download", id.clone())
+        .Download { id, .. } => ("Download", id.clone())
+        .List | .Refresh => return ""
+    }
+    let cells = cols - 1
+    let details: Vec<str> = []
+    let name = std.json.encode(target)
+    let start: u64 = 0
+    while cells > 0 && start < name.len() {
+        let end = std.num.min(start + cells, name.len())
+        details.push(name[start..end].clone())
+        start = end
+    }
+    if action is .Download { size, .. } { details.push(llama_size(size)) }
+    if app.cols == 0 || app.rows == 0 || cols < 26 || rows < details.len() + 3 {
+        app.menu.labels = ["Back"]
+        app.menu.index = 0
+        return "\x1b[H${tui.label("Resize to review · Esc cancels", cells)}"
+    }
+    app.menu.labels = ["Back", verb]
+    "\x1b[H${app.menu.render_with_details(cols, rows, details)}"
 }
 
 priv fn llama_back(mut app: App) {
     match app.llama.page {
-        .Confirm(.Download(_)) => llama_quants(mut app)
+        .Confirm(.Download { .. }) => llama_quants(mut app)
         .Confirm(_) | .Search => llama_manage(mut app)
         .Quants => llama_results(mut app)
         .Results => llama_search(mut app)
@@ -138,14 +167,8 @@ priv fn llama_entry(mut app: App, index: u64) needs { std.sys.Fs } {
         return llama_search(mut app)
     }
     let entry = app.llama.entries.get_cloned(index - 2) ?? return llama_back(mut app)
-    let id = entry.id
-    match entry.status {
-        "loaded" | "sleeping" => llama_confirm(mut app, .Unload(id.clone()), "Unload $id")
-        "unloaded" => llama_confirm(mut app, .Load(id.clone()), "Load $id")
-        "downloading" => llama_confirm(mut app, .Cancel(id.clone()), "Cancel download · $id")
-        "loading" => llama_confirm(mut app, .Cancel(id.clone()), "Cancel load · $id")
-        _ => llama_request(mut app, .List)
-    }
+    let action = llama_entry_action(entry) ?? return llama_request(mut app, .List)
+    llama_confirm(mut app, move action)
 }
 
 priv fn llama_select(mut app: App) needs { std.sys.Fs } {
@@ -164,9 +187,9 @@ priv fn llama_select(mut app: App) needs { std.sys.Fs } {
         .Quants => {
             let quant = app.llama.details.quants.get_cloned(index) ?? return
             let id = "${app.llama.details.id}:${quant.name}"
-            llama_confirm(mut app, .Download(id.clone()), "Download $id · ${llama_size(quant.size)}")
+            llama_confirm(mut app, .Download { id, size: quant.size })
         }
-        .Confirm(action) => if index == 1 { llama_request(mut app, action.clone()) } else { llama_back(mut app) }
+        .Confirm(action) => if index == 1 && app.menu.labels.len() == 2 { llama_request(mut app, action.clone()) } else { llama_back(mut app) }
         .Setup => {}
     }
 }
