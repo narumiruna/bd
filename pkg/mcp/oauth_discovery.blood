@@ -92,7 +92,9 @@ priv fn oauth_probe(url: str, deadline: u64) -> Challenge needs { std.sys.Proces
     Challenge {}
 }
 
-priv fn oauth_metadata(url: str, deadline: u64) -> Option<str> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+priv fn oauth_metadata(url: str, deadline: u64, check: (u64) -> Result<(), Error>) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    check(deadline)?
     let headers: Map<str, str> = Map.new()
     headers.insert("Accept", "application/json")
     let response = http_request("GET", url, headers, "", deadline)?
@@ -102,20 +104,20 @@ priv fn oauth_metadata(url: str, deadline: u64) -> Option<str> needs { std.sys.P
     .Some(move response.body)
 }
 
-priv fn oauth_resource(url: str, hint: str, deadline: u64) -> ProtectedResource
+priv fn oauth_resource(url: str, hint: str, deadline: u64, check: (u64) -> Result<(), Error>) -> ProtectedResource
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let origin = oauth_origin(url)?
     let target = url.clone()
     let raw = if !hint.is_empty() {
         if oauth_origin(hint)? != origin { fail .Unauthorized }
-        oauth_metadata(hint, deadline)? ?? fail .Unauthorized
+        oauth_metadata(hint, deadline, check)? ?? fail .Unauthorized
     } else {
         let base = "$origin/.well-known/oauth-protected-resource"
         let path = url[origin.len()..url.len()]
-        let full: Option<str> = if path.is_empty() || path == "/" { .None } else { oauth_metadata("$base$path", deadline)? }
+        let full: Option<str> = if path.is_empty() || path == "/" { .None } else { oauth_metadata("$base$path", deadline, check)? }
         full ?? {
             target = origin.clone()
-            oauth_metadata(base, deadline)? ?? fail .Unauthorized
+            oauth_metadata(base, deadline, check)? ?? fail .Unauthorized
         }
     }
     let info = std.json.decode<ProtectedResource>(raw) ?? fail .Protocol
@@ -132,9 +134,10 @@ priv fn oauth_metadata_urls(issuer: str) -> Vec<str> fails { Error } {
     urls
 }
 
-priv fn oauth_server(issuer: str, deadline: u64) -> AuthorizationServer needs { std.sys.Process, std.sys.Clock } fails { Error } {
+priv fn oauth_server(issuer: str, deadline: u64, check: (u64) -> Result<(), Error>) -> AuthorizationServer
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
     for url in oauth_metadata_urls(issuer)? {
-        let .Some(raw) = oauth_metadata(url, deadline)? else { continue }
+        let .Some(raw) = oauth_metadata(url, deadline, check)? else { continue }
         let server = std.json.decode<AuthorizationServer>(raw) ?? fail .Protocol
         let origin = oauth_origin(issuer)?
         if server.issuer != issuer || oauth_origin(server.authorization_endpoint)? != origin ||

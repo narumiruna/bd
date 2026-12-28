@@ -375,7 +375,7 @@ Use `bd mcp login NAME` in a terminal or **Sign in** in `/mcp`. Do not set an Au
 
 This flow requires OAuth with PKCE S256 and a public client. For an existing registration, set `"oauth": {"clientId":"your-public-client-id"}` and register `http://127.0.0.1:8765/callback`. Otherwise the service must support dynamic registration. Endpoints must match the authorization server's origin. Use a resource URL without a query or fragment.
 
-`~/.bd/mcp-auth.json` contains **plaintext tokens** bound to the server name and URL. This login is separate from the model login. Signing in again or signing out invalidates outstanding calls from the previous login. A failed or interrupted refresh can require a new login. `bd mcp logout NAME` removes the local login. It does not revoke the grant at the service.
+`~/.bd/mcp-auth.json` contains **plaintext tokens** bound to the server name and URL. This login is separate from the model login. Signing in again or signing out invalidates outstanding calls and hides cached tool definitions from the previous login. If access changes while a request is queued for retry, `bd` stops the retry. This does not erase earlier conversation history. A failed or interrupted refresh can require a new login. `bd mcp logout NAME` removes the local login. It does not revoke the grant at the service.
 
 The project file tools block access to `~/.bd/mcp.json`, `~/.bd/mcp-trust.json` and `~/.bd/mcp-auth.json`, even if a file is mounted separately in the project. This restriction does not apply to Bash or local servers.
 

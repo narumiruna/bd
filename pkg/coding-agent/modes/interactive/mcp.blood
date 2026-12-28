@@ -6,6 +6,8 @@ priv struct McpState {
     settings: McpSettings = McpSettings {}
     pending: Option<McpSettings> = .None
     catalog: McpCatalog = McpCatalog {}
+    accounts: Vec<McpAccount> = []
+    filtered: bool = false
     versions: Map<str, u64> = Map.new()
     failures: Map<str, str> = Map.new()
     wait_until: u64 = 0
@@ -33,6 +35,10 @@ priv fn mcp_enabled(state: McpState) -> bool {
         if server.enabled && server.problem.is_empty() { return true }
     }
     false
+}
+
+priv fn mcp_app_pin(app: App) -> McpPin {
+    mcp_pin(app.config_path, app.cwd, app.mcp.settings.revision)
 }
 
 priv fn mcp_current(app: App) -> bool needs { std.sys.Fs } {
@@ -76,20 +82,27 @@ priv fn mcp_validate_reload(mut app: App) needs { std.sys.Fs, std.sys.Env } {
 priv fn mcp_collect(mut app: App, links: [McpLink]) -> bool {
     let changed = for i in 0..links.len() {
         let name = links[i].server.name
-        let serial = links[i].report.with { mut report => report.serial }
-        if serial != (app.mcp.versions.lookup(name) ?? 0) { break true }
+        let (serial, refreshed) = links[i].report.with { mut report =>
+            (report.serial, std.mem.replace(mut report.refreshed, false))
+        }
+        if (refreshed && app.mcp.filtered) || serial != (app.mcp.versions.lookup(name) ?? 0) { break true }
     } else { false }
     if !changed { return false }
+    app.mcp.filtered = false
+    app.mcp.accounts.clear()
     let catalog = McpCatalog {}
     let names = Set.new<str>()
     let collisions = Set.new<str>()
     app.mcp.failures = Map.new()
     for i in 0..links.len() {
-        let report = links[i].report.with { mut item => item.clone() }
+        let report = links[i].report.with { mut item => item.refreshed = false; item.clone() }
         if report.serial == 0 { continue }
         let name = links[i].server.name
         app.mcp.versions.insert(name.clone(), report.serial)
         if !report.problem.is_empty() { app.mcp.failures.insert(name.clone(), move report.problem) }
+        if !report.catalog.tools.is_empty() && mcp_oauth_server(links[i].server) {
+            app.mcp.accounts.push(mcp_account(links[i].server, report.login_id))
+        }
         catalog.unsupported += report.catalog.unsupported
         for entry in move report.catalog.tools {
             entry.generation = report.serial
@@ -105,6 +118,26 @@ priv fn mcp_collect(mut app: App, links: [McpLink]) -> bool {
     if app.chat.id == MAIN_ID { app.chat.compact.measured = 0 }
     for peer in mut app.peers { if peer.id == MAIN_ID { peer.compact.measured = 0 } }
     true
+}
+
+priv fn mcp_disclosure(app: App) -> Option<McpDisclosure> {
+    if app.chat.id != MAIN_ID || app.mcp.catalog.tools.is_empty() { return .None }
+    .Some(McpDisclosure { pin: mcp_app_pin(app), accounts: app.mcp.accounts.clone() })
+}
+
+priv fn mcp_restrict(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
+    if app.chat.id != MAIN_ID || app.mcp.catalog.tools.is_empty() { return }
+    if !mcp_pin_current(mcp_app_pin(app), app.dir) {
+        app.mcp.catalog = McpCatalog {}
+        app.mcp.accounts.clear()
+    } else {
+        let stale = mcp_stale_accounts(app.dir, app.mcp.accounts)
+        if stale.is_empty() { return }
+        app.mcp.catalog.tools.retain { entry => !stale.contains(entry.server) }
+        app.mcp.accounts.retain { account => !stale.contains(account.name) }
+    }
+    app.mcp.filtered = true
+    app.chat.compact.measured = 0
 }
 
 priv fn mcp_hints(mut app: App, model: ai.Model, offered: McpSnapshot) {
@@ -123,9 +156,10 @@ priv fn mcp_hints(mut app: App, model: ai.Model, offered: McpSnapshot) {
     if !app.mcp.failures.is_empty() { line(mut app, "  ! ", "Some MCP servers are unavailable. Check /mcp.") }
 }
 
-priv fn mcp_search(mut app: App, call: ai.Call) -> (ToolResult, Vec<str>) needs { std.sys.Fs } {
+priv fn mcp_search(mut app: App, call: ai.Call) -> (ToolResult, Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
     if app.chat.id != MAIN_ID || !mcp_current(app) { return (message_error("Tool search unavailable."), []) }
     let provider = active_provider(app) ?? return (message_error("Sign in first."), [])
     let model = provider.model(app.settings.model) ?? return (message_error("Unknown model."), [])
+    mcp_restrict(mut app)
     mcp_selected(app.chat.offered, app.mcp.catalog, call, model, true, app.chat.journal.loaded)
 }

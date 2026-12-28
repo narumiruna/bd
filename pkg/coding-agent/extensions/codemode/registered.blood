@@ -51,7 +51,8 @@ priv fn guest_target(request: codemode.host.Call) -> Option<ai.Call> {
     .Some(ai.Call { name, arguments, call_id: "${request.id}" })
 }
 
-priv fn guest_snapshot(snapshot: McpSnapshot, links: [McpLink]) -> McpSnapshot {
+priv fn guest_snapshot(snapshot: McpSnapshot, links: [McpLink], dir: str) -> McpSnapshot needs { std.sys.Fs, std.sys.Clock } {
+    let accounts: Vec<McpAccount> = []
     let current = McpSnapshot { guest: snapshot.guest }
     let offered: Map<str, u64> = Map.new()
     for entry in snapshot.catalog.tools { offered.insert(entry.server.clone(), entry.generation) }
@@ -59,10 +60,10 @@ priv fn guest_snapshot(snapshot: McpSnapshot, links: [McpLink]) -> McpSnapshot {
     let collisions = Set.new<str>()
     for i in 0..links.len() {
         let server = links[i].server.name
-        links[i].report.with { mut report =>
+        let login = links[i].report.with { mut report =>
             let original = offered.lookup(server)
-            if original.is_some() && original != .Some(report.serial) { return }
-            if original.is_none() && report.serial != 1 { return }
+            if original.is_some() && original != .Some(report.serial) { return "" }
+            if original.is_none() && report.serial != 1 { return "" }
             for entry in report.catalog.tools {
                 if entry.exposure == .Hidden { continue }
                 if !names.insert(entry.name.clone()) { let _ = collisions.insert(entry.name.clone()) }
@@ -70,11 +71,12 @@ priv fn guest_snapshot(snapshot: McpSnapshot, links: [McpLink]) -> McpSnapshot {
                 tool.generation = report.serial
                 current.catalog.tools.push(move tool)
             }
+            report.login_id.clone()
         }
+        if mcp_oauth_server(links[i].server) { accounts.push(mcp_account(links[i].server, login)) }
     }
-    if !collisions.is_empty() {
-        current.catalog.tools = current.catalog.tools.filter { entry => !collisions.contains(entry.name) }
-    }
+    let stale = mcp_stale_accounts(dir, accounts)
+    current.catalog.tools.retain { entry => !collisions.contains(entry.name) && !stale.contains(entry.server) }
     move current
 }
 
@@ -85,7 +87,7 @@ priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project
     if links.len() > 0 { mcp_guard(links[0], dir, path, run.deadline)? }
     if request.name != "call_tool" {
         if run.failed { return ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() } }
-        let current = guest_snapshot(snapshot, links)
+        let current = guest_snapshot(snapshot, links, dir)
         let output = guest_lookup(request, current.catalog) ?? return failed(INVALID.clone())
         return ToolResult { output }
     }
@@ -101,7 +103,7 @@ priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project
     let _ = events.try_send(.Start { call: ai.Call { name: call.name.clone(), call_id: call.call_id.clone(), arguments: "{}" }, approval: run.approval })
     let result = if run.failed { ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() } }
         else {
-            let current = guest_snapshot(snapshot, links)
+            let current = guest_snapshot(snapshot, links, dir)
             mcp_perform(current, links, call, true, true, dir, path, run.deadline) catch {
                 e => {
                     let status: ToolStatus = if e is .Cancelled { .Interrupted } else { .Error }

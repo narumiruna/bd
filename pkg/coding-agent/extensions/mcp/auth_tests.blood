@@ -1,8 +1,8 @@
 namespace coding_agent
 
-priv fn mcp_authorize(dir: str, server: McpServer, deadline: u64) -> mcp_client.Config
+priv fn mcp_authorize(dir: str, server: McpServer, deadline: u64, refresh: Option<McpPin> = .None) -> mcp_client.Config
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
-    let (config, _) = mcp_access(dir, server, deadline, true)?
+    let (config, _) = mcp_access(dir, server, deadline, refresh)?
     move config
 }
 
@@ -34,6 +34,15 @@ while (my $c = $listener->accept) {
     }
     my $body = '';
     while (length($body) < $size) { read($c, $body, $size - length($body), length($body)) or die }
+    if (@ARGV) {
+        open my $log, '>>', $ARGV[0] or die;
+        print $log "$path\n";
+        close $log;
+        if ($path eq $ARGV[1]) {
+            print "pending\n";
+            die unless <STDIN> eq "resume\n";
+        }
+    }
     my ($status, $header, $reply) = (200, '', {});
     if ($path eq '/stall') {
         print "pending\n";
@@ -106,6 +115,8 @@ test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, register
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let dir = open_dir(home.path())?
+        let cwd = std.sys.Fs.resolve(home.path())?
+        let pin = mcp_pin(dir, cwd, mcp_revision(dir, cwd)?)
         let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", MCP_AUTH_FIXTURE])
         cmd.env = .Some([])
         cmd.cwd = "/"
@@ -119,22 +130,22 @@ test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, register
         for path in ["wrong", "plain", "missing", "cross", "mismatch"] {
             let bad = server.clone()
             bad.config.url = "$base/$path"
-            assert (try mcp_begin(bad)) is .Err(.Unauthorized)
+            assert (try mcp_begin(dir, pin, bad)) is .Err(.Unauthorized)
         }
-        let login = mcp_begin(server)?
+        let login = mcp_begin(dir, pin, server)?
         let callback = mcp_auth_callback(login, "docs:read")?
-        assert (try mcp_finish(dir, server, login, callback)) is .Err(.Unauthorized)
-        assert (try mcp_finish(dir, server, login, "$callback&iss=$base/other")) is .Err(.Unauthorized)
+        assert (try mcp_finish(dir, pin, server, login, callback)) is .Err(.Unauthorized)
+        assert (try mcp_finish(dir, pin, server, login, "$callback&iss=$base/other")) is .Err(.Unauthorized)
         let alias = server.clone()
         alias.name = "different"
         let redirect = "$callback&iss=${login.client().issuer}"
-        assert (try mcp_finish(dir, alias, login, redirect)) is .Err(.InvalidConfig)
+        assert (try mcp_finish(dir, pin, alias, login, redirect)) is .Err(.InvalidConfig)
         assert !std.sys.Fs.exists("$dir/mcp-auth.json")?
-        mcp_finish(dir, server, login, redirect)?
+        mcp_finish(dir, pin, server, login, redirect)?
         assert mcp_logged_in(dir, server) && !mcp_logged_in(dir, alias)
         let deadline: u64 = 60_000_000_000
         assert !mcp_authorize(dir, alias, deadline)?.headers.contains("Authorization")
-        let (config, login_id) = mcp_access(dir, server, deadline, true)?
+        let (config, login_id) = mcp_access(dir, server, deadline, .Some(pin.clone()))?
         assert login_id.len() == 64 && !login_id.contains("FAKE")
         assert config.headers.get("Authorization")? == "Bearer FAKE-first" && config.headers.get("X-Private")? == "FAKE-private"
         assert !server.config.headers.contains("Authorization")
@@ -142,23 +153,23 @@ test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, register
         fallback.config.url = "$base/fallback"
         fallback.client_id = "registered"
         assert !mcp_authorize(dir, fallback, deadline)?.headers.contains("Authorization")
-        let registered = mcp_begin(fallback)?
+        let registered = mcp_begin(dir, pin, fallback)?
         assert registered.client().resource == base && !registered.client().dynamic
-        mcp_finish(dir, fallback, registered, mcp_auth_callback(registered, "read list")?)?
+        mcp_finish(dir, pin, fallback, registered, mcp_auth_callback(registered, "read list")?)?
         for i in 1..=2 {
             std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
-            let (fresh, renewed) = mcp_access(dir, server, deadline, true)?
+            let (fresh, renewed) = mcp_access(dir, server, deadline, .Some(pin.clone()))?
             assert renewed == login_id
             assert fresh.headers.get("Authorization")? == "Bearer FAKE-rotated-$i"
             let stored = read_private("$dir/mcp-auth.json")? ?? ""
             assert stored.contains("FAKE+refresh/$i") && !stored.contains("FAKE+refresh/${i - 1}")
             assert !stored.contains("FAKE-private") && !stored.contains("code_verifier")
         }
-        assert (try mcp_authorize(dir, fallback, deadline)) is .Err(.Unauthorized)
+        assert (try mcp_authorize(dir, fallback, deadline, .Some(pin.clone()))) is .Err(.Unauthorized)
         std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
-        assert (try mcp_authorize(dir, server, deadline)) is .Err(.Unauthorized)
+        assert (try mcp_authorize(dir, server, deadline, .Some(pin.clone()))) is .Err(.Unauthorized)
         assert !(read_private("$dir/mcp-auth.json")? ?? "").contains("FAKE+refresh")
-        assert (try mcp_authorize(dir, server, deadline)) is .Err(.Unauthorized)
+        assert (try mcp_authorize(dir, server, deadline, .Some(pin.clone()))) is .Err(.Unauthorized)
         mcp_logout(dir, server)?
         assert !mcp_logged_in(dir, server) && mcp_logged_in(dir, fallback)
         assert !mcp_authorize(dir, server, deadline)?.headers.contains("Authorization")
@@ -167,7 +178,7 @@ test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, register
         pending.client.token_endpoint = "$base/stall"
         mcp_auth_replace(dir, server, .None, .Some(move pending))?
         scope {
-            let worker = fork { let _ = try mcp_authorize(dir, server, deadline) }
+            let worker = fork { let _ = try mcp_authorize(dir, server, deadline, .Some(pin.clone())) }
             defer worker.cancel()
             let ready = std.bytes.Bytes.new()
             let _ = child.read_stdout_within(mut ready, 5_000_000_000)?
@@ -178,6 +189,83 @@ test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, register
         let _ = child.read_stdout_within(mut closed, 5_000_000_000)?
         assert closed.to_str()? == "closed\n" && !mcp_logged_in(dir, server)
         assert !std.sys.Fs.exists("$dir/auth.json")?
+    }
+}
+
+test "MCP login stops at revoked discovery and never publishes tokens through a replaced private directory" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for phase in ["probe", "resource", "issuer", "fallback", "callback", "exchange", "refresh", "untrust"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let log = home.join("requests")?
+            let pause = match phase {
+                "probe" => "/docs"
+                "resource" => "/meta/docs"
+                "issuer" => "/.well-known/oauth-authorization-server/issuer/docs"
+                "fallback" => "/.well-known/oauth-protected-resource/fallback"
+                "callback" => ""
+                _ => "/token"
+            }
+            let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", MCP_AUTH_FIXTURE, log.clone(), pause])
+            cmd.env = .Some([])
+            cmd.cwd = "/"
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer child.abort()
+            let name = if phase == "fallback" { "fallback" } else { "docs" }
+            let app = link_app(home.path(), link_line(mut child)?, [name])?
+            let server = app.mcp.settings.servers[0]
+            let config = mcp_directory(app.config_path)?
+            defer std.sys.Fs.close_quiet(move config)
+            let dir = "${directory_path(config)?}/."
+            let pin = mcp_app_pin(app)
+            let retired = home.join("retired")?
+            let replace = phase is "callback" | "exchange" | "refresh"
+            let finish = phase is "callback" | "exchange" | "untrust"
+            let login: Option<mcp_client.Login> = if finish { .Some(mcp_begin(dir, pin, server)?) } else { .None }
+            if phase == "refresh" {
+                let token = mcp_auth_sample(server)
+                token.client.issuer = server.config.url.clone()
+                token.client.client_id = "dynamic+client"
+                token.client.token_endpoint = server.config.url.replace("/docs", "/token")
+                token.refresh = "FAKE+refresh/0"
+                mcp_auth_replace(dir, server, .None, .Some(move token))?
+            }
+            let before = if phase == "callback" { std.sys.Fs.read_text(log)? } else { "" }
+            if phase == "callback" {
+                std.sys.Fs.rename(app.config_path, retired)?
+                std.sys.Fs.create_dir_mode(app.config_path, 0o700)?
+            }
+            scope {
+                let worker = fork {
+                    try {
+                        if login is .Some(started) {
+                            let callback = mcp_auth_callback(started, "docs:read") ?? fail mcp_client.Error.Protocol
+                            mcp_finish(dir, pin, server, started, "$callback&iss=${started.client().issuer}")?
+                        } else if phase == "refresh" {
+                            let _ = mcp_access(dir, server, std.sys.Clock.now() + 10_000_000_000, .Some(pin.clone()))?
+                        } else { let _ = mcp_begin(dir, pin, server)? }
+                    }
+                }
+                errdefer worker.cancel()
+                if phase != "callback" {
+                    assert link_line(mut child)? == "pending"
+                    before = std.sys.Fs.read_text(log)?
+                    if replace {
+                        std.sys.Fs.rename(app.config_path, retired)?
+                        std.sys.Fs.create_dir_mode(app.config_path, 0o700)?
+                    } else { mcp_trust(dir, app.cwd, false)? }
+                    child.write_all("resume\n")?
+                }
+                let result = worker.join_ok()
+                assert result is .Err(.InvalidConfig) | .Err(.Unauthorized)
+            }
+            assert std.sys.Fs.read_text(log)? == before
+            assert !std.sys.Fs.exists("${app.config_path}/mcp-auth.json")?
+            if replace {
+                let raw = read_private("$retired/mcp-auth.json")? ?? ""
+                assert !raw.contains("FAKE-first") && !raw.contains("FAKE-rotated")
+            }
+        }
     }
 }
 
@@ -202,7 +290,7 @@ test "MCP private OAuth records fail closed on tampering, unsafe permissions, an
         assert (try mcp_authorize(dir, server, 0)) is .Err(.Timeout)
         let fixed = server.clone()
         fixed.config.headers.insert("auTHORization", "FAKE-static")
-        assert (try mcp_begin(fixed)) is .Err(.InvalidConfig)
+        assert (try mcp_begin(dir, mcp_pin(dir, dir, ""), fixed)) is .Err(.InvalidConfig)
         assert mcp_authorize(dir, fixed, 1)?.headers.get("auTHORization")? == "FAKE-static"
         assert !mcp_authorize(dir, fixed, 1)?.headers.contains("Authorization")
         let other = server.clone()
@@ -236,7 +324,7 @@ test "MCP login never prints a URL or reads a callback without a terminal" {
     provide { std.sys.SystemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Stdio.Capture } {
         let server = McpServer { name: "docs", identity: "docs", config: mcp_client.Config { url: "https://docs.example/mcp" } }
         std.sys.Stdio.Capture.feed_text("FAKE-callback\n")
-        assert mcp_login_cli("", server) == 1
+        assert mcp_login_cli("", mcp_pin("", "", ""), server) == 1
         assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
         assert std.sys.Stdio.Capture.stderr_text()? == "MCP sign-in requires an interactive terminal.\n"
         assert std.sys.Stdio.Capture.stdin_left() > 0
