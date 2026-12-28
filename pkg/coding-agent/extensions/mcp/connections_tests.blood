@@ -53,13 +53,20 @@ while (my $c = $server->accept) {
     my ($method, $params) = @$msg{qw(method params)};
     my $args = $method eq 'tools/call' ? " $params->{name} " . $json->encode($params->{arguments}) : '';
     print $log "$path $method$args\n";
-    my $signed = $path eq '/logout' || $path eq '/retire' || $path eq '/probe' || ($path eq '/docs' && !$lists{$path});
+    my $signed = $path eq '/logout' || $path eq '/retire' || $path eq '/probe' || $path eq '/setup' || ($path eq '/docs' && !$lists{$path});
     my $expected = $signed ? 'Bearer FAKE-access' : '';
     if ($path eq '/account') { $expected = $lists{$path} ? 'Bearer FAKE-second' : 'Bearer FAKE-access' }
     die unless $auth eq $expected;
-    if ($path eq '/legacy' || $path eq '/retire' || $path eq '/probe') {
+    if ($path eq '/legacy' || $path eq '/retire' || $path eq '/probe' || $path eq '/setup') {
         if ($method eq 'server/discover') {
             print $c "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            close $c;
+            next;
+        }
+        if ($method eq 'notifications/initialized' && $path eq '/setup') {
+            print "initializing\n";
+            die unless <STDIN> eq "resume\n";
+            print $c "HTTP/1.1 500 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             close $c;
             next;
         }
@@ -250,27 +257,31 @@ test "MCP interactive shutdown closes only still-authorized legacy HTTP sessions
     }
 }
 
-test "bd mcp list never sends a legacy DELETE after logout during discovery" {
+test "bd mcp list never sends a legacy DELETE after logout during negotiation or discovery" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let home = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move home)
-        let log = home.join("requests")?
-        let child = link_fixture(log)?
-        defer child.abort()
-        let app = link_app(home.path(), link_line(mut child)?, ["probe"])?
-        let server = app.mcp.settings.servers[0]
-        link_login(app.dir, server)?
-        let deadline = std.sys.Clock.now() + 10_000_000_000
-        scope {
-            let worker = fork { try mcp_probe_tools(app.dir, app.config_path, app.cwd, server, deadline) }
-            errdefer worker.cancel()
-            assert link_line(mut child)? == "listing"
-            mcp_logout(app.dir, server)?
-            child.write_all("resume\n")?
-            let outcome = worker.join_ok()
-            assert outcome is .Err(.Unauthorized)
+        for phase in ["setup", "probe"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let log = home.join("requests")?
+            let child = link_fixture(log)?
+            defer child.abort()
+            let app = link_app(home.path(), link_line(mut child)?, [phase.clone()])?
+            let server = app.mcp.settings.servers[0]
+            link_login(app.dir, server)?
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            scope {
+                let worker = fork { try mcp_probe_tools(app.dir, app.config_path, app.cwd, server, deadline) }
+                errdefer worker.cancel()
+                assert link_line(mut child)? == (if phase == "setup" { "initializing" } else { "listing" })
+                mcp_logout(app.dir, server)?
+                child.write_all("resume\n")?
+                let outcome = worker.join_ok()
+                if phase == "setup" { assert outcome is .Err(.Protocol) }
+                else { assert outcome is .Err(.Unauthorized) }
+            }
+            let requests = std.sys.Fs.read_text(log)?
+            assert !requests.contains("DELETE") && requests.contains("tools/list") == (phase == "probe")
         }
-        assert !std.sys.Fs.read_text(log)?.contains("DELETE")
     }
 }
 

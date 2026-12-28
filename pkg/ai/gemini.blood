@@ -7,7 +7,7 @@ priv struct GeminiTurn {
     calls: Vec<Call> = []
 }
 
-priv struct GeminiOutput { text: str, image: Option<Image> = .None }
+priv struct GeminiOutput { text: str, image: Option<Image> = .None, is_error: bool = false }
 
 priv struct GeminiHistory {
     system: str = ""
@@ -32,7 +32,7 @@ priv fn gemini_history(input: [Item]) -> GeminiHistory {
                 let last = history.turns.len() - 1
                 history.turns[last].calls.push(move call)
             }
-            .Output { call_id, output } => history.outputs.insert(move call_id, GeminiOutput { text: move output })
+            .Output { call_id, output, is_error } => history.outputs.insert(move call_id, GeminiOutput { text: move output, is_error })
             .ImageOutput { call_id, output, image } => history.outputs.insert(move call_id, GeminiOutput {
                 text: move output, image: .Some(move image)
             })
@@ -124,7 +124,12 @@ priv struct GeminiResponse {
 }
 
 @derive(std.Json)
-priv struct GeminiResult { output: str }
+priv struct GeminiResult {
+    @std.Json(omit_empty)
+    output: Option<str> = .None
+    @std.Json(omit_empty)
+    error: Option<str> = .None
+}
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -222,9 +227,11 @@ priv fn gemini_body(model: Model, input: [Item], tools: [Tool], effort: Option<E
                 thought_signature: move signature
             })
             let .Some(output) = history.outputs.remove(call.call_id) else { fail .InvalidResponse }
-            let response = GeminiResponse { id, name: call.name.clone(), response: GeminiResult { output: output.text.clone() } }
+            if output.image.is_some() && output.text.is_empty() { output.text = "(see attached image)" }
+            let result = if output.is_error { GeminiResult { error: .Some(move output.text) } }
+                else { GeminiResult { output: .Some(move output.text) } }
+            let response = GeminiResponse { id, name: call.name.clone(), response: move result }
             if output.image is .Some(image) {
-                if response.response.output.is_empty() { response.response.output = "(see attached image)" }
                 if model.id.starts_with("gemini-2.") {
                     images.parts.push(GeminiPart { text: .Some("Tool result image:") })
                     images.parts.push(GeminiPart { inline_data: .Some(gemini_image(image)) })

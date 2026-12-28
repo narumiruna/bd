@@ -9,7 +9,7 @@ priv fn mcp_definition(entry: McpEntry) -> ai.Tool {
     }
 }
 
-priv fn mcp_allocate(catalog: McpCatalog, model: ai.Model, loaded: Vec<str>, reserved: u64) -> (Map<str, str>, bool) {
+priv fn mcp_allocate(catalog: McpCatalog, model: ai.Model, loaded: Vec<str>, reserved: u64, slots: u64) -> (Map<str, str>, bool) {
     let remaining = std.num.min(model.context_window / 2, 262144).saturating_sub(reserved)
     let names: Map<str, str> = Map.new()
     let pending: Map<str, u64> = Map.new()
@@ -22,6 +22,7 @@ priv fn mcp_allocate(catalog: McpCatalog, model: ai.Model, loaded: Vec<str>, res
     for id in loaded { if pending.remove(id) is .Some(i) { priority.push(i) } }
     let limited = false
     for i in priority {
+        if names.len() >= slots { limited = true; break }
         let entry = catalog.tools[i]
         let tool = mcp_definition(entry)
         if !ai.supports_tool(model, tool) { continue }
@@ -37,12 +38,13 @@ priv fn mcp_declare(mut offered: Vec<ai.Tool>, catalog: McpCatalog, model: ai.Mo
     -> McpSnapshot {
     let search = catalog.tools.any { entry => entry.exposure == .Deferred }
     let reserved = ai.tool_tokens(offered) + if search { ai.tool_tokens([mcp_search_tool()]) } else { 0 }
-    let (direct, limited) = mcp_allocate(catalog, model, loaded, reserved)
+    let slots = 128u64.saturating_sub(offered.len() + if search { 1 } else { 0 })
+    let (direct, limited) = mcp_allocate(catalog, model, loaded, reserved, slots)
     for entry in catalog.tools {
         if direct.contains(entry.name) { offered.push(mcp_definition(entry)) }
     }
     if search { offered.push(mcp_search_tool()) }
-    McpSnapshot { catalog: catalog.clone(), guest, direct, search, reserved, limited }
+    McpSnapshot { catalog: catalog.clone(), guest, direct, search, reserved, slots, limited }
 }
 
 priv fn mcp_registered(catalog: McpCatalog, name: str) -> Option<view McpEntry> from { catalog } {
@@ -80,7 +82,7 @@ priv fn mcp_selected(snapshot: McpSnapshot, catalog: McpCatalog, call: ai.Call, 
     for entry in found {
         if entry.exposure != .Direct { mcp_remember(mut proposed, [entry.identity.clone()]) }
     }
-    let (allocated, _) = mcp_allocate(catalog, model, proposed, snapshot.reserved)
+    let (allocated, _) = mcp_allocate(catalog, model, proposed, snapshot.reserved, snapshot.slots)
     let accepted = found.filter { entry => allocated.get_view(entry.name) == .Some(entry.identity) }
     let output = mcp_tools_json(accepted, accepted.len() < found.len())
     if output.len() > OUTPUT_LIMIT { return (message_error("Tool search results too large. Narrow the query."), []) }

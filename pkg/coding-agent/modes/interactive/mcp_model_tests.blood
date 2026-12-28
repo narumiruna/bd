@@ -151,6 +151,28 @@ test "MCP search, resume and model switches budget the combined size of tool sch
     assert rejected.is_empty()
 }
 
+test "MCP declarations reserve slots for built-ins and search across large catalogs of small tools" {
+    let app = sample_app()
+    let model = active_provider(app)?.model(app.settings.model)?
+    let server = McpServer { name: "docs", identity: "many", exposure: .Direct }
+    server.overrides.insert("get_page", .Deferred)
+    app.mcp.settings.servers = [server.clone()]
+    let tools: Vec<mcp_client.Tool> = [registry_tool("get_page")]
+    for i in 0..130 { tools.push(registry_tool("small_$i")) }
+    app.mcp.catalog = mcp_catalog(server, tools)
+    let (full, search) = model_tools(app, model)
+    assert full.len() == 128 && search.search && search.limited && declared_mcp(full).contains("tool_search")
+    assert ai.tool_tokens(full) < model.context_window / 2
+    let (denied, ids) = mcp_selected(search, app.mcp.catalog, page_query(), model, true)
+    assert denied.output.contains("budget") && ids.is_empty()
+    app.mcp.catalog.tools.truncate(search.direct.len())
+    let (_, allowed) = mcp_selected(search, app.mcp.catalog, page_query(), model, true)
+    assert allowed.len() == 1
+    app.chat.journal.loaded = move allowed
+    let (next, snapshot) = model_tools(app, model)
+    assert next.len() == 128 && !snapshot.limited && snapshot.direct.contains(page_call().name)
+}
+
 test "MCP tool calls in a disabled summary cannot load, dispatch or commit" {
     let app = at_capacity(163200)
     offer_docs(mut app)
@@ -206,6 +228,40 @@ priv fn saved_docs(home: str) -> App needs { std.sys.Fs, std.sys.Env } fails { S
     app.mcp.settings = mcp_load(app.dir, app.cwd)?
     app.mcp.catalog = model_docs(app.mcp.settings.servers[0])
     move app
+}
+
+priv fn check_mcp_results(input: [ai.Item]) {
+    assert input[5] is .Output { call_id: "ok", is_error: false, output } && output.contains("Error: literal page")
+    assert input[6] is .Output { call_id: "bad", is_error: true, output } && output.contains("Refused")
+    assert input[7] is .Output { call_id: "skip", is_error: true, output } && output == agent.SKIP_FAILED
+}
+
+test "MCP failure status reaches the next model request and survives journal replay" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = saved_docs(home.path())?
+        submit(mut app, "read the index", false)
+        schedule(mut app)
+        let _ = take_model(mut app)
+        let calls = [ai.Call { name: "mcp__docs__get_index", call_id: id.clone(), arguments: "{}" } for id in ["ok", "bad", "skip"]]
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls }))
+        for (failed, text) in [(false, "Error: literal page"), (true, "Refused")] {
+            schedule(mut app)
+            assert app.chat.job.take() is .Some(.Tool { .. })
+            let result = mcp_client.CallResult { content: r#"[{"type":"text","text":"TEXT"}]"#.replace("TEXT", text), is_error: failed }
+            receive(mut app, .Tool(mcp_output(result, false)))
+        }
+        schedule(mut app)
+        check_mcp_results(take_model(mut app))
+        receive(mut app, .Model(ai.Completion { text: "done", calls: [], usage: .None }))
+        schedule(mut app)
+        save_session(mut app)
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        submit(mut app, "/new", false)
+        resume_by_id(mut app, id)?
+        check_mcp_results(agent_context(app, app.chat.session))
+    }
 }
 
 test "MCP retries and the entire reply batch retain their original declarations until the next model request" {

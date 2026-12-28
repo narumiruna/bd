@@ -365,7 +365,7 @@ For each original tool name, an exact match wins, then the first matching `*` pa
 
 The first request waits up to **10 seconds total** for servers with direct tools or direct overrides. Other servers load in the background. A registered deferred tool enables `tool_search`. Both search and an updated CodeMode guest can find non-hidden tools, including those in the other indirect mode. Model search selects up to eight matches. Guest search never loads declarations. Without a compatible runner, use `direct` or `deferred`. `bd` never promotes a tool automatically.
 
-To leave room for conversation, `bd` adds MCP declarations only while the estimated total for all tools fits within half the model's context window or 262,144 tokens, whichever is smaller. Direct tools have priority, followed by saved selections in loading order. `tool_search` reports when matches do not fit. Switching models or resuming a branch applies the budget again. This limit does not restrict guest discovery.
+To leave room for conversation, `bd` adds MCP declarations only while the estimated total for all tools fits within half the model's context window or 262,144 tokens, whichever is smaller. `bd` also limits each request to 128 declarations, including built-in tools and `tool_search`. Direct tools have priority, followed by saved selections in loading order. `tool_search` reports when matches do not fit. Switching models or resuming a branch applies the budget again. This limit does not restrict guest discovery.
 
 Search selections follow the conversation branch. They are not permissions. A different project, changed definition or revoked server can make a saved selection unusable. The host validates each call against the current registration and the original [input schema](development.md#mcp-client-and-offline-tests). Unsupported schemas are skipped. A model can also have [stricter limits](ai.md#function-calls).
 
@@ -378,6 +378,8 @@ This flow requires OAuth with PKCE S256 and a public client. For an existing reg
 `~/.bd/mcp-auth.json` contains **plaintext tokens** bound to the server name and URL. This login is separate from the model login. Signing in again or signing out invalidates outstanding calls from the previous login. A failed or interrupted refresh can require a new login. `bd mcp logout NAME` removes the local login. It does not revoke the grant at the service.
 
 ### Results and interruptions
+
+For direct calls, `bd` uses the server's `isError` flag, not a text prefix, to report failure. It keeps the status when resuming the conversation. See [provider support](ai.md#function-calls).
 
 A server can change data outside the project. Treat its descriptions and results as untrusted data. Direct arguments and results can reach the model provider and the plaintext journal. Do not use a server that returns secrets in these fields. A guest can return intermediate data in its final text. Press **Ctrl+O** for activity and **Esc** to stop.
 

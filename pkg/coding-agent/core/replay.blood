@@ -21,7 +21,7 @@ priv struct ReviewInput {
 // Indices preserve submission order even though steers dispatch before follow-ups.
 priv struct Recovery {
     loaded: Vec<str> = []
-    searches: Set<str> = Set.new()
+    mcp_calls: Map<str, str> = Map.new()
     received: Set<u64> = Set.new()
     attachments: Map<u64, u64> = Map.new()
     skill_commands: Map<u64, str> = Map.new()
@@ -87,7 +87,8 @@ priv fn replay_chat(prompt: str, move path: Vec<SessionEntry>) -> Playback fails
     let saved = session.history.len()
     if !pending.is_empty() || !recovery.steers.is_empty() || !recovery.followups.is_empty() {
         while pending.pop_front() is .Some(call_id) {
-            session.history.push(.Output { call_id, output: agent.INTERRUPTED.clone() })
+            let is_error = recovery.mcp_calls.remove(call_id).is_some()
+            session.history.push(.Output { call_id, output: agent.INTERRUPTED.clone(), is_error })
         }
         session.history.push(.Message(ai.Message { role: .Developer, content: agent.STOP_NOTICE.clone() }))
     }
@@ -165,23 +166,25 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             session.history.push(.Message(move msg))
         }
         .Call { call_id, name, arguments } => {
-            if name == "tool_search" { let _ = recovery.searches.insert(call_id.clone()) }
+            if mcp_action(name) { recovery.mcp_calls.insert(call_id.clone(), name.clone()) }
             pending.push_back(call_id.clone())
             session.history.push(.Call(ai.Call { call_id, name, arguments }))
         }
         .Output { call_id, output, status, truncated, loaded } => {
             if pending.pop_front() != .Some(call_id.clone()) { fail .StorageUnavailable }
-            if recovery.searches.remove(call_id) && status == .Some(.Ok) && !truncated {
+            let action = recovery.mcp_calls.remove(call_id)
+            if action == .Some("tool_search") && status == .Some(.Ok) && !truncated {
                 mcp_remember(mut recovery.loaded, loaded)
             }
             if status is .Some(kind) {
                 recovery.results.push_back(ResultInfo { at: session.history.len(), status: kind, truncated })
             }
-            session.history.push(.Output { call_id, output })
+            let is_error = action.is_some() && status != .Some(.Ok)
+            session.history.push(.Output { call_id, output, is_error })
         }
         .ImageOutput { call_id, output, image } => {
             if pending.pop_front() != .Some(call_id.clone()) { fail .StorageUnavailable }
-            let _ = recovery.searches.remove(call_id)
+            let _ = recovery.mcp_calls.remove(call_id)
             // Only successful reads carry images. Their filenames are not status markers.
             recovery.results.push_back(ResultInfo { at: session.history.len(), status: .Ok, truncated: false })
             session.history.push(.ImageOutput { call_id, output, image: decode_image(image)? })

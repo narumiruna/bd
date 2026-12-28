@@ -55,6 +55,54 @@ test "each chat API declares nested schemas without strict reinterpretation and 
     assert apis.len() == 11
 }
 
+test "chat adapters preserve explicit tool failures without inferring status from result text" {
+    let tool = nested_tool()
+    let input: Vec<Item> = [
+        .Message(Message { role: .User, content: "look" })
+        .Call(Call { call_id: "ok", name: tool.name.clone(), arguments: r#"{"filters":[]}"# })
+        .Call(Call { call_id: "bad", name: tool.name.clone(), arguments: r#"{"filters":[]}"# })
+        .Output { call_id: "ok", output: "Error: literal page text" }
+        .Output { call_id: "bad", output: "Request refused", is_error: true }
+    ]
+    let apis = Set.new<str>()
+    provide { std.sys.Clock.Fixed } {
+        for p in providers() {
+            for model in p.models() {
+                if !apis.insert(model.api.clone()) { continue }
+                let (req, _, _) = request(model, catalog_key(p), input, [tool.clone()], false, .None, .Parallel)?
+                assert req.body.contains("Error: literal page text") && req.body.contains("Request refused")
+                let body = document(req.body)?
+                for i in 0..2 {
+                    let failed = i == 1
+                    match model.api {
+                        "pi-messages" => {
+                            let item = body.field("context")?.field("messages")?.index(3 + i)?
+                            assert item.field("isError")?.as_bool()? == failed
+                        }
+                        "bedrock-converse-stream" => {
+                            let item = body.field("messages")?.index(2)?.field("content")?.index(i)?.field("toolResult")?
+                            assert item.field("status")?.as_str()? == (if failed { "error" } else { "success" })
+                        }
+                        "anthropic-messages" => {
+                            let block = body.field("messages")?.index(2)?.field("content")?.index(i)?
+                            assert block.bool_or("is_error", false)? == failed
+                        }
+                        "google-generative-ai" | "google-vertex" => {
+                            let parts = body.field("contents")?.index(2)?.field("parts")?
+                            let result = parts.index(i)?.field("functionResponse")?.field("response")?
+                            assert result.opt_field("error")?.is_some() == failed
+                            assert result.opt_field("output")?.is_some() != failed
+                        }
+                        "google-interactions" => assert body.field("input")?.index(4 + i)?.bool_or("is_error", false)? == failed
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    assert apis.len() == 11
+}
+
 test "invalid dynamic schema is rejected before serialization and provider limits do not affect built-ins" {
     let model = provider("openai")?.models()[0].clone()
     let google = provider("google")?.models()[0].clone()
