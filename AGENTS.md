@@ -6,6 +6,10 @@ Build executables under `bin/` with `-o`, for example `blood build bd.main -o bi
 
 - Before `blood test`, run `blood build cli.main -o bin/codemode-worker` and `blood build host.main -o bin/host` from the workspace root because integration tests launch both binaries.
 
+## Code style
+
+- Do not add comments to source code.
+
 ## Changenote
 
 Use Changenote 0.18.0 or later for every user-facing change, including `bd` and CLI changes. Documentation, tests, and internal refactors that do not affect users need no note.
