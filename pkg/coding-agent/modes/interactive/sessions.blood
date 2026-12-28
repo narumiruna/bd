@@ -21,77 +21,22 @@ priv fn reset_session(mut app: App) {
     app.chat.journal = Journal {}
 }
 
-priv fn session_entry(app: App, index: u64, info: Option<ResultInfo> = .None) -> SessionEntry {
-    let chat: view Chat = app.chat
-    match chat.session.history[index] {
-        .Message(msg) => {
-            let images: Vec<str> = []
-            for image in msg.images { images.push(image_url(image)) }
-            .Message {
-                role: msg.role, content: msg.content.clone(), images
-                skill_command: chat.skill_commands.lookup(index), attachment_at: chat.journal.attachments.lookup(index)
-                peer: if chat.journal.received.contains(index) { .Some(true) } else { .None }
-                literal: if chat.session.literal_inputs.contains(index) { .Some(true) } else { .None }
-                cwd: if index == 0 && msg.role == .Developer && !app.cwd.is_empty() { .Some(app.cwd.clone()) } else { .None }
-            }
-        }
-        .Call(call) => .Call { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }
-        .Output { call_id, output } => .Output {
-            call_id: call_id.clone(), output: output.clone()
-            status: if info is .Some(i) { .Some(i.status) } else { .None }
-            truncated: if info is .Some(i) { i.truncated } else { false }
-        }
-        .ImageOutput { call_id, output, image } => .ImageOutput {
-            call_id: call_id.clone(), output: output.clone(), image: image_url(image)
-        }
-    }
-}
-
-priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
-    check_config(app)?
-    let fd = journal_writer("${app.dir}/sessions", mut app.session_ids, mut app.chat.journal)?
-    defer std.sys.Fs.close_quiet(move fd)
-    if app.chat.journal.saved == 0 { refresh_project_location(mut app) }
-    let events = std.mem.take(mut app.chat.journal.unsaved)
-    let i: u64 = 0
-    while app.chat.journal.saved < app.chat.session.history.len() || i < events.len() {
-        let entry = if i < events.len() && events[i].at == app.chat.journal.saved {
-            i += 1
-            std.json.encode(events[i - 1].entry)
-        } else {
-            let info: Option<ResultInfo> = if app.chat.journal.results.front() is .Some(r) && r.at == app.chat.journal.saved {
-                app.chat.journal.results.pop_front()
-            } else { .None }
-            let item = session_entry(app, app.chat.journal.saved, info)
-            app.chat.journal.saved += 1
-            std.json.encode(item)
-        }
-        let record = "$entry\n"
-        std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
-        app.chat.journal.bytes += record.len()
-    }
-    if app.chat.session.checkpoint is .Some(cp) && cp.generation > app.chat.journal.generation {
-        let entry = SessionEntry.Checkpoint {
-            version: 1, generation: cp.generation, boundary: cp.boundary, summary: cp.summary.clone(), usage: cp.usage
-        }
-        let record = "${std.json.encode(entry)}\n"
-        // A checkpoint must not make a previously readable journal impossible to resume.
-        if app.chat.journal.bytes + record.len() > SESSION_LIMIT { fail .StorageUnavailable }
-        std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
-        app.chat.journal.bytes += record.len()
-        app.chat.journal.generation = cp.generation
-    }
-}
-
 // An undelivered peer message alone does not start a journal. A queued user prompt does.
 priv fn has_session_input(chat: Chat) -> bool {
     chat.session.history.len() > 1 || chat.journal.saved > 0 || !chat.journal.unsaved.is_empty()
 }
 
+priv fn append_chat(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    let fd = journal_writer(app.dir, app.config_path, mut app.session_ids, mut app.chat.journal)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if app.chat.journal.saved == 0 { refresh_project_location(mut app) }
+    append_session(fd, mut app.chat.journal, app.chat.session, app.chat.skill_commands, app.cwd)?
+}
+
 priv fn save_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if app.chat.journal.failed || !has_session_input(app.chat) { return }
     if app.chat.journal.saved == app.chat.session.history.len() && app.chat.journal.unsaved.is_empty() && app.chat.journal.generation == app.chat.session.generation() { return }
-    if (try append_session(mut app)).is_err() {
+    if (try append_chat(mut app)).is_err() {
         // A write may have left a partial line. Never append after a failure.
         app.chat.journal.failed = true
         line(mut app, "  ! ", "Cannot save this conversation to ~/.bd/sessions/. Continuing without saving.")

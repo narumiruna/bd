@@ -18,6 +18,39 @@ priv fn branch_prompt(entry: SessionEntry) -> PromptDraft fails { StorageError }
     PromptDraft { text, literal: literal == .Some(true) }
 }
 
+priv fn write_branch(config_dir: str, config_path: str, mut ids: std.uuid.Sequence, move journal: Journal, record: str) -> Journal
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StorageError } {
+    if record.is_empty() { return move journal }
+    if journal.bytes + record.len() > SESSION_LIMIT { fail .StorageUnavailable }
+    let fd = journal_writer(config_dir, config_path, mut ids, mut journal)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
+    journal.bytes += record.len()
+    move journal
+}
+
+priv fn fork_prefix(first: SessionEntry, mut path: Vec<SessionEntry>) -> str {
+    let text = journal_record(first)
+    let leading_stops: u64 = 0
+    for entry in move std.mem.take(mut path) {
+        let copied = match move entry {
+            .Queued { .. } | .Discard {} | .Branch { .. } => continue
+            .Message { role: .Developer, .. } if path.is_empty() => { leading_stops += 1; continue }
+            .Message { role, content, images, skill_command, attachment_at, peer, literal, .. } =>
+                SessionEntry.Message { role, content, images, skill_command, attachment_at, peer, literal }
+            .Checkpoint { version, generation, boundary, summary, usage } => {
+                if path.is_empty() || boundary <= leading_stops || version != 1 { continue }
+                SessionEntry.Checkpoint { version, generation, boundary: boundary - leading_stops, summary, usage }
+            }
+            other => move other
+        }
+        text.push(journal_record(copied))
+        path.push(move copied)
+    }
+    if path.is_empty() { return "" }
+    move text
+}
+
 priv fn tree_nodes(entries: [SessionEntry]) -> (Vec<TreeNode>, u64) fails { StorageError } {
     let nodes: Vec<TreeNode> = [TreeNode { line: 0, label: "" }]
     let visible: Vec<u64> = [0]

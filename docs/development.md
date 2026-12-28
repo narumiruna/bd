@@ -14,6 +14,12 @@
 - [`runtime/`](../pkg/codemode/runtime/) contains the installer, compiler adapter, guest bindings and Wasmtime runner.
 - The [`codemode` package](../pkg/codemode/package.blood) at the directory root is the standalone interpreter. It requires no capabilities. [`cmd/codemode`](../cmd/codemode/) implements the worker's JSON Lines protocol without depending on `codemode.host` or the optional runtime.
 
+## Update a Blood dependency on `coding_agent`
+
+The old dependency grant for project tools alone no longer covers the application. If your Blood workspace depends on `coding_agent`, add `.Env`, `.Scheduler`, `.Stdio` and `.Tty` to the existing `.Clock`, `.Fs`, `.Process` and `.Random` capabilities in both the caller's `caps` and its `Dep.caps`. Set `allow_ffi: true` on the dependency for the external editor's `bd_editor_interrupt` signal handler. See [the CLI manifest](../cmd/bd/package.blood) for the complete grant.
+
+These are package grants. They do not change the services required by individual tool functions or the permissions that `bd` gives to model tools. If you only run `bd`, no migration is needed.
+
 ## Check the workspace
 
 Install the [build prerequisites](../README.md#build-from-source) and check the [runtime requirements](../README.md#quick-start). Run these commands from the repository root on Linux. Use `-o` to put the binaries in `bin/` instead of the repository root:

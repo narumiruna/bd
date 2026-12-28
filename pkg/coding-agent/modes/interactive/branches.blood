@@ -103,48 +103,13 @@ priv fn branch_menu(mut app: App, screen: Screen) needs { std.sys.Fs } {
     }
 }
 
-priv fn write_branch(mut app: App, move journal: Journal, record: str) -> Journal
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StorageError } {
-    if record.is_empty() { return move journal }
-    if journal.bytes + record.len() > SESSION_LIMIT { fail .StorageUnavailable }
-    check_config(app)?
-    let fd = journal_writer("${app.dir}/sessions", mut app.session_ids, mut journal)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
-    journal.bytes += record.len()
-    move journal
-}
-
 priv fn fork_by_id(mut app: App, id: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StorageError } {
     if app.binding.is_none() { fail .LoginRequired }
     let text = read_journal(app.dir, app.config_path, chat_by_id(app, id)?)?
     let playback = replay_chat(app.skills.prompt(app.codemode), session_path(decode_journal(text)?))?
-    let journal = write_branch(mut app, Journal {}, text)?
+    let journal = write_branch(app.dir, app.config_path, mut app.session_ids, Journal {}, text)?
     install_chat(mut app, move playback, move journal)?
     app.chat.startup_notices = true
-}
-
-priv fn fork_prefix(app: App, mut path: Vec<SessionEntry>) -> str {
-    let first = session_entry(app, 0)
-    let text = "${std.json.encode(first)}\n"
-    let leading_stops: u64 = 0
-    for entry in move std.mem.take(mut path) {
-        let copied = match move entry {
-            .Queued { .. } | .Discard {} | .Branch { .. } => continue
-            .Message { role: .Developer, .. } if path.is_empty() => { leading_stops += 1; continue }
-            .Message { role, content, images, skill_command, attachment_at, peer, literal, .. } =>
-                SessionEntry.Message { role, content, images, skill_command, attachment_at, peer, literal }
-            .Checkpoint { version, generation, boundary, summary, usage } => {
-                if path.is_empty() || boundary <= leading_stops || version != 1 { continue }
-                SessionEntry.Checkpoint { version, generation, boundary: boundary - leading_stops, summary, usage }
-            }
-            other => move other
-        }
-        text.push("${std.json.encode(copied)}\n")
-        path.push(move copied)
-    }
-    if path.is_empty() { return "" }
-    move text
 }
 
 priv fn switch_branch(mut app: App, move picker: BranchPicker, index: u64, separate: bool)
@@ -163,12 +128,13 @@ priv fn switch_branch(mut app: App, move picker: BranchPicker, index: u64, separ
     let path = session_path(move entries)
     let record = if separate {
         refresh_project_location(mut app)
-        fork_prefix(app, mut path)
-    } else { "${std.json.encode(marker)}\n" }
+        let first = session_entry(app.chat.session, app.chat.journal, app.chat.skill_commands, app.cwd, 0)
+        fork_prefix(first, mut path)
+    } else { journal_record(marker) }
     let playback = replay_chat(app.skills.prompt(app.codemode), move path)?
     if playback.saved != playback.session.history.len() { fail .StorageUnavailable }
     let target = if separate { Journal {} } else { existing_journal(picker.source) }
-    let journal = write_branch(mut app, move target, record)?
+    let journal = write_branch(app.dir, app.config_path, mut app.session_ids, move target, record)?
     install_chat(mut app, move playback, move journal)?
     if move draft is .Some(input) {
         app.chat.editor.text = if input.literal { input.text.clone() } else { chat_literal(input.text.clone()) }

@@ -70,8 +70,10 @@ priv fn image_url(image: ai.Image) -> str {
     "data:${image.format.mime()};base64,${std.enc.base64_str(image.data, .Standard)}"
 }
 
-priv fn journal_writer(root: str, mut ids: std.uuid.Sequence, mut journal: Journal) -> std.os.Fd
+priv fn journal_writer(config_dir: str, config_path: str, mut ids: std.uuid.Sequence, mut journal: Journal) -> std.os.Fd
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    check_config_path(config_dir, config_path)?
+    let root = "$config_dir/sessions"
     if journal.file.is_none() {
         if (try std.sys.Fs.create_dir_mode(root, 0o700)) is .Err(e) && e.kind != .Exists { fail .StorageUnavailable }
         let id = ids.next() ?? fail .StorageUnavailable
@@ -99,6 +101,68 @@ priv fn journal_writer(root: str, mut ids: std.uuid.Sequence, mut journal: Journ
     }
     journal.file = .Some(id)
     move fd
+}
+
+priv fn session_entry(session: agent.Session, journal: Journal, skill_commands: Map<u64, str>, cwd: str,
+    index: u64, info: Option<ResultInfo> = .None) -> SessionEntry {
+    match session.history[index] {
+        .Message(msg) => {
+            let images: Vec<str> = []
+            for image in msg.images { images.push(image_url(image)) }
+            .Message {
+                role: msg.role, content: msg.content.clone(), images
+                skill_command: skill_commands.lookup(index), attachment_at: journal.attachments.lookup(index)
+                peer: if journal.received.contains(index) { .Some(true) } else { .None }
+                literal: if session.literal_inputs.contains(index) { .Some(true) } else { .None }
+                cwd: if index == 0 && msg.role == .Developer && !cwd.is_empty() { .Some(cwd.clone()) } else { .None }
+            }
+        }
+        .Call(call) => .Call { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }
+        .Output { call_id, output } => .Output {
+            call_id: call_id.clone(), output: output.clone()
+            status: if info is .Some(i) { .Some(i.status) } else { .None }
+            truncated: if info is .Some(i) { i.truncated } else { false }
+        }
+        .ImageOutput { call_id, output, image } => .ImageOutput {
+            call_id: call_id.clone(), output: output.clone(), image: image_url(image)
+        }
+    }
+}
+
+priv fn journal_record(entry: SessionEntry) -> str {
+    "${std.json.encode(entry)}\n"
+}
+
+priv fn append_session(fd: std.os.Fd, mut journal: Journal, session: agent.Session, skill_commands: Map<u64, str>, cwd: str)
+    needs { std.sys.Fs } fails { StorageError } {
+    let events = std.mem.take(mut journal.unsaved)
+    let i: u64 = 0
+    while journal.saved < session.history.len() || i < events.len() {
+        let record = if i < events.len() && events[i].at == journal.saved {
+            i += 1
+            journal_record(events[i - 1].entry)
+        } else {
+            let info: Option<ResultInfo> = if journal.results.front() is .Some(r) && r.at == journal.saved {
+                journal.results.pop_front()
+            } else { .None }
+            let item = session_entry(session, journal, skill_commands, cwd, journal.saved, info)
+            journal.saved += 1
+            journal_record(item)
+        }
+        std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
+        journal.bytes += record.len()
+    }
+    if session.checkpoint is .Some(cp) && cp.generation > journal.generation {
+        let entry = SessionEntry.Checkpoint {
+            version: 1, generation: cp.generation, boundary: cp.boundary, summary: cp.summary.clone(), usage: cp.usage
+        }
+        let record = journal_record(entry)
+        // A checkpoint must not make a previously readable journal impossible to resume.
+        if journal.bytes + record.len() > SESSION_LIMIT { fail .StorageUnavailable }
+        std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
+        journal.bytes += record.len()
+        journal.generation = cp.generation
+    }
 }
 
 priv const SESSION_LIMIT: u64 = 64 * 1024 * 1024
