@@ -1,10 +1,10 @@
 # bd terminal coding agent
 
-`bd` works in the directory where you start it. It is a separate application, not a mode of the CodeMode interpreter. See [Quick start](../README.md#quick-start) for the runtime requirements and the Linux x86-64 installer.
+`bd` works in the directory where you start it. It is a separate application, not a mode of the CodeMode interpreter. See [Quick start](../README.md#quick-start) for the runtime requirements and the installer for Linux x86-64 and Apple silicon Macs.
 
 **Before you start:** `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Read [What bd can access](#what-bd-can-access) before you sign in.
 
-To compile `bd` on Linux, install the [build prerequisites](../README.md#build-from-source). Then run these commands from the repository root:
+To compile `bd`, install the [build prerequisites](../README.md#build-from-source). Then run these commands from the repository root:
 
 ```sh
 blood pkg fetch

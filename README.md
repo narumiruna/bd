@@ -6,7 +6,9 @@
 
 ## Quick start
 
-The installer supports Linux x86-64. `bd` needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`.
+The installer supports Linux x86-64 and macOS 15 or later on Apple silicon. `bd` needs Bash and curl 8.4 or later with HTTPS support at `/usr/bin/curl`. Linux also requires `/proc`.
+
+**macOS:** Use APFS for your home and project directories. The v0.0.2 binary cannot start on macOS. If it is still the latest release, [build from source](#build-from-source) instead.
 
 To install or update `~/.local/bin/bd` to the latest release, run:
 
@@ -19,8 +21,6 @@ The [installer](tools/install.sh) verifies the archive's SHA-256 checksum before
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
-
-To compile `bd` yourself, see [Build from source](#build-from-source).
 
 > [!WARNING]
 > `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Only use `bd` in projects you can share with your model provider. Read [what `bd` can access](docs/bd.md#what-bd-can-access) before signing in.
@@ -65,7 +65,7 @@ See the [development guide](docs/development.md) for workspace checks, integrati
 
 ### Build from source
 
-On Linux, install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and Clang 16 or later. From the repository root, run:
+On Linux or an Apple silicon Mac, install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and Clang 16 or later. From the repository root, run:
 
 ```sh
 blood pkg fetch
@@ -73,7 +73,7 @@ blood build bd.main -o bin/bd
 ./bin/bd
 ```
 
-To use your build in other projects, [install it on your `PATH`](docs/bd.md). The CodeMode host and workspace integration tests also require `prlimit` from util-linux.
+To use your build in other projects, [install it on your `PATH`](docs/bd.md). The CodeMode host and workspace integration tests require Linux and `prlimit` from util-linux.
 
 <details>
 <summary>Build the CodeMode worker and example host</summary>
