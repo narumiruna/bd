@@ -54,9 +54,8 @@ priv fn Client.request(mut client: Client, method: str, fields: str, deadline: u
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
     let request = client.send(method, fields, deadline, check)?
     let doc = std.json.Doc.new()
-    doc.parse_into(request.reply) ?? fail .Protocol
-    rpc_result(doc, method, client.stdio.is_some())?
-    if method != "tools/call" { let _ = remaining(deadline)? }
+    rpc_document(mut doc, request, client.stdio.is_some())?
+    let _ = remaining(deadline)?
     doc
 }
 
@@ -182,13 +181,20 @@ pub fn Client.call_checked(mut client: Client, name: str, arguments: str, deadli
     if client.poll()? { fail .Unavailable }
     let args = arguments.replace("\n", "").replace("\r", "")
     let fields = "\"name\":${std.json.encode(name)},\"arguments\":$args"
-    let doc = client.request("tools/call", fields, deadline, check)?
-    let result = call_result(doc)?
-    let _ = remaining(deadline) ?? {
-        client.broken = true
-        fail .UnknownOutcome
+    let request = client.send("tools/call", fields, deadline, check)?
+    try {
+        let doc = std.json.Doc.new()
+        rpc_document(mut doc, request, client.stdio.is_some())?
+        let result = call_result(doc)?
+        let _ = remaining(deadline)?
+        result
+    } catch {
+        Error.Remote => fail .Remote
+        _ => {
+            client.broken = true
+            fail .UnknownOutcome
+        }
     }
-    result
 }
 
 pub fn Client.abort(move client: Client) needs { std.sys.Clock, std.sys.Process } {

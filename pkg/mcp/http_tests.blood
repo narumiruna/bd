@@ -71,6 +71,11 @@ while (my $c = $server->accept) {
                     {name=>'invalid', inputSchema=>{type=>'object', properties=>{page=>$bad}}}
                 );
                 send_response($c, 200, $json, encode_json({jsonrpc=>'2.0', id=>$msg->{id}, result=>{tools=>\@tools}}));
+            } elsif ($path eq '/badflag' || $path eq '/badtype') {
+                die unless $h{'mcp-name'} eq 'get_page' && $method eq 'tools/call';
+                ++$lost;
+                my $result = $path eq '/badflag' ? {content=>[], isError=>undef} : {resultType=>'other', content=>[]};
+                send_response($c, 200, $json, encode_json({jsonrpc=>'2.0', id=>$msg->{id}, result=>$result}));
             } elsif ($path eq '/drop' || $path eq '/drop-sse') {
                 die unless $h{'mcp-name'} eq 'get_page' && $method eq 'tools/call';
                 ++$lost;
@@ -205,6 +210,24 @@ test "MCP Client connects over both HTTP revisions and dispatches only a listed,
         legacy.close()
         assert page is .Ok(items) && items.is_empty()
         assert http_stats(base)? == "0 1 1 0"
+    }
+}
+
+test "MCP HTTP malformed tool results leave the outcome unknown and the client unavailable" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = http_fixture()?
+        defer fixture.abort()
+        let base = http_fixture_url(mut fixture)?
+        let count: u64 = 0
+        for mode in ["badflag", "badtype"] {
+            let client = connect(Config { url: "$base/$mode" }, http_test_deadline())?
+            defer client.close()
+            assert client.list_tools(http_test_deadline())?.len() == 1
+            assert (try client.call("get_page", "{}", http_test_deadline())) is .Err(.UnknownOutcome)
+            assert (try client.call("get_page", "{}", http_test_deadline())) is .Err(.Unavailable)
+            count += 1
+            assert http_stats(base)? == "$count 0 0 0"
+        }
     }
 }
 

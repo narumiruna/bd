@@ -3218,6 +3218,24 @@ def mcp_untrusted(t):
     assert not (t.root / "started").exists() and (t.root / "curl-count").read_bytes() == b"xxx"
 
 
+def mcp_reconnect_error(t):
+    mcp_settings(t)
+    path = t.root / "home/.bd/mcp.json"
+    settings = json.loads(path.read_text())
+    settings["mcpServers"]["archive"]["exposure"] = "invalid"
+    path.write_text(json.dumps(settings))
+    t.start()
+    t.expect("Skipped invalid MCP settings")
+    t.send("/mcp\r")
+    t.expect("MCP servers")
+    t.expect("3 tools")
+    t.send(ENTER)
+    t.expect("Reconnect all enabled servers")
+    t.send(DOWN * 3 + ENTER)
+    t.chat_frame("Cannot reload MCP settings", "Settings unchanged")
+    t.close()
+
+
 def mcp_manage(t):
     mcp_settings(t)
     path = t.root / "home/.bd/mcp.json"
@@ -3404,6 +3422,7 @@ def default_smoke():
     smoke(skills_round)
     smoke(mounted_skills_round)
     smoke(mcp_untrusted)
+    smoke(mcp_reconnect_error)
     smoke(mcp_manage)
     smoke(mcp_round)
     print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, agents, all tools, approvals, skills, session branches, resume and terminal restoration passed")
