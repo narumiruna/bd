@@ -36,6 +36,7 @@ test "session journal appends model history once across reload and advances UUID
         assert (std.sys.Fs.lstat(path)?.mode & 0o7777) == 0o600
         let first = std.sys.Fs.read_text(path)?
         assert first.lines().len() == 2
+        assert std.json.Cursor.new(first.lines()[0]).field("cwd")?.as_str()? == app.cwd
         let call = ai.Call { name: "read", call_id: "a", arguments: "{}" }
         app.chat.session.reply(ai.Completion { text: "reading", calls: [call], usage: .None })
         app.chat.session.image_result("ok", ai.Image { format: .Png, data: [1, 2, 3] })
@@ -55,7 +56,7 @@ test "session journal appends model history once across reload and advances UUID
         let text = std.sys.Fs.read_text(path)?
         assert text.starts_with(first) && text.ends_with("\n")
         let lines = text.lines()
-        assert lines.len() == 7
+        assert lines.len() == 7 && text.split("\"cwd\":").len() == 2
         assert std.json.decode<SessionEntry>(lines[5])? is .Queued { content, follow } && content == "not sent" && follow
         assert std.json.decode<SessionEntry>(lines[1])? is .Message { role: .User, content, .. } && content == "第一行\nsecond"
         assert std.json.decode<SessionEntry>(lines[2])? is .Message { role: .Assistant, .. }
@@ -117,14 +118,19 @@ test "resuming by ID continues only the selected journal and never falls back to
         assert (try resume_by_id(mut resumed, id)) is .Err(.LoginRequired)
         assert resumed.chat.sent.is_empty() && resume_command(resumed).is_none()
         resumed.binding = app.binding
+        resumed.cwd = "/elsewhere"
+        let first = std.sys.Fs.read_text(path)?
         resume_by_id(mut resumed, id)?
+        assert resumed.cwd == "/elsewhere"
         assert resumed.chat.sent == ["first"] && resumed.chat.transcript.contains("finished")
         assert resumed.chat.session.next() is .Idle && resumed.chat.job.is_none()
         assert resume_command(resumed) == .Some("bd -r $id")
         submit(mut resumed, "continue", false)
         save_session(mut resumed)
         assert resumed.chat.journal.file == file && resumed.chat.journal.saved == 4
-        assert std.sys.Fs.read_text(path)?.contains("continue") && std.sys.Fs.read_text(other)? == original
+        let continued = std.sys.Fs.read_text(path)?
+        assert continued.starts_with(first) && continued.contains("continue") && !continued.contains("/elsewhere")
+        assert std.sys.Fs.read_text(other)? == original
 
         std.sys.write_text(path, "partial")?
         assert resume_command(resumed).is_none()
@@ -219,7 +225,7 @@ test "/resume restores idle history and appends only new messages" {
         let original = std.sys.Fs.read_text(path)?
         assert !has_saved_chat(app)
         submit(mut app, "/new", false)
-        assert frame(mut app, 88, 24).contains("Resume a session") && app.resumes.is_empty()
+        assert frame(mut app, 88, 24).contains("Resume a session") && app.resumes.is_none()
         on_key(mut app, .Text("/resu"))
         on_key(mut app, .Enter)
         assert app.chat.screen is .Resumes && app.menu.labels[0].contains("第一行")
@@ -234,6 +240,194 @@ test "/resume restores idle history and appends only new messages" {
         save_session(mut app)
         let updated = std.sys.Fs.read_text(path)?
         assert updated.starts_with(original) && updated.lines().len() == 7 && updated.contains("continue")
+    }
+}
+
+test "the resume preview keeps the project when the prompt exceeds its read budget" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        let root = "${app.dir}/sessions"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let header = std.json.encode(SessionEntry.Message {
+            role: .Developer, content: std.text.repeat("目", 6000), images: [], cwd: .Some(app.cwd.clone())
+        })
+        let prompt = std.json.encode(SessionEntry.Message { role: .User, content: "first", images: [] })
+        write_private("$root/normal.jsonl", "$header\n$prompt\n")?
+        write_private("$root/large.jsonl", "$header\n${std.text.repeat(" ", 512 * 1024)}$prompt\n")?
+        write_private("$root/bad.jsonl", "{\n$prompt\n")?
+        let chats = saved_chats(app)?
+        assert chats.len() == 3
+        for chat in chats {
+            if chat.name == "bad.jsonl" { assert chat.cwd.is_empty() }
+            else {
+                assert chat.cwd == app.cwd
+                assert chat.title == (if chat.name == "large.jsonl" { chat.name.clone() } else { "first" })
+            }
+        }
+    }
+}
+
+test "the previous session decoder ignores local project metadata" {
+    let header = r#"{"type":"message","role":"developer","content":"original","images":[],"cwd":"/work/api"}"#
+    assert std.json.decode<PreviousSessionMessage>(header)? is .Message { role: .Developer, content: "original", .. }
+}
+
+test "/resume filters matching titles by project and maps visible rows to their own journals" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        let projects: Vec<(str, str)> = []
+        for team in ["team-a", "team-b"] {
+            app.cwd = "${home.path()}/$team/api"
+            std.sys.Fs.make_dir_all(app.cwd)?
+            branch_turn(mut app, "same title", "reply $team")
+            projects.push((team.clone(), app.chat.journal.name.clone()))
+            submit(mut app, "/new", false)
+        }
+        app.keys = parse_keys(r#"{"complete":"Ctrl+R"}"#, false)?
+        for (team, name) in projects {
+            app.cwd = "${home.path()}/$team/api"
+            submit(mut app, "/resume", false)
+            assert app.menu.labels.len() == 1 && app.menu.labels[0].contains("same title")
+            let current = frame(mut app, 42, 12)
+            assert current.contains("${tui.BADGE} Current $RESET") && current.contains("Tab scope")
+            assert bound_key(app, .Tab) is .Tab
+            on_key(mut app, .Tab)
+            assert app.menu.labels == ["same title", "same title"]
+            let all = frame(mut app, 42, 12)
+            assert all.contains("${tui.BADGE} All $RESET") && all.contains("team-a/api") && all.contains("team-b/api")
+            assert plain_screen(all).replace("\x1b[K", "").contains("→ same title\r\n  $team/api")
+            on_key(mut app, .Down)
+            assert !plain_screen(frame(mut app, 42, 12)).replace("\x1b[K", "").contains("→ same title\r\n  $team/api")
+            on_key(mut app, .Tab)
+            assert app.menu.index == 0 && app.menu.labels.len() == 1
+            on_key(mut app, .Enter)
+            assert app.chat.journal.name == name && app.chat.transcript.contains("reply $team")
+            assert app.chat.session.next() is .Idle && app.chat.job.is_none()
+            submit(mut app, "/new", false)
+        }
+        app.cwd = "${home.path()}/team-a/api"
+        branch_turn(mut app, "stay", "still here")
+        let active = app.chat.journal.name.clone()
+        let transcript = app.chat.transcript.render_scrollable(80, 12)
+        let path = "${app.dir}/sessions/$active"
+        let original = std.sys.Fs.read_text(path)?
+        for cancel in [tui.Key.Escape, .Interrupt] {
+            submit(mut app, "/resume", false)
+            assert app.menu.labels.len() == 1 && app.menu.labels[0].contains("same title")
+            on_key(mut app, .Tab)
+            assert app.menu.labels.len() == 2
+            on_key(mut app, .Down)
+            on_key(mut app, cancel)
+            assert app.chat.screen is .Chat && app.resumes.is_none() && app.chat.sent == ["stay"]
+            assert app.chat.session.history[2] is .Message(msg) && msg.content == "still here"
+            assert app.chat.transcript.render_scrollable(80, 12) == transcript
+            assert app.chat.journal.name == active && std.sys.Fs.read_text(path)? == original
+        }
+        submit(mut app, "/resume", false)
+        on_key(mut app, .Tab)
+        on_key(mut app, .Up)
+        on_key(mut app, .Enter)
+        assert app.chat.journal.name == projects[1].1 && app.chat.transcript.contains("reply team-b")
+        assert app.cwd == "${home.path()}/team-a/api" && app.chat.notice.contains("directory unchanged")
+        let other = "${app.dir}/sessions/${app.chat.journal.name}"
+        let before = std.sys.Fs.read_text(other)?
+        branch_turn(mut app, "follow-up", "done")
+        assert std.sys.Fs.read_text(other)?.starts_with(before) && std.sys.Fs.read_text(path)? == original
+    }
+}
+
+test "/resume pages through distinct safe project labels when every journal is elsewhere" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        let long = std.text.repeat("長", 30)
+        for path in ["/work/甲/src/api", "/work/乙/src/api", "/api", "/", "/other/Unknown project",
+            "/one/$long", "/two/$long", "/$long-alpha/api", "/$long-beta/api", "/test/unsafe\x1b[2J\nname"] {
+            app.cwd = path.clone()
+            branch_turn(mut app, "same", "done")
+            submit(mut app, "/new", false)
+        }
+        app.cwd = "/work"
+        assert app.resume_hint
+        submit(mut app, "/resume", false)
+        assert app.menu.labels.is_empty() && frame(mut app, 42, 12).contains("Tab  Show all 10 conversations")
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Resumes
+        on_key(mut app, .Tab)
+        let seen = Set.new<str>()
+        if app.resumes is .Some(picker) {
+            for chat in picker.chats {
+                let label = picker.projects.get(chat.cwd)?
+                assert !label.contains("\x1b") && !label.contains("\n") && label != "Unknown project"
+                assert seen.insert(move label)
+            }
+        }
+        assert seen.len() == 10 && seen.contains("甲/src/api") && seen.contains("乙/src/api")
+        assert seen.contains("/api") && seen.contains("/")
+        let wide = plain_screen(frame(mut app, 110, 24))
+        assert wide.contains("one/長") && wide.contains("two/長") && wide.contains("unsafe␛[2J↵name")
+        assert wide.contains("-alpha/api") && wide.contains("-beta/api")
+        let narrow = plain_screen(frame(mut app, 42, 12))
+        assert narrow.split("same").len() == 5 && narrow.contains("1/10")
+        on_key(mut app, .PageDown)
+        assert app.menu.index == 4
+        let resized = plain_screen(frame(mut app, 80, 12))
+        assert resized.split("same").len() == 9 && resized.contains("5/10") && resized.contains("→ same")
+        on_key(mut app, .Home)
+        on_key(mut app, .PageDown)
+        assert app.menu.index == 8
+        assert frame(mut app, 42, 12).contains("9/10")
+        on_key(mut app, .PageUp)
+        assert app.menu.index == 4
+        on_key(mut app, .PageUp)
+        assert app.menu.index == 0
+        on_key(mut app, .Tab)
+        assert app.menu.labels.is_empty()
+        on_key(mut app, .Escape)
+    }
+}
+
+test "/resume handles unknown projects and empty local lists without selecting a hidden row" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        let root = "${app.dir}/sessions"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let id = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+        let developer = r#"{"type":"message","role":"developer","content":"old instructions","images":[]}"#
+        let user = r#"{"type":"message","role":"user","content":"legacy title","images":[]}"#
+        let original = "$developer\n$user\n"
+        write_private("$root/$id.jsonl", original)?
+        assert has_saved_chat(app)
+        for cwd in [SAMPLE_CWD.clone(), ""] {
+            app.cwd = cwd.clone()
+            submit(mut app, "/resume", false)
+            let empty = frame(mut app, 42, 12)
+            assert app.menu.labels.is_empty() && empty.contains("No chats in this directory.") && empty.contains("Tab  Show 1 conversation")
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Resumes && app.chat.journal.file.is_none()
+            on_key(mut app, .Tab)
+            assert app.menu.labels == ["legacy title"] && frame(mut app, 42, 12).contains("Unknown project")
+            on_key(mut app, .Tab)
+            assert app.menu.labels.is_empty()
+            on_key(mut app, .Escape)
+        }
+        submit(mut app, "/resume", false)
+        on_key(mut app, .Tab)
+        on_key(mut app, .Enter)
+        assert app.chat.sent == ["legacy title"] && app.cwd.is_empty()
+        branch_turn(mut app, "continue", "done")
+        assert std.sys.Fs.read_text("$root/$id.jsonl")?.starts_with(original)
+        submit(mut app, "/new", false)
+        branch_turn(mut app, "unverified", "done")
+        let text = std.sys.Fs.read_text("$root/${app.chat.journal.name}")?
+        assert !text.contains("\"cwd\":")
     }
 }
 
@@ -261,9 +455,12 @@ test "/resume lists UUIDv7 and legacy journals and appends to the selected legac
         write_private("$root/$legacy", original)?
         let file = std.sys.Fs.lstat("$root/$legacy")?.file_id()
         submit(mut app, "/resume", false)
-        assert app.chat.screen is .Resumes && app.menu.labels.len() == 2
+        assert app.chat.screen is .Resumes && app.menu.labels.len() == 1 && app.menu.labels[0].contains("Recent chat")
+        on_key(mut app, .Tab)
+        assert app.menu.labels.len() == 2 && app.menu.labels[app.menu.index].contains("Recent chat")
+        on_key(mut app, .Home)
         if app.menu.labels[0].contains("Recent chat") { on_key(mut app, .Down) }
-        assert app.menu.labels[app.menu.index].contains("Legacy chat")
+        assert app.menu.labels[app.menu.index] == "Legacy chat" && frame(mut app, 80, 12).contains("Unknown project")
         assert app.menu.labels[1 - app.menu.index].contains("Recent chat")
         on_key(mut app, .Enter)
         assert app.chat.journal.name == legacy && app.chat.journal.file == file && app.chat.sent == ["Legacy chat"]
@@ -302,6 +499,8 @@ test "/resume keeps the current conversation if a journal changed or is incomple
         on_key(mut app, .Enter)
         assert app.chat.transcript.contains("Cannot resume") && app.chat.sent == ["current"]
         submit(mut app, "/resume", false)
+        assert app.menu.labels.is_empty()
+        on_key(mut app, .Tab)
         on_key(mut app, .Enter)
         assert app.chat.session.history[1] is .Message(msg) && msg.content == "current"
     }
@@ -314,7 +513,9 @@ priv fn open_recovery_app(home: str) -> App needs { std.sys.Fs, std.sys.Env } fa
     let dir = open_dir(home)?
     let settings = load_settings(dir)?
     let binding = saved_identity(dir, settings.provider)?
-    bootstrap(dir, home, move settings, binding)
+    let app = bootstrap(dir, home, move settings, binding)
+    app.cwd = home.clone()
+    move app
 }
 
 priv fn recovery_read(i: u64) -> ai.Call {

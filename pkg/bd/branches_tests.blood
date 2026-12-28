@@ -80,6 +80,7 @@ test "/fork copies only the selected ancestry from any branch, leaving the sourc
         let source = app.chat.journal.name.clone()
         let root = "${app.dir}/sessions"
         let original = std.sys.Fs.read_text("$root/$source")?
+        app.cwd = "/new/project"
         on_key(mut app, .Text("/for"))
         on_key(mut app, .Enter)
         assert app.chat.screen is .Fork && app.menu.index == 3 && app.menu.labels.len() == 4
@@ -89,6 +90,7 @@ test "/fork copies only the selected ancestry from any branch, leaving the sourc
         let copy = "$root/${app.chat.journal.name}"
         let prefix = std.sys.Fs.read_text(copy)?
         assert prefix.contains("right answer") && !prefix.contains("edit me") && !prefix.contains("other branch")
+        assert std.json.Cursor.new(prefix.lines()[0]).field("cwd")?.as_str()? == app.cwd
         assert (std.sys.Fs.lstat(copy)?.mode & 0o7777) == 0o600 && std.sys.Fs.list(root)?.len() == 2
         on_key(mut app, .Text(" again"))
         on_key(mut app, .Enter)
@@ -101,6 +103,17 @@ test "/fork copies only the selected ancestry from any branch, leaving the sourc
         on_key(mut child, .Enter)
         assert child.chat.journal.name == source && child.chat.sent == ["shared", "left"]
     }
+}
+
+test "/fork records only its own project even if a copied message has cwd metadata" {
+    let app = sample_app()
+    let path: Vec<SessionEntry> = [
+        .Message { role: .User, content: "keep", images: [], cwd: .Some("/not-a-project") }
+    ]
+    let text = fork_prefix(app, mut path)
+    assert text.lines().len() == 2 && !text.contains("/not-a-project")
+    assert std.json.Cursor.new(text.lines()[0]).field("cwd")?.as_str()? == app.cwd
+    assert path[0] is .Message { content: "keep", cwd: .None, .. }
 }
 
 test "first prompt selection keeps the original tree but starts a fork with no saved draft" {
@@ -126,6 +139,8 @@ test "first prompt selection keeps the original tree but starts a fork with no s
         on_key(mut app, .Enter)
         save_session(mut app)
         assert app.chat.journal.saved == 2 && app.chat.journal.name != "$id.jsonl"
+        let forked = std.sys.Fs.read_text("${app.dir}/sessions/${app.chat.journal.name}")?
+        assert std.json.Cursor.new(forked.lines()[0]).field("cwd")?.as_str()? == app.cwd
         let fresh = compaction_app(home.path())?
         resume_by_id(mut fresh, app.chat.journal.name.strip_suffix(".jsonl")?)?
         assert fresh.chat.sent == ["first"] && !fresh.chat.transcript.contains("past")
@@ -356,6 +371,7 @@ test "--fork requires a full ID, copies all branches and rejects bad references 
         let path = "$root/$id.jsonl"
         let data = std.sys.Fs.read_text(path)?
         let copy = compaction_app(home.path())?
+        copy.cwd = "/elsewhere"
         fork_by_id(mut copy, id)?
         assert copy.chat.sent == ["alternative"] && copy.chat.journal.name != app.chat.journal.name
         assert std.sys.Fs.read_text("$root/${copy.chat.journal.name}")? == data

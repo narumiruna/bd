@@ -152,7 +152,8 @@ class Terminal:
             if time.monotonic() >= deadline:
                 raise AssertionError(f"missing terminal output: {text}, exit: {self.proc.poll()}")
             self.read(0.1)
-        self.pending = output().split(text.encode(), 1)[1]
+        before, self.pending = output().split(text.encode(), 1)
+        return before
 
     def chat_frame(self, *expected, reloads=None, timeout=6):
         # Each redraw clears the screen and ends by showing the editor cursor.
@@ -740,7 +741,7 @@ def recovery_round(t, images):
         t.start()
         t.chat_frame("Ask bd to work")
         t.send("/resume\r")
-        t.expect("Resume conversation")
+        t.expect("Resume   Current   All")
         t.send(ENTER)
         t.chat_frame("recovery-blocked", "Ask bd to work", timeout=30)
 
@@ -1015,6 +1016,75 @@ def user_texts(history):
 
 def users(t):
     return user_texts(json.loads(t.request()[1])["input"])
+
+
+def resume_projects_round(t):
+    sessions = t.root / "home/.bd/sessions"
+    journals = {}
+    prompt = "Check this project"
+    for team, reply in [("team-a", "Answer alpha"), ("team-b", "Answer beta")]:
+        project = t.root / team / "api"
+        project.mkdir(parents=True)
+        (project / "marker").write_text(team)
+        t.start(f"/mock/{team}/api")
+        if team == "team-a":
+            t.expect("/login to sign in")
+            log = login_with_debug(t)
+        else:
+            t.chat_frame("Ask bd to work")
+        t.send(prompt + "\r")
+        body = t.request()[1]
+        assert "/mock/team-" not in body and user_texts(json.loads(body)["input"]) == [prompt]
+        t.respond(result(message(reply)))
+        t.chat_frame(reply)
+        t.close()
+        journal, = set(sessions.glob("*.jsonl")) - journals.keys()
+        journals[journal] = journal.read_bytes()
+
+    a, b = journals
+    os.utime(a, (946684800, 946684800))
+    os.utime(b, (946771200, 946771200))
+    t.start("/mock/team-a/api")
+    t.chat_frame("Ask bd to work")
+    t.send("/resume\r")
+    t.expect("Resume   Current   All")
+    t.expect("1/1")
+    assert t.expect("↑↓ move").decode().split() == f"→ {prompt} 2000-01-01 00:00Z".split()
+    t.send("\t")
+    t.expect("2/2")
+    rows = t.expect("↑↓ move").decode().strip().splitlines()
+    assert [row.split() for row in rows] == [
+        f"{prompt} team-b/api 2000-01-02 00:00Z".split(),
+        f"→ {prompt} team-a/api 2000-01-01 00:00Z".split(),
+    ]
+    termios.tcsetwinsize(t.slave, (12, 42))
+    t.send(UP)
+    t.expect("1/2")
+    rows = t.expect("↑↓ move").decode().strip().splitlines()
+    assert [row.split() for row in rows] == [
+        f"→ {prompt}".split(), "team-b/api 2000-01-02 00:00Z".split(),
+        prompt.split(), "team-a/api 2000-01-01 00:00Z".split(),
+    ]
+    termios.tcsetwinsize(t.slave, (24, 110))
+    t.send(ENTER)
+    assert "Answer alpha" not in t.chat_frame(prompt, "Answer beta")
+    assert (t.root / "curl-count").read_bytes() == b"xx"
+    t.send("Read the marker\r")
+    request = json.loads(t.request()[1])
+    history = request["input"]
+    assert user_texts(history) == [prompt, "Read the marker"]
+    assert history[-2]["role"] == "assistant" and history[-2]["content"][0]["text"] == "Answer beta"
+    assert "Answer alpha" not in json.dumps(history) and "/mock/team-" not in json.dumps(request)
+    following = tool_round(t, request, call("read", "marker", path="marker"), "team-a")
+    assert "/mock/team-" not in json.dumps(following)
+    t.respond(result(message("Marker checked")))
+    t.chat_frame("Marker checked")
+    t.close()
+    assert set(sessions.glob("*.jsonl")) == journals.keys() and a.read_bytes() == journals[a]
+    updated = b.read_bytes()
+    assert updated.startswith(journals[b]) and b"Marker checked" in updated[len(journals[b]):]
+    assert "/mock/team-" not in log.read_text()
+    assert [row["tool"] for row in check_debug_log(log) if row["event"] == "tool.start"] == ["read"]
 
 
 def branches_round(t):
@@ -1882,7 +1952,7 @@ def skills_round(t):
     t.send(ENTER)
     t.expect("Ask bd to work on this project")
     t.send("/resume\r")
-    t.expect("Resume conversation")
+    t.expect("Resume   Current   All")
     t.send(ENTER)
     t.expect("▌ " + command)
     t.expect("Explicit turn complete")
@@ -2808,7 +2878,7 @@ return Tools.write("denied", "late")?''')
         t.start(codemode=enabled)
         t.chat_frame("Ask bd to work")
         t.send("/resume\r")
-        t.expect("Resume conversation")
+        t.expect("Resume   Current   All")
         t.send(ENTER)
         t.chat_frame("Continued safely", "Ask bd to work")
         assert not (t.root / "request").exists()
@@ -2855,6 +2925,7 @@ def default_smoke():
     smoke(lambda t: recovery_round(t, images=True))
     smoke(lambda t: recovery_round(t, images=False))
     smoke(action_hints_round)
+    smoke(resume_projects_round)
     smoke(branches_round)
     smoke(agents_round)
     smoke(spawn_round)

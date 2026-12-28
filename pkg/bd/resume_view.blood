@@ -1,0 +1,90 @@
+namespace bd_app
+
+priv fn resume_layout(cols: u64, height: u64) -> (bool, u64) {
+    let body = if height > 2 { height - 2 } else { 1 }
+    let stacked = cols > 0 && cols < 72 && body >= 2
+    (stacked, if stacked { body / 2 } else { body })
+}
+
+priv fn resume_heading(menu: tui.Menu, all: bool, cells: u64) -> str {
+    let width = menu.title.len() + "   Current   All ".len()
+    if cells < width { return "${tui.BADGE}${tui.label(if all { "All" } else { "Current" }, cells)}$RESET" }
+    let current = if all { DIM } else { tui.BADGE }
+    let projects = if all { tui.BADGE } else { DIM }
+    let out = "${tui.PRIMARY}${menu.title}  $current Current $RESET $projects All $RESET"
+    let position = "${menu.index + 1}/${menu.labels.len()}"
+    if !menu.labels.is_empty() && cells >= width + position.len() + 2 {
+        out.push("$DIM${std.text.repeat(" ", cells - width - position.len())}$position$RESET")
+    }
+    out
+}
+
+priv fn resume_hints(cells: u64) -> str {
+    for hint in ["↑↓ move   PgUp/PgDn page   Tab scope   Enter open   Esc back",
+        "↑↓ move  Tab scope  Enter open  Esc back", "↑↓  Tab scope  Enter  Esc"] {
+        if std.text.str_width(hint) <= cells { return hint.clone() }
+    }
+    tui.label("Tab ↑↓ Enter Esc", cells)
+}
+
+priv fn resume_details(project: str, stamp: str, cells: u64) -> str {
+    if project.is_empty() { return tui.label("  $stamp", cells) }
+    let left = "  $project"
+    let width = std.text.str_width(left) + 2
+    if cells >= width + stamp.len() { return bar(left, stamp, cells) }
+    if cells >= width + stamp.len() - 5 { return bar(left, stamp[5..], cells) }
+    tui.label(left, cells)
+}
+
+priv fn resume_row(title: str, project: str, stamp: str, cells: u64, stacked: bool, selected: bool) -> str {
+    let marker = if selected { "→ " } else { "  " }
+    let ink = if selected { "${tui.PROMPT}\x1b[K\x1b[1m" } else { "" }
+    let meta = if selected { "\x1b[22m${tui.PRIMARY}" } else { DIM }
+    let name = "$marker$title"
+    if stacked {
+        let fill = if selected { "\x1b[K" } else { "" }
+        let details = resume_details(project, stamp, cells)
+        return "$ink${tui.label(name, cells)}\r\n$meta$fill$details$RESET"
+    }
+    let info = if project.is_empty() { stamp.clone() } else { "$project  $stamp" }
+    if cells < std.text.str_width(info) + 6 { info = project.clone() }
+    let width = std.text.str_width(info)
+    if info.is_empty() || cells < width + 6 { return "$ink${tui.label(name, cells)}$RESET" }
+    let text = tui.label(name, cells - width - 2)
+    let pad = std.text.repeat(" ", cells - width - std.text.str_width(text))
+    "$ink$text$pad$meta$info$RESET"
+}
+
+priv fn resume_page(app: App, picker: ResumePicker, cols: u64, rows: u64) -> str {
+    let cells = cols - 1
+    let height = available_rows(rows)
+    let top = rows + 1 - height
+    let out = if top > 1 { header(app, cells) } else { "" }
+    out.push("\x1b[${top};1H")
+    if height > 1 { out.push("${resume_heading(app.menu, picker.all, cells)}\r\n") }
+    let total = picker.rows.len()
+    if total == 0 {
+        if height >= 4 {
+            out.push("${tui.label("  No chats in this directory.", cells)}\r\n")
+            let hint = if picker.chats.len() == 1 { "  Tab  Show 1 conversation" } else { "  Tab  Show all ${picker.chats.len()} conversations" }
+            out.push("$DIM${tui.label(hint, cells)}$RESET")
+            out.push("\x1b[${rows};1H$DIM${tui.label("Esc cancel", cells)}$RESET")
+        } else { out.push(tui.label("Tab all · Esc cancel", cells)) }
+        return out
+    }
+    let (stacked, page) = resume_layout(cols, height)
+    let count = std.num.min(page, total)
+    let selected = app.menu.index
+    let center = selected - std.num.min(selected, count / 2)
+    let start = std.num.min(center, total - count)
+    for i in start..start + count {
+        if i != start { out.push("\r\n") }
+        let chat: view SavedChat = picker.chats[picker.rows[i]]
+        let project = if picker.all { picker.projects.get(chat.cwd) ?? "Unknown project" } else { "" }
+        let time = std.time.format_rfc3339(chat.stat.modified)
+        let stamp = "${time[0..10]} ${time[11..16]}Z"
+        out.push(resume_row(app.menu.labels[i], project, stamp, cells, stacked, i == selected))
+    }
+    if height >= 3 { out.push("\x1b[${rows};1H$DIM${resume_hints(cells)}$RESET") }
+    out
+}
