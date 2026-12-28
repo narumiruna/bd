@@ -29,6 +29,8 @@ pub fn ask_openai(key: str, prompt: str) -> ai.Completion
 
 Call `let login = ai.begin_login()?` with `std.sys.Random`. Open `login.url` in the user's browser. Your application must collect the full redirect URL at `http://localhost:1455/auth/callback` and pass it to `ai.finish_login(login, callback)?`. The library does not start a listener. Keep the returned credential for ChatGPT Codex requests.
 
+The library identifies itself as `bd` in the `originator` query parameter during sign-in and in the `originator` header on Codex requests. OpenAI API key requests do not include this header.
+
 ```blood
 pub fn ask_codex(credential: ai.Credential, prompt: str) -> ai.Completion
     needs { std.sys.Process, std.sys.Clock } fails { ai.Error } {

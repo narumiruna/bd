@@ -10,7 +10,7 @@ Updated: 2026-12-28
 在同一個 `bd` 終端機裡，Main 負責實作，Bob 負責審查。Main 可以直接請 Bob 檢查變更，Bob 也能直接回覆，不需要使用者轉述。使用者點擊上方分頁就能查看其中一位的對話，並從分頁符號看出另一位是否仍在工作、訊息是否已送達 Main。
 
 ```text
-bd  ~/Projects/bloody                 ↙ Delivered to Main
+bd  ~/Projects/bd                     ↙ Delivered to Main
   ● Main  ↙ Bob
             ━━━
 ─────────────────────────────────────────────────────────
