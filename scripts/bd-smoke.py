@@ -95,6 +95,8 @@ class Terminal:
             mounts = ["--ro-bind", config, cwd + "/alias",
                       "--ro-bind", config / "auth.json", cwd + "/alias-file",
                       "--ro-bind", config / "trust.json", cwd + "/alias-trust"]
+            for name in ("mcp", "mcp-auth", "mcp-trust"):
+                mounts.extend(["--ro-bind", config / f"{name}.json", f"{cwd}/alias-{name}"])
         if cwd == "/mock/home-alias":
             mounts = ["--ro-bind", self.root / "home", "/mock/home/view"]
         if cwd == "/mock/bundle-alias":
@@ -2340,6 +2342,10 @@ def run(t):
     range_round(t, log)
     (home / "trust.json").touch(mode=0o600)
     (home / "trust.json").write_text("{}\n")
+    for name, content in (("mcp", '{"mcpServers":{}}'), ("mcp-auth", "[]"), ("mcp-trust", "{}")):
+        path = home / f"{name}.json"
+        path.touch(mode=0o600)
+        path.write_text(content)
     t.start("/mock/parent/project")
     t.expect("Bash (YOLO) runs as you, without a sandbox.")
     t.expect("gpt-5.4  ·  Thinking:")
@@ -2381,7 +2387,7 @@ def run(t):
     history = json.loads(t.request()[1])["input"]
     assert history[:-1] == req["input"] + tool_items([item], ["Exit status: 0\n"]), history[len(req["input"]):]
     assert user_texts(history[-1:]) == ["change"]
-    for name in ("alias/auth.json", "alias-file", "alias-trust"):
+    for name in ("alias/auth.json", "alias-file", "alias-trust", "alias-mcp", "alias-mcp-auth", "alias-mcp-trust"):
         t.respond(result(call("read", name, path=name)))
         _, data = t.request()
         assert "sk-dummy-private" not in data
@@ -3219,6 +3225,9 @@ def mcp_manage(t):
     t.start()
     t.expect("/login to sign in")
     login_with_debug(t)
+    t.close()
+    t.start("/mock/project", "-p", "/reload")
+    t.chat_frame(RELOADED, reloads=1)
     t.send("Check connections\r")
     _, tools = mcp_request(t)
     assert MCP_INDEX in tools and MCP_ARCHIVE in tools

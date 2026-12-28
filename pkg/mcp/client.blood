@@ -59,18 +59,21 @@ priv fn Client.request(mut client: Client, method: str, fields: str, deadline: u
     doc
 }
 
-priv fn Client.negotiate(mut client: Client, deadline: u64) needs { std.sys.Clock, std.sys.Process } fails { Error } {
+priv fn Client.negotiate(mut client: Client, deadline: u64, check: (u64) -> Result<(), Error>)
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
     let budget = remaining(deadline)?
     let probe = if client.stdio.is_some() {
         std.num.min(deadline, std.sys.Clock.now().saturating_add(std.num.min(2_000_000_000, budget / 2)))
     } else { deadline }
     let discovery = client.request("server/discover", "", probe) catch {
         Error.Remote => {
+            check(deadline)?
             client.protocol.version = ""
             let initialized = client.request("initialize", "", deadline)?
             let (tools, _) = capabilities(initialized, false)?
             client.tools = tools
             client.protocol.version = LEGACY
+            check(deadline)?
             let _ = client.send("notifications/initialized", "", deadline)?
             return
         }
@@ -79,14 +82,21 @@ priv fn Client.negotiate(mut client: Client, deadline: u64) needs { std.sys.Cloc
     let (tools, changes) = capabilities(discovery, true)?
     client.tools = tools
     if client.stdio.is_some() && changes {
+        check(deadline)?
         let listen = client.send("subscriptions/listen", r#""notifications":{"toolsListChanged":true}"#, deadline)?
         client.protocol.subscription = listen.id
     }
 }
 
 pub fn connect(config: Config, deadline: u64) -> Client needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    connect_checked(config, deadline) { _ => .Ok(()) }?
+}
+
+pub fn connect_checked(config: Config, deadline: u64, check: (u64) -> Result<(), Error>) -> Client
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
     if config.timeout_ms == 0 || config.command.is_empty() == config.url.is_empty() { fail .InvalidConfig }
     let _ = remaining(deadline)?
+    check(deadline)?
     let stdio: Option<Stdio> = if config.url.is_empty() {
         if !config.headers.is_empty() { fail .InvalidConfig }
         .Some(stdio_open(config)?)
@@ -96,7 +106,7 @@ pub fn connect(config: Config, deadline: u64) -> Client needs { std.sys.Clock, s
     }
     let client = Client { config: config.clone(), stdio }
     errdefer client.abort()
-    client.negotiate(deadline)?
+    client.negotiate(deadline, check)?
     move client
 }
 
@@ -113,7 +123,7 @@ pub fn Client.poll(mut client: Client) -> bool needs { std.sys.Clock, std.sys.Pr
     client.changed()
 }
 
-priv fn Client.pages(mut client: Client, deadline: u64) -> Vec<Tool>
+priv fn Client.pages(mut client: Client, deadline: u64, check: (u64) -> Result<(), Error>) -> Vec<Tool>
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
     let tools: Vec<Tool> = []
     let names: Set<str> = Set.new()
@@ -121,6 +131,7 @@ priv fn Client.pages(mut client: Client, deadline: u64) -> Vec<Tool>
     let fields = ""
     let bytes: u64 = 0
     for _ in 0..128 {
+        check(deadline)?
         let doc = client.request("tools/list", fields, deadline)?
         bytes += doc.raw().len()
         if bytes > RPC_LIMIT { fail .TooLarge }
@@ -134,6 +145,11 @@ priv fn Client.pages(mut client: Client, deadline: u64) -> Vec<Tool>
 
 pub fn Client.list_tools(mut client: Client, deadline: u64) -> Vec<Tool>
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    client.list_tools_checked(deadline) { _ => .Ok(()) }?
+}
+
+pub fn Client.list_tools_checked(mut client: Client, deadline: u64, check: (u64) -> Result<(), Error>) -> Vec<Tool>
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
     let _ = remaining(deadline)?
     if client.broken { fail .Unavailable }
     if !client.tools {
@@ -145,7 +161,7 @@ pub fn Client.list_tools(mut client: Client, deadline: u64) -> Vec<Tool>
     let _ = client.poll()?
     for _ in 0..2 {
         client.protocol.changed = false
-        let tools = client.pages(deadline)?
+        let tools = client.pages(deadline, check)?
         if client.changed() { continue }
         if client.stdio.is_none() && client.protocol.version == MODERN { http_set_tools(mut client.http, mut tools) }
         let _ = remaining(deadline)?

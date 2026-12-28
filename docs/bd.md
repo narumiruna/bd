@@ -377,6 +377,8 @@ This flow requires OAuth with PKCE S256 and a public client. For an existing reg
 
 `~/.bd/mcp-auth.json` contains **plaintext tokens** bound to the server name and URL. This login is separate from the model login. Signing in again or signing out invalidates outstanding calls from the previous login. A failed or interrupted refresh can require a new login. `bd mcp logout NAME` removes the local login. It does not revoke the grant at the service.
 
+The project file tools block access to `~/.bd/mcp.json`, `~/.bd/mcp-trust.json` and `~/.bd/mcp-auth.json`, even if a file is mounted separately in the project. This restriction does not apply to Bash or local servers.
+
 ### Results and interruptions
 
 For direct calls, `bd` uses the server's `isError` flag, not a text prefix, to report failure. It keeps the status when resuming the conversation. See [provider support](ai.md#function-calls).
