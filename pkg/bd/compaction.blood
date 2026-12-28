@@ -111,12 +111,16 @@ priv fn preflight_error(error: ai.Error) -> str {
     explain(error)
 }
 
+priv fn compact_start(session: agent.Session) -> u64 {
+    if session.checkpoint is .Some(cp) { cp.boundary } else { 1 }
+}
+
 priv fn manual_compact(mut app: App) needs { std.sys.Fs } {
     if app.chat.compact.active.is_some() {
         line(mut app, "  ! ", "Compaction is already in progress.")
         return
     }
-    let start = if app.chat.session.checkpoint is .Some(cp) { cp.boundary } else { 1 }
+    let start = compact_start(app.chat.session)
     if app.chat.session.history.len() <= start {
         line(mut app, "  ! ", "Nothing new to compact.")
         return
@@ -159,11 +163,12 @@ priv fn plan_request(mut app: App, model: ai.Model) {
     let window = model.context_window
     let effort = effective_thinking(app.settings)
     let threshold = app.settings.compaction_threshold
-    app.chat.compact.percent = tokens * 100 / window
+    app.chat.compact.percent = committed * 100 / window
     // Keep more headroom for a normal turn than for a bounded handoff.
     let fit = try ai.check_fit(model, input, tools, effort, .Parallel)
     let safe = fit.is_ok() && tokens + std.num.min(model.max_tokens, 16384) <= window
-    let enabled = threshold > 0 && app.chat.compact.failures < 3 && app.chat.compact.now >= app.chat.compact.retry_at
+    let enabled = threshold > 0 && app.chat.session.history.len() > compact_start(app.chat.session) &&
+        app.chat.compact.failures < 3 && app.chat.compact.now >= app.chat.compact.retry_at
     if fit.is_ok() && enabled && !app.chat.compact.waiting && app.chat.compact.active.is_none() && (!safe || tokens * 100 >= window * threshold) {
         queue_summary(mut app, model, input.slice(0, boundary), committed, false) ?? ()
     }

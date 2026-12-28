@@ -59,6 +59,17 @@ priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str
 
 priv const SKIP_FAILED: str = "Skipped: an earlier action failed. Reassess before continuing."
 
+priv fn finish_turn(mut app: App) {
+    if app.chat.turn_start.is_some() && (app.chat.elapsed >= 1_000_000_000 || !app.chat.changed.is_empty()) {
+        let files = if app.chat.changed.is_empty() { "" } else if app.chat.changed.len() == 1 { " · 1 file updated" }
+            else { " · ${app.chat.changed.len()} files updated" }
+        app.chat.transcript.push_compact("✓ Completed in ${app.chat.elapsed / 1_000_000_000}s$files")
+    }
+    app.chat.transcript.end_group()
+    app.chat.turn_start = .None
+    app.chat.elapsed = 0
+}
+
 priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome needs { std.sys.Fs } {
     let active = app.chat.active.take()
     if active.is_some() { app.chat.transcript.dismiss_preview() }
@@ -98,18 +109,11 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0) -> Outcome ne
             if !response.text.is_empty() { app.chat.transcript.push_markdown(ASSISTANT, response.text, rendering(app.settings)) }
             else { app.chat.transcript.dismiss_preview() }
             // Steering continues this turn; only a follow-up starts a new clock.
-            if response.calls.is_empty() && !app.chat.session.has_steering() {
+            if response.calls.is_empty() {
                 if !response.text.is_empty() && app.chat.tab_turn.outcome is .None {
                     app.chat.tab_turn.outcome = .Answered
                 }
-                if app.chat.turn_start.is_some() && (app.chat.elapsed >= 1_000_000_000 || !app.chat.changed.is_empty()) {
-                    let files = if app.chat.changed.is_empty() { "" } else if app.chat.changed.len() == 1 { " · 1 file updated" }
-                        else { " · ${app.chat.changed.len()} files updated" }
-                    app.chat.transcript.push_compact("✓ Completed in ${app.chat.elapsed / 1_000_000_000}s$files")
-                }
-                app.chat.transcript.end_group()
-                app.chat.turn_start = .None
-                app.chat.elapsed = 0
+                if !app.chat.session.has_steering() { finish_turn(mut app) }
             }
             app.chat.session.reply(move response)
             app.chat.action_failed = false
@@ -143,6 +147,7 @@ priv fn next_step(mut app: App) -> agent.Step {
         } else if msg.role == .Assistant && (try decode_letter(msg.content)) is .Ok(letter) {
             show_peer(mut app, i, letter)
         }
+        update_percent(mut app)
     }
     move step
 }
@@ -162,8 +167,7 @@ priv fn schedule(mut app: App) {
         .Idle => {
             app.chat.compact.waiting = false
             if app.chat.notice == BUSY_COMMAND || app.chat.notice == BUSY_EXIT { app.chat.notice = "" }
-            app.chat.turn_start = .None
-            app.chat.elapsed = 0
+            if app.chat.turn_start.is_some() { finish_turn(mut app) }
             app.chat.foreground = .Done
         }
         .Model => {

@@ -141,6 +141,31 @@ test "capacity wait retains the model step, handles input, and stops safely when
     }
 }
 
+test "a peer steer cannot trigger a summary without new committed history" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        for checkpoint in [false, true] {
+            let app = sample_app()
+            app.settings.model = "gpt-4o"
+            app.settings.compaction_threshold = 1
+            add_agent(mut app, "Bob")
+            let bob = app.chat.id
+            if checkpoint {
+                submit(mut app, "earlier", false)
+                receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+                schedule(mut app)
+                assert app.chat.session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 3, summary: "history" })
+            }
+            focus_agent(mut app, MAIN_ID)
+            assert communicate(mut app, direct(bob, std.text.repeat("a", 6000))).status == .Ok
+            focus_agent(mut app, bob)
+            schedule(mut app)
+            assert app.chat.compact.active.is_none() && app.chat.compact.queued.is_none()
+            let input = take_model(mut app)
+            assert app.chat.compact.percent >= 1 && input.len() == (if checkpoint { 3 } else { 2 })
+        }
+    }
+}
+
 test "foreground capacity includes the queued steer without acknowledging a rejected request" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = at_capacity(1)
@@ -148,13 +173,15 @@ test "foreground capacity includes the queued steer without acknowledging a reje
         app.chat.compact.measured = model.context_window - std.num.min(model.max_tokens, 16384)
         app.settings.compaction_threshold = 0
         add_agent(mut app, "Bob")
-        assert communicate(mut app, direct(MAIN_ID, "no room")).status == .Ok
+        let fill = std.text.repeat("x", 6000)
+        assert communicate(mut app, direct(MAIN_ID, "no room$fill")).status == .Ok
         focus_agent(mut app, MAIN_ID)
         schedule(mut app)
         assert app.chat.job.is_none() && app.chat.flight.is_none() && app.requests == 0
         assert app.chat.transcript.contains("not delivered · Bob  no room") && app.chat.transcript.contains("disabled")
         assert app.chat.journal.received.is_empty() && app.chat.session.history.len() == 3
         assert app.chat.session.history[2] is .Message(m) && m.content == agent.STOP_NOTICE
+        assert app.chat.compact.percent == input_tokens(app) * 100 / model.context_window
     }
 }
 
@@ -189,16 +216,33 @@ test "capacity waits keep the selected steer verbatim outside the handoff" {
 
 test "withdrawing the only steer while compacting a finished task leaves no model work" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
-        let app = at_capacity(260000)
-        submit(mut app, "withdraw", false)
-        app.chat.session.reply(ai.Completion { text: "finished", usage: .None })
-        schedule(mut app)
-        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
-        withdraw(mut app)
-        finish_compaction(mut app, handoff_result(snapshot.ticket))
-        schedule(mut app)
-        assert !app.chat.session.busy() && !app.chat.compact.waiting && app.chat.job.is_none()
-        assert app.chat.drafts[0].text == "withdraw" && app.chat.session.history.len() == 3
+        for delivered in [false, true] {
+            let app = sample_app()
+            add_agent(mut app, "Bob")
+            let bob = app.chat.id
+            submit(mut app, std.text.repeat("goal ", 100), false)
+            if delivered {
+                assert communicate(mut app, direct(MAIN_ID, "result")).status == .Ok
+                focus_agent(mut app, MAIN_ID)
+                schedule(mut app)
+                let _ = take_model(mut app)
+                focus_agent(mut app, bob)
+            }
+            submit(mut app, "withdraw", false)
+            let usage = ai.Usage { input_tokens: 260000, output_tokens: 50, total_tokens: .None }
+            receive(mut app, .Model(ai.Completion { text: "finished", usage: .Some(usage) }))
+            schedule(mut app)
+            let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+            assert app.chat.compact.waiting && tab_status(app.chat).icon == "●"
+            withdraw(mut app)
+            app.chat.elapsed = 2_000_000_000
+            finish_compaction(mut app, handoff_result(snapshot.ticket))
+            schedule(mut app)
+            assert !app.chat.session.busy() && !app.chat.compact.waiting && app.chat.job.is_none()
+            assert app.chat.drafts[0].text == "withdraw" && app.chat.session.history.len() == 3
+            assert tab_status(app.chat).icon == (if delivered { "↙" } else { "✓" })
+            assert app.chat.transcript.contains("Completed in 2s")
+        }
     }
 }
 
