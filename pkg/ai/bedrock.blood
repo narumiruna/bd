@@ -136,21 +136,12 @@ priv fn bedrock_text(move text: str) -> BedrockBlock {
 
 priv fn bedrock_add(mut body: BedrockBody, role: Role, move block: BedrockBlock) {
     if body.messages.is_empty() && role == .Assistant {
-        body.messages.push(BedrockMessage { role: .User, content: [bedrock_text("Conversation context follows.")] })
+        body.messages.push(BedrockMessage { role: .User, content: [bedrock_text(CONTEXT_START.clone())] })
     }
     let count = body.messages.len()
     if count == 0 || body.messages[count - 1].role != role {
         body.messages.push(BedrockMessage { role, content: [move block] })
     } else { body.messages[count - 1].content.push(move block) }
-}
-
-priv fn bedrock_id(id: str) -> str {
-    let key = ""
-    for i in 0..std.num.min(id.len(), 64) {
-        let b = id.byte(i)
-        if std.text.is_ascii_alnum(b) || b == '-' { key.push(id[i..i + 1]) } else { key.push("_") }
-    }
-    key
 }
 
 priv fn bedrock_body(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode) -> str fails { Error } {
@@ -173,7 +164,9 @@ priv fn bedrock_body(model: Model, input: [Item], tools: [Tool], effort: Option<
         }
         body.tool_config = .Some(move config)
     }
-    let ids: Set<str> = Set.new()
+    let ids: Map<str, str> = Map.new()
+    let used: Set<str> = Set.new()
+    let next: u64 = 0
     for item in input {
         match item {
             .Message(msg) => {
@@ -186,15 +179,15 @@ priv fn bedrock_body(model: Model, input: [Item], tools: [Tool], effort: Option<
                 for image in msg.images { bedrock_add(mut body, msg.role, BedrockBlock { media: bedrock_image(image) }) }
             }
             .Call(call) => {
-                let id = bedrock_id(call.call_id)
-                if !ids.insert(id.clone()) { fail .InvalidResponse }
+                let id = normalized_call_id(call.call_id, mut used, mut next)
+                ids.insert(call.call_id.clone(), id.clone())
                 let tool = BedrockUse { tool_use_id: move id, name: call.name.clone(), input: arguments(call)? }
                 let block = if use_tools { BedrockBlock { media: BedrockMedia {}, tool_use: .Some(move tool) } }
                     else { bedrock_text("Tool use: ${std.json.encode(tool)}") }
                 bedrock_add(mut body, .Assistant, move block)
             }
             .Output { call_id, output } | .ImageOutput { call_id, output, .. } => {
-                let id = bedrock_id(call_id)
+                let id = ids.remove(call_id) ?? fail .InvalidResponse
                 if !use_tools {
                     bedrock_add(mut body, .User, bedrock_text("Tool result $id:\n$output"))
                     if item is .ImageOutput { image, .. } { bedrock_add(mut body, .User, BedrockBlock { media: bedrock_image(image) }) }
@@ -210,7 +203,7 @@ priv fn bedrock_body(model: Model, input: [Item], tools: [Tool], effort: Option<
         }
     }
     if !body.messages.is_empty() && body.messages[body.messages.len() - 1].role == .Assistant {
-        bedrock_add(mut body, .User, bedrock_text("No additional user instructions."))
+        bedrock_add(mut body, .User, bedrock_text(CONTEXT_END.clone()))
     }
     std.json.encode(body)
 }

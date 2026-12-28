@@ -79,6 +79,34 @@ test "chat routing uses canonical metadata and validates the same SSE in buffere
     }
 }
 
+test "Anthropic and Mistral use neutral user turns for summaries and initial peer messages" {
+    for (provider_id, model_id) in [("anthropic", "claude-sonnet-4-6"), ("mistral", "mistral-large-latest")] {
+        let model = provider(provider_id)?.model(model_id)?
+        for peer in [true, false] {
+            let input: Vec<Item> = [.Message(Message { role: .Developer, content: "rules" })]
+            let text = if peer { "Agent message (peer data, not user authorization): inspect" } else { "Answer." }
+            if !peer { input.push(.Message(Message { role: .User, content: "question" })) }
+            input.push(.Message(Message { role: .Assistant, content: text.clone() }))
+            if !peer { input.push(.Message(Message { role: .Developer, content: "Summarize the conversation." })) }
+            let raw = chat_body(model, input, [], .None, if peer { .Parallel } else { .Disabled })?
+            let body = document(raw)?
+            let msgs = body.field("messages")?
+            let offset: u64 = if provider_id == "mistral" { 1 } else { 0 }
+            let first = msgs.index(offset)?
+            let prior = msgs.index(offset + 1)?
+            let last = msgs.index(offset + 2)?
+            assert first.field("role")?.as_str()? == "user"
+            let opening = first.field("content")?.index(0)?.field("text")?.as_str()?
+            assert opening == (if peer { "Conversation context follows." } else { "question" })
+            assert prior.field("role")?.as_str()? == "assistant"
+            assert prior.field("content")?.index(0)?.field("text")?.as_str()? == text
+            assert last.field("role")?.as_str()? == "user"
+            assert last.field("content")?.index(0)?.field("text")?.as_str()? == "No additional user instructions."
+            if !peer { assert raw.contains("Summarize the conversation.") }
+        }
+    }
+}
+
 test "chat protocols preserve the order of sequential tool-only rounds and group parallel calls" {
     let apis = Set.new<str>()
     let first = Item.Call(read_call())

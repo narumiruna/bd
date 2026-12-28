@@ -42,6 +42,35 @@ test "bedrock groups assistant calls and user results, preserving images and sys
     assert transcript.index(2)?.field("image")?.field("source")?.field("bytes")?.as_str()? == "AQID"
 }
 
+test "bedrock keeps colliding call IDs distinct in requests and tool-disabled transcripts" {
+    let model = provider("amazon-bedrock")?.model("anthropic.claude-sonnet-4-6")?
+    let input: Vec<Item> = [
+        .Message(Message { role: .User, content: "inspect" }),
+        .Call(Call { call_id: "a:1", name: "read", arguments: "{}" }),
+        .Call(Call { call_id: "a_1", name: "read", arguments: "{}" }),
+        .Output { call_id: "a_1", output: "second" },
+        .Output { call_id: "a:1", output: "first" }
+    ]
+    for mode in [ToolMode.Parallel, ToolMode.Disabled] {
+        let raw = bedrock_body(model, input, functions(), .None, mode)?
+        let messages = document(raw)?.field("messages")?
+        let calls = messages.index(1)?.field("content")?
+        let results = messages.index(2)?.field("content")?
+        let ids = Set.new<str>()
+        for i in 0..2 {
+            let call = calls.index(i)?
+            let result = results.index(1 - i)?
+            let id = if mode == .Disabled {
+                let text = call.field("text")?.as_str()?
+                document(text["Tool use: ".len()..])?.field("toolUseId")?.as_str()?
+            } else { call.field("toolUse")?.field("toolUseId")?.as_str()? }
+            assert !id.is_empty() && ids.insert(id.clone())
+            if mode == .Disabled { assert result.field("text")?.as_str()?.starts_with("Tool result $id:") }
+            else { assert result.field("toolResult")?.field("toolUseId")?.as_str()? == id }
+        }
+    }
+}
+
 test "bedrock keeps handoffs and initial peer messages in the assistant role between user turns" {
     let model = provider("amazon-bedrock")?.model("anthropic.claude-sonnet-4-6")?
     for peer in [false, true] {
