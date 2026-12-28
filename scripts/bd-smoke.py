@@ -829,6 +829,21 @@ def capacity_round(t):
     assert not (t.root / "request").exists()
 
 
+def model_argument_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    t.send("/login cloudflare-workers-ai\r")
+    t.expect("cloudflare-workers-ai API key (hidden)")
+    t.send("demo/dummy-cloudflare-key\r")
+    t.chat_frame("Key saved for cloudflare-workers-ai")
+    (t.root / "project/cf/openai").mkdir(parents=True)
+    (t.root / "project/cf/openai/gpt-oss-120b-file").touch()
+    t.send("  /MoDeL   @cf/openai/gpt-oss-120b\r")
+    t.chat_frame("@cf/openai/gpt-oss-120b · cloudflare-workers-ai", "cloudflare-workers-ai · @cf/openai/gpt-oss-120b")
+    assert not (t.root / "curl-count").exists() and b"dummy-cloudflare-key" not in t.transcript
+    t.close()
+
+
 def llama_router_round(t):
     server = "http://127.0.0.1:9931"
     model = "owner/repo:Q4_K_M"
@@ -3340,6 +3355,7 @@ def default_smoke():
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(run)
     smoke(openrouter_round)
+    smoke(model_argument_round)
     smoke(llama_router_round)
     smoke(provider_round)
     smoke(model_controls_round)

@@ -199,6 +199,29 @@ test "a completed but oversized summary has usage without a checkpoint or model 
     }
 }
 
+test "explicit zero cache writes survive journal replay and do not imply missing data" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        let writes: Vec<Option<u32>> = [.Some(150), .Some(0), .None]
+        for count in writes {
+            let response = metered_response("ok", "gpt-4o", 200)
+            let usage = response.usage ?? fail ai.Error.InvalidResponse
+            usage.input_tokens_details = .Some(ai.InputDetails { cached_tokens: .Some(0), cache_write_tokens: count })
+            response.usage = .Some(usage)
+            metered_turn(mut app, "cache", response)
+            let fresh = open_recovery_app(home.path())?
+            resume_by_id(mut fresh, app.chat.journal.name.strip_suffix(".jsonl")?)?
+            let totals = fresh.chat.journal.usage.by_model.get("openai/gpt-4o")?
+            assert totals.writes == 150 && totals.requests == app.chat.journal.usage.total.requests
+            assert totals.write_reports == std.num.min(2, totals.requests)
+            let label = usage_label("Total", fresh.chat.journal.usage.total)
+            assert label.contains("150 cache writes") && label.contains("writes (partial)") == count.is_none()
+        }
+    }
+}
+
 test "unknown legacy usage, cached writes and a retired selection never assume the startup model" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
@@ -211,7 +234,7 @@ test "unknown legacy usage, cached writes and a retired selection never assume t
         let reply = r#"{"type":"message","role":"assistant","content":"world","images":[]}"#
         let usage = ai.Usage {
             input_tokens: 10, output_tokens: 2, total_tokens: .None
-            input_tokens_details: .Some(ai.InputDetails { cached_tokens: .Some(4), cache_write_tokens: 3 })
+            input_tokens_details: .Some(ai.InputDetails { cached_tokens: .Some(4), cache_write_tokens: .Some(3) })
         }
         let cp = std.json.encode(SessionEntry.Checkpoint { version: 1, generation: 1, boundary: 3, summary: "summary", usage: .Some(usage) })
         let choice = ModelChoice { provider: "openai", model: "retired-snapshot", thinking: .Some(.High) }
