@@ -1,3 +1,29 @@
+## 0.0.2
+
+### Patch Changes
+
+- Give bd a Blood-inspired red theme with clearer prompts, replies, tool failures and settings. A pulse shows when a task is running. Existing theme and reduced-motion settings still work.
+
+- Use the project-local Pi tool `bd_debug` to drive `bin/bd` in a temporary offline terminal, inspect screens and debug events, and supply mock replies without using your bd login.
+
+- Render inline and display LaTeX math in bd prompts and replies, including stacked fractions, limits, matrices and cases. Keep short inline formulas together, stretch delimiters around tall expressions and wrap long equations at operators in narrow terminals. Preserve fraction grouping, separate adjacent equations and handle prices and norm symbols in tables. Continue formatting after unmatched math delimiters. Use /settings to show the original notation instead.
+
+- Run multiple agents at once in bd. Main can start read-only teammates with `agent_spawn(name, message)`, cancel work without closing the conversation with `agent_cancel`, and close idle tabs with `agent_close`. Use `agent_list` to get the numeric IDs for `agent_send`. In chat, use `/agent add Bob` and `@Bob`. Tab symbols distinguish a local answer (`✓`) from a message delivered to Main (`↙`), a stop (`■`) or a failure (`!`). The header explains the selected tab’s status. Your corrections and agent messages now wait for all tool calls in the current response, including pending writes. Use Esc rather than Enter to stop work. Each new model request takes one steer in arrival order, so several steers can increase request costs. Pending steers keep their original text through automatic compaction. The steering preview identifies the sender. Only your own messages can become drafts. Use this version or later to resume a journal that starts with a queued prompt. Agents can receive work while you read `/help`. Retrieved drafts and recalled messages stay in the addressed tab, even if the text starts with `@all`. Press Esc to stop an agent until you send it another prompt, even across `/new` and `/resume`. Only Main can edit files or run Bash. The team limit of 64 model requests stays in effect until your next prompt, even if you close the last teammate.
+
+- View ten types of Mermaid diagrams in bd, including class diagrams, mind maps, timelines and Git graphs. Choose streaming, final-only or source display in /settings. Narrow terminals show the source until the diagram fits.
+
+- bd now separates tools, rules and skills in the model prompt. Each agent sees instructions for the tools it can use.
+
+- GitHub Releases now include bd binaries and SHA-256 checksums for Linux x86_64 and macOS ARM64. The macOS build is experimental: settings, file operations, and Bash tools still depend on Linux /proc.
+
+- Identify bd consistently in Codex sign-in and model requests.
+
+- Recover a bd conversation that exceeds the 8 MiB request budget with /compact. Confirm local recovery to keep the original transcript and continue in the same session without rerunning tools.
+
+- Show relevant shortcuts on the bd welcome screen based on sign-in status and saved conversations. Keep the Bash permissions notice visible when browsing commands or files.
+
+- Local builds now use `bin/`. Build bd with `blood build bd.main -o bin/bd` and run `./bin/bd`. For CodeMode, run `blood build cli.main -o bin/codemode-worker` and `blood build host.main -o bin/host`. Update scripts to use `./bin/codemode-worker` and `./bin/host` instead of `./cli` and `./host`. For WASI, use `bin/codemode-worker.wasm` as the output path.
+
 ## 0.0.1
 
 ### Patch Changes
