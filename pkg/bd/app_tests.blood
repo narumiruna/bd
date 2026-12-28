@@ -511,14 +511,17 @@ test "a failed action skips later changes but not reads and resets at the next r
         receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [a,b,c,d] }))
         schedule(mut app)
         assert app.chat.job.take() is .Some(.Tool { call, .. }) && call.call_id == "a"
+        submit(mut app, "report", false)
         receive(mut app, .Tool(coding_agent.ToolResult { output: "Error: not found", status: .Error }))
         schedule(mut app)
         assert app.chat.job.take() is .Some(.Tool { call, .. }) && call.call_id == "c"
         assert app.chat.transcript.contains("build")
         receive(mut app, .Tool(coding_agent.ToolResult { output: "ok" }))
         schedule(mut app)
-        let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
-        assert input.len() == 10 && !app.chat.action_failed
+        assert app.chat.session.queued() == 1 && app.chat.session.history.len() == 10
+        let input = take_model(mut app)
+        assert input.len() == 11 && !app.chat.action_failed
+        assert input[10] is .Message(m) && m.content == "report"
         assert input[7] is .Output { call_id: "b", output } && output == SKIP_FAILED
         assert input[8] is .Output { call_id: "c", output: "ok" }
         assert input[9] is .Output { call_id: "d", output } && output == SKIP_FAILED
@@ -550,7 +553,7 @@ test "multi-read preserves escaped results and closes every call without a batch
     }
 }
 
-test "a steering correction closes remaining calls after an image without splitting the batch" {
+test "a steering correction waits for the write after an image" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "inspect", false)
@@ -564,9 +567,12 @@ test "a steering correction closes remaining calls after an image without splitt
         submit(mut app, "read only", false)
         receive(mut app, .Tool(coding_agent.ToolResult { output: "img", image: .Some(ai.Image { format: .Png, data: [137,80,78,71] }) }))
         schedule(mut app)
-        let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
+        assert app.chat.job.take() is .Some(.Tool { call, .. }) && call.call_id == "b"
+        receive(mut app, .Tool(coding_agent.ToolResult { output: "written" }))
+        schedule(mut app)
+        let input = take_model(mut app)
         assert input[4] is .ImageOutput { call_id: "a", .. }
-        assert input[5] is .Output { call_id: "b", output } && output.starts_with("Skipped:")
+        assert input[5] is .Output { call_id: "b", output: "written" }
         assert input[6] is .Message(m) && m.content == "read only"
         assert !app.chat.action_failed
     }

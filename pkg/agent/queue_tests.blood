@@ -26,6 +26,32 @@ test "take queued input in submission order without stopping a tool or its pendi
     assert s.next() is .Idle
 }
 
+test "one steer per model step preserves follow-ups and waits for intervening calls" {
+    let s = Session.new("instructions")
+    assert s.submit("start", false) == .Start && s.next() is .Model
+    assert s.submit("F", true) == .FollowUp
+    s.receive_peer("A")
+    assert s.submit_literal("B", false) == .Steer
+    s.reply(done())
+    for _ in 0..2 {
+        assert s.peek_steer() is .Some(m) && m.role == .Assistant && m.content == "A"
+        assert s.queued() == 3 && s.steering_count() == 2 && s.history.len() == 3
+    }
+    assert s.next() is .Model && s.queued() == 2 && s.steering_count() == 1
+    assert s.history.len() == 4 && s.history[3] is .Message(m) && m.role == .Assistant && m.content == "A"
+    assert s.queued_input(0) is .Some(f) && f.follow && f.text == "F"
+    assert s.queued_input(1) is .Some(b) && !b.follow && b.literal && b.text == "B"
+    s.reply(calls([call("read")]))
+    assert s.peek_steer().is_none() && s.next() is .Tool(_) && s.queued() == 2
+    s.result("file")
+    assert s.next() is .Model && s.queued() == 1 && !s.has_steering()
+    assert s.literal_inputs.contains(6) && s.history[6] is .Message(m) && m.role == .User && m.content == "B"
+    s.reply(done())
+    assert s.next() is .Model && s.history[8] is .Message(m) && m.content == "F"
+    s.reply(done())
+    assert s.next() is .Idle
+}
+
 test "named deliveries preserve submission order in previews and dispatch order in history" {
     let s = Session.new("instructions")
     let commands: Map<u64, str> = Map.new()
@@ -36,20 +62,39 @@ test "named deliveries preserve submission order in previews and dispatch order 
     assert s.submit_images("later", [image], true) == .FollowUp
     assert s.submit("same", false) == .Steer
     assert s.queued_input(1) is .Some(input) && input.text == "/skill:now" && !input.follow
-    s.reply(calls([call("skip")]))
+    s.reply(calls([call("check")]))
+    assert s.next_named(mut commands) is .Tool(c) && c.call_id == "check"
+    s.result("checked")
     assert s.next_named(mut commands) is .Model
-    assert s.history[3] is .Output { call_id: "skip", .. }
+    assert s.history[3] is .Output { call_id: "check", output: "checked" }
     assert commands.len() == 1 && commands.get_view(4) == .Some("/skill:now")
-    assert s.history[5] is .Message(m) && m.content == "same"
+    assert s.history[4] is .Message(m) && m.content == "same" && s.steering_count() == 1
+    s.reply(done())
+    assert s.next_named(mut commands) is .Model && s.history[6] is .Message(m) && m.content == "same"
+    assert !commands.contains(6)
     assert s.queued() == 2 && s.steering_count() == 0
     assert s.queued_input(0) is .Some(input) && input.follow && input.text == "/skill:first"
     s.reply(done())
-    assert s.next_named(mut commands) is .Model && commands.get_view(7) == .Some("/skill:first")
+    assert s.next_named(mut commands) is .Model && commands.get_view(8) == .Some("/skill:first")
     s.reply(done())
     assert s.next_named(mut commands) is .Model && s.queued() == 0
-    assert s.history[9] is .Message(m) && m.content == "later" && m.images[0].data.len() == 3
+    assert s.history[10] is .Message(m) && m.content == "later" && m.images[0].data.len() == 3
     s.reply(done())
     assert s.next_named(mut commands) is .Idle && commands.len() == 2
+}
+
+test "withdrawal preserves peer order when queued labels are identical" {
+    let s = Session.new("instructions")
+    s.receive_peer("same")
+    assert s.submit_literal("same", false) == .Steer
+    s.receive_peer("second")
+    assert s.submit_named("body", true, .Some("same")) == .FollowUp
+    let drafts = s.take_queued()
+    assert drafts.len() == 2 && drafts[0].literal && !drafts[0].follow && drafts[1].follow
+    assert s.steering_count() == 2 && s.queued() == 2
+    let dropped = s.stop_inputs()
+    assert dropped.len() == 2 && dropped[0].peer && dropped[0].text == "same"
+    assert dropped[1].peer && dropped[1].text == "second" && !s.busy()
 }
 
 test "stop reports original labels, never expanded inputs" {
@@ -57,6 +102,7 @@ test "stop reports original labels, never expanded inputs" {
     let _ = s.submit("start", false)
     let _ = s.submit_named("expanded", true, .Some("/skill:later"))
     let _ = s.submit_named("expanded", false, .Some("/skill:now"))
-    assert s.stop() == ["/skill:now", "/skill:later"]
+    s.receive_peer("other")
+    assert s.stop() == ["/skill:now", "other", "/skill:later"]
     assert s.take_queued().is_empty() && s.steering_count() == 0 && s.next() is .Idle
 }

@@ -48,8 +48,10 @@ test "peer input wakes an idle session as assistant data and leaves follow-ups q
     s.receive_peer("additional context")
     assert s.steering_count() == 1 && s.queued() == 2
     s.result("one")
+    assert s.next() is .Tool(c) && c.call_id == "second" && s.queued() == 2
+    s.result("two")
     assert s.next() is .Model && s.queued() == 1
-    assert s.history[5] is .Output { call_id: "second", output } && output == PEER_SKIP
+    assert s.history[5] is .Output { call_id: "second", output: "two" }
     assert s.history[6] is .Message(m) && m.role == .Assistant && m.content == "additional context"
     s.reply(done())
     assert s.next() is .Model && s.history[8] is .Message(m) && m.role == .User && m.content == "later"
@@ -57,18 +59,20 @@ test "peer input wakes an idle session as assistant data and leaves follow-ups q
     assert s.next() is .Idle
 }
 
-test "a steer during a model request supersedes the returned calls before dispatch" {
+test "a steer during a model request waits for the returned calls" {
     let s = Session.new("instructions")
     let _ = s.submit("write", false)
     assert s.next() is .Model
     assert s.submit("explain", false) == .Steer
     s.reply(calls([call("write")]))
+    assert s.next() is .Tool(c) && c.call_id == "write" && s.has_steering()
+    s.result("written")
     assert s.next() is .Model
-    assert s.history[3] is .Output { call_id, output } && call_id == "write" && output.contains("Skipped")
+    assert s.history[3] is .Output { call_id: "write", output: "written" }
     assert s.history[4] is .Message(m) && m.content == "explain"
 }
 
-test "steer during a tool skips later calls, then follow-ups run FIFO" {
+test "steer during a tool waits for later calls, then follow-ups run FIFO" {
     let s = Session.new("instructions")
     let _ = s.submit("start", false)
     assert s.next() is .Model
@@ -78,9 +82,11 @@ test "steer during a tool skips later calls, then follow-ups run FIFO" {
     assert s.submit("second", true) == .FollowUp
     assert s.submit("change", false) == .Steer
     s.result("finished")
+    assert s.next() is .Tool(c) && c.call_id == "two" && s.steering_count() == 1
+    s.result("second result")
     assert s.next() is .Model
     assert s.history[4] is .Output { call_id, output } && call_id == "one" && output == "finished"
-    assert s.history[5] is .Output { call_id, output } && call_id == "two" && output.contains("Skipped")
+    assert s.history[5] is .Output { call_id: "two", output: "second result" }
     assert s.history[6] is .Message(m) && m.content == "change"
     assert s.queued() == 2
     s.reply(done())

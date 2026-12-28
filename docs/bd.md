@@ -47,7 +47,7 @@ To open a teammate manually:
 | ■ | Stopped | The agent waits for a new user prompt. |
 | ! | Failed | The task ended with an error. |
 
-A queued message alone does not count as delivery. If Main receives a message while the sender is still working, the sender keeps `●` until it finishes.
+Delivery means `bd` has started a model request for Main that includes the message. It does not guarantee a reply. If a teammate sends several messages in one turn, the first delivery counts. The tab shows `●` while the sender works and `↙` when it finishes normally. A queued message or a late delivery from an earlier turn does not change the current turn’s status.
 
 Use unique names of up to 24 display columns and 64 UTF-8 bytes. Letters, digits, `-` and `_` are allowed. Names are case-insensitive; `all` is reserved.
 
@@ -69,7 +69,7 @@ Main is always `1`. IDs belong to the current `bd` run, not to a saved session o
 
 Each message must contain non-whitespace text and fit in 8,192 UTF-8 bytes. A queue confirmation means bd added the message to the recipient’s steering queue. It does not mean the recipient has read the message or finished the work. Look for `↗ Bob` when sending and `↙ Main` when receiving. A normal final answer stays in its own tab. Agents use `agent_send` for both requests and replies.
 
-**Agent messages steer the recipient.** An idle agent starts work, even while you read `/help`. In `/resume`, messages wait until you leave the picker. A busy agent finishes the current model request or running tool group, then skips calls that have not started. The next model request includes agent messages and your steers in arrival order, ahead of follow-ups. To wait for a reply, an agent can end its turn. A new message starts work again.
+**Agent messages steer the recipient.** An idle agent starts work, even while you read `/help`. In `/resume`, messages wait until you leave the picker. A busy agent finishes all tool calls from the current response, even if they run in several groups. Your corrections and agent messages share one queue. Each new model request takes the oldest pending correction or agent message, ahead of any follow-ups. Several messages can therefore require several requests. To wait for a reply, an agent can end its turn. A new message starts work again.
 
 Agent messages do not grant user authorization. Only the message and its source are forwarded, not the sender's full history. Messages can still contain file contents and are sent to the provider and saved in plaintext journals. These tabs are not a sandbox.
 
@@ -160,7 +160,7 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 | Key | Behavior |
 | --- | --- |
 | Alt+1–9 | Switch agent tabs, in creation order. |
-| Enter | Send text or a skill. While busy, steer the current task: let the current request or tool group finish, skip undispatched calls and send the correction before the next group. |
+| Enter | Send text or a skill. While busy, steer the current task after all tool calls in the current response finish. Use Esc to stop work instead. |
 | Shift+Enter or Ctrl+J | Insert a line break. Soft wraps are for display only. |
 | Alt+Enter or Ctrl+Q | Queue a follow-up while busy. Follow-ups start in order after the preceding task finishes. |
 | Alt+↑ or Alt+Q | Retrieve your pending messages as separate drafts without stopping the current task. |
@@ -182,6 +182,8 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 ### Pending messages and drafts
 
 The **Steering** and **Follow-up** preview shows pending messages, not model input or skill bodies. A label such as **Steering · Bob** identifies the sender. You cannot retrieve agent messages as drafts. On small screens, look for the counts. After dispatch, the message appears once in the conversation. All pending corrections go before follow-ups.
+
+**Steering does not stop a command or prevent a pending write.** For example, if a response requests Bash and then Write, pressing Enter during Bash still lets Write run. The next model request includes both results and the first correction. To stop work, close any menu or suggestions and press **Esc**. This does not undo completed actions.
 
 Press Alt+↑ to withdraw your pending messages. Enter edits the selected draft, Delete discards it and Esc returns to chat. While editing, Esc saves your changes back to the list. You can complete local commands but cannot run them or Bash from a retrieved draft. Return to chat first. Enter resubmits and restores the original editor and cursor. While busy, a retrieved follow-up remains a follow-up. A skill is checked again on resubmission. Reopen the list with Alt+↑. Stopping a task retrieves your pending messages and marks pending agent messages as **not delivered**.
 
@@ -308,7 +310,7 @@ Local recovery replaces older context with a bounded excerpt of earlier prompts 
 
 **/settings → Auto compact** sets `compaction_threshold` in `~/.bd/settings.json` (integer percent, default `60`, `0` disables, maximum `100`). At the threshold, bd sends the current model a separate background request for a handoff. It may start earlier to reserve room for output. The header shows estimated context use and **Compacting**. This extra request can incur charges, and switching to the summary may invalidate cached input. Changing the threshold affects future decisions, not a running request.
 
-After a successful handoff, new requests use the fixed instructions, one summary and every message since the snapshot. If a request was waiting for space, it includes any user or agent steers that arrived during the wait. Follow-ups stay queued. The visible transcript and original journal records are unchanged. `/resume` restores the latest valid checkpoint. Esc can stop a turn waiting for capacity.
+After a successful handoff, new requests use the fixed instructions, one summary and every message since the snapshot. Pending corrections and agent messages stay out of the summary. When space is available, the waiting request includes the oldest pending steer in full, even if it arrived during the wait. Later steers and follow-ups stay queued. The visible transcript and original journal records are unchanged. `/resume` restores the latest valid checkpoint. Esc can stop a turn waiting for capacity.
 
 ## Settings and saved conversations
 

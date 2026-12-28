@@ -26,6 +26,12 @@ Run `prek install` once from the repository root to run `blood check` and `blood
 
 If Blood warns that it ignores the workspace's `.blood/` directory, move that legacy directory outside the checkout and rerun the hooks. Blood 0.0.23 uses the user cache by default.
 
+## Verify steering in bd
+
+[`agent.Session`](../pkg/agent/) returns pending tools before queued input. `peek_steer()` borrows the next eligible message without removing it. `bd` uses that message to check the request size, then calls `next_named` to record it only after the worker accepts the request. A retry reuses the original input.
+
+After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The offline terminal tests check the requests, file changes, queue and tab states for user and teammate messages.
+
 ## Debug the bd terminal from Pi
 
 Build `bin/bd` as above. On Linux, install Pi (tested with 1.12.0), uv, Python 3.11+ and Bubblewrap with user namespaces enabled. The first start can use the network to install `pyte` through uv.

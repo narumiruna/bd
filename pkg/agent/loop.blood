@@ -1,7 +1,5 @@
 namespace agent
 
-/// Ask for one step only after the previous one has returned. A correction
-/// takes precedence over calls proposed before the correction arrived.
 pub fn Session.next(mut s: Session) -> Step {
     let commands: Map<u64, str> = Map.new()
     s.next_named(mut commands)
@@ -9,26 +7,17 @@ pub fn Session.next(mut s: Session) -> Step {
 
 /// Like next, but collect dispatched commands at their actual history indices.
 pub fn Session.next_named(mut s: Session, mut commands: Map<u64, str>) -> Step {
-    if s.has_steering() {
-        let corrections = take_steers(mut s)
-        let reason = if corrections[0].message.role == .Assistant { PEER_SKIP } else { "Skipped: the user changed the task." }
-        skip_pending(mut s, reason)
-        s.running = true
-        for input in move corrections { dispatch(mut s, move input, mut commands) }
-    }
     if s.pending.front() is .Some(call) { return .Tool(call.to_owned()) }
-    if !s.needs_reply {
-        let .Some(input) = s.inputs.pop_front() else { s.running = false; return .Idle }
-        dispatch(mut s, move input, mut commands)
-    }
-    .Model
-}
-
-priv fn dispatch(mut s: Session, move input: PendingInput, mut commands: Map<u64, str>) {
+    if s.needs_reply && !s.has_steering() { return .Model }
+    let at = steer_index(s) ?? 0
+    let .Some(input) = s.inputs.try_remove(at) else { s.running = false; return .Idle }
+    if !input.follow { s.steering -= 1 }
+    s.running = true
     if move input.command is .Some(command) { commands.insert(s.history.len(), move command) }
     if input.literal { let _ = s.literal_inputs.insert(s.history.len()) }
     s.history.push(.Message(move input.message))
     s.needs_reply = true
+    .Model
 }
 
 /// Look ahead without dequeuing: the owner must submit results in FIFO order.
