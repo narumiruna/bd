@@ -30,22 +30,21 @@ priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str) 
     }
     if path.split_views("/").contains("..") { return failed("Error: use a path without '..'.") }
     // The name is for policy checks only. All I/O starts from the session's pinned directory.
-    let root = std.sys.Fs.read_link(anchor)?
+    let root = anchor_location(anchor)?
     let full = std.path.normalize(std.path.join(root, path))
-    let config = std.sys.Fs.resolve(config_dir)?
+    let config = config_location(config_dir)?
     let ids = protected_ids(config_dir)?
     if !std.path.is_under_in(.Posix, full, root) || full == config || std.path.is_under_in(.Posix, full, config) {
         return failed("Error: path outside the project or in the protected bd directory.")
     }
 
-    // On Linux, use the open directory to look up just one component at a time.
     // A symlink swapped in for an earlier component cannot redirect later operations.
     let parts = std.path.relative(root, full).split("/")
     let dir = std.sys.Fs.open("$anchor/.", .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move dir)
     if protected(std.sys.Fs.stat_fd(dir)?, ids) { return failed(NOT_REGULAR.clone()) }
     for i in 0..parts.len() - 1 {
-        let parent = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[i]}"
+        let parent = "${fd_path(dir)?}/${parts[i]}"
         if name == "write" && !std.sys.Fs.exists(parent)? {
             if std.tasks.scope_cancelled() { return interrupted() }
             // A sibling write can create the same directory first. Always check the opened fd.
@@ -56,7 +55,7 @@ priv fn file_tool(name: str, args: Map<str, str>, anchor: str, config_dir: str) 
         let stat = std.sys.Fs.stat_fd(dir)?
         if stat.kind != .Dir || protected(stat, ids) { return failed(NOT_REGULAR.clone()) }
     }
-    let file = "/proc/self/fd/${dir.borrow().raw_fd()}/${parts[parts.len() - 1]}"
+    let file = "${fd_path(dir)?}/${parts[parts.len() - 1]}"
     apply_file(name, args, file, ids)?
 }
 
