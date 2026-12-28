@@ -1,0 +1,107 @@
+namespace ai
+
+priv fn take_scope(mut key: str, azure: bool = false) -> str fails { Error } {
+    let end = key.find("/") ?? fail .InvalidCredential
+    if end == 0 || end + 1 == key.len() || end > 128 { fail .InvalidCredential }
+    let scope = key[..end].clone()
+    for c in scope.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if c != '-' && (azure || c != '_') { fail .InvalidCredential }
+    }
+    key = key[end + 1..].clone()
+    scope
+}
+
+priv fn scoped_key(provider: Provider, credential: Credential, mut url: str) -> str fails { Error } {
+    let .ApiKey { key: secret } = credential else { fail .WrongCredential }
+    let key = secret.clone()
+    if provider is .Azure {
+        let resource = take_scope(mut key, true)?
+        url = "https://$resource.openai.azure.com/openai/v1"
+    } else if provider is .CloudflareAIGateway | .CloudflareWorkersAI {
+        url = url.replace("{CLOUDFLARE_ACCOUNT_ID}", take_scope(mut key)?)
+        if provider is .CloudflareAIGateway {
+            url = url.replace("{CLOUDFLARE_GATEWAY_ID}", take_scope(mut key)?)
+        }
+    } else if provider is .GoogleVertex {
+        url = "https://aiplatform.googleapis.com/v1/publishers/google"
+    }
+    if key.starts_with("!") { fail .InvalidCredential }
+    key
+}
+
+pub fn Provider.check_credential(provider: Provider, credential: Credential) fails { Error } {
+    validate(credential)?
+    if provider is .OpenAICodex {
+        if !(credential is .OAuth { .. }) { fail .WrongCredential }
+        return
+    }
+    let url = ""
+    let _ = scoped_key(provider, credential, mut url)?
+}
+
+priv fn api_request(model: Model, credential: Credential, stream: bool) -> Request fails { Error } {
+    validate(credential)?
+    let url = model.base_url.clone()
+    if url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    let headers: Vec<str> = ["Content-Type: application/json"]
+    if model.provider is .OpenAICodex {
+        let .OAuth { access, account_id, .. } = credential else { fail .WrongCredential }
+        headers.push("Authorization: Bearer $access")
+        headers.push("ChatGPT-Account-Id: $account_id")
+        headers.push("OpenAI-Beta: responses=experimental")
+        headers.push("originator: bd")
+    } else {
+        let key = scoped_key(model.provider, credential, mut url)?
+        headers.push(match model.provider {
+            .CloudflareAIGateway => "cf-aig-authorization: Bearer $key"
+            .Azure => "api-key: $key"
+            .GitHubCopilot => "Authorization: Bearer $key"
+            _ if model.api == "anthropic-messages" => "x-api-key: $key"
+            _ if model.api == "google-generative-ai" || model.api == "google-vertex" => "x-goog-api-key: $key"
+            _ => "Authorization: Bearer $key"
+        })
+        if model.provider is .GitHubCopilot {
+            headers.push("User-Agent: GitHubCopilotChat/0.35.0")
+            headers.push("Editor-Version: vscode/1.107.0")
+            headers.push("Editor-Plugin-Version: copilot-chat/0.35.0")
+            headers.push("Copilot-Integration-Id: vscode-chat")
+            if model.kind == .Classifier { url.push("/v1") }
+        }
+        if model.provider is .Nvidia { headers.push("NVCF-POLL-SECONDS: 3600") }
+    }
+    if model.api == "anthropic-messages" { headers.push("anthropic-version: 2023-06-01") }
+    if model.api == "bedrock-converse-stream" { headers.push("Accept: application/vnd.amazon.eventstream") }
+    else if stream { headers.push("Accept: text/event-stream") }
+    else { headers.push("Accept: application/json") }
+    Request { url, headers, body: "", api: model.api.clone(), timeout_s: 600 }
+}
+
+priv fn request_headers(model: Model, credential: Credential, input: [Item], stream: bool) -> Request fails { Error } {
+    let req = api_request(model, credential, stream || model.provider != .OpenAI)?
+    if model.provider is .GitHubCopilot {
+        let user = input.is_empty() || (input[input.len() - 1] is .Message(m) && m.role == .User)
+        req.headers.push(if user { "X-Initiator: user" } else { "X-Initiator: agent" })
+        req.headers.push("Openai-Intent: conversation-edits")
+        for item in input {
+            if item is .ImageOutput { .. } || (item is .Message(m) && !m.images.is_empty()) {
+                req.headers.push("Copilot-Vision-Request: true")
+                break
+            }
+        }
+    }
+    req.url.push(match model.api {
+        "openai-responses" => "/responses"
+        "azure-openai-responses" => "/responses?api-version=v1"
+        "openai-codex-responses" => "/codex/responses"
+        "openai-completions" => "/chat/completions"
+        "anthropic-messages" => "/v1/messages"
+        "google-generative-ai" | "google-vertex" => "/models/${form(model.id)}:streamGenerateContent?alt=sse"
+        "google-interactions" => "/interactions:createPerUserQuota"
+        "mistral-conversations" => "/v1/chat/completions"
+        "pi-messages" => "/messages"
+        "bedrock-converse-stream" => "/model/${form(model.id)}/converse-stream"
+        _ => fail .UnknownModel
+    })
+    req
+}

@@ -1,0 +1,269 @@
+namespace ai
+
+@derive(std.Json)
+priv struct AnthropicBody {
+    model: str
+    max_tokens: u64
+    stream: bool = true
+    @std.Json(omit_empty)
+    system: str = ""
+    messages: Vec<AnthropicMessage> = []
+    @std.Json(omit_empty)
+    tools: Vec<AnthropicTool> = []
+    @std.Json(omit_empty)
+    tool_choice: Option<AnthropicChoice> = .None
+    @std.Json(omit_empty)
+    thinking: Option<AnthropicThinking> = .None
+    @std.Json(omit_empty)
+    output_config: Option<Reasoning> = .None
+}
+
+@derive(std.Json)
+priv struct AnthropicMessage { role: Role, content: Vec<AnthropicBlock> = [] }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum AnthropicBlock {
+    Text { text: str }
+    Image { source: AnthropicSource }
+    ToolUse {
+        id: str
+        name: str
+        @std.Json(raw: true)
+        input: str
+    }
+    ToolResult {
+        tool_use_id: str
+        @std.Json(raw: true)
+        content: str
+    }
+}
+
+@derive(std.Json)
+priv struct AnthropicSource {
+    @std.Json(rename: "type")
+    kind: str = "base64"
+    media_type: str
+    data: str
+}
+
+@derive(std.Json)
+priv struct AnthropicTool { name: str, description: str, input_schema: Parameters }
+
+@derive(Copy, std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+priv enum AnthropicChoice { Auto { disable_parallel_tool_use: bool }, None }
+
+@derive(Copy, std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+priv enum AnthropicThinking { Adaptive, Enabled { budget_tokens: u64 }, Disabled }
+
+priv fn anthropic_image(image: Image) -> AnthropicBlock {
+    .Image { source: AnthropicSource { media_type: image.format.mime(), data: image_data(image) } }
+}
+
+priv fn anthropic_add(mut body: AnthropicBody, role: Role, move block: AnthropicBlock) {
+    if body.messages.is_empty() && role == .Assistant {
+        body.messages.push(AnthropicMessage { role: .User, content: [.Text { text: CONTEXT_START }] })
+    }
+    let count = body.messages.len()
+    if count == 0 || body.messages[count - 1].role != role {
+        body.messages.push(AnthropicMessage { role })
+    }
+    body.messages[body.messages.len() - 1].content.push(move block)
+}
+
+priv fn anthropic_thinking(mut body: AnthropicBody, model: Model, effort: Option<Effort>) fails { std.json.Bad } {
+    if !model.reasoning { return }
+    let compat = std.json.Cursor.new(model.compat)
+    let levels = compat.opt_field("thinkingLevelMap")? ?? std.json.Cursor.new("{}")
+    if effort.is_none() && !(levels.get_field("off")? is .Some(off) && off.kind()? == .Null) {
+        body.thinking = .Some(.Disabled)
+        return
+    }
+    if compat.bool_or("forceAdaptiveThinking", false)? {
+        body.thinking = .Some(.Adaptive)
+        if effort is .Some(level) { body.output_config = .Some(Reasoning { effort: level }) }
+    } else if model.max_tokens >= 2048 && effort is .Some(level) {
+        let ceiling = model.max_tokens - 1024
+        let budget = match level {
+            .Low => std.num.min(2048, std.num.max(1024, ceiling / 4))
+            .Medium => std.num.min(8192, ceiling / 2)
+            .High => std.num.min(16384, ceiling)
+            .Xhigh => std.num.min(32768, ceiling)
+        }
+        body.thinking = .Some(.Enabled { budget_tokens: budget })
+    }
+}
+
+priv fn anthropic_body(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode) -> str fails { Error } {
+    let body = AnthropicBody { model: model.id.clone(), max_tokens: model.max_tokens }
+    anthropic_thinking(mut body, model, effort) ?? fail .InvalidResponse
+    for tool in tools {
+        let f = function(tool)
+        body.tools.push(AnthropicTool { name: move f.name, description: move f.description, input_schema: move f.parameters })
+    }
+    if !tools.is_empty() {
+        body.tool_choice = .Some(if mode == .Disabled { AnthropicChoice.None } else { .Auto { disable_parallel_tool_use: mode == .Single } })
+    }
+    for item in input {
+        match item {
+            .Message(msg) => {
+                if msg.role == .Developer {
+                    if !body.system.is_empty() { body.system.push("\n\n") }
+                    body.system.push(msg.content)
+                    continue
+                }
+                if !msg.content.trim().is_empty() { anthropic_add(mut body, msg.role, .Text { text: msg.content.clone() }) }
+                for image in msg.images { anthropic_add(mut body, msg.role, anthropic_image(image)) }
+            }
+            .Call(call) => anthropic_add(mut body, .Assistant, .ToolUse {
+                id: call.call_id.clone(), name: call.name.clone(), input: arguments(call)?
+            })
+            .Output { call_id, output } => anthropic_add(mut body, .User, .ToolResult {
+                tool_use_id: call_id.clone(), content: std.json.encode(output)
+            })
+            .ImageOutput { call_id, output, image } => {
+                let content: Vec<AnthropicBlock> = []
+                if !output.trim().is_empty() { content.push(.Text { text: output.clone() }) }
+                content.push(anthropic_image(image))
+                anthropic_add(mut body, .User, .ToolResult { tool_use_id: call_id.clone(), content: std.json.encode(content) })
+            }
+        }
+    }
+    if !body.messages.is_empty() && body.messages[body.messages.len() - 1].role == .Assistant {
+        anthropic_add(mut body, .User, .Text { text: CONTEXT_END })
+    }
+    std.json.encode(body)
+}
+
+priv fn anthropic_usage(mut s: Stream, doc: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(fields) = doc.opt_field("usage")? else { return }
+    s.stage = .Usage
+    let usage = s.usage ?? Usage { input_tokens: 0, output_tokens: 0, total_tokens: .None }
+    usage.input_tokens = fields.opt_u64("input_tokens")? ?? usage.input_tokens
+    usage.output_tokens = fields.opt_u64("output_tokens")? ?? usage.output_tokens
+    s.cache_write = fields.opt_u64("cache_creation_input_tokens")? ?? s.cache_write
+    if fields.opt_u64("cache_read_input_tokens")? is .Some(read) {
+        usage.input_tokens_details = .Some(InputDetails { cached_tokens: .Some(read) })
+    }
+    s.usage = .Some(usage)
+}
+
+priv fn anthropic_start(mut s: Stream, index: u64, block: std.json.Cursor) fails { Error, std.json.Bad } {
+    if index != s.output { fail .InvalidResponse }
+    let kind = block.field("type")?.as_str()?
+    match kind {
+        "text" => append_text(mut s, block.str_or("text", "")?)
+        "tool_use" => {
+            s.stage = .ToolCall
+            let call = PendingCall { call_id: block.field("id")?.as_str()?, name: block.field("name")?.as_str()? }
+            if block.get_field("input")? is .Some(input) {
+                let obj = input
+                if obj.next_field()?.is_none() { call.arguments.pending_snapshot = true }
+                else { call.arguments = Part { text: raw_json(input)?, complete: true } }
+            }
+            s.calls.insert(index, move call)
+        }
+        "thinking" | "redacted_thinking" => {}
+        "refusal" => fail .Refused
+        _ => fail .InvalidResponse
+    }
+    s.item_types.insert(index, move kind)
+    s.output += 1
+}
+
+priv fn anthropic_delta(mut s: Stream, index: u64, delta: std.json.Cursor) fails { Error, std.json.Bad } {
+    let kind = s.item_types.lookup(index) ?? fail .InvalidResponse
+    match delta.field("type")?.as_str()? {
+        "text_delta" if kind == "text" => append_text(mut s, delta.field("text")?.as_str()?)
+        "input_json_delta" if kind == "tool_use" => {
+            s.stage = .ToolCall
+            let call = s.calls.remove(index) ?? fail .InvalidResponse
+            if call.arguments.complete { fail .InvalidResponse }
+            call.arguments.pending_snapshot = false
+            call.arguments.text.push(delta.field("partial_json")?.as_str()?)
+            s.calls.insert(index, move call)
+        }
+        "thinking_delta" | "signature_delta" if kind == "thinking" => {}
+        "citations_delta" if kind == "text" => {}
+        "refusal_delta" => fail .Refused
+        _ => fail .InvalidResponse
+    }
+}
+
+priv fn anthropic_stop(mut s: Stream, index: u64) fails { Error, std.json.Bad } {
+    let kind = s.item_types.remove(index) ?? fail .InvalidResponse
+    if kind != "tool_use" { return }
+    s.stage = .ToolCall
+    let call = s.calls.remove(index) ?? fail .InvalidResponse
+    if call.arguments.pending_snapshot { call.arguments.text = "{}" }
+    if call.arguments.text.trim().is_empty() { fail .Incomplete }
+    if document(call.arguments.text)?.kind()? != .Object { fail .InvalidResponse }
+    call.complete = true
+    s.calls.insert(index, move call)
+}
+
+priv fn anthropic_finish(mut s: Stream) fails { Error } {
+    if s.stop.is_empty() || !s.item_types.is_empty() { fail .Incomplete }
+    let has_calls = !s.calls.is_empty()
+    if has_calls != (s.stop == "tool_use") { fail .InvalidResponse }
+    if s.usage is .Some(prior) {
+        let usage = prior
+        s.stage = .Usage
+        let read = if usage.input_tokens_details is .Some(details) { details.cached_tokens ?? 0 } else { 0 }
+        let cached = read.checked_add(s.cache_write) ?? fail .InvalidResponse
+        usage.input_tokens = usage.input_tokens.checked_add(cached) ?? fail .InvalidResponse
+        usage.total_tokens = .Some(usage.input_tokens.checked_add(usage.output_tokens) ?? fail .InvalidResponse)
+        s.usage = .Some(usage)
+    }
+    s.stage = .FinalOutput
+    finish_chat(mut s)?
+}
+
+priv fn anthropic_event(mut s: Stream, name: str, data: str) fails { Error, std.json.Bad } {
+    s.stage = .Event
+    if name == "error" { fail .ResponseFailed }
+    if s.result.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
+    let doc = document(data)?
+    let kind = doc.field("type")?.as_str()?
+    if kind == "error" || doc.opt_field("error")?.is_some() { fail .ResponseFailed }
+    if !name.is_empty() && name != "message" && name != kind { fail .InvalidResponse }
+    if kind == "ping" { return }
+    s.stage = .EventOrder
+    if kind == "message_start" {
+        if s.started { fail .InvalidResponse }
+        let msg = doc.field("message")?
+        if msg.str_or("role", "assistant")? != "assistant" || msg.opt_field("stop_reason")?.is_some() { fail .InvalidResponse }
+        if msg.opt_field("content")? is .Some(content) {
+            let blocks = content
+            if blocks.next_elem()?.is_some() { fail .InvalidResponse }
+        }
+        anthropic_usage(mut s, msg)?
+        s.started = true
+        return
+    }
+    if kind == "message_delta" {
+        let reason = doc.field("delta")?.opt_str("stop_reason")?
+        match reason {
+            .Some("refusal") | .Some("sensitive") => fail .Refused
+            .Some("max_tokens") | .Some("model_context_window_exceeded") => { s.stage = .ProviderIncomplete; fail .Incomplete }
+            .Some("end_turn") | .Some("stop_sequence") | .Some("pause_turn") | .Some("tool_use") | .None => {}
+            _ => fail .ResponseFailed
+        }
+        if !s.started || !s.stop.is_empty() { fail .InvalidResponse }
+        s.stop = reason ?? ""
+        anthropic_usage(mut s, doc)?
+        return
+    }
+    if !s.started { fail .InvalidResponse }
+    if kind == "message_stop" { return anthropic_finish(mut s)? }
+    if !s.stop.is_empty() { fail .InvalidResponse }
+    s.stage = .OutputItem
+    match kind {
+        "content_block_start" => anthropic_start(mut s, doc.field("index")?.as_u64()?, doc.field("content_block")?)?
+        "content_block_delta" => anthropic_delta(mut s, doc.field("index")?.as_u64()?, doc.field("delta")?)?
+        "content_block_stop" => anthropic_stop(mut s, doc.field("index")?.as_u64()?)?
+        _ => fail .InvalidResponse
+    }
+}

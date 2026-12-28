@@ -1,3 +1,13 @@
+## 0.0.3
+
+### Patch Changes
+
+- Install or update bd in ~/.local/bin with curl on Linux x86-64 and Apple silicon Macs.
+
+- Fix bd startup on Apple silicon Macs. Settings, sessions, project files, skills and Bash now work without Linux /proc. Blood callers of coding_agent.local_bash must provide std.sys.Fs as well as std.sys.Process.
+
+- Use /tree in bd to switch branches without losing earlier replies. Use /fork to edit a past prompt in a separate session, or bd --fork ID to copy a saved session with all its branches.
+
 ## 0.0.2
 
 ### Patch Changes

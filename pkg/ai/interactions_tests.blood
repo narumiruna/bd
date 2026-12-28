@@ -1,0 +1,78 @@
+namespace ai
+
+test "Interactions sends stateless typed steps with function arguments, signatures and images" {
+    let model = provider("google-ai-ultra")?.model("gemini-4-carbon")?
+    let body = interactions_body(model, gemini_fixture(), functions(), .Some(.Low), .Parallel)?
+    let doc = document(body)?
+    assert doc.field("model")?.as_str()? == model.id && doc.field("stream")?.as_bool()? && !doc.field("store")?.as_bool()?
+    assert doc.field("system_instruction")?.as_str()? == "rules"
+    let config = doc.field("generation_config")?
+    assert config.field("thinking_level")?.as_str()? == "low" && config.field("tool_choice")?.as_str()? == "auto"
+    let tool = doc.field("tools")?.index(0)?
+    assert tool.field("type")?.as_str()? == "function" && tool.field("parameters")?.field("type")?.as_str()? == "object"
+    let steps = doc.field("input")?
+    let image = steps.index(0)?.field("content")?.index(1)?
+    assert image.field("mime_type")?.as_str()? == "image/png" && image.field("data")?.as_str()? == "AQID"
+    assert steps.index(1)?.field("type")?.as_str()? == "model_output"
+    assert steps.index(2)?.field("signature")?.as_str()? == GEMINI_UNSIGNED
+    assert steps.index(3)?.field("arguments")?.field("path")?.as_str()? == "a"
+    assert steps.index(4)?.field("type")?.as_str()? == "function_call"
+    assert steps.index(5)?.field("result")?.index(1)?.field("data")?.as_str()? == "AQID"
+    assert steps.index(6)?.field("call_id")?.as_str()? == "call/2" && steps.index(6)?.field("result")?.as_str()? == "saved"
+    assert steps.index(7)?.field("content")?.index(0)?.field("text")?.as_str()? == "next"
+    let disabled = interactions_body(model, [], functions(), .Some(.High), .Disabled)?
+    assert document(disabled)?.field("generation_config")?.field("tool_choice")?.as_str()? == "none"
+}
+
+priv fn interactions_feed(mut s: Stream, data: str) fails { Error } {
+    interactions_event(mut s, "", data) catch { std.json.Bad { .. } => fail .InvalidResponse, _ => ? }
+}
+
+priv const INTERACTIONS_CALL: str = r#"{"event_type":"step.start","index":2,"step":{"type":"function_call","name":"read","id":"call_1"}}"#
+priv const INTERACTIONS_ARGS: str = r#"{"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","arguments":"{\"path\":"}}"#
+priv const INTERACTIONS_STOP: str = r#"{"event_type":"step.stop","index":2}"#
+priv const INTERACTIONS_ACTION: str = r#"{"event_type":"interaction.completed","interaction":{"status":"requires_action"}}"#
+
+test "Interactions joins argument fragments only across open steps and waits for requires_action" {
+    let s = Stream {}
+    interactions_feed(mut s, INTERACTIONS_CALL)?
+    interactions_feed(mut s, INTERACTIONS_ARGS)?
+    interactions_feed(mut s, r#"{"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","arguments":"\"a\"}"}}"#)?
+    interactions_feed(mut s, INTERACTIONS_STOP)?
+    assert s.result.is_none() && !s.calls.get(2)?.complete
+    interactions_feed(mut s, INTERACTIONS_ACTION)?
+    interactions_feed(mut s, " [DONE]\n")?
+    let result = s.result.take() ?? fail Error.InvalidResponse
+    assert result.calls == [read_call()] && result.text.is_empty()
+}
+
+test "Interactions streams only visible text and counts cached input and thought tokens" {
+    let s = Stream { previewing: true }
+    interactions_feed(mut s, r#"{"event_type":"step.start","index":0,"step":{"type":"thought"}}"#)?
+    interactions_feed(mut s, r#"{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"hidden"}}}"#)?
+    interactions_feed(mut s, r#"{"event_type":"step.stop","index":0}"#)?
+    interactions_feed(mut s, r#"{"event_type":"step.start","index":1,"step":{"type":"model_output"}}"#)?
+    interactions_feed(mut s, r#"{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"hello"}}"#)?
+    interactions_feed(mut s, r#"{"event_type":"step.stop","index":1}"#)?
+    assert s.preview == "hello" && s.result.is_none()
+    interactions_feed(mut s, r#"{"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_input_tokens":8,"total_cached_tokens":2,"total_output_tokens":4,"total_thought_tokens":3,"total_tokens":15}}}"#)?
+    assert (try interactions_feed(mut s, INTERACTIONS_CALL)) is .Err(.InvalidResponse)
+    let result = s.result.take() ?? fail Error.InvalidResponse
+    assert result.text == "hello" && result.usage == .Some(Usage { input_tokens: 8, output_tokens: 7, total_tokens: .Some(15),
+        input_tokens_details: .Some(InputDetails { cached_tokens: .Some(2) }) })
+}
+
+test "Interactions rejects errors, incomplete steps and early stream termination" {
+    let s = Stream {}
+    assert (try interactions_feed(mut s, INTERACTIONS_ARGS)) is .Err(.InvalidResponse)
+    assert (try interactions_feed(mut s, "[DONE]")) is .Err(.Incomplete)
+    assert (try interactions_feed(mut s, r#"{"event_type":"error"}"#)) is .Err(.ResponseFailed)
+    assert (try interactions_feed(mut s, r#"{"event_type":"interaction.completed","interaction":{"status":"blocked"}}"#)) is .Err(.Refused)
+    assert (try interactions_feed(mut s, r#"{"event_type":"interaction.completed","interaction":{"status":"incomplete"}}"#)) is .Err(.Incomplete)
+    assert s.stage == .ProviderIncomplete
+    interactions_feed(mut s, INTERACTIONS_CALL)?
+    interactions_feed(mut s, INTERACTIONS_ARGS)?
+    assert (try interactions_feed(mut s, INTERACTIONS_ACTION)) is .Err(.Incomplete)
+    assert (try interactions_feed(mut s, INTERACTIONS_STOP)) is .Err(.InvalidResponse)
+    assert s.result.is_none()
+}

@@ -1,6 +1,22 @@
 namespace bd_app
 
 priv fn model_menu(mut app: App) {
+    app.model_filter = ""
+    show_models(mut app)
+}
+
+priv fn filter_models(mut app: App, key: tui.Key) {
+    let query = app.model_filter.clone()
+    match key {
+        .Text(text) if query.len() + text.len() <= 128 => query.push(std.text.lower(text))
+        .Backspace if !query.is_empty() => query = query[..query.floor_char_boundary(query.len() - 1)].clone()
+        _ => return
+    }
+    app.model_filter = move query
+    show_models(mut app)
+}
+
+priv fn show_models(mut app: App) {
     let provider = active_provider(app) ?? {
         line(mut app, "  ! ", "Use /login before selecting a model.")
         return
@@ -8,10 +24,15 @@ priv fn model_menu(mut app: App) {
     let labels: Vec<str> = []
     let index: u64 = 0
     for model in provider.models() {
+        if !app.model_filter.is_empty() && !std.text.lower(model.id).contains(app.model_filter) { continue }
         if model.id == app.settings.model { index = labels.len() }
         labels.push(model.id.clone())
     }
-    choose(mut app, .Models, "Select model · ${provider.id()}", move labels, index)
+    let title = "Select model · ${provider.id()}"
+    if labels.is_empty() { title = "No matches" }
+    if app.model_filter.is_empty() { title.push(" · Type to filter") }
+    else { title.push(" · ${tui.single_line(app.model_filter)}") }
+    choose(mut app, .Models, title, move labels, index)
 }
 
 priv fn approval_name(approval: coding_agent.Approval) -> str {
@@ -132,18 +153,17 @@ priv fn select_model(mut app: App, id: str) needs { std.sys.Fs } {
     line(mut app, "  model  ", id)
 }
 
-priv fn thinking_levels(model: str) -> Vec<Option<ai.Effort>> {
+priv fn thinking_levels(settings: Settings) -> Vec<Option<ai.Effort>> {
     let levels: Vec<Option<ai.Effort>> = [.None]
-    if model.starts_with("gpt-4") || model == "chat-latest" { return levels }
-    if !model.ends_with("-pro") { levels.push(.Some(.Low)) }
-    levels.push(.Some(.Medium))
-    levels.push(.Some(.High))
-    if model != "gpt-5.1" { levels.push(.Some(.Xhigh)) }
+    let provider = settings_provider(settings) ?? return levels
+    let model = provider.model(settings.model) ?? return levels
+    for effort in model.efforts { levels.push(.Some(effort)) }
     levels
 }
 
 priv fn effective_thinking(settings: Settings) -> Option<ai.Effort> {
-    if thinking_levels(settings.model).contains(settings.thinking) { settings.thinking } else { .None }
+    if settings.thinking.is_none() { return .None }
+    if thinking_levels(settings).contains(settings.thinking) { settings.thinking } else { .None }
 }
 
 priv fn thinking_name(level: Option<ai.Effort>) -> str {
@@ -159,7 +179,7 @@ priv fn thinking_name(level: Option<ai.Effort>) -> str {
 priv fn thinking_menu(mut app: App) {
     let labels: Vec<str> = []
     let index: u64 = 0
-    for level in thinking_levels(app.settings.model) {
+    for level in thinking_levels(app.settings) {
         if level == app.settings.thinking { index = labels.len() }
         labels.push(thinking_name(level))
     }
@@ -167,7 +187,7 @@ priv fn thinking_menu(mut app: App) {
 }
 
 priv fn select_thinking(mut app: App, index: u64) needs { std.sys.Fs } {
-    let level = thinking_levels(app.settings.model)[index]
+    let level = thinking_levels(app.settings)[index]
     if (try save_preference(app.dir, .Thinking(level))) is .Err(e) {
         line(mut app, "  ! ", "Cannot save thinking level. ${storage_message(e)}")
         return

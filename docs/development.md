@@ -30,6 +30,16 @@ Run `prek install` once from the repository root to run `blood check` and `blood
 
 If Blood warns that it ignores the workspace's `.blood/` directory, move that legacy directory outside the checkout and rerun the hooks. Blood 0.0.23 uses the user cache by default.
 
+## Update the AI model catalog
+
+Use Node.js and a trusted local installation of `@earendil-works/pi-ai` with its dependencies. The current snapshot uses version 1.12.0. From the workspace root, pass the package directory, not its `dist` directory:
+
+```sh
+node scripts/ai-catalog.mjs node_modules/@earendil-works/pi-ai --check
+```
+
+The script reads the installed package's built-in providers and models without calling a provider. Omit `--check` to regenerate [the Blood catalog](../pkg/ai/catalog.blood) and [the model inventory](ai-models.md). Review new API names, credentials and endpoints before accepting a new snapshot. Update the version and counts in [the catalog tests](../pkg/ai/models_tests.blood) and affected documentation. Run the [workspace checks](#check-the-workspace); the tests build requests for every model with dummy credentials.
+
 ## Verify steering in bd
 
 [`agent.Session`](../pkg/agent/) returns pending tools before queued input. `peek_steer()` borrows the next eligible message without removing it. `bd` uses that message to check the request size, then calls `next_named` to record it only after the worker accepts the request. A retry reuses the original input.

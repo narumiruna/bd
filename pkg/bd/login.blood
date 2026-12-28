@@ -3,16 +3,27 @@ namespace bd_app
 priv fn login_menu(mut app: App) {
     if !app.peers.is_empty() { return line(mut app, "  ! ", "Close teammates before changing the login.") }
     app.chat.foreground = .Idle
-    choose(mut app, .Login, "Select authentication method:", [
-        "Sign in with an account",
-        "Sign in with an API key"
-    ], 0)
+    let labels: Vec<str> = ["Sign in with an account  ·  openai-codex", "Sign in with an API key  ·  openai"]
+    for p in ai.providers() {
+        if p.has_chat() && !(p is .OpenAI | .OpenAICodex) { labels.push(p.id()) }
+    }
+    choose(mut app, .Login, "Select authentication method:", move labels, 0)
 }
 
 priv fn begin_login(mut app: App, index: u64) needs { std.sys.Random } {
-    if index == 1 {
+    if index != 0 {
+        app.key_provider = if index == 1 { ai.Provider.OpenAI } else { ai.provider(app.menu.labels[index]) ?? return }
         app.chat.screen = .ApiKey
-        line(mut app, "  login  ", "Enter your OpenAI API key. API usage may incur charges.")
+        let prompt = match app.key_provider {
+            .Azure => "resource-name/API-key"
+            .CloudflareAIGateway => "account-id/gateway-id/API-token"
+            .CloudflareWorkersAI => "account-id/API-token"
+            .AmazonBedrock => "Bedrock bearer token"
+            .GoogleAIUltra => "Google AI Ultra OAuth access token"
+            .GitHubCopilot => "Copilot token"
+            _ => "API key"
+        }
+        line(mut app, "  login  ", "${app.key_provider.id()}: enter your $prompt. API usage may incur charges.")
         return
     }
     let login = ai.begin_login() ?? {
@@ -28,10 +39,16 @@ priv fn begin_login(mut app: App, index: u64) needs { std.sys.Random } {
 }
 
 priv fn signed_in(mut app: App, credential: ai.Credential) -> Outcome needs { std.sys.Fs } {
-    let provider: ai.Provider = if credential is .OAuth { .. } { .OpenAICodex } else { .OpenAI }
+    let provider: ai.Provider = if credential is .OAuth { .. } { .OpenAICodex } else { app.key_provider }
     let model = if provider.id() == app.settings.provider && (try provider.model(app.settings.model)).is_ok() {
         app.settings.model.clone()
-    } else if provider is .OpenAICodex { "gpt-6.3-astra" } else { "gpt-5.4-mini" }
+    } else {
+        match provider {
+            .OpenAICodex => "gpt-6.3-astra"
+            .OpenAI => "gpt-5.4-mini"
+            _ => provider.models()[0].id.clone()
+        }
+    }
     let next = Settings { provider: provider.id(), model, ..app.settings }
     if (try save_login(app.dir, next, credential)) is .Err(e) {
         if e is .LoginUncertain {
@@ -47,8 +64,11 @@ priv fn signed_in(mut app: App, credential: ai.Credential) -> Outcome needs { st
     app.binding = .Some(identity(credential))
     app.settings = move next
     reset_session(mut app)
-    if provider is .OpenAI { line(mut app, "  login  ", "Key saved. The first request will check access.") }
-    else { line(mut app, "  login  ", "Signed in with OpenAI.") }
+    if provider is .OpenAICodex { line(mut app, "  login  ", "Signed in with OpenAI.") }
+    else {
+        line(mut app, "  login  ", "Key saved for ${provider.id()}. The first request will check access.")
+        if provider != .OpenAI { model_menu(mut app) }
+    }
     .Ok
 }
 
@@ -59,7 +79,8 @@ priv fn submit_secret(mut app: App, secret: str) needs { std.sys.Fs, std.sys.Clo
     } else {
         let trace = start_trace(mut app, .Login)
         let credential = ai.Credential.ApiKey { key: secret.clone() }
-        if !secret.starts_with("sk-") || secret.len() <= 3 || (try ai.encode_credential(credential)).is_err() {
+        let invalid_openai = app.key_provider is .OpenAI && (!secret.starts_with("sk-") || secret.len() <= 3)
+        if invalid_openai || (try app.key_provider.check_credential(credential)).is_err() {
             app.chat.foreground = .Error
             line(mut app, "  ! ", "Invalid key format. Try /login again.")
             log_event(mut app, .Finish { trace, outcome: .Provider(.InvalidCredential) })

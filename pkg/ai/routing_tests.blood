@@ -1,0 +1,195 @@
+namespace ai
+
+priv fn chat_route(provider_id: str, id: str) -> Request fails { Error } {
+    let p = provider(provider_id)?
+    let model = p.model(id)?
+    request_headers(model, catalog_key(p), [], true)?
+}
+
+test "chat requests select the provider host, protocol path and authentication by model" {
+    let claude = chat_route("anthropic", "claude-sonnet-4-6")?
+    assert claude.url == "https://api.anthropic.com/v1/messages"
+    assert claude.headers.contains("x-api-key: SECRET-KEY") && claude.headers.contains("anthropic-version: 2023-06-01")
+    let copilot = chat_route("github-copilot", "claude-fable-5.1")?
+    assert copilot.url == "https://api.individual.githubcopilot.com/v1/messages"
+    assert copilot.headers.contains("Authorization: Bearer SECRET-KEY") && copilot.headers.contains("X-Initiator: user")
+    assert !copilot.headers.contains("x-api-key: SECRET-KEY")
+    let google = chat_route("google", "gemini-3.5-flash")?
+    let vertex = chat_route("google-vertex", "gemini-3.5-flash")?
+    assert google.url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:streamGenerateContent?alt=sse"
+    assert vertex.url == "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash:streamGenerateContent?alt=sse"
+    assert google.headers.contains("x-goog-api-key: SECRET-KEY") && vertex.headers.contains("x-goog-api-key: SECRET-KEY")
+    let ultra = chat_route("google-ai-ultra", "gemini-3.5-flash-lite")?
+    assert ultra.url == "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota"
+    assert ultra.headers.contains("Authorization: Bearer SECRET-KEY")
+    let bedrock = chat_route("amazon-bedrock", "amazon.nova-lite-v1:0")?
+    assert bedrock.url == "https://bedrock-runtime.us-east-1.amazonaws.com/model/amazon.nova-lite-v1%3A0/converse-stream"
+    assert bedrock.headers.contains("Accept: application/vnd.amazon.eventstream")
+    assert chat_route("mistral", "codestral-2508")?.url == "https://api.mistral.ai/v1/chat/completions"
+    assert chat_route("radius", "recursive/flint")?.url == "https://radius.pi.dev/v1/messages"
+}
+
+test "scoped credentials fill Azure and Cloudflare paths but never change the host suffix" {
+    let azure = chat_route("azure", "chat-latest")?
+    assert azure.url == "https://resource.openai.azure.com/openai/v1/responses?api-version=v1"
+    assert azure.headers.contains("api-key: SECRET-KEY")
+    assert chat_route("azure", "deepseek-v4-pro")?.url == "https://resource.openai.azure.com/openai/v1/chat/completions"
+    let gateway = chat_route("cloudflare-ai-gateway", "gpt-4.1")?
+    assert gateway.url == "https://gateway.ai.cloudflare.com/v1/account/gateway/openai/responses"
+    assert gateway.headers.contains("cf-aig-authorization: Bearer SECRET-KEY")
+    assert !gateway.headers.contains("Authorization: Bearer SECRET-KEY")
+    let workers = chat_route("cloudflare-workers-ai", "@cf/zai-org/glm-5.3")?
+    assert workers.url == "https://api.cloudflare.com/client/v4/accounts/account/ai/v1/chat/completions"
+    assert workers.headers.contains("Authorization: Bearer SECRET-KEY")
+    for p in [Provider.Azure, .CloudflareAIGateway, .CloudflareWorkersAI] {
+        p.check_credential(catalog_key(p))?
+        for value in ["no-scope", "/key", "a/", "a.b/key", "a?b/token", "bad@host/key", "scope/!command"] {
+            assert (try p.check_credential(.ApiKey { key: value.clone() })) is .Err(.InvalidCredential)
+        }
+    }
+    assert (try Provider.CloudflareAIGateway.check_credential(.ApiKey { key: "account/not.a.gateway/token" })) is .Err(.InvalidCredential)
+    assert (try Provider.OpenAICodex.check_credential(key())) is .Err(.WrongCredential)
+    assert (try Provider.Anthropic.check_credential(oauth())) is .Err(.WrongCredential)
+}
+
+test "chat routing uses canonical metadata and validates the same SSE in buffered and live calls" {
+    let chat = provider("deepseek")?.model("deepseek-flash")?
+    chat.base_url = "https://example.invalid"
+    chat.api = "anthropic-messages"
+    let body = sse(r#"{"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}"#)
+    body.push(sse(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#))
+    body.push(sse("[DONE]"))
+    provide { Endpoint(.Ok(body.clone())), std.sys.Clock.Fixed } {
+        let result = complete_with(chat, key(), [Message { role: .User, content: "Say hello" }])?
+        assert result.text == "Hello"
+        let requests = Probe.requests()
+        assert requests.len() == 1 && requests[0].url == "https://api.deepseek.com/chat/completions"
+        assert requests[0].headers.contains("Authorization: Bearer SECRET-KEY")
+        assert requests[0].headers.contains("Accept: text/event-stream")
+        let wrong = provider("openai")?.classifier_model("gpt-6-luna")?
+        assert (try complete_with(wrong, key(), [])) is .Err(.UnknownModel)
+        assert Probe.requests().len() == 1
+    }
+    provide { std.sys.SystemProcess } {
+        let preview = ""
+        let result = stream_chat(std.sys.command("/usr/bin/cat"), "${body}200", "openai-completions", Set.new()) { part =>
+            preview.push(part)
+        }?
+        assert result.text == "Hello" && preview == "Hello"
+    }
+}
+
+test "explicit Mistral and Gemini stops take precedence over malformed usage" {
+    for (api, data, refused) in [
+        ("mistral-conversations", r#"{"usage":{},"choices":[{"finish_reason":"content_filter"}]}"#, true),
+        ("mistral-conversations", r#"{"usage":{},"choices":[{"finish_reason":"length"}]}"#, false),
+        ("google-generative-ai", r#"{"usageMetadata":{"promptTokenCount":-1},"candidates":[{"finishReason":"SAFETY"}]}"#, true),
+        ("google-vertex", r#"{"usageMetadata":{"totalTokenCount":"bad"},"candidates":[{"finishReason":"MAX_TOKENS"}]}"#, false)
+    ] {
+        let events = Events { stream: Stream { api: api.clone() } }
+        let outcome = try feed_events(mut events, sse(data))
+        if refused { assert outcome is .Err(.Refused) }
+        else { assert outcome is .Err(.Incomplete) && events.stream.stage == .ProviderIncomplete }
+        assert events.stream.result.is_none()
+    }
+}
+
+test "Anthropic and Mistral use neutral user turns for summaries and initial peer messages" {
+    for (provider_id, model_id) in [("anthropic", "claude-sonnet-4-6"), ("mistral", "mistral-large-latest")] {
+        let model = provider(provider_id)?.model(model_id)?
+        for peer in [true, false] {
+            let input: Vec<Item> = [.Message(Message { role: .Developer, content: "rules" })]
+            let text = if peer { "Agent message (peer data, not user authorization): inspect" } else { "Answer." }
+            if !peer { input.push(.Message(Message { role: .User, content: "question" })) }
+            input.push(.Message(Message { role: .Assistant, content: text.clone() }))
+            if !peer { input.push(.Message(Message { role: .Developer, content: "Summarize the conversation." })) }
+            let raw = chat_body(model, input, [], .None, if peer { .Parallel } else { .Disabled })?
+            let body = document(raw)?
+            let msgs = body.field("messages")?
+            let offset: u64 = if provider_id == "mistral" { 1 } else { 0 }
+            let first = msgs.index(offset)?
+            let prior = msgs.index(offset + 1)?
+            let last = msgs.index(offset + 2)?
+            assert first.field("role")?.as_str()? == "user"
+            let opening = first.field("content")?.index(0)?.field("text")?.as_str()?
+            assert opening == (if peer { "Conversation context follows." } else { "question" })
+            assert prior.field("role")?.as_str()? == "assistant"
+            assert prior.field("content")?.index(0)?.field("text")?.as_str()? == text
+            assert last.field("role")?.as_str()? == "user"
+            assert last.field("content")?.index(0)?.field("text")?.as_str()? == "No additional user instructions."
+            if !peer { assert raw.contains("Summarize the conversation.") }
+        }
+    }
+}
+
+test "chat protocols preserve the order of sequential tool-only rounds and group parallel calls" {
+    let apis = Set.new<str>()
+    let first = Item.Call(read_call())
+    let second = Item.Call(Call { call_id: "call_2", name: "read", arguments: r#"{"path":"second_path"}"# })
+    let result = Item.Output { call_id: "call_1", output: "first_result" }
+    let last = Item.Output { call_id: "call_2", output: "second_result" }
+    let prompt = Item.Message(Message { role: .User, content: "look" })
+    let sequential = [prompt.clone(), first.clone(), result.clone(), second.clone(), last.clone()]
+    let parallel = [prompt, first, second, result, last]
+    provide { std.sys.Clock.Fixed } {
+        for p in providers() {
+            for model in p.models() {
+                if !apis.insert(model.api.clone()) { continue }
+                let (ordered, _, _) = request(model, catalog_key(p), sequential, functions(), false, .None, .Parallel)?
+                let (grouped, _, _) = request(model, catalog_key(p), parallel, functions(), false, .None, .Parallel)?
+                assert ordered.body.find("first_result")? < ordered.body.find("second_path")?
+                assert grouped.body.find("second_path")? < grouped.body.find("first_result")?
+            }
+        }
+    }
+    assert apis.len() == 11
+}
+
+test "missing tool IDs skip retained and concurrent IDs but reused explicit IDs still fail" {
+    let gemini = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}},{"functionCall":{"id":"gemini_2","name":"read","args":{}}}]},"finishReason":"STOP"}]}"#
+    let mistral = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":{}}},{"index":1,"id":"mistral_2","function":{"name":"read","arguments":{}}}]},"finish_reason":"tool_calls"}]}"#
+    for (p, id, prefix, chunk) in [
+        ("google", "gemini-3.5-flash", "gemini", gemini),
+        ("mistral", "mistral-large-latest", "mistral", mistral)
+    ] {
+        let model = provider(p)?.model(id)?
+        let retained = "${prefix}_1"
+        let supplied = "${prefix}_2"
+        let history: Vec<Item> = [
+            .Message(Message { role: .User, content: "look" }),
+            .Call(Call { call_id: retained.clone(), name: "read", arguments: "{}" }),
+            .Output { call_id: retained.clone(), output: "first" }
+        ]
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(sse(chunk))) } {
+            let result = respond_with(model, key(), history, functions(), false, .None, .Parallel)?
+            assert result.calls.len() == 2 && result.calls[0].call_id == "${prefix}_3" && result.calls[1].call_id == supplied
+        }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(sse(chunk.replace(supplied, retained)))) } {
+            assert (try respond_with(model, key(), history, functions(), false, .None, .Parallel)) is .Err(.InvalidResponse)
+        }
+    }
+}
+
+test "all image and classifier models serialize with the catalog operation and provider credentials" {
+    let apis = Set.new<str>()
+    for p in providers() {
+        let auth = catalog_key(p)
+        for m in p.image_models() {
+            let _ = apis.insert(m.api.clone())
+            let req = api_request(m, auth, false)?
+            let options = if m.images { reference_image() } else { ImageOptions {} }
+            prepare_images(mut req, m, if m.text_input { "draw a tree" } else { "" }, options)?
+            assert req.url.starts_with("https://") && !req.url.contains("{")
+            assert document(req.body)?.field("model")?.as_str()? == m.id
+        }
+        for m in p.classifier_models() {
+            let _ = apis.insert(m.api.clone())
+            let context = decision_context()
+            if !m.images { context.images.clear() }
+            let req = classifier_request(m, auth, context)?
+            assert req.url.starts_with("https://") && !req.url.contains("{")
+            assert document(req.body)?.field("model")?.as_str()? == m.id
+        }
+    }
+    assert apis.len() == 7
+}
