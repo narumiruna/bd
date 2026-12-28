@@ -1,252 +1,80 @@
 namespace codemode.host
 
-priv fn example_guest(code: str) -> ai.Call {
-    ai.Call { name: "codemode", call_id: "guest", arguments: "{\"language\":\"blood\",\"code\":${std.json.encode(code)}}" }
-}
-
-test "CodeMode validates the guest language, source limit and approval mode" {
-    assert tool(.Auto).description.contains("approved: bool")
-    assert !tool(.Yolo).description.contains("approved: bool")
-    assert guest_source(example_guest("${std.text.repeat("三", 5461)}x"), .Auto) is .Some(s) && s.auto
-    assert guest_source(example_guest(std.text.repeat("x", CODEMODE_BYTES + 1)), .Yolo).is_none()
-    assert guest_source(example_guest("\u{0}"), .Auto).is_none() && guest_source(example_guest(" "), .Auto).is_none()
-    let forged = example_guest("return 0")
-    forged.arguments = r#"{"language":"wat","code":"forged"}"#
-    assert guest_source(forged, .Yolo).is_none()
-    provide { std.sys.Host } {
-        std.r#test.with_temp_dir("bd-guest-language") { root =>
-            let project = std.sys.Fs.open(root, .Read)?
-            defer std.sys.Fs.close_quiet(move project)
-            let channel = event_channel()
-            defer std.sync.Channel.release(move channel)
-            let result = run(forged, .Auto, project, root, channel) { true }
-            assert result.status == .Error && result.output.contains("requires language blood")
-            assert channel.try_recv().is_err()
-        }?
-    }
-}
-
-test "runner calls are strictly sequential and cannot substitute tools, roles or approval fields" {
-    let run = GuestRun { approval: .Auto, deadline: 1 }
-    let valid = r#"{"op":"call","id":1,"name":"bash","args":{"command":"true","reason":"check","risk":"low","approved":false}}"#
-    assert guest_message("$valid\n", run) is .Some(.Call(c)) && c.call_id == "1"
+test "runner calls are strictly sequential and keep the original arguments" {
+    let run = GuestRun { deadline: 1 }
+    let args = r#"{"value":[1, 2],"value":false}"#
+    let valid = "{\"op\":\"call\",\"id\":1,\"name\":\"opaque\",\"args\":$args}"
+    assert guest_message("$valid\n", run) is .Some(.Call(c)) && c.id == 1 && c.name == "opaque" && c.args_json == args
     for bad in [
         valid.replace("\"id\":1", "\"id\":2")
         valid.replace("\"id\":1", "\"id\":1,\"id\":1")
         valid.replace("\"id\":1", "\"id\":1,\"role\":\"Main\"")
-        valid.replace("false", "\"true\"")
-        valid.replace(",\"approved\":false", "")
-        valid.replace("low", "minimal")
-        valid.replace("check", " ")
-        valid.replace("bash", "agent_spawn")
-        valid.replace("bash", "codemode")
         "$valid\n$valid"
-        r#"{"op":"call","id":1,"name":"edit","args":{"path":"f","old_text":"a","new_text":"b"}}"#
-        r#"{"op":"call","id":1,"name":"read","args":{"path":"f","offset":0}}"#
         r#"{"op":"done","output":"a","output":"b"}"#
     ] { assert guest_message(bad, run).is_none() }
+    assert guest_message("{\"op\":\"done\",\"output\":\"${std.text.repeat("x", MAX_BYTES + 1)}\"}", run).is_none()
     let skipped = r#"{"op":"skipped","output":""}"#
     assert guest_message(skipped, run).is_none()
     run.calls = 1
     run.last = .Skipped
-    assert guest_message(skipped, run) is .Some(.Skipped)
-    assert guest_message(r#"{"op":"error","output":"guest exit 1"}"#, run) is .Some(.Error(_))
+    assert guest_message(skipped, run) is .Some(.Finish(.Skipped))
+    assert guest_message(r#"{"op":"error","output":"guest exit 1"}"#, run) is .Some(.Finish(.Error(_)))
     assert guest_message(valid, run).is_none()
-    run.calls = CODEMODE_CALLS - 1
+    run.calls = MAX_CALLS - 1
     assert guest_message(valid.replace(":1,", ":32,"), run).is_some()
     run.calls += 1
     assert guest_message(valid.replace(":1,", ":33,"), run).is_none()
     run.calls = 0
-    run.approval = .Yolo
-    assert guest_message(valid, run).is_none()
-    assert guest_message(r#"{"op":"done","output":""}"#, run) is .Some(.Done(""))
+    assert guest_message(r#"{"op":"done","output":""}"#, run) is .Some(.Finish(.Done("")))
 }
 
-priv fn inner_call(name: str, args: str) -> ai.Call {
-    ai.Call { name: name.clone(), call_id: "1", arguments: args.clone() }
-}
-
-test "CodeMode preserves structured read status and uses the project descriptor without skill grants" {
-    provide { std.sys.Host } {
-        std.r#test.with_temp_dir("bd-guest-read") { root =>
-            let project = std.sys.Fs.open(root, .Read)?
-            defer std.sys.Fs.close_quiet(move project)
-            let events = event_channel()
-            defer std.sync.Channel.release(move events)
-            let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + TIMEOUT_NS }
-            let body = "Error: literal\n${std.text.repeat("三", 500)}\n"
-            let read = inner_call("read", r#"{"path":"f","offset":null,"limit":null}"#)
-            assert guest_action(mut run, read, project, "$root/.bd", events).status == .Error && !run.failed
-            std.sys.write_text("$root/f", body)?
-            let result = guest_action(mut run, read, project, "$root/.bd", events)
-            assert result.status == .Ok && !result.truncated && result.output == body
-            let first = inner_call("read", r#"{"path":"f","offset":1,"limit":1}"#)
-            assert guest_action(mut run, first, project, "$root/.bd", events).output == "Lines 1–1 of 2\nError: literal\n"
-            for large in [std.text.repeat("x\n", 2001), std.text.repeat("三", 18000)] {
-                std.sys.write_text("$root/f", large)?
-                let page = guest_action(mut run, read, project, "$root/.bd", events)
-                assert page.status == .Ok && page.truncated && page.output.len() <= 51200
-            }
-            std.sys.Fs.write("$root/f", std.enc.base64_decode_vec("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", .Standard)?)?
-            let image = guest_action(mut run, read, project, "$root/.bd", events)
-            assert image.image.is_none() && image.status == .Error && image.output.contains("text only") && !run.failed
-        }?
-    }
-}
-
-test "CodeMode reports ordered activity and stops later actions after failure" {
-    provide { std.sys.Host } {
-        std.r#test.with_temp_dir("bd-guest-actions") { root =>
-            let project = std.sys.Fs.open(root, .Read)?
-            defer std.sys.Fs.close_quiet(move project)
-            let events = event_channel()
-            defer std.sync.Channel.release(move events)
-            let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + TIMEOUT_NS }
-            let dir = "$root/.bd"
-            let skip = inner_call("bash", r#"{"command":"touch skipped","reason":"not needed","risk":"low","approved":false}"#)
-            assert guest_action(mut run, skip, project, dir, events).status == .Skipped && !run.failed
-            let bash = inner_call("bash", r#"{"command":"printf private; printf message >&2; touch ran","reason":"check","risk":"low","approved":true}"#)
-            let shell = guest_action(mut run, bash, project, dir, events)
-            assert shell.status == .Ok && shell.output.contains("privatemessage") && std.sys.Fs.exists("$root/ran")?
-            assert !std.sys.Fs.exists("$root/skipped")?
-            let write = inner_call("write", r#"{"path":"out/f","content":"one two"}"#)
-            let edit = inner_call("edit", r#"{"path":"out/f","edits":[{"old_text":"one","new_text":"two"},{"old_text":"two","new_text":"three"}]}"#)
-            assert guest_action(mut run, write, project, dir, events).status == .Ok
-            assert guest_action(mut run, edit, project, dir, events).status == .Ok
-            assert guest_action(mut run, edit, project, dir, events).status == .Error && run.failed
-            assert guest_action(mut run, write, project, dir, events).status == .Skipped
-            let read = inner_call("read", r#"{"path":"out/f"}"#)
-            assert guest_action(mut run, read, project, dir, events).output == "two three" && run.failed
-            for (expected, status) in [("bash", coding_agent.ToolStatus.Skipped), ("bash", .Ok), ("write", .Ok),
-                ("edit", .Ok), ("edit", .Error), ("write", .Skipped), ("read", .Ok)] {
-                assert events.try_recv() is .Ok(.Start { call, approval: .Auto }) && call.name == expected
-                assert events.try_recv() is .Ok(.Finish { status: actual, truncated: false }) && actual == status
-            }
-            assert events.try_recv().is_err()
-            let fresh = GuestRun { approval: .Yolo, deadline: run.deadline }
-            let empty = inner_call("write", r#"{"path":"out/f","content":""}"#)
-            assert guest_action(mut fresh, empty, project, dir, events).status == .Ok && std.sys.Fs.read_text("$root/out/f")?.is_empty()
-        }?
-    }
-}
-
-test "all CodeMode file tools reject paths outside the project and protected entries" {
-    provide { std.sys.Host } {
-        std.r#test.with_temp_dir("bd-guest-paths") { base =>
-            let root = "$base/project"
-            std.sys.Fs.create_dir(root)?
-            std.sys.Fs.create_dir("$root/.bd")?
-            std.sys.write_text("$root/.bd/private", "original")?
-            std.sys.write_text("$base/outside", "original")?
-            std.sys.Fs.symlink("$base/outside", "$root/link")?
-            let project = std.sys.Fs.open(root, .Read)?
-            defer std.sys.Fs.close_quiet(move project)
-            let events = event_channel()
-            defer std.sync.Channel.release(move events)
-            for path in ["../outside", "$base/outside", "link", ".bd/private"] {
-                let calls = [
-                    inner_call("read", "{\"path\":\"$path\"}")
-                    inner_call("write", "{\"path\":\"$path\",\"content\":\"bad\"}")
-                    inner_call("edit", "{\"path\":\"$path\",\"edits\":[{\"old_text\":\"original\",\"new_text\":\"bad\"}]}")
-                ]
-                for call in calls {
-                    let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + TIMEOUT_NS }
-                    assert guest_action(mut run, call, project, "$root/.bd", events).status == .Error
-                }
-            }
-            assert std.sys.Fs.read_text("$base/outside")? == "original"
-            assert std.sys.Fs.read_text("$root/.bd/private")? == "original"
-        }?
-    }
-}
-
-test "CodeMode uses direct Bash output, truncation, stdin, directory and exit status" {
-    provide { std.sys.Host } {
-        std.r#test.with_temp_dir("bd-guest-shell") { root =>
-            let project = std.sys.Fs.open(root, .Read)?
-            defer std.sys.Fs.close_quiet(move project)
-            let events = event_channel()
-            defer std.sync.Channel.release(move events)
-            for command in ["pwd; if read -r x; then exit 2; fi; printf err >&2", "printf '%060000d' 1", "printf error >&2; exit 7"] {
-                let call = inner_call("bash", "{\"command\":${std.json.encode(command)}}")
-                let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + TIMEOUT_NS }
-                let direct = run.approval.run(call, project, "$root/.bd")
-                let inner = guest_action(mut run, call, project, "$root/.bd", events)
-                assert inner.status == direct.status && inner.truncated == direct.truncated && inner.output == direct.output
-                assert run.failed == (direct.status == .Error)
-            }
-        }?
-    }
+priv fn fixture_command(body: str) -> std.sys.Command {
+    let cmd = std.sys.argv_command(["/bin/bash", "-c", "read -r source; $body"])
+    cmd.timeout_ns = 3_000_000_000
+    cmd
 }
 
 test "the private channel cannot replay a completed action on duplicate ID or disconnect" {
     provide { std.sys.Host } {
-        std.r#test.with_temp_dir("bd-guest-once") { root =>
-            let project = std.sys.Fs.open(root, .Read)?
-            defer std.sys.Fs.close_quiet(move project)
-            let events = event_channel()
-            defer std.sync.Channel.release(move events)
-            let dir = "$root/.bd"
-            std.sys.Fs.create_dir_mode(dir, 0o700)?
-            let request = r#"{"op":"call","id":1,"name":"bash","args":{"command":"printf x >> count"}}"#
-            for again in ["", "echo '$request'"] {
-                std.sys.write_text("$root/count", "")?
-                let cmd = std.sys.argv_command(["/bin/bash", "-c", "read -r source; echo '$request'; read -r reply; $again"])
-                cmd.timeout_ns = 3_000_000_000
-                let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-                let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + 3_000_000_000 }
-                let source = GuestSource { code: "fixture", auto: false }
-                let result: Option<coding_agent.ToolResult> = try guest_exchange(mut run, mut child, source, project, dir, events) { true }
-                child.abort()
-                assert result.is_none() && run.calls == 1
-                assert std.sys.Fs.read_text("$root/count")? == "x"
+        let request = r#"{"op":"call","id":1,"name":"opaque","args":{}}"#
+        let source = Source { code: "fixture", auto: false }
+        for again in ["", "echo '$request'"] {
+            let cmd = fixture_command("echo '$request'; read -r reply; $again")
+            let calls: u64 = 0
+            let outcome = run_command(cmd, source) { call, deadline =>
+                calls += 1
+                assert call.name == "opaque" && deadline > std.sys.Clock.now()
+                .Ok(Reply { status: .Ok, output: "first" })
             }
-        }?
+            assert outcome is .Aborted(_) && calls == 1
+        }
     }
 }
 
-test "CodeMode stops between calls if the configuration directory is replaced" {
+test "the host bounds replies and requires a clean runner exit" {
     provide { std.sys.Host } {
-        std.r#test.with_temp_dir("bd-guest-config") { root =>
-            let project = std.sys.Fs.open(root, .Read)?
-            defer std.sys.Fs.close_quiet(move project)
-            let path = "$root/.bd"
-            std.sys.Fs.create_dir_mode(path, 0o700)?
-            let pin = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-            defer std.sys.Fs.close_quiet(move pin)
-            let dir = "${coding_agent.fd_path(pin)?}/."
-            let id = std.sys.Fs.stat_fd(pin)?.file_id()
-            let events = event_channel()
-            defer std.sync.Channel.release(move events)
-            let swap = r#"{"op":"call","id":1,"name":"bash","args":{"command":"mv .bd retired && mkdir -m 700 .bd"}}"#
-            let write = r#"{"op":"call","id":2,"name":"write","args":{"path":".bd/marker","content":"unexpected"}}"#
-            let cmd = std.sys.argv_command(["/bin/bash", "-c", "read -r source; echo '$swap'; read -r reply; echo '$write'; read -r reply"])
-            cmd.timeout_ns = 3_000_000_000
-            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-            let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + 3_000_000_000 }
-            let source = GuestSource { code: "fixture", auto: false }
-            let result: Option<coding_agent.ToolResult> = try guest_exchange(mut run, mut child, source, project, dir, events) {
-                (try std.sys.Fs.lstat(path)) is .Ok(current) && current.file_id() == id
+        let source = Source { code: "fixture", auto: true }
+        let single = r#"echo '{"op":"call","id":1,"name":"opaque","args":{}}'; read -r reply"#
+        let done = r#"echo '{"op":"done","output":"ok"}'"#
+        for (body, expected) in [
+            ("$single; $done", "reply too large")
+            ("$done; exit 1", "invalid runner exit")
+            ("$done; echo extra >&2", "invalid runner exit")
+            ("printf '%0262146d' 1", "runner message too large")
+        ] {
+            let result = run_command(fixture_command(body), source) { _, _ =>
+                .Ok(Reply { status: .Ok, output: std.text.repeat("x", 327680) })
             }
-            child.abort()
-            assert result.is_none() && std.sys.Fs.exists("$root/retired")? && std.sys.Fs.exists(path)?
-            assert !std.sys.Fs.exists("$path/marker")? && run.calls == 1
-        }?
-    }
-}
-
-test "CodeMode bounds Bash by the remaining time and stops dispatch at the deadline" {
-    provide { std.sys.Host } {
-        std.r#test.with_temp_dir("bd-guest-budget") { root =>
-            let project = std.sys.Fs.open(root, .Read)?
-            defer std.sys.Fs.close_quiet(move project)
-            let events = event_channel()
-            defer std.sync.Channel.release(move events)
-            let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + 200_000_000 }
-            let wait = inner_call("bash", r#"{"command":"sleep 10; touch late"}"#)
-            let result = guest_action(mut run, wait, project, root, events)
-            assert result.status == .Error && result.output.contains("timed out") && run.failed
-            assert (try guest_budget(run)).is_err() && !std.sys.Fs.exists("$root/late")?
-        }?
+            assert result is .Aborted(reason) && reason == expected
+        }
+        let timed = fixture_command("exec sleep 5")
+        timed.timeout_ns = 100_000_000
+        let expired = run_command(timed, source) { _, _ => .Err("unexpected dispatch") }
+        assert expired is .Aborted("timed out")
+        let request = fixture_command("$single; $done")
+        let stopped = run_command(request, source) { _, _ => .Err("stopped") }
+        assert stopped is .Aborted("stopped")
+        let ok = run_command(request, source) { _, _ => .Ok(Reply { status: .Ok, output: "text" }) }
+        assert ok is .Done("ok")
     }
 }

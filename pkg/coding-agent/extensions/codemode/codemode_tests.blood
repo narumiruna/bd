@@ -1,0 +1,223 @@
+namespace coding_agent
+
+priv fn example_guest(code: str) -> ai.Call {
+    ai.Call { name: "codemode", call_id: "guest", arguments: "{\"language\":\"blood\",\"code\":${std.json.encode(code)}}" }
+}
+
+test "CodeMode validates the guest language, source limit and approval mode" {
+    assert codemode_tool(.Auto).description.contains("approved: bool")
+    assert !codemode_tool(.Yolo).description.contains("approved: bool")
+    assert guest_source(example_guest("${std.text.repeat("三", 5461)}x"), .Auto) is .Some(s) && s.auto
+    assert guest_source(example_guest(std.text.repeat("x", codemode.host.MAX_BYTES + 1)), .Yolo).is_none()
+    assert guest_source(example_guest("\u{0}"), .Auto).is_none() && guest_source(example_guest(" "), .Auto).is_none()
+    let forged = example_guest("return 0")
+    forged.arguments = r#"{"language":"wat","code":"forged"}"#
+    assert guest_source(forged, .Yolo).is_none()
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-guest-language") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let channel = codemode_events()
+            defer std.sync.Channel.release(move channel)
+            let result = run_codemode(forged, .Auto, project, root, channel) { true }
+            assert result.status == .Error && result.output.contains("requires language blood")
+            assert channel.try_recv().is_err()
+        }?
+    }
+}
+
+test "the CodeMode adapter rejects substituted tools, roles and approval fields" {
+    let valid = r#"{"command":"true","reason":"check","risk":"low","approved":false}"#
+    let request = codemode.host.Call { name: "bash", id: 1, args_json: valid.clone() }
+    assert guest_call(request, .Auto) is .Some(c) && c.call_id == "1"
+    assert guest_call(request, .Yolo).is_none()
+    for bad in [
+        valid.replace("false", "\"true\"")
+        valid.replace(",\"approved\":false", "")
+        valid.replace("low", "minimal")
+        valid.replace("check", " ")
+        valid.replace("\"approved\":false", "\"approved\":true,\"approved\":false")
+        valid.replace("\"approved\":false", "\"approved\":false,\"role\":\"Main\"")
+    ] {
+        request.args_json = bad.clone()
+        assert guest_call(request, .Auto).is_none()
+    }
+    for (name, args) in [
+        ("agent_spawn", "{}"), ("agent_list", "{}"), ("codemode", "{}"), ("opaque", "{}")
+        ("edit", r#"{"path":"f","old_text":"a","new_text":"b"}"#)
+        ("read", r#"{"path":"f","offset":0}"#)
+    ] {
+        assert guest_call(codemode.host.Call { name: name.clone(), id: 1, args_json: args.clone() }, .Auto).is_none()
+    }
+}
+
+priv fn inner_call(name: str, args: str) -> ai.Call {
+    ai.Call { name: name.clone(), call_id: "1", arguments: args.clone() }
+}
+
+test "CodeMode preserves structured read status and uses the project descriptor without skill grants" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-guest-read") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + CODEMODE_TIMEOUT_NS }
+            let body = "Error: literal\n${std.text.repeat("三", 500)}\n"
+            let read = inner_call("read", r#"{"path":"f","offset":null,"limit":null}"#)
+            assert guest_action(mut run, read, project, "$root/.bd", events).status == .Error && !run.failed
+            std.sys.write_text("$root/f", body)?
+            let result = guest_action(mut run, read, project, "$root/.bd", events)
+            assert result.status == .Ok && !result.truncated && result.output == body
+            let first = inner_call("read", r#"{"path":"f","offset":1,"limit":1}"#)
+            assert guest_action(mut run, first, project, "$root/.bd", events).output == "Lines 1–1 of 2\nError: literal\n"
+            for large in [std.text.repeat("x\n", 2001), std.text.repeat("三", 18000)] {
+                std.sys.write_text("$root/f", large)?
+                let page = guest_action(mut run, read, project, "$root/.bd", events)
+                assert page.status == .Ok && page.truncated && page.output.len() <= 51200
+            }
+            std.sys.Fs.write("$root/f", std.enc.base64_decode_vec("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", .Standard)?)?
+            let image = guest_action(mut run, read, project, "$root/.bd", events)
+            assert image.image.is_none() && image.status == .Error && image.output.contains("text only") && !run.failed
+        }?
+    }
+}
+
+test "CodeMode reports ordered activity and stops later actions after failure" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-guest-actions") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + CODEMODE_TIMEOUT_NS }
+            let dir = "$root/.bd"
+            let skip = inner_call("bash", r#"{"command":"touch skipped","reason":"not needed","risk":"low","approved":false}"#)
+            assert guest_action(mut run, skip, project, dir, events).status == .Skipped && !run.failed
+            let bash = inner_call("bash", r#"{"command":"printf private; printf message >&2; touch ran","reason":"check","risk":"low","approved":true}"#)
+            let shell = guest_action(mut run, bash, project, dir, events)
+            assert shell.status == .Ok && shell.output.contains("privatemessage") && std.sys.Fs.exists("$root/ran")?
+            assert !std.sys.Fs.exists("$root/skipped")?
+            let write = inner_call("write", r#"{"path":"out/f","content":"one two"}"#)
+            let edit = inner_call("edit", r#"{"path":"out/f","edits":[{"old_text":"one","new_text":"two"},{"old_text":"two","new_text":"three"}]}"#)
+            assert guest_action(mut run, write, project, dir, events).status == .Ok
+            assert guest_action(mut run, edit, project, dir, events).status == .Ok
+            assert guest_action(mut run, edit, project, dir, events).status == .Error && run.failed
+            assert guest_action(mut run, write, project, dir, events).status == .Skipped
+            let read = inner_call("read", r#"{"path":"out/f"}"#)
+            assert guest_action(mut run, read, project, dir, events).output == "two three" && run.failed
+            for (expected, status) in [("bash", ToolStatus.Skipped), ("bash", .Ok), ("write", .Ok),
+                ("edit", .Ok), ("edit", .Error), ("write", .Skipped), ("read", .Ok)] {
+                assert events.try_recv() is .Ok(.Start { call, approval: .Auto }) && call.name == expected
+                assert events.try_recv() is .Ok(.Finish { status: actual, truncated: false }) && actual == status
+            }
+            assert events.try_recv().is_err()
+            let fresh = GuestRun { approval: .Yolo, deadline: run.deadline }
+            let empty = inner_call("write", r#"{"path":"out/f","content":""}"#)
+            assert guest_action(mut fresh, empty, project, dir, events).status == .Ok && std.sys.Fs.read_text("$root/out/f")?.is_empty()
+        }?
+    }
+}
+
+test "all CodeMode file tools reject paths outside the project and protected entries" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-guest-paths") { base =>
+            let root = "$base/project"
+            std.sys.Fs.create_dir(root)?
+            std.sys.Fs.create_dir("$root/.bd")?
+            std.sys.write_text("$root/.bd/private", "original")?
+            std.sys.write_text("$base/outside", "original")?
+            std.sys.Fs.symlink("$base/outside", "$root/link")?
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            for path in ["../outside", "$base/outside", "link", ".bd/private"] {
+                let calls = [
+                    inner_call("read", "{\"path\":\"$path\"}")
+                    inner_call("write", "{\"path\":\"$path\",\"content\":\"bad\"}")
+                    inner_call("edit", "{\"path\":\"$path\",\"edits\":[{\"old_text\":\"original\",\"new_text\":\"bad\"}]}")
+                ]
+                for call in calls {
+                    let run = GuestRun { approval: .Auto, deadline: std.sys.Clock.now() + CODEMODE_TIMEOUT_NS }
+                    assert guest_action(mut run, call, project, "$root/.bd", events).status == .Error
+                }
+            }
+            assert std.sys.Fs.read_text("$base/outside")? == "original"
+            assert std.sys.Fs.read_text("$root/.bd/private")? == "original"
+        }?
+    }
+}
+
+test "CodeMode uses direct Bash output, truncation, stdin, directory and exit status" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-guest-shell") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            for command in ["pwd; if read -r x; then exit 2; fi; printf err >&2", "printf '%060000d' 1", "printf error >&2; exit 7"] {
+                let call = inner_call("bash", "{\"command\":${std.json.encode(command)}}")
+                let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + CODEMODE_TIMEOUT_NS }
+                let direct = run.approval.run(call, project, "$root/.bd")
+                let inner = guest_action(mut run, call, project, "$root/.bd", events)
+                assert inner.status == direct.status && inner.truncated == direct.truncated && inner.output == direct.output
+                assert run.failed == (direct.status == .Error)
+            }
+        }?
+    }
+}
+
+test "CodeMode stops between calls if the configuration directory is replaced" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-guest-config") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let path = "$root/.bd"
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            let pin = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move pin)
+            let dir = "${fd_path(pin)?}/."
+            let id = std.sys.Fs.stat_fd(pin)?.file_id()
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let swap = codemode.host.Call { id: 1, name: "bash", args_json: r#"{"command":"mv .bd retired && mkdir -m 700 .bd"}"# }
+            let write = codemode.host.Call { id: 2, name: "write", args_json: r#"{"path":"marker","content":"unexpected"}"# }
+            let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + 3_000_000_000 }
+            let first = dispatch_guest(mut run, swap, project, dir, events) {
+                (try std.sys.Fs.lstat(path)) is .Ok(current) && current.file_id() == id
+            }
+            assert first is .Ok(reply) && reply.status == .Ok
+            let second = dispatch_guest(mut run, write, project, dir, events) {
+                (try std.sys.Fs.lstat(path)) is .Ok(current) && current.file_id() == id
+            }
+            assert second is .Err("configuration directory changed")
+            assert std.sys.Fs.exists("$root/retired")? && std.sys.Fs.exists(path)?
+            assert !std.sys.Fs.exists("$root/marker")? && events.len() == 2
+        }?
+    }
+}
+
+test "CodeMode cannot hide a failed action with done, skipped or guest error" {
+    assert guest_result(.Done("masked"), true).status == .Error
+    assert guest_result(.Skipped, true).status == .Error
+    assert guest_result(.Error("masked"), true).output.contains("an action failed")
+    assert guest_result(.Skipped, false).status == .Skipped
+    assert guest_result(.Done("ok"), false).output == "ok"
+}
+
+test "CodeMode bounds Bash by the remaining time and stops dispatch at the deadline" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-guest-budget") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let run = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + 200_000_000 }
+            let wait = inner_call("bash", r#"{"command":"sleep 10; touch late"}"#)
+            let result = guest_action(mut run, wait, project, root, events)
+            assert result.status == .Error && result.output.contains("timed out") && run.failed
+            assert std.sys.Clock.now() >= run.deadline && !std.sys.Fs.exists("$root/late")?
+        }?
+    }
+}

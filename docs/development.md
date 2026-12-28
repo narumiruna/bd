@@ -4,7 +4,7 @@
 
 [CodeMode](../pkg/codemode/) has three parts:
 
-- [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It defines the optional `bd` tool, probes the runner, validates [guest requests](codemode.md#guest-abi-v1) and dispatches project tools. `bd` selects Main, checks the configuration directory before each call and displays activity.
+- [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It probes and starts the runner, validates the private protocol, enforces the deadline and passes each call to the application. The [CodeMode integration](../pkg/coding-agent/extensions/codemode/) defines the optional `bd` tool, checks [guest requests](codemode.md#guest-abi-v1) and dispatches project tools. `bd` restricts the tool to Main, checks the configuration directory before each call and displays activity.
 - [`runtime/`](../pkg/codemode/runtime/) contains the installer, compiler adapter, guest bindings and Wasmtime runner.
 - The [`codemode` package](../pkg/codemode/package.blood) at the directory root is the standalone interpreter. It requires no capabilities. [`cmd/codemode`](../cmd/codemode/) implements the worker's JSON Lines protocol without depending on `codemode.host` or the optional runtime.
 
