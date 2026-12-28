@@ -17,10 +17,13 @@ priv fn valid_session_id(id: str) -> bool {
 
 priv fn chat_by_id(app: App, id: str) -> SavedChat needs { std.sys.Fs } fails { StorageError } {
     if !valid_session_id(id) { fail .StorageUnavailable }
+    saved_chat(app, "$id.jsonl")?
+}
+
+priv fn saved_chat(app: App, move name: str) -> SavedChat needs { std.sys.Fs } fails { StorageError } {
     check_config(app)?
     let dir = lock_dir("${app.dir}/sessions", .SharedNonBlocking)?
     defer std.sys.Fs.close_quiet(move dir)
-    let name = "$id.jsonl"
     let st = std.sys.Fs.lstat("${directory_path(dir)?}/$name") ?? fail .StorageUnavailable
     check_private(st)?
     if st.len == 0 || st.len > SESSION_LIMIT { fail .StorageUnavailable }
@@ -151,7 +154,7 @@ priv struct Recovery {
     followups: std.VecDeque<u64> = std.VecDeque.new()
 }
 
-priv fn load_chat(app: App, chat: SavedChat, mut recovery: Recovery) -> (agent.Session, u64) needs { std.sys.Fs } fails { StorageError } {
+priv fn read_journal(app: App, chat: SavedChat) -> str needs { std.sys.Fs } fails { StorageError } {
     check_config(app)?
     let dir = lock_dir("${app.dir}/sessions", .SharedNonBlocking)?
     defer std.sys.Fs.close_quiet(move dir)
@@ -164,13 +167,16 @@ priv fn load_chat(app: App, chat: SavedChat, mut recovery: Recovery) -> (agent.S
     let bytes = std.sys.Fs.read_regular_bounded_fd(fd, SESSION_LIMIT) ?? fail .StorageUnavailable
     let text = bytes.to_str() ?? fail .StorageUnavailable
     if !text.ends_with("\n") { fail .StorageUnavailable }
-    let session = agent.Session.new(app.skills.prompt(app.codemode))
-    let pending: std.VecDeque<str> = std.VecDeque.new()
+    move text
+}
+
+priv fn decode_journal(text: str) -> Vec<SessionEntry> fails { StorageError } {
     let lines = text.lines()
     if lines.len() < 2 { fail .StorageUnavailable }
     // Keep current instructions rather than loading an old developer prompt.
     let first = std.json.decode<SessionEntry>(lines[0]) ?? fail .StorageUnavailable
     if !(first is .Message { role: .Developer, .. }) { fail .StorageUnavailable }
+    let entries: Vec<SessionEntry> = [move first]
     for i in 1..lines.len() {
         let entry = std.json.decode<SessionEntry>(lines[i]) ?? {
             // Unknown checkpoint formats are optional, unlike raw history.
@@ -178,13 +184,41 @@ priv fn load_chat(app: App, chat: SavedChat, mut recovery: Recovery) -> (agent.S
             doc.skip_value() ?? fail .StorageUnavailable
             if i <= 1 || !doc.at_end() { fail .StorageUnavailable }
             let tag = std.json.Cursor.new(lines[i]).field("type") ?? fail .StorageUnavailable
-            if (tag.as_str() ?? fail .StorageUnavailable) == "checkpoint" { continue }
-            fail .StorageUnavailable
+            if (tag.as_str() ?? fail .StorageUnavailable) != "checkpoint" { fail .StorageUnavailable }
+            SessionEntry.Checkpoint { version: 0, generation: 0, boundary: 0, summary: "", usage: .None }
         }
         // A user can submit input after a peer wakes a new tab but before the first dispatch.
         if i == 1 && !(entry is .Queued { .. } | .Message { role: .User, .. } | .Message { role: .Assistant, peer: .Some(true), .. }) {
             fail .StorageUnavailable
         }
+        if entry is .Branch { parent } && parent >= i { fail .StorageUnavailable }
+        entries.push(move entry)
+    }
+    move entries
+}
+
+priv fn session_path(move entries: Vec<SessionEntry>) -> Vec<SessionEntry> {
+    let path: Vec<SessionEntry> = []
+    while entries.len() > 1 {
+        let entry = entries.pop() ?? break
+        if entry is .Branch { parent } { entries.truncate(parent + 1) }
+        path.push(move entry)
+    }
+    path.reverse()
+    move path
+}
+
+priv struct Playback {
+    session: agent.Session
+    saved: u64
+    recovery: Recovery
+}
+
+priv fn replay_chat(app: App, move path: Vec<SessionEntry>) -> Playback fails { StorageError } {
+    let session = agent.Session.new(app.skills.prompt(app.codemode))
+    let pending: std.VecDeque<str> = std.VecDeque.new()
+    let recovery = Recovery {}
+    for entry in move path {
         restore_entry(mut session, mut pending, mut recovery, move entry)?
     }
     // A process can disappear before EOF cleanup. Only repair a complete,
@@ -196,10 +230,15 @@ priv fn load_chat(app: App, chat: SavedChat, mut recovery: Recovery) -> (agent.S
         }
         session.history.push(.Message(ai.Message { role: .Developer, content: agent.STOP_NOTICE.clone() }))
     }
-    (move session, saved)
+    Playback { session, saved, recovery }
+}
+
+priv fn valid_attachment(content: str, at: u64) -> bool {
+    at > 0 && at < content.len() && content.is_char_boundary(at) && content[at..].starts_with("\n\n$SHELL_DATA\n")
 }
 
 priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>, mut recovery: Recovery, move entry: SessionEntry) fails { StorageError } {
+    if entry is .Branch { .. } && !pending.is_empty() { fail .StorageUnavailable }
     match move entry {
         .Checkpoint { version, generation, boundary, summary, usage } => {
             if version == 1 {
@@ -217,7 +256,7 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             else { recovery.steers.push_back(index) }
             recovery.inputs.push(ReviewInput { content, follow, skill: manual })
         }
-        .Discard {} => {
+        .Branch { .. } | .Discard {} => {
             while recovery.steers.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
             while recovery.followups.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
         }
@@ -232,8 +271,7 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
                 let _ = recovery.received.insert(session.history.len())
             }
             if attachment_at is .Some(at) {
-                if role != .User || skill_command.is_some() || !images.is_empty() || at == 0 || at >= content.len() ||
-                    !content.is_char_boundary(at) || !content[at..].starts_with("\n\n$SHELL_DATA\n") ||
+                if role != .User || skill_command.is_some() || !images.is_empty() || !valid_attachment(content, at) ||
                     !recovery.steers.is_empty() || !recovery.followups.is_empty() { fail .StorageUnavailable }
                 recovery.attachments.insert(session.history.len(), at)
             }
@@ -310,9 +348,19 @@ priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
     }
 }
 
+priv fn existing_journal(chat: SavedChat) -> Journal {
+    Journal { name: chat.name.clone(), file: chat.stat.file_id(), bytes: chat.stat.len }
+}
+
 priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails { StorageError } {
-    let recovery = Recovery {}
-    let (session, saved) = load_chat(app, chat, mut recovery)?
+    let entries = decode_journal(read_journal(app, chat)?)?
+    let playback = replay_chat(app, session_path(move entries))?
+    install_chat(mut app, move playback, existing_journal(chat))?
+}
+
+priv fn install_chat(mut app: App, move playback: Playback, move journal: Journal) needs { std.sys.Fs } fails { StorageError } {
+    let session = move playback.session
+    let recovery = move playback.recovery
     let transcript = tui.Transcript.new()
     let sent: Vec<str> = []
     let literal_sent: Set<u64> = Set.new()
@@ -366,8 +414,11 @@ priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails {
     if app.detailed_ui { transcript.toggle_tools() }
     app.chat.transcript = move transcript
     invalidate_compaction(mut app)
-    app.chat.journal = Journal { generation: session.generation(), name: chat.name.clone(), file: chat.stat.file_id(), saved,
-        bytes: chat.stat.len, attachments: move recovery.attachments, received: move recovery.received }
+    if journal.file.is_some() { journal.saved = playback.saved }
+    journal.generation = session.generation()
+    journal.attachments = move recovery.attachments
+    journal.received = move recovery.received
+    app.chat.journal = move journal
     app.chat.tab_turn = TabTurn {}
     // Changing journals is not a new prompt. Respect both an existing stop
     // on this tab and a restored instruction to wait for the user.

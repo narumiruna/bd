@@ -970,6 +970,57 @@ def users(t):
     return user_texts(json.loads(t.request()[1])["input"])
 
 
+def branches_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    for prompt, reply in [("start", "shared answer"), ("choice A", "answer alpha")]:
+        t.send(prompt + "\r")
+        assert users(t)[-1] == prompt
+        t.respond(result(message(reply)))
+        t.chat_frame(reply)
+    sessions = t.root / "home/.bd/sessions"
+    source, = sessions.glob("*.jsonl")
+    t.send("/tree\r")
+    t.expect("→ ● bd: answer alpha")
+    t.send(UP + ENTER)
+    assert "answer alpha" not in t.chat_frame("shared answer", "❯ choice A")
+    t.send(b"\x7fB\r")
+    history = json.loads(t.request()[1])["input"]
+    assert user_texts(history) == ["start", "choice B"] and "answer alpha" not in json.dumps(history)
+    t.respond(result(message("answer beta")))
+    t.chat_frame("answer beta")
+    t.send("/tree\r")
+    t.expect("├─ You: choice A")
+    t.expect("└─ You: choice B")
+    t.send("answer alpha\r")
+    assert "answer beta" not in t.chat_frame("answer alpha", "Switched branch")
+    original = source.read_bytes()
+    t.send("/fork\r")
+    t.expect("→ You: choice B")
+    t.send(ENTER)
+    t.chat_frame("Forked", "❯ choice B")
+    t.send(b"\x7fC\r")
+    assert users(t) == ["start", "choice C"]
+    t.respond(result(message("answer gamma")))
+    t.chat_frame("answer gamma")
+    t.close()
+    child, = set(sessions.glob("*.jsonl")) - {source}
+    assert child.stem.encode() in t.pending and b"choice B" not in child.read_bytes()
+    t.start("/mock/project", "--fork", source.stem, "-p", "continue")
+    history = json.loads(t.request()[1])["input"]
+    assert user_texts(history) == ["start", "choice A", "continue"]
+    assert "answer alpha" in json.dumps(history) and "answer beta" not in json.dumps(history)
+    t.respond(result(message("continued")))
+    t.chat_frame("continued")
+    t.send("/tree\r")
+    t.expect("answer beta")
+    t.send(ESC)
+    t.chat_frame("continued")
+    t.close()
+    assert source.read_bytes() == original and len(list(sessions.glob("*.jsonl"))) == 3
+
+
 def check_agent_prompt(request):
     first = request["input"][0]
     assert first["role"] == "developer"
@@ -1855,13 +1906,13 @@ def skills_round(t):
     assert "queued" not in t.chat_frame("Unknown skill.", "Esc stop")
     # Page past the first eight commands and complete the skill while curl is waiting.
     t.send("/")
-    t.expect("1/13")
+    t.expect("1/15")
     t.send(b"\x1b[6~")
     t.expect("→ /trust")
-    t.expect("9/13")
-    t.send(DOWN * 4)
+    t.expect("9/15")
+    t.send(DOWN * 6)
     t.expect("→ /skill:personal-guide")
-    t.expect("13/13")
+    t.expect("15/15")
     t.send("\t")
     t.chat_frame("❯ /skill:personal-guide ", "Enter steer", "Alt+Enter queue")
     t.send("draft-argument\r")
@@ -2756,6 +2807,7 @@ def default_smoke():
     smoke(lambda t: recovery_round(t, images=True))
     smoke(lambda t: recovery_round(t, images=False))
     smoke(action_hints_round)
+    smoke(branches_round)
     smoke(agents_round)
     smoke(spawn_round)
     smoke(gated_batch)
@@ -2768,7 +2820,7 @@ def default_smoke():
     smoke(shell_round)
     smoke(skills_round)
     smoke(mounted_skills_round)
-    print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, agents, all tools, approvals, skills, session resume and terminal restoration passed")
+    print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, agents, all tools, approvals, skills, session branches, resume and terminal restoration passed")
 
 
 if __name__ == "__main__":

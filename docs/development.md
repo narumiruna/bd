@@ -34,7 +34,7 @@ If Blood warns that it ignores the workspace's `.blood/` directory, move that le
 
 [`agent.Session`](../pkg/agent/) returns pending tools before queued input. `peek_steer()` borrows the next eligible message without removing it. `bd` uses that message to check the request size, then calls `next_named` to record it only after the worker accepts the request. A retry reuses the original input.
 
-After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The offline terminal tests check the requests, file changes, queue and tab states for user and teammate messages.
+After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The offline terminal tests check the requests, file changes, queue and tab states for user and teammate messages. They also check which messages reach the model after `/tree`, `/fork` and `bd --fork ID`.
 
 ## Verify bd CodeMode
 

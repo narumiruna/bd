@@ -58,6 +58,7 @@ priv fn reset_session(mut app: App) {
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 priv enum SessionEntry {
+    Branch { parent: u64 }
     Checkpoint { version: u64, generation: u64, boundary: u64, summary: str, usage: Option<ai.Usage> }
     Queued {
         content: str
@@ -108,35 +109,41 @@ priv fn session_entry(item: ai.Item, info: Option<ResultInfo>, move skill_comman
     }
 }
 
-priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
-    check_config(app)?
-    let root = "${app.dir}/sessions"
-    if app.chat.journal.file.is_none() {
+priv fn journal_writer(root: str, mut ids: std.uuid.Sequence, mut journal: Journal) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    if journal.file.is_none() {
         if (try std.sys.Fs.create_dir_mode(root, 0o700)) is .Err(e) && e.kind != .Exists { fail .StorageUnavailable }
-        let id = app.session_ids.next() ?? fail .StorageUnavailable
-        app.chat.journal.name = "${id.text()}.jsonl"
+        let id = ids.next() ?? fail .StorageUnavailable
+        journal.name = "${id.text()}.jsonl"
     }
     let dir = std.sys.Fs.open(root, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
     defer std.sys.Fs.close_quiet(move dir)
     check_dir(std.sys.Fs.stat_fd(dir) ?? fail .StorageUnavailable)?
-    let path = "${directory_path(dir)?}/${app.chat.journal.name}"
-    let pin = if app.chat.journal.file.is_none() {
+    let path = "${directory_path(dir)?}/${journal.name}"
+    let pin = if journal.file.is_none() {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) ?? fail .StorageUnavailable
     } else {
         std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
     }
     defer std.sys.Fs.close_quiet(move pin)
     let fd = private_append_fd(path, pin)?
-    defer std.sys.Fs.close_quiet(move fd)
+    errdefer std.sys.Fs.close_quiet(move fd)
     // Two processes can resume the same chat. Never interleave their histories.
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail .StorageUnavailable
     let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
-    if st.len != app.chat.journal.bytes { fail .StorageUnavailable }
+    if st.len != journal.bytes { fail .StorageUnavailable }
     let id = st.file_id() ?? fail .UnsafePermissions
-    if app.chat.journal.file is .Some(previous) {
+    if journal.file is .Some(previous) {
         if previous != id { fail .UnsafePermissions }
     }
-    app.chat.journal.file = .Some(id)
+    journal.file = .Some(id)
+    move fd
+}
+
+priv fn append_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    check_config(app)?
+    let fd = journal_writer("${app.dir}/sessions", mut app.session_ids, mut app.chat.journal)?
+    defer std.sys.Fs.close_quiet(move fd)
     let events = std.mem.take(mut app.chat.journal.unsaved)
     let i: u64 = 0
     while app.chat.journal.saved < app.chat.session.history.len() || i < events.len() {

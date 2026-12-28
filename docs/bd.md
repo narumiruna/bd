@@ -69,13 +69,13 @@ Main is always `1`. IDs belong to the current `bd` run, not to a saved session o
 
 Each message must contain non-whitespace text and fit in 8,192 UTF-8 bytes. A queue confirmation means bd added the message to the recipient’s steering queue. It does not mean the recipient has read the message or finished the work. Look for `↗ Bob` when sending and `↙ Main` when receiving. A normal final answer stays in its own tab. Agents use `agent_send` for both requests and replies.
 
-**Agent messages steer the recipient.** An idle agent starts work, even while you read `/help`. In `/resume`, messages wait until you leave the picker. A busy agent finishes all tool calls from the current response, even if they run in several groups. Your corrections and agent messages share one queue. Each new model request takes the oldest pending correction or agent message, ahead of any follow-ups. Several messages can therefore require several requests. To wait for a reply, an agent can end its turn. A new message starts work again.
+**Agent messages steer the recipient.** An idle agent starts work, even while you read `/help`. In `/resume`, `/tree` and `/fork`, messages wait until you leave the picker. If one arrives, bd keeps the current conversation instead of switching. A busy agent finishes all tool calls from the current response, even if they run in several groups. Your corrections and agent messages share one queue. Each new model request takes the oldest pending correction or agent message, ahead of any follow-ups. Several messages can therefore require several requests. To wait for a reply, an agent can end its turn. A new message starts work again.
 
 Agent messages do not grant user authorization. Only the message and its source are forwarded, not the sender's full history. Messages can still contain file contents and are sent to the provider and saved in plaintext journals. These tabs are not a sandbox.
 
-**Stopping and cost.** After closing menus, **Esc** stops only the selected agent. Unlike `agent_cancel`, it prevents peers from waking that agent until you send it another prompt. Neither `/new` nor `/resume` lifts this stop. Ctrl+C clears the input. Agents do not poll the model for messages. Concurrent requests and automatic replies can incur separate charges. Between explicit user prompts, the team can send up to 32 message deliveries (one per recipient, including the first message for a new agent) and start up to 64 foreground model requests, including retries. The request that starts the first teammate counts. Closing the last teammate does not reset the limits. A new user prompt resets them. A turn that stays solo has no team request limit.
+**Stopping and cost.** After closing menus, **Esc** stops only the selected agent. Unlike `agent_cancel`, it prevents peers from waking that agent until you send it another prompt. `/new`, `/resume`, `/tree` and `/fork` do not lift this stop. Ctrl+C clears the input. Agents do not poll the model for messages. Concurrent requests and automatic replies can incur separate charges. Between explicit user prompts, the team can send up to 32 message deliveries (one per recipient, including the first message for a new agent) and start up to 64 foreground model requests, including retries. The request that starts the first teammate counts. Closing the last teammate does not reset the limits. A new user prompt resets them. A turn that stays solo has no team request limit.
 
-Each agent has its own journal. `/new` and `/resume` affect only the selected conversation. The resume picker excludes conversations already open in another tab. Restarting restores one journal at a time, not the team or pending work. Wait for all agents to finish before changing shared settings, using the external editor or quitting. Close teammates before changing the login.
+Each agent has its own journal. `/new`, `/resume`, `/tree` and `/fork` affect only the selected conversation. The resume picker excludes conversations already open in another tab. Restarting restores one journal at a time, not the team or pending work. Wait for all agents to finish before changing shared settings, using the external editor or quitting. Close teammates before changing the login.
 
 ## Agent Skills
 
@@ -143,6 +143,7 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 - With suggestions open, `Enter runs` selects and runs a command when idle. During a task, `Enter fills` only fills in a **local command** such as `/reload`. A fixed `Run when idle` hint replaces repeated warnings. You must press Enter again when idle. A **skill** works like a message, even while busy.
 - Use `/reload` while idle to rebuild bd in the same terminal, even if settings haven't changed. It reloads settings, chat keybindings and skills, checks [CodeMode availability](#codemode-for-main), cancels unfinished background summaries and starts fresh workers. After any skill review, `✓ Reloaded · Conversation kept` confirms the restart. The next line shows the active Bash approval and debug settings. Your conversation, completed summaries, session ID and input history stay in memory. It doesn't replay startup commands or load a new executable. Invalid settings, invalid keybindings or a different provider cancel the reload. Restart `bd` to switch providers. If the saved login changed, use `/login` to start a fresh conversation.
 - Use `/resume` while idle to pick a previous conversation (most recently modified first). Use ↑/↓ and Enter to resume, or Esc to cancel. The list includes conversations from other projects and logins. Your next message uses the current directory, account and model, and continues the same journal. No tools are replayed. Outstanding calls are marked interrupted; they may have had side effects. Your unsent steers and follow-ups appear in submission order for review only, never as active work. Truncated JSON records and journals over 64 MiB cannot be resumed.
+- Use `/tree` to [switch branches](#branch-a-conversation) in this conversation or `/fork` to start a separate one from a previous prompt.
 - Use `/compact` at an idle prompt, even with Auto compact off. Normally it requests a background summary, which can incur charges. If the request exceeds the 8 MiB budget, it offers [local recovery](#recover-an-oversized-conversation) instead. Neither path deletes the transcript or input history.
 - Use `/new` at an idle prompt to start a fresh session. It clears the conversation and input history but keeps your sign-in, model and settings. It does not undo file changes.
 - At the chat prompt, press ↑ to recall messages you sent in this session and ↓ to return to newer messages or your unfinished draft. Move past the top or bottom visual line to navigate history. Restoring a draft refreshes slash suggestions even after Esc. Recalled skill commands stay exact until you edit them. Press Enter to send the edited message.
@@ -336,6 +337,20 @@ The installer sets up the Python `wasmtime` package at version `51.0.0` under `/
 
 `bd` checks whether to offer `codemode` only at startup and on `/reload`. After installation or repairs, restart `bd` or enter `/reload` while idle. If the check fails, Main keeps the direct tools but does not get `codemode`. Teammates never get it. `bd` does not fall back to running the program natively or in the interpreter. See [runtime checks](development.md#verify-bd-codemode) to test the installation offline.
 
+## Branch a conversation
+
+Use `/tree` to try another approach without losing a reply. Use `/fork` if you want to keep the new work in a separate session.
+
+1. Wait for the selected agent to finish. Review any retrieved drafts and send or detach pending shell output.
+2. Enter `/tree` or `/fork`. Type to search. Each result must contain all the search words, in any order. Use ↑/↓ or PgUp/PgDn to move. Esc clears a search; with no search, Esc cancels.
+3. Press Enter to select a point:
+   - **`/tree`** shows all branches. **●** marks the current point. Select a **You:** prompt to move to just before it and put its text back in the editor. Edit and send it to create another branch. Select a reply, completed tool group or context checkpoint to continue after it with an empty editor.
+   - **`/fork`** lists your prompts across all branches, with the newest selected. bd copies only the selected path **before** that prompt and puts the prompt in the editor. If you choose the first prompt, bd creates the new journal when you send a message. Use `/resume` to return to the original session.
+
+Selecting a point does not send a request, rerun tools or undo file changes. A skill returns as its command, not the expanded instructions. Shell output is not reattached. Only the active branch supplies history and summaries to the model. `/resume` and `bd -r` restore the selected point, not an unsent edit. Open `/tree` again to switch back.
+
+To copy **all** branches instead, run `bd --fork <session-id>` from the project directory. Use the full ID printed on exit. This opens the copy at the saved point. You can add `-p "next task"` after the ID. Do not combine `--fork` with `-r` or `--resume`.
+
 ## Recover an oversized conversation
 
 The 8 MiB request limit includes history, base64 images, tool definitions, headers, JSON and curl escaping. Two 4.5 MiB encoded images can exceed it even when the context meter is low. If the complete input does not fit, bd waits for an active summary or stops. Auto compact never drops tool results to get under this limit.
@@ -350,7 +365,7 @@ Local recovery replaces older context with a bounded excerpt of earlier prompts 
 
 **/settings → Auto compact** sets `compaction_threshold` in `~/.bd/settings.json` (integer percent, default `60`, `0` disables, maximum `100`). At the threshold, bd asks the current model for a summary in a separate background request, but only if there is new conversation history to summarize. It may start earlier to reserve room for output. The header shows estimated context use and **Compacting**. A pending steer counts toward the request size check but not the displayed percentage until the request starts. This extra request can incur charges, and switching to the summary may invalidate cached input. Changing the threshold affects future decisions, not a running request.
 
-After a successful handoff, new requests use the fixed instructions, one summary and every message since the snapshot. Pending corrections and agent messages stay out of the summary. When space is available, the waiting request includes the oldest pending steer in full, even if it arrived during the wait. Later steers and follow-ups stay queued. The visible transcript and original journal records are unchanged. `/resume` restores the latest valid checkpoint. Esc can stop a turn waiting for capacity.
+After a successful handoff, new requests use the fixed instructions, one summary and every message since the snapshot. Pending corrections and agent messages stay out of the summary. When space is available, the waiting request includes the oldest pending steer in full, even if it arrived during the wait. Later steers and follow-ups stay queued. The visible transcript and original journal records are unchanged. `/resume` restores the latest valid checkpoint on the active branch. Esc can stop a turn waiting for capacity.
 
 ## Settings and saved conversations
 
@@ -374,7 +389,9 @@ To send a new prompt immediately, add `-p "next task"` after the ID. If `bd` can
 
 If you don't have the ID, enter `/resume` while idle to pick a conversation. Both methods continue in the original journal, including older journals, and use your current directory, login, model and skill permissions.
 
-`/new`, signing in and starting `bd` without `-r` start fresh conversations without deleting old files. An empty conversation has no session ID.
+`/new`, signing in and starting `bd` without `-r` or `--fork` start fresh conversations without deleting old files. A fresh conversation has no session ID until its first save.
+
+`/tree` records branch changes in the same journal. Earlier messages stay on disk, even when you return to the start. Use this version or later to open a journal with branch changes. Older linear journals still work. The 64 MiB resume limit applies to the whole file, including inactive branches.
 
 The journal contains model history (messages including developer instructions, tool calls and results, including images as base64 data URLs) and separate queue and summary checkpoint records. Your submitted steers and follow-ups are saved immediately, even if later cancelled. Agent messages enter the recipient’s journal on delivery, not when queued. If you submit a prompt after an agent wakes a new tab but before its first message arrives, your queue record comes first. Use this version or later to resume those journals. Login forms and unsubmitted drafts are excluded. These files are **plaintext**, even with debug mode off. They can contain sensitive project data and command output. Remove old files when you no longer need them.
 
