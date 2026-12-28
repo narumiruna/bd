@@ -860,6 +860,20 @@ def openrouter_round(t):
     t.chat_frame("router response", "Ctrl+D exit")
     t.send("/session\r")
     t.chat_frame("openrouter/unknown", "12 tokens", "cost unknown")
+    for reported, cost in (("anthropic/claude-opus-5.5:batch", "estimated USD 0.002600"),
+                           ("openai/gpt-5.4-mini", "cost unknown")):
+        t.send("Check cache accounting\r")
+        assert json.loads(t.request()[1])["model"] == "openai/gpt-oss-120b"
+        chunk["model"] = reported
+        chunk["choices"][0]["delta"]["content"] = "Usage recorded for " + reported
+        chunk["usage"] = {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100,
+                          "prompt_tokens_details": {"cached_tokens": 250, "cache_write_tokens": 150}}
+        t.respond(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+        t.chat_frame("Usage recorded for " + reported, "Ctrl+D exit")
+        t.send("/session\r")
+        frame = t.chat_frame("openrouter/" + reported, "150 cache writes")
+        row = frame.replace("┃\r\n", "").split("openrouter/" + reported, 1)[1]
+        assert row.startswith(f" · 1 request · 1000 input · 100 output · 250 cached · 150 cache writes · 1100 tokens · {cost}")
     t.send("/logout\r\rprivate-tail")
     t.expect("Sign out · remove local login")
     t.expect("→ OpenRouter")
@@ -868,9 +882,22 @@ def openrouter_round(t):
     assert set(json.loads(auth.read_text())) == {"openrouter"}
     t.send("/login\r\rprivate-tail")
     t.expect("→ Sign in with an account")
+    t.send(DOWN + ENTER + b"\x1b[200~dummy-method")
+    t.expect("Select provider")
+    t.send(b"-tail\x1b[201~anthropic")
+    t.expect("→ Anthropic")
+    t.send(ENTER)
+    t.expect("anthropic API key (hidden)")
+    t.send(ESC + b"\x1b[200~dummy-hidden")
+    t.expect("Select provider")
+    t.send(b"-tail\x1b[201~\x15openai")
+    t.expect("→ OpenAI")
+    t.send(ESC)
+    t.expect("Select authentication method")
     t.send(ESC)
     t.chat_frame("openrouter · openai/gpt-oss-120b")
-    assert b"private-tail" not in t.transcript
+    for tail in (b"private-tail", b"dummy-method", b"dummy-hidden"):
+        assert tail not in t.transcript
     t.send("/login openrouter\r")
     t.highlight("API key")
     t.send(ENTER)
@@ -1023,7 +1050,8 @@ def provider_round(t):
     copy = (legacy / "sessions" / journal.name).read_bytes().splitlines()
     assert len(copy) == len(journal.read_bytes().splitlines())
     records = [json.loads(line) for line in copy]
-    assert all("choice" not in row and "meter" not in row for row in records)
+    assert json.loads(journal.read_bytes().splitlines()[0])["cwd"] == "/mock/project"
+    assert all("choice" not in row and "meter" not in row and "cwd" not in row for row in records)
     assert any(row["type"] == "output" and "sample-value" in row["output"] for row in records)
     for secret in (b"dummy-anthropic-secret", b"sk-dummy-private", b"private-tail"):
         assert all(secret not in data for data in (t.transcript, journal.read_bytes(), log.read_bytes(), saved))

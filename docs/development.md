@@ -50,6 +50,8 @@ To regenerate, run **both** commands without `--check`, then repeat the checks. 
 
 Compare [first-login defaults](../pkg/bd/providers.blood) with `defaultModelPerProvider` in `@earendil-works/pi-coding-agent` 1.12.0 `dist/core/model-resolver.js`. The built-in catalog alone does not describe Pi's account methods or extensions. Check [account sign-in](provider-login.md) separately. Do not use a personal Pi or bd configuration.
 
+At an authentication screen change, discard the remaining events from that read and call `terminal.discard_partial_paste()` on the open `tui.Terminal`. The decoder ignores the rest of a bracketed paste that started before the change. Test both a split opening marker and a split closing marker.
+
 Run `uv run --no-project scripts/test-bd-export-legacy.py` to check legacy export with synthetic data. Never test a downgrade on your own files.
 
 1. Build `bin/bd` and run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The terminal test uses a temporary home, isolated network and scripted curl replies. It checks that adding OpenAI keeps the Anthropic conversation, switching sends no request, and the next prompt carries earlier tool results to the selected provider. It also exercises logout, hidden input, ambiguous model IDs, shortcuts and restart.

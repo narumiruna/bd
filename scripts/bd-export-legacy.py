@@ -133,7 +133,8 @@ def entry(obj, index, pending):
             return NOOP
     if tag == "message":
         fields(obj, {"role": str, "content": str, "images": list}, skill_command=str | None,
-               attachment_at=int | None, peer=bool | None, literal=bool | None)
+               attachment_at=int | None, peer=bool | None, literal=bool | None, cwd=str | None)
+        obj.pop("cwd", None)
         require(not pending and role in ("developer", "user", "assistant"), "invalid message or unfinished tool group")
         for url in obj["images"]:
             image(url)

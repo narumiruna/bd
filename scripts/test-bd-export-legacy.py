@@ -85,7 +85,7 @@ class LegacyExport(unittest.TestCase):
         modern = self.sessions / "01900ef0-2275-74a0-b6cd-7a03ad953873.jsonl"
         queue = {"type": "queued", "content": "hold", "follow": False, "skill": False}
         discard = {"type": "discard"}
-        write(modern, lines({**DEVELOPER, "choice": CHOICE}, queue, discard, USER, {**answer, "choice": CHOICE}))
+        write(modern, lines({**DEVELOPER, "choice": CHOICE, "cwd": "/work/app"}, queue, discard, USER, {**answer, "choice": CHOICE}))
         self.export()
         self.assertEqual(json.loads((self.dst / "settings.json").read_bytes()), legacy)
         exported = self.dst / "sessions"

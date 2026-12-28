@@ -157,7 +157,7 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 2. Enter `/login`. Choose a method, then type to filter providers by name, ID or method. Each row shows whether a login is configured. Move with ↑/↓, confirm with Enter or go back with Esc.
    - **Sign in with an account** supports **OpenAI Codex** and **OpenRouter**. Open the URL, sign in and paste the **full localhost redirect URL** into the hidden field. Copy it even if the browser cannot load the page. There is no callback server. See [account requirements](provider-login.md).
    - **Sign in with an API key** accepts [provider keys and manual tokens](ai.md#provider-credentials), including Copilot and Google AI Ultra tokens. `openai` takes an API key; `openai-codex` is separate. For a local router, see [llama.cpp](#local-models-with-llamacpp).
-   - Enter secrets **only in the hidden field**, never in chat or a command argument. If a delayed paste cancels the field, start again. When the field closes, bd discards remaining keystrokes in the same terminal read.
+   - Enter secrets **only in the hidden field**, never in chat or a command argument. If a delayed paste cancels the field, start again. Changing sign-in screens discards remaining keystrokes in the same terminal read, including any unfinished bracketed paste.
 3. Check the model before sending. If no model is selected, the first chat login normally sets the current and startup model from Pi 1.12.0's built-in defaults. For example, Anthropic starts on `claude-opus-5-5`; OpenAI and Codex each start on `gpt-6.2-sol`. If no default is available, the login stays saved. Use `/model` to select a chat model. A saved key or [catalog entry](ai-models.md) does not prove account access or tool support. Requests can incur charges.
 4. Try “Read the project instructions and find where the login menu is defined. Explain how to change the wording.”
 
@@ -480,7 +480,7 @@ legacy_home=$(mktemp -d "$HOME/bd-legacy.XXXXXXXX") &&
   uv run --no-project scripts/bd-export-legacy.py "$HOME/.bd" "$legacy_home/.bd"
 ```
 
-After a successful export, start the older binary with `HOME="$legacy_home" /path/to/older/bd`. Sign in again and check the model before resuming. The copy keeps compatible settings, branches and tool history, but omits credentials, trust decisions, keybindings, per-model defaults, model lists, unsupported thinking levels, the llama.cpp startup selection and new journal metadata. Treat the copy as private plaintext. The original files remain unchanged.
+After a successful export, start the older binary with `HOME="$legacy_home" /path/to/older/bd`. Sign in again and check the model before resuming. The copy keeps compatible settings, branches and tool history, but omits credentials, trust decisions, keybindings, per-model defaults, model lists, unsupported thinking levels, the llama.cpp startup selection and new journal metadata, including the project path. In older versions with project filters, use **All** to find exported conversations. Treat the copy as private plaintext. The original files remain unchanged.
 
 ## Debug logging
 

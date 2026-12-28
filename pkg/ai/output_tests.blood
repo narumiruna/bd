@@ -31,6 +31,25 @@ test "Responses leaves missing or unsafe model attribution unknown without losin
     assert reported_model("~test/model.v1:free") == .Reported("~test/model.v1:free")
 }
 
+test "Responses prefers the terminal model and falls back only when it was omitted" {
+    for event in ["response.created", "response.in_progress", "response.queued"] {
+        for (early, late, expected) in [
+            ("actual", "", ResponseModel.Reported("actual"))
+            ("other+variant", "", .Unknown)
+            ("early", "actual", .Reported("actual"))
+            ("early", "other+variant", .Unknown)
+        ] {
+            let raw = "data: {\"type\":\"$event\",\"response\":{\"model\":\"$early\"}}\n\n"
+            let final = if late.is_empty() { RESPONSE.clone() } else { RESPONSE.replace("\"output\":", "\"model\":\"$late\",\"output\":") }
+            raw.push(terminal(final))
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+                let result = reply(.OpenAICodex)?
+                assert result.response_model == expected && result.usage.is_some()
+            }
+        }
+    }
+}
+
 test "Codex accepts a completed delta stream without replaying intermediate done events" {
     let raw = ": keepalive\n\n$DELTAS"
     raw.push("data: {\"type\":\"response.output_text.done\",\"text\":\"你好🌏!\"}\n\n")
