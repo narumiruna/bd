@@ -34,7 +34,7 @@ bd  ~/Projects/bloody                 ↙ Delivered to Main
 
 ### 1. 分離 Agent 狀態與畫面焦點
 
-`pkg/bd/app.blood` 的 `Chat` 保存各自的 `agent.Session`、工作、逐字稿、收件匣及編輯狀態。`App` 保存目前選取的對話、其他成員、終端機尺寸和全域設定。成員 ID 不隨切換或關閉分頁而改變。
+`pkg/bd/app.blood` 的 `Chat` 保存各自的 `agent.Session`、工作、逐字稿及編輯狀態。`App` 保存目前選取的對話、其他成員、終端機尺寸和全域設定。成員 ID 不隨切換或關閉分頁而改變。
 
 使用 `/agent add <名稱>`、`/agent list`、`/agent switch <名稱>` 和 `/agent close` 管理最多九個成員。不得重名、關閉 Main，或關閉有工作或草稿的成員。所有成員共用模型設定，各自保存對話。
 
@@ -52,8 +52,8 @@ bd  ~/Projects/bloody                 ↙ Delivered to Main
 
 1. bd 從工作身分決定寄件者，驗證整份收件者清單並分配訊息 ID。收件者不可重複、包含自己、已停止或不存在；驗證失敗時不送出任何副本。成功代表已入列，不代表對方已完成任務。
 2. 寄件方顯示 `↗ Bob`，收件方顯示 `↙ Main`。只傳指定內容，不複製完整對話。回覆時用 `sender_id` 指定收件者，不把其他 Agent 的文字當成使用者授權。
-3. 收件匣依到達順序交付，每位收件者對每則訊息只處理一次。閒置時由新訊息喚醒，不輪詢模型；忙碌時等既有工具呼叫都有結果後，在下一次模型請求前交付。
-4. 不用 `Steer` 傳遞一般訊息，因為 `pkg/agent/loop.blood` 的 `Session.next()` 會跳過尚未執行的工具。使用者手動停止的 Agent 不因收到訊息自動重啟。
+3. 成員訊息與使用者的 `Steer` 共用 `agent.Session` 的輸入佇列，依到達順序交付，優先於 `FollowUp`。閒置時由新訊息喚醒；忙碌時等目前的模型請求或執行中的工具群組結束，跳過尚未派發的工具，再送出下一次模型請求。
+4. 成員訊息保留寄件者身分，不能取回為使用者草稿。停止時顯示未交付的成員訊息。使用者手動停止的 Agent 不因收到訊息自動重啟。
 
 ### 4. 排程與工作區保護
 
@@ -68,7 +68,7 @@ bd  ~/Projects/bloody                 ↙ Delivered to Main
 - [x] `pkg/bd/tabs_tests.blood`：單一成員不顯示分頁。多位成員的亮度、選取底線與狀態可分別變化。
 - [x] `pkg/tui/input_tests.blood` 與分頁測試：分段點擊、放開、中文名稱、點擊邊界、窄視窗與縮放。
 - [x] `pkg/bd/agents_tests.blood`：切換時保留草稿、游標、歷史與捲動位置。唯讀成員無法使用 Bash、write 或 edit。
-- [x] `pkg/agent/loop_tests.blood` 與 `pkg/bd/messages_tests.blood`：工具結果先於收件匣交付，訊息依序進入下一次請求一次。只有指定成員收到訊息，停止的成員不自動重啟，團隊受訊息與請求上限約束。
-- [x] `uv run --no-project scripts/bd-smoke.py`：在離線 PTY 同時保留兩個未回覆的請求，模擬雙向傳訊、點擊分頁與停止 Bob，確認 Main 繼續工作。另驗證 Main 透過 `agent_spawn` 建立三位隊友，只向其中兩位傳訊，並收到三位分別送回的結果。
+- [x] `pkg/agent/loop_tests.blood` 與 `pkg/bd/messages_tests.blood`：保留已完成的工具結果，跳過尚未派發的工具，成員訊息與使用者修正依序進入下一次請求且不重複。只有指定成員收到訊息，停止的成員不自動重啟，團隊受訊息與請求上限約束。
+- [x] `uv run --no-project scripts/bd-smoke.py`：在離線 PTY 同時保留兩個未回覆的請求，模擬雙向傳訊、點擊分頁與停止 Bob，確認 Main 繼續工作。另驗證 Main 透過 `agent_spawn` 建立三位隊友，只向其中兩位傳訊，這兩位原先提出的回覆會被跳過。確認三位分別回報後，Main 尚未派發的寫入也會被跳過。
 - [x] `scripts/bd-smoke.py` 的 `agent_control_round`：同時取消兩位隊友不影響第三位，取消後可再傳訊。關閉時保護草稿和目前焦點，同名重建後拒絕舊 ID。
 - [x] 依 [工作區指引](AGENTS.md) 建置執行檔、執行 `blood check` 和 `blood test`。另以 `bd_debug` 驗證中文名稱、指定收件者、縮放與關閉分頁。測試使用模擬回覆，沒有呼叫線上模型。
