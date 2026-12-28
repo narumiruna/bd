@@ -6,29 +6,35 @@
 
 ## Quick start
 
-On Linux, install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and Clang 16 or later. `bd` also needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`.
+On Linux (x86-64) or macOS (Apple silicon), install or update `bd` to the latest release at `~/.local/bin/bd`:
 
-The CodeMode host and workspace integration tests also require `prlimit` from util-linux. For `./bin/codemode-worker` and `./bin/host`, see [Build the CodeMode worker and example host](#development).
+```sh
+curl -fsSL https://raw.githubusercontent.com/narumiruna/bd/main/tools/install.sh | sh
+```
+
+The [installer](tools/install.sh) verifies the archive's SHA-256 checksum before replacing `bd`. If `~/.local/bin` isn't on your `PATH`, run the following command and add it to your shell profile:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+On Linux, `bd` needs Bash, `/proc`, and curl 8.4 or later with HTTPS support at `/usr/bin/curl`. To compile it yourself, see [Build from source](#build-from-source).
 
 > [!WARNING]
 > `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Only use `bd` in projects you can share with your model provider. Read [what `bd` can access](docs/bd.md#what-bd-can-access) before signing in.
 
-Build and start `bd` from the repository root:
+Start `bd` in the project you want to work on:
 
 ```sh
-blood pkg fetch
-blood build bd.main -o bin/bd
-./bin/bd
+bd
 ```
 
 1. If **Trust project skills?** appears, press **Enter** to skip. If you trust the listed [Agent Skills](docs/bd.md#agent-skills) sources, choose **Trust (this run only)** or **Trust (remember)**. Use `/trust` to change a saved decision.
 2. At the chat prompt, enter `/login` and sign in with your OpenAI account or an API key. API requests can incur charges.
 3. Enter `/model` to choose a model.
-4. Try a task in this repository:
+4. Try a task in your project:
 
-   > Trace `/model` from the command handler to the model picker. Show me the relevant files without changing them.
-
-`bd` works in the directory where you start it. To use it in another project, [install `bd` on your `PATH`](docs/bd.md) and run `bd` from that project.
+   > How do I run this project's tests? Show me the relevant files without changing them.
 
 ## Working with bd
 
@@ -54,6 +60,18 @@ See the [development guide](docs/development.md) for workspace checks, integrati
 
 - [AI library](docs/ai.md) — call OpenAI models, stream replies, and handle tool calls in a Blood application.
 - [CodeMode](docs/codemode.md) — pause a script at a tool call and resume it in another process without repeating earlier calls. This experimental interpreter is separate from `bd` and is not a security sandbox.
+
+### Build from source
+
+On Linux, install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and Clang 16 or later. From the repository root, run:
+
+```sh
+blood pkg fetch
+blood build bd.main -o bin/bd
+./bin/bd
+```
+
+To use your build in other projects, [install it on your `PATH`](docs/bd.md). The CodeMode host and workspace integration tests also require `prlimit` from util-linux.
 
 <details>
 <summary>Build the CodeMode worker and example host</summary>
