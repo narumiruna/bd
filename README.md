@@ -52,6 +52,7 @@ bd
 | Find commands and shortcuts | Enter `/help` while idle. Press **Esc** to return to chat. |
 | Clear the input or exit | **Ctrl+C** clears the input. At an empty idle prompt, type `/exit` or press **Ctrl+D**. Resolve pending drafts and shell output first. |
 | Continue a previous conversation | Run `bd -r <session-id>` with the ID printed on exit (`./bin/bd -r <session-id>` for a local build), or enter `/resume` while idle. |
+| [Try another approach](docs/bd.md#branch-a-conversation) | Use `/tree` to revisit a point in this session or `/fork` to edit a previous prompt in a separate session. |
 | Start a fresh conversation | Enter `/new` while idle. |
 
 Type `/` to find commands and skills. Skills can steer or queue work. Local commands such as `/reload` require an idle prompt. In chat, `!` and `!!` start a **Bash confirmation**, not a message. Type `\!` for a literal leading `!`. See the [bd guide](docs/bd.md) for keyboard shortcuts, settings, and [debug logging](docs/bd.md#debug-logging).
