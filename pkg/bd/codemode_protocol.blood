@@ -1,0 +1,102 @@
+namespace bd_app
+
+priv struct GuestFailure { reason: str }
+
+@derive(std.Json)
+priv struct GuestReply {
+    id: u64
+    status: coding_agent.ToolStatus
+    output: str
+    truncated: bool
+}
+
+priv enum GuestMessage { Call(ai.Call), Done(str), Skipped, Error(str) }
+
+priv fn guest_message(line: str, run: GuestRun) -> Option<GuestMessage> {
+    let cursor = std.json.Cursor.new(line)
+    let fields: Vec<str> = []
+    let op = ""
+    let name = ""
+    let arguments = ""
+    let output = ""
+    let id: u64 = 0
+    while (cursor.next_field() ?? return .None) is .Some(field) {
+        let key = field.key_str() ?? return .None
+        if fields.contains(key) { return .None }
+        match key {
+            "op" => { op = field.value.as_str() ?? return .None }
+            "id" => { id = field.value.as_u64() ?? return .None }
+            "name" => { name = field.value.as_str() ?? return .None }
+            "args" => { arguments = std.text.from_utf8_slice(field.value.raw() ?? return .None) ?? return .None }
+            "output" => { output = field.value.as_str() ?? return .None }
+            _ => return .None
+        }
+        fields.push(move key)
+    }
+    if !cursor.at_end() { return .None }
+    if op == "call" {
+        if fields.len() != 4 || id != run.calls + 1 || id > CODEMODE_CALLS { return .None }
+        if name != "read" && name != "write" && name != "edit" && name != "bash" { return .None }
+        let call = ai.Call { name, arguments, call_id: "$id" }
+        let _ = ai.validate_call(coding_agent.tools(run.approval), call) ?? return .None
+        let _ = coding_agent.arguments(call, run.approval) ?? return .None
+        return .Some(.Call(move call))
+    }
+    if fields.len() != 2 || !fields.contains("output") || output.len() > CODEMODE_BYTES { return .None }
+    if op == "done" { return .Some(.Done(move output)) }
+    if op == "skipped" && output.is_empty() && run.last == .Skipped { return .Some(.Skipped) }
+    if op == "error" { return .Some(.Error(move output)) }
+    .None
+}
+
+priv fn guest_budget(run: GuestRun) -> u64 needs { std.sys.Clock } fails { GuestFailure } {
+    if std.tasks.scope_cancelled() { fail GuestFailure { reason: "interrupted" } }
+    let now = std.sys.Clock.now()
+    if now >= run.deadline { fail GuestFailure { reason: "timed out" } }
+    run.deadline - now
+}
+
+priv fn next_guest_message(run: GuestRun, mut child: std.sys.IoChild) -> GuestMessage
+    needs { std.sys.Clock } fails { GuestFailure, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    while child.read_stdout_within(mut out, guest_budget(run)?)? > 0 {
+        if out.len() > 262145 { fail GuestFailure { reason: "runner message too large" } }
+        if out.view_of()[out.len() - 1] == '\n' {
+            let line = out.to_str() ?? fail GuestFailure { reason: "invalid runner text" }
+            return guest_message(line, run) ?? fail GuestFailure { reason: "invalid tool request or runner message" }
+        }
+    }
+    fail GuestFailure { reason: "runner disconnected" }
+}
+
+priv fn guest_exchange(mut run: GuestRun, mut child: std.sys.IoChild, source: GuestSource, project: std.os.Fd, dir: str,
+    config_path: str, events: std.sync.Channel<InnerEvent>) -> coding_agent.ToolResult
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { GuestFailure, std.sys.IoError } {
+    child.write_all("${std.json.encode(source)}\n")?
+    loop {
+        let message = next_guest_message(run, mut child)?
+        let _ = guest_budget(run)?
+        match move message {
+            .Done(output) => {
+                if run.failed { return guest_failure("an action failed") }
+                return coding_agent.ToolResult { output }
+            }
+            .Skipped => {
+                if run.failed { return guest_failure("an action failed") }
+                return coding_agent.ToolResult { status: .Skipped, output: "CodeMode: Bash skipped by model. Earlier changes remain in effect." }
+            }
+            .Error(reason) => return guest_failure(if run.failed { "an action failed" } else { reason })
+            .Call(call) => {
+                check_config_path(dir, config_path) ?? fail GuestFailure { reason: "configuration directory changed" }
+                run.calls += 1
+                let result = guest_action(mut run, call, project, dir, events)
+                let _ = guest_budget(run)?
+                if result.status == .Interrupted { fail GuestFailure { reason: "interrupted" } }
+                let reply = GuestReply { id: run.calls, status: result.status, output: move result.output, truncated: result.truncated }
+                let line = std.json.encode(reply)
+                if line.len() > 327680 { fail GuestFailure { reason: "reply too large" } }
+                child.write_all("$line\n")?
+            }
+        }
+    }
+}

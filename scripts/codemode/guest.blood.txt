@@ -1,0 +1,72 @@
+namespace guest
+
+priv extern service Bridge {
+    fn call(request: [u8], mut reply: [u8]) -> i32 = "bd_call_v1"
+    fn finish(result: [u8]) -> i32 = "bd_finish_v1"
+    fn skip() -> i32 = "bd_skip_v1"
+}
+
+@derive(std.Json)
+priv struct Request<T> { name: str, args: T }
+
+@derive(std.Json)
+priv struct ToolError { status: str, output: str, truncated: bool }
+
+@derive(std.Json)
+priv struct ReadArgs { path: str, offset: Option<u64>, limit: Option<u64> }
+
+@derive(std.Json)
+priv struct WriteArgs { path: str, content: str }
+
+@derive(std.Json)
+priv struct Edit { old_text: str, new_text: str }
+
+@derive(std.Json)
+priv struct EditArgs { path: str, edits: Vec<Edit> }
+
+@derive(Copy)
+priv struct Tools {}
+
+priv fn call<T: std.Json>(name: str, move args: T) -> str needs { Bridge } fails { ToolError } {
+    let request = std.json.encode(Request { name: name.clone(), args: move args })
+    let reply = Vec.filled<u8>(327680, 0)
+    let n = Bridge.call(request, mut reply.items.slice_mut(0, reply.len()))
+    let invalid = ToolError { status: "error", output: "Invalid tool reply", truncated: false }
+    if n <= 0 || n.to_u64() > reply.len() { fail invalid }
+    let result = std.json.decode_bytes<ToolError>(reply.view_of()[..n.to_u64()]) catch {
+        std.json.Bad { .. } => fail invalid,
+    }
+    if result.status != "ok" || result.truncated { fail result }
+    result.output
+}
+
+priv fn Tools.read(path: str, offset: Option<u64> = .None, limit: Option<u64> = .None) -> str needs { Bridge } fails { ToolError } {
+    call("read", ReadArgs { path: path.clone(), offset, limit })?
+}
+
+priv fn Tools.write(path: str, content: str) -> str needs { Bridge } fails { ToolError } {
+    call("write", WriteArgs { path: path.clone(), content: content.clone() })?
+}
+
+priv fn Tools.edit(path: str, edits: Vec<Edit>) -> str needs { Bridge } fails { ToolError } {
+    call("edit", EditArgs { path: path.clone(), edits: edits.clone() })?
+}
+
+@@BASH@@
+
+priv fn run() -> str needs { Bridge } fails { ToolError } {
+@@CODE@@
+}
+
+pub fn main() -> u8 {
+    provide { Bridge } {
+        let result = run() catch {
+            ToolError { status, .. } => {
+                if status == "skipped" && Bridge.skip() == 0 { return 0 }
+                return 1
+            }
+        }
+        if Bridge.finish(result) != 0 { return 2 }
+        0
+    }
+}

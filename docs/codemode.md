@@ -1,13 +1,125 @@
 # CodeMode guide
 
-A **worker** runs the script. The **host** authorizes and runs tools, saves the worker's state at a tool call, and delivers the result. The host can replace a worker while a call is pending.
+1. **[Blood guests in bd](#blood-guests-in-bd):** The official Blood compiler builds the model's program as WebAssembly (Wasm). One fresh instance calls `bd` tools in sequence and returns text.
+2. **[Standalone worker](#examples):** `codemode-worker` interprets a subset of Blood with Promise support. It can save a snapshot at a tool call and resume in another process. See [Connect a host](#connect-a-host), the [script reference](#script-reference) and [Run the CLI on WASI](#run-the-cli-on-wasi).
 
-- [Run the examples](#examples)
-- [Connect a host](#connect-a-host)
-- [Script reference](#script-reference)
-- [Run the CLI on WASI](#run-the-cli-on-wasi)
+## Blood guests in bd
+
+After [Linux setup](bd.md#install-the-optional-runtime), only Main can call `codemode`. Set `language` to `"blood"` and `code` to the body of `priv fn run() -> str needs { Bridge } fails { ToolError }`. Supply a nonblank body without NUL bytes, not a package or a `main` function. These examples show the `code` argument. Each call starts a new program, called a **guest**. The worker's Promise API and snapshots are not available.
+
+### Use one read to choose the next
+
+Put `notes.md` in `index.txt`. Put `TODO` and some other text in `notes.md`.
+
+```blood
+let path = Tools.read("index.txt")?.trim()
+let body = Tools.read(path)?
+if body.contains("TODO") { return "yes" }
+return "no"
+```
+
+The guest makes two reads. The model gets one result, `yes`. Remove `TODO` and the result is `no`. Neither read automatically adds its contents to the conversation.
+
+### Read, write, edit and verify
+
+In a disposable project, create `template.txt` with one line, `TODO`. This example **overwrites** `out/report.txt`. In YOLO, use:
+
+```blood
+let text = Tools.read("template.txt")?
+let _ = Tools.write("out/report.txt", text)?
+let _ = Tools.edit("out/report.txt", [Edit { old_text: "TODO", new_text: "DONE" }])?
+let _ = Tools.bash(r#"grep -q '^DONE$' out/report.txt"#)?
+return "verified"
+```
+
+In Auto, replace just the `Tools.bash` line with:
+
+```blood
+let _ = Tools.bash(r#"grep -q '^DONE$' out/report.txt"#, "Verify report", "low", true)?
+```
+
+In both cases, the four tools run once each, in order. The original stays unchanged. The report contains `DONE` and the model gets `verified`, not the file contents or the Bash exit status. **Bash runs on the host with your permissions, outside the Wasm sandbox.** Auto is the model's decision, not a user confirmation. See [permissions, data sharing and recovery](bd.md#codemode-for-main).
+
+### Blood bindings
+
+The [guest template](../scripts/codemode/guest.blood.txt) supplies these types and signatures. Do not repeat them in `code`.
+
+```blood
+priv struct Edit { old_text: str, new_text: str }
+priv struct ToolError { status: str, output: str, truncated: bool }
+
+priv fn Tools.read(path: str, offset: Option<u64> = .None, limit: Option<u64> = .None) -> str needs { Bridge } fails { ToolError }
+priv fn Tools.write(path: str, content: str) -> str needs { Bridge } fails { ToolError }
+priv fn Tools.edit(path: str, edits: Vec<Edit>) -> str needs { Bridge } fails { ToolError }
+```
+
+The active approval mode selects exactly one Bash signature. [YOLO](../scripts/codemode/yolo.blood.txt):
+
+```blood
+priv fn Tools.bash(command: str) -> str needs { Bridge } fails { ToolError }
+```
+
+[Auto](../scripts/codemode/auto.blood.txt):
+
+```blood
+priv fn Tools.bash(command: str, reason: str, risk: str, approved: bool) -> str needs { Bridge } fails { ToolError }
+```
+
+- `read` returns project text only. Omitted ranges become `null`. For example, `Tools.read("notes.md", .Some(5), .Some(2))?` requests up to two lines starting at line 5 and includes the range header. A literal `Error:` in a file is not an error status. Images and extra read grants for external skills are unavailable.
+- `write` creates missing directories and replaces the whole file. `edit` applies a nonempty list of exact, unique, non-overlapping replacements to one original file. The [direct file tool rules](bd.md#what-bd-can-access) still apply.
+- `bash` starts in the project with no interactive input. It returns the exit status and combined stdout and stderr. Auto requires a nonblank reason, one of `low`, `medium`, `high` or `unknown` for risk, and a boolean for each command. `false` produces `skipped` without starting Bash.
+
+`?` propagates `ToolError` for a non-`ok` reply or `truncated: true`. A read or Bash result over 2,000 lines or 50 KiB can be truncated. Use `catch` to handle a read error or an Auto skip and continue. If a write, edit or Bash command returns `error`, `bd` still permits reads but skips later actions. Catching that failure cannot turn the outer call into a success. Cancellation stops the run. **No step rolls back earlier effects, and `bd` does not automatically replay a run.**
+
+### Guest ABI v1
+
+The [compiler adapter](../scripts/codemode/compiler.py) inserts the body and the mode-specific binding into the template. It builds `guest.main` for `wasm32-wasip1` with Blood 0.0.25 in a temporary Bubblewrap sandbox. The compiler gets read-only tools and inputs, a private workspace and no access to your project, home directory or network. A compilation error dispatches no tools. When available, line and column numbers refer to the supplied body.
+
+The [Python runner](../scripts/codemode/runner.py) uses Wasmtime 51.0.0. The module must export `memory` and `_start() -> ()`. The following are the only available imports. Pointers are offsets in the guest's linear memory. All lengths and capacities are in bytes.
+
+| Import | Wasm signature | Operation |
+| --- | --- | --- |
+| `env.bd_call_v1` | `(i32, i32, i32, i32) -> i32` | Pass request pointer, length, reply pointer and capacity. Wait for one tool and return the number of reply bytes written. |
+| `env.bd_finish_v1` | `(i32, i32) -> i32` | Pass the final text pointer and length. Return zero on success. |
+| `env.bd_skip_v1` | `() -> i32` | Propagate a skipped call instead of returning text. Return zero on success. |
+| `wasi_snapshot_preview1.fd_write` | `(i32, i32, i32, i32) -> i32` | Accept and discard writes to stdout and stderr. Neither stream can issue a tool call or supply the result. |
+| `wasi_snapshot_preview1.proc_exit` | `(i32) -> ()` | Exit the guest. A nonzero status fails the run. |
+
+The guest owns the buffers. Before dispatch, the runner checks the memory ranges, budgets, request format and space for a full 320 KiB reply. It copies the request, waits for the host, then checks the reply range again before copying the reply. Read only the returned byte count. An invalid buffer or protocol error stops the run without retrying the tool.
+
+`bd_call_v1` exchanges UTF-8 JSON objects, not Blood data structures. For example, this request and reply occupy separate buffers:
+
+```json
+{"name":"read","args":{"path":"index.txt","offset":null,"limit":null}}
+```
+
+```json
+{"status":"ok","output":"notes.md\n","truncated":false}
+```
+
+`name` selects one of the four tools. `args` uses the binding's parameter names. The reply has a `status` (`ok`, `error`, `skipped` or `interrupted`), string `output` and boolean `truncated`. Do not rely on receiving an `interrupted` reply: `bd` stops the run on cancellation.
+
+The runner assigns consecutive call IDs starting at 1 on its [private channel to `bd`](../pkg/bd/codemode_protocol.blood). IDs are not guest fields. `bd` validates each request against the current tool schema and uses the same `Approval.run` path as a direct call. The guest cannot choose a role, approval mode or project root, manage agents or nest `codemode`.
+
+`bd_finish_v1` takes raw UTF-8 text, not JSON. Submit it exactly once, even for an empty string. To propagate a skip instead, call `bd_skip_v1` once when the last tool reply was `skipped`. In either case, return normally or exit with zero. A nonzero exit is an error even after a skip. A missing result, repeated submission, call after submission, trap or timeout fails the run.
+
+### Guest limits
+
+| Resource | Maximum per `codemode` call |
+| --- | --- |
+| `code` / final text | 16 KiB of UTF-8 each |
+| Wall time | 120 seconds total, including compilation, tool waits and Bash. Each command has at most the remaining time, not a fresh 600 seconds. |
+| Compilation / Wasm module | 45 seconds / 4 MiB |
+| Wasmtime fuel / linear memory | 500,000,000 fuel units / 64 MiB |
+| Sequential tool requests | 32 |
+| Encoded requests | 128 KiB each, 1 MiB total |
+| Encoded replies | 320 KiB each, up to 10 MiB across 32 calls |
+
+See [Verify bd CodeMode](development.md#verify-bd-codemode) for the compiler, bridge and terminal checks.
 
 ## Examples
+
+The rest of this guide describes the **standalone interpreter**, not `bd`. A **worker** runs the script. The **host** authorizes and runs tools, saves the worker's state at a tool call, and delivers the result. The host can replace a worker while a call is pending.
 
 Build `./bin/codemode-worker` and `./bin/host` as shown in [Development](../README.md#development). Run these commands from the repository root:
 
@@ -303,7 +415,7 @@ The [example host](../examples/host/worker.blood) enforces one five-second deadl
 
 ## Run the CLI on WASI
 
-Blood builds the same entry point for WASI Preview 1. The Linux host is not part of this artifact. With `wasm-ld` and Node.js 26.15.1, run the parity test from the project root:
+Blood builds the **interpreter** for WASI Preview 1, not the model's program. This artifact includes neither the Linux example host nor the [bd guest bridge](#guest-abi-v1). With `wasm-ld` and Node.js 26.15.1, run the parity test from the project root:
 
 ```sh
 blood pkg fetch
