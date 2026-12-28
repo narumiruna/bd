@@ -1,4 +1,4 @@
-# bloody
+# bd
 
 ![bd welcome screen with the /login command, Bash permissions warning, and chat prompt](https://assets.narumi.dev/bloody/bd-welcome.png)
 
