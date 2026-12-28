@@ -1,23 +1,102 @@
 namespace ai
 
-test "catalogs are unique and provider scoped" {
+priv fn catalog_key(p: Provider) -> Credential {
+    match p {
+        .OpenAICodex => oauth()
+        .Azure => .ApiKey { key: "resource/SECRET-KEY" }
+        .CloudflareAIGateway => .ApiKey { key: "account/gateway/SECRET-KEY" }
+        .CloudflareWorkersAI => .ApiKey { key: "account/SECRET-KEY" }
+        _ => key()
+    }
+}
+
+test "catalogs are unique and scoped by provider and operation" {
+    let seen = Set.new<str>()
+    let chats: u64 = 0
+    let classifiers: u64 = 0
+    let images: u64 = 0
+    for p in providers() {
+        assert seen.insert(p.id()) && provider(p.id())? == p
+        let ids = Set.new<str>()
+        for m in p.models() {
+            assert m.kind == .Chat && m.provider == p && ids.insert(m.id.clone())
+            assert p.model(m.id)? == m && m.context_window > 0 && m.max_tokens > 0
+            assert m.text_input && m.text_output && !m.name.is_empty()
+            chats += 1
+        }
+        ids.clear()
+        for m in p.image_models() {
+            assert m.kind == .Image && m.provider == p && ids.insert(m.id.clone())
+            assert p.image_model(m.id)? == m
+            images += 1
+        }
+        ids.clear()
+        for m in p.classifier_models() {
+            assert m.kind == .Classifier && m.provider == p && ids.insert(m.id.clone())
+            assert p.classifier_model(m.id)? == m
+            classifiers += 1
+        }
+    }
+    assert CATALOG_VERSION == "1.12.0" && seen.len() == 44
+    assert chats == 1767 && images == 92 && classifiers == 122
     let api = provider("openai")?
     let codex = provider("openai-codex")?
-    assert providers() == [api, codex]
     assert api.auth() == .ApiKey && api.api() == "openai-responses"
     assert codex.auth() == .OAuth && codex.api() == "openai-codex-responses"
     assert api.models().len() == 39 && codex.models().len() == 11
-    for p in providers() {
-        let ids = Set.new<str>()
-        for m in p.models() {
-            assert m.provider == p && ids.insert(m.id.clone())
-            assert p.model(m.id)? == m
-        }
-    }
     assert api.model("gpt-6.1-sol")?.context_window == 272000
     assert codex.model("gpt-6.1-sol")?.context_window == 500000
     assert api.model("gpt-4.1")?.name == "GPT-4.1"
+    assert api.model("gpt-6-luna")?.api == "openai-responses"
+    assert api.classifier_model("gpt-6-luna")?.api == "openai-decisions"
+    assert provider("openrouter")?.api() == "mixed"
+    assert provider("typesafe")?.models().is_empty()
     assert (try codex.model("gpt-4.1")) is .Err(.UnknownModel)
     assert (try api.model("missing")) is .Err(.UnknownModel)
+    assert (try api.model("")) is .Err(.UnknownModel)
     assert (try provider("missing")) is .Err(.UnknownProvider)
+}
+
+test "each offered thinking effort has a distinct request payload" {
+    let input = [Item.Message(Message { role: .User, content: "test" })]
+    provide { std.sys.Clock.Fixed } {
+        for p in providers() {
+            for model in p.models() {
+                if model.efforts.is_empty() { continue }
+                let (base, _, _) = request(model, catalog_key(p), input, [])?
+                let bodies = Set.new<str>()
+                assert bodies.insert(base.body.clone())
+                for effort in model.efforts {
+                    let (req, _, _) = request(model, catalog_key(p), input, [], false, .Some(effort))?
+                    assert bodies.insert(req.body.clone())
+                }
+            }
+        }
+    }
+    assert provider("amazon-bedrock")?.model("deepseek.v3-v1:0")?.efforts.is_empty()
+    assert provider("cloudflare-ai-gateway")?.model("workers-ai/@cf/openai/gpt-oss-120b")?.efforts.is_empty()
+}
+
+test "every chat model builds an authenticated request and a tool handoff without network access" {
+    let apis = Set.new<str>()
+    let input: Vec<Item> = [
+        .Message(Message { role: .Developer, content: "Be brief." }),
+        .Message(Message { role: .User, content: "Read a" }),
+        .Call(read_call()), .Output { call_id: "call_1", output: "sample result" }
+    ]
+    provide { std.sys.Clock.Fixed } {
+        for p in providers() {
+            let credential = catalog_key(p)
+            for m in p.models() {
+                let _ = apis.insert(m.api.clone())
+                let (req, seen, trimmed) = request(m, credential, input, functions(), false, .Some(.High), .Parallel, true)?
+                assert req.api == m.api && seen.contains("call_1") && !trimmed
+                assert req.url.starts_with("https://") && !req.url.contains("{") && !req.url.contains("SECRET")
+                assert req.body.contains("sample result") && !req.body.contains("SECRET")
+                assert document(req.body)?.kind()? == .Object
+                check_fit(m, input, functions(), .None, .Disabled, .Some(credential.clone()))?
+            }
+        }
+    }
+    assert apis.len() == 11
 }

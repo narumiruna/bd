@@ -1,0 +1,295 @@
+namespace ai
+
+pub enum Question {
+    Choice { instructions: str, criteria: Map<str, str> }
+    Score { instructions: str, criteria: Vec<str> }
+    Bool { instructions: str, if_true: str, if_false: str }
+}
+
+pub struct ClassifierContext {
+    pub state: Map<str, std.json.Value>
+    pub questions: Map<str, Question>
+    pub images: Vec<Image> = []
+}
+
+pub enum Answer {
+    Choice { choice: str, probabilities: Map<str, f64>, confidence: f64 }
+    Score { score: f64, confidence: f64 }
+    Bool { probability: f64 }
+}
+
+pub struct Classification {
+    pub answers: Map<str, Answer>
+    pub usage: Option<Usage>
+    pub response_id: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DecisionCompat {
+    image_input: str = ""
+    send_image_opt_in_header: bool = false
+    max_images: u64 = std.u64.MAX
+}
+
+priv fn decision_bool(api: str) -> str {
+    match api { "pi-decision" => "bool", "openai-decisions" => "predicate", _ => "noul" }
+}
+
+priv fn decision_questions(mut w: std.json.Writer, api: str, questions: Map<str, Question>) {
+    let openai = api == "openai-decisions"
+    w.key("questions")
+    if openai { w.begin_array() } else { w.begin_object() }
+    questions.for_each { name, question =>
+        if !openai { w.key(name) }
+        w.begin_object()
+        if openai { w.field("name", name) }
+        match question {
+            .Choice { instructions, criteria } => {
+                w.field("type", "choice")
+                w.field("instructions", instructions)
+                if openai {
+                    w.field_array("choices") { mut choices =>
+                        criteria.for_each { value, description =>
+                            choices.object { mut c =>
+                                c.field("value", value)
+                                if !description.is_empty() { c.field("description", description) }
+                            }
+                        }
+                    }
+                } else { w.field("criteria", criteria) }
+            }
+            .Score { instructions, criteria } => {
+                w.field("type", "score")
+                w.field("instructions", instructions)
+                if openai {
+                    w.field_array("levels") { mut levels =>
+                        for label in criteria { levels.object { mut level => level.field("label", label) } }
+                    }
+                } else { w.field("criteria", criteria) }
+            }
+            .Bool { instructions, if_true, if_false } => {
+                w.field("type", decision_bool(api))
+                if openai {
+                    let meanings: Vec<str> = []
+                    if !if_true.is_empty() { meanings.push("True means: $if_true") }
+                    if !if_false.is_empty() { meanings.push("False means: $if_false") }
+                    let text = instructions.clone()
+                    if !meanings.is_empty() { text.push("\n\n${std.text.join(meanings, "\n")}") }
+                    w.field("instructions", text)
+                } else {
+                    w.field("instructions", instructions)
+                    w.field_object("criteria") { mut c => c.field("true", if_true); c.field("false", if_false) }
+                }
+            }
+        }
+        w.end_object()
+    }
+    if openai { w.end_array() } else { w.end_object() }
+}
+
+priv fn decision_input(mut w: std.json.Writer, api: str, context: ClassifierContext, image_input: str) fails { Error } {
+    if api == "openai-decisions" {
+        let text = std.json.encode(context.state)
+        if context.images.is_empty() { w.field("input", text); return }
+        w.field_array("input") { mut messages =>
+            messages.object { mut msg =>
+                msg.field("role", "user")
+                msg.field_array("content") { mut parts =>
+                    parts.object { mut p => p.field("type", "input_text"); p.field("text", text) }
+                    for image in context.images {
+                        parts.object { mut p => p.field("type", "input_image"); p.field("image_url", image_url(image)) }
+                    }
+                }
+            }
+        }
+        return
+    }
+    if context.images.is_empty() { w.field("state", context.state); return }
+    if api == "pi-decision" || image_input == "images" {
+        w.field("state", context.state)
+        w.field_array("images") { mut images =>
+            for image in context.images {
+                if api == "pi-decision" {
+                    images.object { mut part =>
+                        part.field("type", "image")
+                        part.field("mimeType", image.format.mime())
+                        part.field("data", image_data(image))
+                    }
+                } else { images.value(image_url(image)) }
+            }
+        }
+        return
+    }
+    if image_input == "assets" {
+        w.field_object("assets") { mut assets =>
+            for i in 0..context.images.len() {
+                assets.field_object("<image-${i + 1}>") { mut asset =>
+                    asset.field("type", "image")
+                    asset.field("format", if context.images[i].format == .Png { "png" } else { "jpeg" })
+                    asset.field("data_base64", image_data(context.images[i]))
+                }
+            }
+        }
+    } else if image_input != "state-image-urls" { fail .InvalidImage }
+    w.field_array("state") { mut parts =>
+        for i in 0..context.images.len() {
+            if image_input == "assets" { parts.value("<image-${i + 1}>") }
+            else {
+                parts.object { mut part =>
+                    part.field("type", "image_url")
+                    part.field_object("image_url") { mut link => link.field("url", image_url(context.images[i])) }
+                }
+            }
+        }
+        parts.value(context.state)
+    }
+}
+
+priv fn classifier_request(model: Model, credential: Credential, context: ClassifierContext) -> Request fails { Error } {
+    let req = api_request(model, credential, false)?
+    req.url.push(match model.api {
+        "pi-decision" => "/decision"
+        "openai-decisions" => "/decisions"
+        "cloudflare-workers-ai-system-one" => "/run"
+        "typesafe-system-one" => "/systemone"
+        _ => fail .UnknownModel
+    })
+    let compat = std.json.decode<DecisionCompat>(model.compat) ?? fail .UnknownModel
+    if !context.images.is_empty() {
+        let limit = if model.api == "openai-decisions" { 128 } else { compat.max_images }
+        if !model.images || context.images.len() > limit { fail .InvalidImage }
+        let budget = LIMIT
+        for image in context.images {
+            if image.data.is_empty() { fail .InvalidImage }
+            if compat.image_input == "images" && image.format == .Gif { fail .InvalidImage }
+            if compat.image_input == "assets" && !(image.format is .Png | .Jpeg) { fail .InvalidImage }
+            if image.data.len() > budget / 4 * 3 { fail .RequestTooLarge }
+            budget -= (image.data.len() + 2) / 3 * 4
+        }
+        if compat.send_image_opt_in_header { req.headers.push("TypeSafe-Danger-Zone-Images: true") }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("model", model.id)
+    let wrapper = match model.api { "pi-decision" => "context", "cloudflare-workers-ai-system-one" => "input", _ => "" }
+    if !wrapper.is_empty() { w.key(wrapper); w.begin_object() }
+    decision_input(mut w, model.api, context, compat.image_input)?
+    decision_questions(mut w, model.api, context.questions)
+    if !wrapper.is_empty() { w.end_object() }
+    w.end_object()
+    req.body = w.finish()
+    let _ = checked_config(req)?
+    req
+}
+
+priv fn decision_probability(value: std.json.Cursor) -> f64 fails { Error, std.json.Bad } {
+    let p = value.as_f64()?
+    if p < 0.0 || p > 1.0 { fail .InvalidResponse }
+    p
+}
+
+priv fn decision_answer(api: str, question: Question, answer: std.json.Cursor) -> Answer fails { Error, std.json.Bad } {
+    let kind = answer.field("type")?.as_str()?
+    if kind == "refusal" { fail .Refused }
+    match question {
+        .Bool { .. } => {
+            if kind != decision_bool(api) { fail .InvalidResponse }
+            let key = if kind == "noul" { "noul" } else { "probability" }
+            .Bool { probability: decision_probability(answer.field(key)?)? }
+        }
+        .Score { criteria, .. } => {
+            if kind != "score" { fail .InvalidResponse }
+            let score = answer.field("score")?.as_f64()?
+            if api == "pi-decision" && (score < 0.0 || score > criteria.len().saturating_sub(1).to_f64()) { fail .InvalidResponse }
+            .Score { score, confidence: decision_probability(answer.field("confidence")?)? }
+        }
+        .Choice { criteria, .. } => {
+            if kind != "choice" { fail .InvalidResponse }
+            let choice = answer.field("choice")?.as_str()?
+            if !criteria.contains(choice) { fail .InvalidResponse }
+            let entries = answer.field("probabilities")?
+            let probabilities: Map<str, f64> = Map.new()
+            loop {
+                let (name, p) = if api == "openai-decisions" {
+                    let .Some(entry) = entries.next_elem()? else { break }
+                    (entry.field("value")?.as_str()?, entry.field("probability")?)
+                } else {
+                    let .Some(field) = entries.next_field()? else { break }
+                    (field.key_str()?, field.value)
+                }
+                if !criteria.contains(name) || probabilities.contains(name) { fail .InvalidResponse }
+                probabilities.insert(move name, decision_probability(p)?)
+            }
+            .Choice { choice, probabilities, confidence: decision_probability(answer.field("confidence")?)? }
+        }
+    }
+}
+
+priv fn decision_usage(doc: std.json.Cursor, pi: bool) -> Option<Usage> fails { std.json.Bad } {
+    let .Some(usage) = doc.opt_field("usage")? else { return .None }
+    let input = usage.opt_u64(if pi { "input" } else { "input_tokens" })?
+    let output = usage.opt_u64(if pi { "output" } else { "output_tokens" })?
+    if input.is_none() && output.is_none() { return .None }
+    let tokens = input ?? 0
+    let cached: Option<u64> = if pi {
+        let read = usage.opt_u64("cacheRead")?
+        tokens = tokens.saturating_add(read ?? 0).saturating_add(usage.u64_or("cacheWrite", 0)?)
+        read
+    } else if usage.opt_field("input_tokens_details")? is .Some(details) {
+        details.opt_u64("cached_tokens")?
+    } else { .None }
+    let total = usage.opt_u64(if pi { "totalTokens" } else { "total_tokens" })?
+    let result = Usage { input_tokens: tokens, output_tokens: output ?? 0, total_tokens: total }
+    if cached is .Some(n) { result.input_tokens_details = .Some(InputDetails { cached_tokens: .Some(std.num.min(n, tokens)) }) }
+    .Some(result)
+}
+
+priv fn decision_result(api: str, context: ClassifierContext, body: std.json.Cursor) -> Classification fails { Error, std.json.Bad } {
+    if body.opt_field("error")?.is_some() { fail .ResponseFailed }
+    let doc = if api == "cloudflare-workers-ai-system-one" {
+        if !body.bool_or("success", true)? { fail .ResponseFailed }
+        let result = body.field("result")?
+        if result.get_field("answers")?.is_some() { result } else {
+            if result.field("state")?.as_str()? != "Completed" { fail .Incomplete }
+            result.field("result")?
+        }
+    } else { body }
+    let answers: Map<str, Answer> = Map.new()
+    let items = doc.field("answers")?
+    loop {
+        let (name, value) = if api == "openai-decisions" {
+            let .Some(item) = items.next_elem()? else { break }
+            (item.field("name")?.as_str()?, item)
+        } else {
+            let .Some(field) = items.next_field()? else { break }
+            (field.key_str()?, field.value)
+        }
+        let .Some(question) = context.questions.get_view(name) else { continue }
+        if answers.contains(name) { fail .InvalidResponse }
+        answers.insert(move name, decision_answer(api, question, value)?)
+    }
+    if answers.len() != context.questions.len() { fail .InvalidResponse }
+    let pi = api == "pi-decision"
+    let response_id = doc.opt_str(if pi { "responseId" } else { "id" }) ?? .None
+    Classification { answers, response_id, usage: decision_usage(doc, pi) ?? .None }
+}
+
+priv fn classify_with(model: Model, credential: Credential, context: ClassifierContext) -> Classification
+    needs { Transport } fails { Error } {
+    if model.kind != .Classifier { fail .UnknownModel }
+    let canonical = model.provider.classifier_model(model.id)?
+    let req = classifier_request(canonical, credential, context)?
+    let raw = post_text(req)?
+    try {
+        decision_result(canonical.api, context, document(raw)?)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidResponse
+        _ => ?
+    }
+}
+
+pub fn classify(model: Model, credential: Credential, context: ClassifierContext) -> Classification
+    needs { std.sys.Process } fails { Error } {
+    provide { Curl } { classify_with(model, credential, context)? }
+}

@@ -32,8 +32,8 @@ bd
 ```
 
 1. If **Trust project skills?** appears, press **Enter** to skip. If you trust the listed [Agent Skills](docs/bd.md#agent-skills) sources, choose **Trust (this run only)** or **Trust (remember)**. Use `/trust` to change a saved decision.
-2. At the chat prompt, enter `/login` and sign in with your OpenAI account or an API key. API requests can incur charges.
-3. Enter `/model` to choose a model.
+2. Enter `/login` and choose a [chat provider](docs/ai-models.md). Sign in with OpenAI Codex or enter the provider's [key or token](docs/ai.md#provider-credentials). Requests can incur charges.
+3. Enter `/model`, type part of a model ID to filter the list, and select a model that supports tool calls.
 4. Try a task in your project:
 
    > How do I run this project's tests? Show me the relevant files without changing them.
@@ -61,7 +61,7 @@ Type `/` to find commands and skills. Skills can steer or queue work. Local comm
 
 See the [development guide](docs/development.md) for workspace checks, integration tests, and release notes. The workspace also includes:
 
-- [AI library](docs/ai.md) — call OpenAI models, stream replies, and handle tool calls in a Blood application.
+- [AI library](docs/ai.md) — stream chat replies, handle tool calls, generate images and classify inputs in Blood.
 - [CodeMode](docs/codemode.md) — pause a script at a tool call and resume it in another process without repeating earlier calls. This experimental interpreter is separate from `bd` and is not a security sandbox.
 
 ### Build from source

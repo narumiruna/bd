@@ -1,0 +1,357 @@
+namespace ai
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BedrockBody {
+    messages: Vec<BedrockMessage> = []
+    @std.Json(omit_empty)
+    system: Vec<BedrockMedia> = []
+    @std.Json(omit_empty)
+    tool_config: Option<BedrockTools> = .None
+    @std.Json(omit_empty)
+    inference_config: Option<BedrockInference> = .None
+    @std.Json(omit_empty)
+    additional_model_request_fields: Option<BedrockFields> = .None
+}
+
+@derive(std.Json)
+priv struct BedrockMessage { role: Role, content: Vec<BedrockBlock> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BedrockBlock {
+    @std.Json(flatten)
+    media: BedrockMedia
+    @std.Json(omit_empty)
+    tool_use: Option<BedrockUse> = .None
+    @std.Json(omit_empty)
+    tool_result: Option<BedrockResult> = .None
+}
+
+@derive(std.Json)
+priv struct BedrockMedia {
+    @std.Json(omit_empty)
+    text: str = ""
+    @std.Json(omit_empty)
+    image: Option<BedrockImage> = .None
+}
+
+@derive(std.Json)
+priv struct BedrockImage { format: str, source: BedrockSource }
+
+@derive(std.Json)
+priv struct BedrockSource { bytes: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BedrockUse {
+    tool_use_id: str
+    name: str
+    @std.Json(raw: true)
+    input: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BedrockResult { tool_use_id: str, content: Vec<BedrockMedia>, status: str = "success" }
+
+@derive(std.Json)
+priv struct BedrockTools { tools: Vec<BedrockTool> = [] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+priv enum BedrockTool {
+    ToolSpec {
+        name: str
+        description: str
+        input_schema: BedrockSchema
+        @std.Json(omit_empty)
+        strict: Option<bool>
+    }
+}
+
+@derive(std.Json)
+priv struct BedrockSchema { json: Parameters }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BedrockInference { max_tokens: u64 }
+
+@derive(std.Json)
+priv struct BedrockFields {
+    @std.Json(omit_empty)
+    thinking: Option<BedrockThinking> = .None
+    @std.Json(omit_empty)
+    output_config: Option<Reasoning> = .None
+    @std.Json(omit_empty)
+    reasoning: Option<Reasoning> = .None
+    @std.Json(omit_empty)
+    reasoning_effort: str = ""
+    @std.Json(omit_empty)
+    anthropic_beta: Vec<str> = []
+}
+
+@derive(Copy, std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+priv enum BedrockThinking { Adaptive, Enabled { budget_tokens: u64 } }
+
+priv fn bedrock_fields(model: Model, effort: Option<Effort>, compat: std.json.Cursor) -> Option<BedrockFields> fails { std.json.Bad } {
+    if !model.reasoning { return .None }
+    let levels = compat.opt_field("thinkingLevelMap")?
+    if !model.id.contains("anthropic.claude") && !model.id.contains("gpt-") {
+        let .Some(map) = levels else { return .None }
+        let key = match effort {
+            .None => "off"
+            .Some(.Low) => "low"
+            .Some(.Medium) => "medium"
+            .Some(.High) => "high"
+            .Some(.Xhigh) => "xhigh"
+        }
+        let .Some(value) = map.opt_str(key)? else { return .None }
+        return .Some(BedrockFields { reasoning_effort: move value })
+    }
+    let .Some(level) = effort else { return .None }
+    if model.id.contains("gpt-oss") {
+        let value = match level { .Low => "low", .Medium => "medium", _ => "high" }
+        return .Some(BedrockFields { reasoning_effort: value })
+    }
+    if model.id.contains("gpt-") { return .Some(BedrockFields { reasoning: .Some(Reasoning { effort: level }) }) }
+    if levels is .Some(map) {
+        let adjusted = if level == .Xhigh && map.opt_str("xhigh")?.is_none() { Effort.High } else { level }
+        return .Some(BedrockFields { thinking: .Some(.Adaptive), output_config: .Some(Reasoning { effort: adjusted }) })
+    }
+    let budget: u64 = match level { .Low => 2048, .Medium => 8192, _ => 16384 }
+    .Some(BedrockFields { thinking: .Some(.Enabled { budget_tokens: budget }), anthropic_beta: ["interleaved-thinking-2025-05-14"] })
+}
+
+priv fn bedrock_image(image: Image) -> BedrockMedia {
+    let mime = image.format.mime()
+    let source = BedrockSource { bytes: image_data(image) }
+    BedrockMedia { image: .Some(BedrockImage { format: mime[6..].clone(), source }) }
+}
+
+priv fn bedrock_text(move text: str) -> BedrockBlock {
+    BedrockBlock { media: BedrockMedia { text } }
+}
+
+priv fn bedrock_add(mut body: BedrockBody, role: Role, move block: BedrockBlock) {
+    if body.messages.is_empty() && role == .Assistant {
+        body.messages.push(BedrockMessage { role: .User, content: [bedrock_text(CONTEXT_START.clone())] })
+    }
+    let count = body.messages.len()
+    if count == 0 || body.messages[count - 1].role != role {
+        body.messages.push(BedrockMessage { role, content: [move block] })
+    } else { body.messages[count - 1].content.push(move block) }
+}
+
+priv fn bedrock_body(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode) -> str fails { Error } {
+    let body = BedrockBody {}
+    let compat = std.json.Cursor.new(model.compat)
+    body.additional_model_request_fields = bedrock_fields(model, effort, compat) ?? fail .InvalidResponse
+    if model.id.contains("anthropic.claude") {
+        body.inference_config = .Some(BedrockInference { max_tokens: model.max_tokens })
+    }
+    let use_tools = mode != .Disabled && !tools.is_empty()
+    if use_tools {
+        let config = BedrockTools {}
+        let strict = compat.opt_bool("supportsStrictMode") ?? fail .InvalidResponse
+        for tool in tools {
+            let f = function(tool)
+            config.tools.push(.ToolSpec {
+                name: move f.name, description: move f.description,
+                input_schema: BedrockSchema { json: move f.parameters }, strict
+            })
+        }
+        body.tool_config = .Some(move config)
+    }
+    let ids: Map<str, str> = Map.new()
+    let used: Set<str> = Set.new()
+    let next: u64 = 0
+    for item in input {
+        match item {
+            .Message(msg) => {
+                if msg.role == .Developer {
+                    if !msg.content.trim().is_empty() { body.system.push(BedrockMedia { text: msg.content.clone() }) }
+                    continue
+                }
+                if !msg.content.trim().is_empty() { bedrock_add(mut body, msg.role, bedrock_text(msg.content.clone())) }
+                else if msg.images.is_empty() && msg.role == .User { bedrock_add(mut body, msg.role, bedrock_text("<empty>")) }
+                for image in msg.images { bedrock_add(mut body, msg.role, BedrockBlock { media: bedrock_image(image) }) }
+            }
+            .Call(call) => {
+                let id = normalized_call_id(call.call_id, mut used, mut next)
+                ids.insert(call.call_id.clone(), id.clone())
+                let tool = BedrockUse { tool_use_id: move id, name: call.name.clone(), input: arguments(call)? }
+                let block = if use_tools { BedrockBlock { media: BedrockMedia {}, tool_use: .Some(move tool) } }
+                    else { bedrock_text("Tool use: ${std.json.encode(tool)}") }
+                bedrock_add(mut body, .Assistant, move block)
+            }
+            .Output { call_id, output } | .ImageOutput { call_id, output, .. } => {
+                let id = ids.remove(call_id) ?? fail .InvalidResponse
+                if !use_tools {
+                    bedrock_add(mut body, .User, bedrock_text("Tool result $id:\n$output"))
+                    if item is .ImageOutput { image, .. } { bedrock_add(mut body, .User, BedrockBlock { media: bedrock_image(image) }) }
+                    continue
+                }
+                let content: Vec<BedrockMedia> = []
+                if !output.trim().is_empty() { content.push(BedrockMedia { text: output.clone() }) }
+                if item is .ImageOutput { image, .. } { content.push(bedrock_image(image)) }
+                if content.is_empty() { content.push(BedrockMedia { text: "<empty>" }) }
+                let result = BedrockResult { tool_use_id: move id, content }
+                bedrock_add(mut body, .User, BedrockBlock { media: BedrockMedia {}, tool_result: .Some(move result) })
+            }
+        }
+    }
+    if !body.messages.is_empty() && body.messages[body.messages.len() - 1].role == .Assistant {
+        bedrock_add(mut body, .User, bedrock_text(CONTEXT_END.clone()))
+    }
+    std.json.encode(body)
+}
+
+priv fn bedrock_block(mut s: Stream, name: str, doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    let index = doc.field("contentBlockIndex")?.as_u64()?
+    if name == "contentBlockStop" {
+        if !s.pending_items.remove(index) { fail .InvalidResponse }
+        return
+    }
+    let first = !s.item_types.contains(index)
+    if !first && !s.pending_items.contains(index) { fail .InvalidResponse }
+    if name == "contentBlockStart" {
+        s.stage = .ToolCall
+        if !first { fail .InvalidResponse }
+        let tool = doc.field("start")?.field("toolUse")?
+        let call = PendingCall { call_id: tool.field("toolUseId")?.as_str()?, name: tool.field("name")?.as_str()? }
+        s.calls.insert(index, move call)
+        s.item_types.insert(index, "toolUse")
+        let _ = s.pending_items.insert(index)
+        return
+    }
+    let delta = doc.field("delta")?
+    let .Some(field) = delta.next_field()? else { fail .InvalidResponse }
+    let key = field.key_str()?
+    if delta.next_field()?.is_some() { fail .InvalidResponse }
+    if first {
+        s.item_types.insert(index, key.clone())
+        let _ = s.pending_items.insert(index)
+    } else if s.item_types.get_view(index) != .Some(key) { fail .InvalidResponse }
+    match key {
+        "text" => append_text(mut s, field.value.as_str()?)
+        "toolUse" => {
+            s.stage = .ToolCall
+            let part = field.value.field("input")?.as_str()?
+            let found = s.calls.modify(index) { mut call => call.arguments.text.push(part) }
+            if !found { fail .InvalidResponse }
+        }
+        "reasoningContent" | "citation" => {}
+        _ => fail .InvalidResponse
+    }
+}
+
+priv fn bedrock_event(mut s: Stream, name: str, data: str) fails { Error, std.json.Bad } {
+    s.stage = .EventOrder
+    if s.result.is_some() || s.done { fail .InvalidResponse }
+    let doc = document(data)?
+    if doc.opt_field("error")?.is_some() { fail .ResponseFailed }
+    if !s.started {
+        if name != "messageStart" || doc.field("role")?.as_str()? != "assistant" { fail .InvalidResponse }
+        s.started = true
+        return
+    }
+    if !s.stop.is_empty() {
+        if name != "metadata" { fail .InvalidResponse }
+        s.stage = .Usage
+        if doc.opt_field("usage")? is .Some(u) {
+            let read = u.opt_u64("cacheReadInputTokens")?
+            let write = u.u64_or("cacheWriteInputTokens", 0)?
+            let input = u.field("inputTokens")?.as_u64()?.checked_add(read ?? 0) ?? fail .InvalidResponse
+            let usage = Usage {
+                input_tokens: input.checked_add(write) ?? fail .InvalidResponse
+                output_tokens: u.field("outputTokens")?.as_u64()?
+                total_tokens: u.opt_u64("totalTokens")?
+            }
+            if read.is_some() { usage.input_tokens_details = .Some(InputDetails { cached_tokens: read }) }
+            s.usage = .Some(usage)
+        }
+        s.done = true
+        return
+    }
+    s.stage = .Event
+    match name {
+        "contentBlockStart" | "contentBlockDelta" | "contentBlockStop" => bedrock_block(mut s, name, doc)?
+        "messageStop" => {
+            let reason = doc.field("stopReason")?.as_str()?
+            match reason {
+                "max_tokens" | "model_context_window_exceeded" => { s.stage = .ProviderIncomplete; fail .Incomplete }
+                "guardrail_intervened" | "content_filtered" | "refusal" => { s.stage = .Refusal; fail .Refused }
+                "tool_use" => if s.calls.is_empty() { fail .Incomplete }
+                "end_turn" | "stop_sequence" => if !s.calls.is_empty() { fail .InvalidResponse }
+                _ => fail .ResponseFailed
+            }
+            s.stop = move reason
+        }
+        _ => fail .InvalidResponse
+    }
+}
+
+priv fn bedrock_finish(mut s: Stream) fails { Error } {
+    if s.stop.is_empty() { s.stage = .UnexpectedEnd; fail .Incomplete }
+    s.stage = .ToolCall
+    for index in s.calls.keys_view() {
+        if s.pending_items.contains(index) { fail .Incomplete }
+    }
+    let calls = s.calls.values_view_mut()
+    for call in mut calls {
+        let args = document(call.arguments.text) ?? fail .InvalidResponse
+        if (args.kind() ?? fail .InvalidResponse) != .Object { fail .InvalidResponse }
+        call.complete = true
+    }
+    finish_chat(mut s)?
+}
+
+priv fn bedrock_name(headers: [u8]) -> str fails { Error } {
+    let reader = std.bytes.Reader.new(headers)
+    let event = ""
+    let message = ""
+    while !reader.is_empty() {
+        let size = reader.u8() ?? fail .InvalidResponse
+        let name = reader.take(size.to_u64()) ?? fail .InvalidResponse
+        if reader.u8() != .Some(7) { fail .InvalidResponse }
+        let length = reader.u16_be() ?? fail .InvalidResponse
+        let value = reader.take(length.to_u64()) ?? fail .InvalidResponse
+        match std.text.from_utf8_slice(name) ?? fail .InvalidResponse {
+            ":event-type" => {
+                if !event.is_empty() { fail .InvalidResponse }
+                event = std.text.from_utf8_slice(value) ?? fail .InvalidResponse
+            }
+            ":message-type" => {
+                if !message.is_empty() { fail .InvalidResponse }
+                message = std.text.from_utf8_slice(value) ?? fail .InvalidResponse
+            }
+            _ => {}
+        }
+    }
+    if message == "exception" || message == "error" { fail .ResponseFailed }
+    if message != "event" || event.is_empty() { fail .InvalidResponse }
+    event
+}
+
+priv fn bedrock_feed(mut e: Events, raw: [u8]) fails { Error } {
+    while e.start < raw.len() {
+        if e.rejected.is_none() { e.stream.stage = .Encoding }
+        let frame = raw[e.start..]
+        if frame.len() < 12 { return }
+        if std.hash.crc32(frame[..8]) != std.bytes.load_u32_be(frame, 8) { fail .InvalidResponse }
+        let size = std.bytes.load_u32_be(frame, 0).to_u64()
+        let start = 12 + std.bytes.load_u32_be(frame, 4).to_u64()
+        if size < start + 4 { fail .InvalidResponse }
+        if size > frame.len() { return }
+        let end = size - 4
+        if std.hash.crc32(frame[..end]) != std.bytes.load_u32_be(frame, end) { fail .InvalidResponse }
+        e.name = bedrock_name(frame[12..start])?
+        e.data = std.text.from_utf8_slice(frame[start..end]) ?? fail .InvalidResponse
+        e.start += size
+        feed_event(mut e)?
+        e.name = ""
+        e.data = ""
+    }
+}

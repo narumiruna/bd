@@ -1,0 +1,127 @@
+namespace ai
+
+priv fn reference_image() -> ImageOptions {
+    ImageOptions { images: [Image { format: .Png, data: [137, 80, 78, 71] }], aspect_ratio: "4:3", size: "1K" }
+}
+
+test "OpenRouter images uses canonical endpoint, prompt, references and inline results" {
+    let model = provider("openrouter")?.image_model("black-forest-labs/flux-3-image")?
+    model.base_url = "https://example.invalid"
+    model.api = "pi-image"
+    let reply = r#"{"data":[{"media_type":"image/jpeg","b64_json":"/9j/"},{"b64_json":"data:image/png;base64,iVBORw=="}]}"#
+    provide { Endpoint(.Ok(reply)) } {
+        let images = generate_images_with(model, key(), "  draw \"雪\"\nagain  ", reference_image())?
+        assert images.len() == 2
+        assert images[0].format == .Jpeg && images[0].data == [255, 216, 255]
+        assert images[1].format == .Png && images[1].data == [137, 80, 78, 71]
+        let requests = Probe.requests()
+        assert requests.len() == 1
+        assert requests[0].url == "https://openrouter.ai/api/v1/images"
+        let body = document(requests[0].body)?
+        assert body.field("model")?.as_str()? == model.id
+        assert body.field("prompt")?.as_str()? == "draw \"雪\"\nagain"
+        assert body.field("response_format")?.as_str()? == "b64_json"
+        assert body.field("aspect_ratio")?.as_str()? == "4:3"
+        assert body.field("resolution")?.as_str()? == "1K"
+        let part = body.field("input_references")?.index(0)?
+        assert part.field("type")?.as_str()? == "image_url"
+        assert part.field("image_url")?.field("url")?.as_str()? == "data:image/png;base64,iVBORw=="
+    }
+}
+
+test "OpenRouter chat images maps modalities, config and both image URL forms" {
+    let router = provider("openrouter")?
+    let model = router.image_model("google/gemini-3-pro-image")?
+    let batch = router.image_model("openai/gpt-image-2.6-flare:batch")?
+    let reply = r#"{"choices":[{"finish_reason":"stop","message":{"content":"done","images":[{"image_url":"data:image/webp;base64,+/8="},{"image_url":{"url":"data:image/gif;base64,R0lG"}}]}}]}"#
+    provide { Endpoint(.Ok(reply)) } {
+        let images = generate_images_with(model, key(), "paint", reference_image())?
+        assert images.len() == 2
+        assert images[0].format == .Webp && images[0].data == [251, 255]
+        assert images[1].format == .Gif && images[1].data == [71, 73, 70]
+        let _ = generate_images_with(batch, key(), "sunrise")?
+        let requests = Probe.requests()
+        assert requests[0].url == "https://openrouter.ai/api/v1/chat/completions"
+        let body = document(requests[0].body)?
+        assert body.field("model")?.as_str()? == model.id
+        assert !body.field("stream")?.as_bool()?
+        assert body.field("modalities")?.decode<Vec<str>>()? == ["image", "text"]
+        assert body.field("image_config")?.field("image_size")?.as_str()? == "1K"
+        assert body.field("image_config")?.field("aspect_ratio")?.as_str()? == "4:3"
+        let message = body.field("messages")?.index(0)?
+        assert message.field("role")?.as_str()? == "user"
+        let parts = message.field("content")?
+        assert parts.index(0)?.field("text")?.as_str()? == "paint"
+        assert parts.index(1)?.field("image_url")?.field("url")?.as_str()? == "data:image/png;base64,iVBORw=="
+        let simple = document(requests[1].body)?
+        assert simple.field("modalities")?.decode<Vec<str>>()? == ["image"]
+        assert simple.get_field("image_config")?.is_none()
+    }
+}
+
+test "Radius pi-image sends context and options and decodes mixed output" {
+    let model = provider("radius")?.image_model("gemini-3-pro-image")?
+    let reply = r#"{"output":[{"type":"text","text":"done"},{"type":"image","mimeType":"image/png","data":"iVBORw=="}]}"#
+    provide { Endpoint(.Ok(reply)) } {
+        let images = generate_images_with(model, key(), "paint", reference_image())?
+        assert images.len() == 1
+        assert images[0].format == .Png && images[0].data == [137, 80, 78, 71]
+        let _ = generate_images_with(model, key(), "sunrise")?
+        let requests = Probe.requests()
+        assert requests[0].url == "https://radius.pi.dev/v1/image"
+        let body = document(requests[0].body)?
+        assert body.field("model")?.as_str()? == model.id
+        let parts = body.field("context")?.field("input")?
+        assert parts.index(0)?.field("text")?.as_str()? == "paint"
+        assert parts.index(1)?.field("type")?.as_str()? == "image"
+        assert parts.index(1)?.field("mimeType")?.as_str()? == "image/png"
+        assert parts.index(1)?.field("data")?.as_str()? == "iVBORw=="
+        assert body.field("options")?.field("size")?.as_str()? == "1K"
+        assert body.field("options")?.field("aspectRatio")?.as_str()? == "4:3"
+        assert document(requests[1].body)?.get_field("options")?.is_none()
+    }
+}
+
+test "image requests check input modalities and reject oversized config before posting" {
+    let router = provider("openrouter")?
+    let text_only = router.image_model("recraft/recraft-v2")?
+    let image_only = router.image_model("recraft/remove-background")?
+    let chat = router.model("google/gemini-3-pro-image")?
+    provide { Endpoint(.Ok(r#"{"data":[{"media_type":"image/png","b64_json":"AQ=="}]}"#)) } {
+        assert (try generate_images_with(chat, key(), "draw")) is .Err(.UnknownModel)
+        assert (try generate_images_with(text_only, key(), "  ")) is .Err(.InvalidImage)
+        assert (try generate_images_with(text_only, key(), "paint", reference_image())) is .Err(.InvalidImage)
+        assert (try generate_images_with(image_only, key(), "paint")) is .Err(.InvalidImage)
+        let empty = ImageOptions { images: [Image { format: .Gif, data: [] }] }
+        assert (try generate_images_with(image_only, key(), "", empty)) is .Err(.InvalidImage)
+        let huge = std.text.from_utf8(Vec.filled<u8>(LIMIT / 4, 34))?
+        assert (try generate_images_with(text_only, key(), huge)) is .Err(.RequestTooLarge)
+        assert Probe.requests().is_empty()
+        let _ = generate_images_with(image_only, key(), "", reference_image())?
+        let requests = Probe.requests()
+        assert document(requests[0].body)?.get_field("prompt")?.is_none()
+    }
+}
+
+priv fn expect_image_error(model: Model, reply: str, expected: Error) {
+    provide { Endpoint(.Ok(reply.clone())) } {
+        assert (try generate_images_with(model, key(), "draw")) is .Err(e) && e == expected
+        assert Probe.requests().len() == 1
+    }
+}
+
+test "image replies fail on provider errors, incomplete output and malformed inline data" {
+    let router = provider("openrouter")?
+    let direct = router.image_model("black-forest-labs/flux-3-image")?
+    let chat = router.image_model("google/gemini-3-pro-image")?
+    let pi = provider("radius")?.image_model("gemini-3-pro-image")?
+    expect_image_error(direct, r#"{"error":{"message":"failed"}}"#, .ResponseFailed)
+    expect_image_error(direct, r#"{"data":[{"b64_json":"AQ=="}]}"#, .InvalidResponse)
+    expect_image_error(direct, r#"{"data":[]}"#, .InvalidResponse)
+    expect_image_error(chat, r#"{"choices":[{"error":{"code":123}}]}"#, .ResponseFailed)
+    expect_image_error(chat, r#"{"choices":[{"finish_reason":"length"}]}"#, .Incomplete)
+    expect_image_error(chat, r#"{"choices":[{"message":{"images":[{"image_url":"https://example.invalid"}]}}]}"#, .InvalidResponse)
+    expect_image_error(pi, r#"{"output":[{"type":"text","text":"no image"}]}"#, .InvalidResponse)
+    expect_image_error(pi, r#"{"output":[{"type":"image","mimeType":"image/png","data":"?!"}]}"#, .InvalidResponse)
+    expect_image_error(pi, r#"{"output":[{"type":"image","mimeType":"image/unknown","data":"AQ=="}]}"#, .InvalidResponse)
+}

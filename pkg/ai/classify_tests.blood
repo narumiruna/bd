@@ -1,0 +1,168 @@
+namespace ai
+
+priv fn decision_context(all: bool = false) -> ClassifierContext {
+    let state: Map<str, std.json.Value> = Map.new()
+    state.insert("item", .Str { value: "a\"b" })
+    let questions: Map<str, Question> = Map.new()
+    questions.insert("ok", .Bool { instructions: "Check", if_true: "valid", if_false: "invalid" })
+    if all {
+        let criteria: Map<str, str> = Map.new()
+        criteria.insert("a", "A")
+        criteria.insert("b", "")
+        questions.insert("pick", .Choice { instructions: "Pick one", criteria })
+        questions.insert("rate", .Score { instructions: "Rate", criteria: ["low", "high"] })
+    }
+    ClassifierContext { state, questions, images: [Image { format: .Png, data: [1, 2, 3] }] }
+}
+
+priv const NOUL_REPLY: str = r#"{"answers":{"ok":{"type":"noul","noul":0.75}}}"#
+
+test "Pi Decision posts the canonical context and checks each choice, score and boolean" {
+    let model = provider("radius")?.classifier_model("clef")?
+    model.base_url = "https://wrong.example"
+    model.api = "typesafe-system-one"
+    let reply = r#"{"responseId":"r1","answers":{"pick":{"type":"choice","choice":"a","probabilities":{"a":0.75,"b":0.25},"confidence":0.8},"rate":{"type":"score","score":0.5,"confidence":1},"ok":{"type":"bool","probability":1}},"usage":{"input":5,"output":2,"cacheRead":1,"totalTokens":8}}"#
+    provide { Endpoint(.Ok(reply.clone())) } {
+        let result = classify_with(model, key(), decision_context(true))?
+        let requests = Probe.requests()
+        assert requests.len() == 1
+        assert requests[0].url == "https://radius.pi.dev/v1/decision"
+        let body = document(requests[0].body)?
+        assert body.field("model")?.as_str()? == "clef"
+        let context = body.field("context")?
+        assert context.field("state")?.field("item")?.as_str()? == "a\"b"
+        let image = context.field("images")?.index(0)?
+        assert image.field("type")?.as_str()? == "image"
+        assert image.field("mimeType")?.as_str()? == "image/png"
+        assert image.field("data")?.as_str()? == "AQID"
+        let questions = context.field("questions")?
+        assert questions.field("ok")?.field("type")?.as_str()? == "bool"
+        assert questions.field("ok")?.field("criteria")?.field("true")?.as_str()? == "valid"
+        assert questions.field("pick")?.field("criteria")?.field("a")?.as_str()? == "A"
+        assert questions.field("rate")?.field("criteria")?.index(1)?.as_str()? == "high"
+        assert result.response_id == .Some("r1")
+        assert result.usage is .Some(u) && u.input_tokens == 6 && u.output_tokens == 2
+        assert result.answers.get_view("ok") is .Some(.Bool { probability }) && probability == 1.0
+        assert result.answers.get_view("rate") is .Some(.Score { score, .. }) && score == 0.5
+        assert result.answers.get_view("pick") is .Some(.Choice { choice, probabilities, .. }) && choice == "a" && probabilities.get("b")? == 0.25
+    }
+    for invalid in [reply.replace("0.5", "2"), reply.replace("0.75", "-1"), reply.replace("\"b\"", "\"unknown\"")] {
+        provide { Endpoint(.Ok(invalid.clone())) } {
+            assert (try classify_with(model, key(), decision_context(true))) is .Err(.InvalidResponse)
+        }
+    }
+}
+
+test "OpenAI Decisions names and matches answers independently of order" {
+    let model = provider("openai")?.classifier_model("gpt-6-luna")?
+    let reply = r#"{"answers":[{"name":"rate","type":"score","score":1,"confidence":0.5},{"name":"pick","type":"choice","choice":"b","probabilities":[{"value":"b","probability":0.9}],"confidence":1},{"name":"ok","type":"predicate","probability":0.25}],"usage":{"input_tokens":8,"output_tokens":1}}"#
+    provide { Endpoint(.Ok(move reply)) } {
+        let result = classify_with(model, key(), decision_context(true))?
+        let requests = Probe.requests()
+        assert requests[0].url == "https://api.openai.com/v1/decisions"
+        let body = document(requests[0].body)?
+        let content = body.field("input")?.index(0)?.field("content")?
+        assert content.index(0)?.field("text")?.as_str()? == r#"{"item":"a\"b"}"#
+        assert content.index(1)?.field("image_url")?.as_str()? == "data:image/png;base64,AQID"
+        let questions = body.field("questions")?
+        assert questions.index(0)?.field("name")?.as_str()? == "ok"
+        assert questions.index(0)?.field("type")?.as_str()? == "predicate"
+        assert questions.index(0)?.field("instructions")?.as_str()? == "Check\n\nTrue means: valid\nFalse means: invalid"
+        assert questions.index(0)?.get_field("criteria")?.is_none()
+        assert questions.index(1)?.field("choices")?.index(1)?.get_field("description")?.is_none()
+        assert questions.index(2)?.field("levels")?.index(0)?.field("label")?.as_str()? == "low"
+        assert result.answers.get_view("ok") is .Some(.Bool { probability }) && probability == 0.25
+        assert result.answers.get_view("pick") is .Some(.Choice { probabilities, .. }) && probabilities.get("b")? == 0.9
+        assert result.usage is .Some(u) && u.input_tokens == 8
+    }
+    let context = decision_context()
+    context.images.clear()
+    provide { Endpoint(.Ok(r#"{"answers":[{"name":"ok","type":"refusal"}]}"#)) } {
+        assert (try classify_with(model, key(), context)) is .Err(.Refused)
+        let requests = Probe.requests()
+        assert document(requests[0].body)?.field("input")?.as_str()? == std.json.encode(context.state)
+    }
+    provide { Endpoint(.Ok(r#"{"answers":[]}"#)) } {
+        assert (try classify_with(model, key(), context)) is .Err(.InvalidResponse)
+    }
+}
+
+test "System One uses TypeSafe assets or gateway image URL parts and translates noul" {
+    let model = provider("typesafe")?.classifier_model("jev-latest")?
+    let router = provider("openrouter")?.classifier_model("~google/gemini-decision-latest")?
+    provide { Endpoint(.Ok(NOUL_REPLY)) } {
+        let result = classify_with(model, key(), decision_context())?
+        assert result.answers.get_view("ok") is .Some(.Bool { probability }) && probability == 0.75
+        let _ = classify_with(router, key(), decision_context())?
+        let requests = Probe.requests()
+        assert requests[0].url == "https://api.typesafe.ai/v1/systemone"
+        assert requests[0].headers.contains("TypeSafe-Danger-Zone-Images: true")
+        let body = document(requests[0].body)?
+        assert body.field("questions")?.field("ok")?.field("type")?.as_str()? == "noul"
+        assert body.field("assets")?.field("<image-1>")?.field("data_base64")?.as_str()? == "AQID"
+        assert body.field("state")?.index(0)?.as_str()? == "<image-1>"
+        assert body.field("state")?.index(1)?.field("item")?.as_str()? == "a\"b"
+        assert !requests[1].headers.contains("TypeSafe-Danger-Zone-Images: true")
+        let routed = document(requests[1].body)?
+        assert routed.get_field("assets")?.is_none()
+        assert routed.field("state")?.index(0)?.field("image_url")?.field("url")?.as_str()? == "data:image/png;base64,AQID"
+    }
+    provide { Endpoint(.Ok(r#"{"answers":{"ok":{"type":"bool","probability":1}}}"#)) } {
+        assert (try classify_with(model, key(), decision_context())) is .Err(.InvalidResponse)
+    }
+}
+
+test "Cloudflare Workers AI unwraps hosted and completed third-party System One results" {
+    let provider = provider("cloudflare-workers-ai")?
+    let cred: Credential = .ApiKey { key: "account-id/token" }
+    let clef = provider.classifier_model("@cf/cloudflare/clef")?
+    let jev = provider.classifier_model("typesafe/jev")?
+    provide { Endpoint(.Ok("{\"success\":true,\"result\":$NOUL_REPLY}")) } {
+        let result = classify_with(clef, cred, decision_context())?
+        assert result.answers.contains("ok")
+        let requests = Probe.requests()
+        assert requests[0].url == "https://api.cloudflare.com/client/v4/accounts/account-id/ai/run"
+        let body = document(requests[0].body)?
+        assert body.field("model")?.as_str()? == clef.id
+        assert body.field("input")?.field("images")?.index(0)?.as_str()? == "data:image/png;base64,AQID"
+    }
+    provide { Endpoint(.Ok("{\"success\":true,\"result\":{\"state\":\"Completed\",\"result\":$NOUL_REPLY}}")) } {
+        let result = classify_with(jev, cred, decision_context())?
+        assert result.answers.contains("ok")
+        let requests = Probe.requests()
+        assert !requests[0].headers.contains("TypeSafe-Danger-Zone-Images: true")
+        assert document(requests[0].body)?.field("input")?.field("assets")?.field("<image-1>")?.field("format")?.as_str()? == "png"
+    }
+    provide { Endpoint(.Ok(r#"{"success":false}"#)) } {
+        assert (try classify_with(clef, cred, decision_context())) is .Err(.ResponseFailed)
+    }
+    provide { Endpoint(.Ok(r#"{"success":true,"result":{"state":"Running"}}"#)) } {
+        assert (try classify_with(jev, cred, decision_context())) is .Err(.Incomplete)
+    }
+}
+
+test "classifier input limits and credential checks prevent uploads" {
+    let model = provider("openai")?.classifier_model("gpt-6-luna")?
+    let typesafe = provider("typesafe")?.classifier_model("jev-latest")?
+    let clef = provider("cloudflare-workers-ai")?.classifier_model("@cf/cloudflare/clef")?
+    let context = decision_context()
+    provide { Endpoint(.Err(.TransportFailed)) } {
+        let chat = provider("openai")?.model("gpt-6-luna")?
+        assert (try classify_with(chat, key(), context)) is .Err(.UnknownModel)
+        assert (try classify_with(model, oauth(), context)) is .Err(.WrongCredential)
+        let text = provider("github-copilot")?.classifier_model("microsoft-decision-1")?
+        assert (try classify_with(text, key(), context)) is .Err(.InvalidImage)
+        context.images[0].format = .Webp
+        assert (try classify_with(typesafe, key(), context)) is .Err(.InvalidImage)
+        context.images = Vec.filled(5, Image { format: .Png, data: [1] })
+        assert (try classify_with(clef, .ApiKey { key: "account-id/token" }, context)) is .Err(.InvalidImage)
+        context.images = Vec.filled(129, Image { format: .Png, data: [1] })
+        assert (try classify_with(model, key(), context)) is .Err(.InvalidImage)
+        context.images = [Image { format: .Jpeg, data: [] }]
+        assert (try classify_with(model, key(), context)) is .Err(.InvalidImage)
+        context.images.clear()
+        context.state.insert("large", .Str { value: std.text.repeat("\"", LIMIT / 4) })
+        assert (try classify_with(model, key(), context)) is .Err(.RequestTooLarge)
+        assert Probe.requests().is_empty()
+    }
+}

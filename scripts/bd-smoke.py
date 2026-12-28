@@ -23,7 +23,7 @@ set -eu
 printf x >> /mock/curl-count
 /usr/bin/cat > /mock/incoming-$$
 prefix=/mock/
-if /usr/bin/grep -q 'tool_choice' /mock/incoming-$$; then
+if /usr/bin/grep -Eq 'tool_choice.{1,6}none' /mock/incoming-$$; then
     prefix=/mock/summary-
 elif /usr/bin/grep -q 'smoke-private-Bob' /mock/incoming-$$; then
     prefix=/mock/bob-
@@ -777,6 +777,53 @@ def capacity_round(t):
     t.chat_frame("Stopped.")
     t.close()
     assert not (t.root / "request").exists()
+
+
+def provider_round(t):
+    def reply(block, reason):
+        events = [
+            {"type": "message_start", "message": {"role": "assistant", "content": [], "stop_reason": None}},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": reason}},
+            {"type": "message_stop"},
+        ]
+        t.respond("".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events))
+
+    (t.root / "project/sample").write_text("sample-value")
+    t.start()
+    t.expect("/login to sign in")
+    t.send("/login\r")
+    t.expect("Select authentication method:")
+    t.send(DOWN * 4)
+    t.expect("→ anthropic")
+    t.send(ENTER)
+    t.expect("anthropic API key (hidden)")
+    t.send("dummy-anthropic-secret\rprivate-tail")
+    t.expect("Select model · anthropic")
+    assert b"private-tail" not in t.transcript
+    t.send("SONNET-4-6")
+    t.expect("→ claude-sonnet-4-6")
+    t.send(ENTER)
+    t.chat_frame("anthropic · claude-sonnet-4-6")
+    t.send("Read sample\r")
+    raw, data = t.request()
+    assert 'url = "https://api.anthropic.com/v1/messages"' in raw
+    assert "x-api-key: dummy-anthropic-secret" in raw and "Authorization:" not in raw
+    body = json.loads(data)
+    assert body["stream"] and body["model"] == "claude-sonnet-4-6"
+    assert [tool["name"] for tool in body["tools"]] == MAIN_TOOLS
+    reply({"type": "tool_use", "id": "read-file", "name": "read", "input": {"path": "sample"}}, "tool_use")
+    tool_result = json.loads(t.request()[1])["messages"][-1]["content"][0]
+    assert tool_result["type"] == "tool_result" and tool_result["tool_use_id"] == "read-file"
+    assert "sample-value" in tool_result["content"]
+    reply({"type": "text", "text": "Finished reading"}, "end_turn")
+    t.chat_frame("Finished reading", "Enter send")
+    t.close()
+    t.start()
+    t.chat_frame("anthropic · claude-sonnet-4-6")
+    t.close()
+    assert b"dummy-anthropic-secret" not in t.transcript
 
 
 def login_with_debug(t):
@@ -2503,6 +2550,7 @@ if __name__ == "__main__":
         assert run_cli.returncode == code and text in (run_cli.stderr if code else run_cli.stdout)
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(run)
+    smoke(provider_round)
     smoke(lambda t: recovery_round(t, images=True))
     smoke(lambda t: recovery_round(t, images=False))
     smoke(action_hints_round)
