@@ -15,6 +15,7 @@ Build executables under `bin/` with `-o`, for example `blood build bd.main -o bi
 Use Changenote 0.18.0 or later for every user-facing change, including `bd` and CLI changes. Documentation, tests, and internal refactors that do not affect users need no note.
 
 - Check `.changenote/*.md` first. Update an existing note for the same change; otherwise add one note per independent change from the workspace root:
-  `changenote add <slug> --package codemode --bump <patch|minor|major> --message "<user-facing summary>"`
-- Choose the SemVer bump based on compatibility. For breaking changes, explain what no longer works and how to migrate.
+  `changenote add <slug> --package codemode --bump patch --message "<user-facing summary>"`
+- Use `patch` for every note, including new features and breaking changes.
+- For breaking changes, explain what no longer works and how to migrate.
 - Run `changenote status` to verify the release plan and include the note in the same commit as the change. Leave version updates and tagging to the release workflow on `main`.
