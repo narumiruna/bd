@@ -1,0 +1,281 @@
+namespace coding_agent
+
+priv fn sign_in_codex(mut app: App) needs { std.sys.Fs } {
+    app.key_provider = .OpenAICodex
+    assert signed_in(mut app, fake_account()) is .Ok
+}
+
+test "startup loads settings and keeps the pinned config separate from project files" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let project = std.sys.Fs.open(home.path(), .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move project)
+        let config = std.sys.Fs.open(open_dir(home.path())?, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move config)
+        let dir = "${directory_path(config)?}/."
+        assert load_settings(dir)? == Settings {}
+        let _ = load_keys(dir)?
+        save_preference(dir, .Debug(true))?
+        assert load_settings(dir)?.debug
+        assert project_location(project) == home.path()
+        let read = ai.Call { call_id: "r", name: "read", arguments: r#"{"path":".bd/settings.json"}"# }
+        assert Approval.Yolo.run(read, project, dir).status == .Error
+        let write = ai.Call { call_id: "w", name: "write", arguments: r#"{"path":"src/note","content":"ok"}"# }
+        assert Approval.Yolo.run(write, project, dir).status == .Ok
+        assert std.sys.Fs.read_text(home.join("src/note")?)? == "ok"
+    }
+}
+
+test "approval is available before login and survives a restart, model change and provider switch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: load_settings(dir)? }
+        submit(mut app, "/settings", false)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Approval && app.menu.index == 0 && app.menu.labels.len() == 2
+        assert app.menu.labels[0].starts_with("YOLO (default)") && app.menu.labels[1].starts_with("Auto")
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.settings.approval is .Auto
+        assert load_settings(open_dir(home.path())?)? == app.settings
+        provide { FailSecondRename } { signed_in(mut app, fake_key()) }
+        assert app.binding.is_none() && load_settings(dir)?.approval is .Auto
+        signed_in(mut app, fake_key())
+        select_model(mut app, "gpt-5.4", true)
+        assert app.settings.model == "gpt-5.4" && app.settings.approval is .Auto
+        assert load_settings(dir)?.model == app.settings.model && load_settings(dir)?.thinking.is_none()
+        sign_in_codex(mut app)
+        assert app.settings.provider == "openai" && app.settings.approval is .Auto
+        select_model(mut app, "openai-codex/gpt-6.3-astra", true)
+        assert load_settings(dir)?.provider == "openai-codex" && load_settings(dir)?.approval == .Auto
+        submit(mut app, "/settings", false)
+        for _ in 0..3 { on_key(mut app, .Up) }
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Approval && app.menu.index == 1
+        on_key(mut app, .Up)
+        on_key(mut app, .Escape)
+        assert load_settings(dir)?.approval is .Auto && app.settings.approval is .Auto
+        select_approval(mut app, .Yolo)
+        assert load_settings(dir)?.approval is .Yolo
+        assert load_settings(dir)? == account_settings() && app.settings.approval == .Yolo
+    }
+}
+
+test "Markdown defaults stay implicit and nested settings validate before sign-in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let path = "$dir/settings.json"
+        save_settings(dir, key_settings())?
+        assert !std.sys.Fs.read_text(path)?.contains("markdown")
+        assert rendering(load_settings(dir)?) == tui.MarkdownOptions { mermaid: .Streaming, latex: true }
+        write_private(path, r#"{"markdown":{"mermaid":"final"}}"#)?
+        assert rendering(load_settings(dir)?) == tui.MarkdownOptions { mermaid: .Final, latex: true }
+        write_private(path, r#"{"markdown":{"latex":false}}"#)?
+        assert rendering(load_settings(dir)?) == tui.MarkdownOptions { mermaid: .Streaming, latex: false }
+        for value in ["null", "true", r#"{"mermaid":"Final"}"#, r#"{"mermaid":"never"}"#,
+            r#"{"mermaid":false}"#, r#"{"mermaid":null}"#, r#"{"latex":"false"}"#, r#"{"latex":null}"#,
+            r#"{"latex":true,"latex":false}"#, r#"{"unknown":1}"#] {
+            let bad = "{\"debug\":false,\"markdown\":$value}"
+            write_private(path, bad)?
+            assert (try load_settings(dir)) is .Err(.InvalidSettings)
+            assert (try save_preference(dir, .Mermaid(.Off))) is .Err(.InvalidSettings)
+            assert std.sys.Fs.read_text(path)? == bad
+        }
+    }
+}
+
+test "Markdown menus work before and after login and persist across model and provider changes" {
+    provide { std.sys.Host, std.os.Libc } {
+        for connected in [false, true] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let dir = open_dir(home.path())?
+            let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings {} }
+            if connected { signed_in(mut app, fake_key()) }
+            submit(mut app, "/settings", false)
+            assert app.menu.labels[3] == "Mermaid  ·  Streaming" && app.menu.labels[4] == "LaTeX  ·  On"
+            for _ in 0..2 { on_key(mut app, .Down) }
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Threshold && app.menu.index == 60
+            on_key(mut app, .Escape)
+            submit(mut app, "/settings", false)
+            for _ in 0..3 { on_key(mut app, .Down) }
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Mermaid && app.menu.index == 0 && app.menu.labels.len() == 3
+            on_key(mut app, .Down)
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Chat && rendering(app.settings).mermaid is .Final
+            submit(mut app, "/settings", false)
+            assert app.menu.labels[3] == "Mermaid  ·  Final"
+            for _ in 0..4 { on_key(mut app, .Down) }
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Latex && app.menu.index == 1
+            on_key(mut app, .Up)
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Chat && !rendering(app.settings).latex
+            assert std.sys.Fs.read_text("$dir/settings.json")?.contains(r#""markdown":{"mermaid":"final","latex":false}"#)
+            assert rendering(load_settings(open_dir(home.path())?)?) == rendering(app.settings)
+            if !connected { signed_in(mut app, fake_key()) }
+            select_model(mut app, "gpt-5.4")
+            sign_in_codex(mut app)
+            assert app.settings.model == "gpt-5.4"
+            select_model(mut app, "openai-codex/gpt-6.3-astra", true)
+            submit(mut app, "/settings", false)
+            assert app.menu.labels[4] == "LaTeX  ·  Off"
+            for _ in 0..3 { on_key(mut app, .Down) }
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Mermaid && app.menu.index == 1
+            on_key(mut app, .Down)
+            on_key(mut app, .Escape)
+            assert rendering(app.settings) == tui.MarkdownOptions { mermaid: .Final, latex: false }
+            assert app.settings.provider == "openai-codex" && rendering(load_settings(dir)?) == rendering(app.settings)
+        }
+    }
+}
+
+test "Markdown saves merge concurrent changes per field and failed writes keep the previous options" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings {} }
+        signed_in(mut app, fake_key())
+        save_preference(dir, .Mermaid(.Off))?
+        select_model(mut app, "gpt-5.4")
+        sign_in_codex(mut app)
+        select_model(mut app, "openai-codex/gpt-6.3-astra", true)
+        save_preference(dir, .Threshold(75))?
+        select_markdown(mut app, .Latex(false))
+        assert rendering(app.settings) == tui.MarkdownOptions { mermaid: .Off, latex: false }
+        assert rendering(load_settings(dir)?) == rendering(app.settings)
+        save_preference(dir, .Latex(true))?
+        select_markdown(mut app, .Mermaid(.Final))
+        let saved = load_settings(dir)?
+        assert saved.compaction_threshold == 75 && saved.provider == "openai-codex"
+        assert rendering(saved) == tui.MarkdownOptions { mermaid: .Final, latex: true }
+        provide { FailDirectorySync } { select_markdown(mut app, .Latex(false)) }
+        assert app.chat.transcript.contains("Cannot save Markdown settings")
+        assert rendering(app.settings) == rendering(saved) && load_settings(dir)? == saved
+    }
+}
+
+test "debug selection persists before login, survives login rollback and never resets the conversation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: load_settings(dir)? }
+        submit(mut app, "/settings", false)
+        on_key(mut app, .Up)
+        on_key(mut app, .Up)
+        assert app.menu.labels[app.menu.index] == "Debug mode  ·  Off"
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Debug && app.menu.index == 0
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.settings.debug && load_settings(dir)?.debug
+        assert !std.sys.Fs.exists("$dir/auth.json")?
+        provide { FailSecondRename } { signed_in(mut app, fake_key()) }
+        assert app.binding.is_none() && load_settings(dir)?.debug
+        signed_in(mut app, fake_key())
+        select_model(mut app, "gpt-5.4")
+        select_approval(mut app, .Auto)
+        sign_in_codex(mut app)
+        select_model(mut app, "openai-codex/gpt-6.3-astra", true)
+        assert app.settings.debug && load_settings(open_dir(home.path())?)?.debug
+        submit(mut app, "hello", false)
+        schedule(mut app)
+        let _ = app.chat.job.take()
+        submit(mut app, "/settings", false)
+        assert app.chat.screen is .Chat && app.settings.debug
+        receive(mut app, .Model(ai.Completion { text: "message", usage: .None }))
+        schedule(mut app)
+        assert app.chat.session.history.len() == 3
+        submit(mut app, "/settings", false)
+        on_key(mut app, .Up)
+        on_key(mut app, .Up)
+        assert app.menu.labels[app.menu.index] == "Debug mode  ·  On"
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Debug && app.menu.index == 1
+        on_key(mut app, .Up)
+        on_key(mut app, .Escape)
+        assert app.settings.debug && load_settings(dir)?.debug
+        select_debug(mut app, false)
+        assert !app.settings.debug && app.chat.session.history.len() == 3
+        assert app.chat.session.history[1] is .Message(user) && user.content == "hello"
+        assert app.chat.session.history[2] is .Message(reply) && reply.content == "message"
+        assert !load_settings(dir)?.debug && load_settings(dir)?.approval is .Auto && app.settings.approval is .Auto
+    }
+}
+
+test "failed debug saves preserve state and unrelated stale writes preserve the latest debug setting" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings {} }
+        let lock = lock_dir(dir, .ExclusiveNonBlocking)?
+        select_debug(mut app, true)
+        std.sys.Fs.close_quiet(move lock)
+        assert app.chat.transcript.contains(BUSY_MESSAGE) && !app.settings.debug
+        provide { FailDirectorySync } { select_debug(mut app, true) }
+        assert app.chat.transcript.contains("Cannot save debug mode") && !app.settings.debug
+        assert !load_settings(dir)?.debug && !std.sys.Fs.exists("$dir/debug.log")?
+        signed_in(mut app, fake_key())
+        select_debug(mut app, true)
+        provide { FailDirectorySync } { select_debug(mut app, false) }
+        assert app.settings.debug && load_settings(dir)?.debug
+        save_preference(dir, .Debug(false))?
+        select_model(mut app, "gpt-5.4", true)
+        assert load_settings(dir)?.model == "gpt-5.4" && !load_settings(dir)?.debug
+        select_approval(mut app, .Auto)
+        sign_in_codex(mut app)
+        select_model(mut app, "openai-codex/gpt-6.3-astra", true)
+        let saved = load_settings(dir)?
+        assert !saved.debug && saved.approval is .Auto && saved.provider == "openai-codex"
+        assert app.settings.debug
+    }
+}
+
+test "failed approval saves keep Auto and stale login and model saves cannot restore YOLO" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        save_login(app.dir, app.settings, fake_key())?
+        select_approval(mut app, .Auto)
+        let lock = lock_dir(app.dir, .ExclusiveNonBlocking)?
+        select_approval(mut app, .Yolo)
+        std.sys.Fs.close_quiet(move lock)
+        assert app.chat.transcript.contains(BUSY_MESSAGE) && app.settings.approval is .Auto
+        provide { FailDirectorySync } { select_approval(mut app, .Yolo) }
+        assert app.chat.transcript.contains("Cannot save approval") && app.settings.approval is .Auto
+        assert (try save_settings(app.dir, key_settings())) is .Err(.ApprovalChanged)
+        assert (try save_login(app.dir, account_settings(), fake_account())) is .Err(.ApprovalChanged)
+        assert load_settings(app.dir)? == app.settings
+    }
+}
+
+test "a failed default sync restores the previous model and leaves the session unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        save_login(app.dir, app.settings, fake_key())?
+        let old = app.settings.clone()
+        provide { FailDirectorySync } {
+            select_model(mut app, "gpt-5.4-mini", true)
+        }
+        assert app.settings == old && load_settings(app.dir)? == old
+        assert app.chat.transcript.contains("Cannot save default")
+        assert status(app).contains("gpt-5.4")
+    }
+}

@@ -1,0 +1,183 @@
+namespace coding_agent
+
+@derive(Copy, Eq)
+priv enum Screen { Chat, Help, Login, Providers, Logout, Llama, ApiKey, Callback, Models, ScopedModels, ModelDefaults, Thinking, ModelThinking, Settings, Threshold, Mermaid, Latex, Approval, Debug, Resumes, Tree, Fork, TrustSkills, Drafts, ConfirmShell, ConfirmRecovery }
+
+priv fn confirming(screen: Screen) -> bool { screen is .ConfirmShell || screen is .ConfirmRecovery }
+
+priv enum Lifecycle { Running, Reload { settings: Settings, keys: Keybindings }, ReviewingSkills, Quit }
+
+priv struct App {
+    chat: Chat = Chat {}
+    peers: Vec<Chat> = []
+    tabs: Vec<AgentTab> = []
+    next_id: u64 = 2
+    next_message: u64 = 1
+    team_turn: bool = false
+    requests: u64 = 0
+    messages: u64 = 0
+    dir: str
+    config_path: str
+    binding: Option<[u8; 32]> = .None
+    settings: Settings
+    debug_warned: bool = false
+    codemode: bool = false
+    skills: Skills = Skills.new()
+    skill_sources: Vec<SkillTrustEntry> = []
+    managing_trust: bool = false
+    trust_offset: u64 = 0
+    trust_next: Option<u64> = .None
+    trust_decision: Option<SkillTrust> = .None
+    session_ids: std.uuid.Sequence = std.uuid.Sequence {}
+    reported: Option<ProgramStatus> = .None
+    keys: Keybindings = Keybindings {}
+    framed: bool = false
+    file_menu: bool = false
+    paths: PathSearch = PathSearch {}
+    local_shell: str = ""
+    resume_hint: bool = false
+    resumes: Option<ResumePicker> = .None
+    branches: Option<BranchPicker> = .None
+    menu: tui.Menu = tui.Menu { title: "", labels: [] }
+    login: Option<ai.Login> = .None
+    key_provider: ai.Provider = .OpenAI
+    picker: ModelPicker = ModelPicker {}
+    accounts: Accounts = Accounts {}
+    llama: Router = Router {}
+    local_models: Vec<ai.Model> = []
+    local_binding: Option<[u8; 32]> = .None
+    project_anchor: str = ""
+    cwd: str = ""
+    home: str = ""
+    branch: str = ""
+    compact_ui: bool = false
+    detailed_ui: bool = false
+    light: bool = false
+    accent: str = ACCENT
+    progress_row: u64 = 0
+    file_links: bool = false
+    diagram_links: bool = false
+    cols: u64 = 0
+    rows: u64 = 0
+    motion: bool = true
+    lifecycle: Lifecycle = .Running
+}
+
+// The UI owns all conversations. Workers only get immutable jobs, never a Chat.
+priv struct Chat {
+    id: u64 = 1
+    name: str = "Main"
+    lane: u64 = 0
+    scope: Vec<str> = []
+    parked_model: ModelChoice = ModelChoice {}
+    parked_binding: Option<[u8; 32]> = .None
+    flight: Option<Flight> = .None
+    paused: bool = false
+    startup_notices: bool = false
+    skill_commands: Map<u64, str> = Map.new()
+    session: agent.Session = agent.Session.new(prompt())
+    compact: Compaction = Compaction {}
+    journal: Journal = Journal {}
+    screen: Screen = .Chat
+    foreground: Foreground = .Idle
+    tab_turn: TabTurn = TabTurn {}
+    editor: tui.Editor = tui.Editor.new()
+    notice: str = ""
+    attachment: str = ""
+    drafts: Vec<agent.QueuedInput> = []
+    parked: tui.Editor = tui.Editor.new()
+    editing_follow: Option<bool> = .None
+    draft_index: u64 = 0
+    repeat_delete: bool = false
+    sent: Vec<str> = []
+    literal_sent: Set<u64> = Set.new()
+    history_offset: u64 = 0
+    draft: tui.Editor = tui.Editor.new()
+    prefill: Option<PromptDraft> = .None
+    job: Option<Job> = .None
+    transcript: tui.Transcript = tui.Transcript.new()
+    changed: Set<str> = Set.new()
+    suggestions: tui.Menu = tui.Menu { title: "", labels: [] }
+    action_failed: bool = false
+    active: Option<Activity> = .None
+    inner: Option<Activity> = .None
+    refresh_branch: bool = false
+    siblings: std.VecDeque<Activity> = std.VecDeque.new()
+    turn_start: Option<u64> = .None
+    elapsed: u64 = 0
+    last_tick: u64 = 0
+    working: str = ""
+    streaming: str = ""
+}
+
+priv fn active_provider(app: App) -> ai.Provider fails { StorageError } {
+    if app.binding.is_none() { fail .LoginRequired }
+    settings_provider(app.settings)?
+}
+
+priv const ASSISTANT: str = tui.STAMP
+
+// Keep unfinished text out of Session, including checkpoints and the journal.
+priv fn preview_reply(mut app: App, delta: str) {
+    if delta.is_empty() || !app.chat.session.busy() { return }
+    app.chat.working = "Streaming"
+    let skip: u64 = if app.chat.streaming.ends_with("\r") && delta.starts_with("\n") { 1 } else { 0 }
+    app.chat.streaming.push(delta)
+    app.chat.transcript.append_preview(ASSISTANT, delta[skip..delta.len()], rendering(app.settings))
+}
+
+priv fn line(mut app: App, label: str, text: str) {
+    app.chat.transcript.dismiss_preview()
+    app.chat.transcript.push(label, text)
+    restore_preview(mut app)
+}
+
+priv fn restore_preview(mut app: App) {
+    if app.chat.active.is_some() { preview_tools(mut app) }
+    else if !app.chat.streaming.is_empty() {
+        app.chat.transcript.append_preview(ASSISTANT, app.chat.streaming, rendering(app.settings))
+    }
+}
+
+priv fn choose(mut app: App, screen: Screen, title: str, move labels: Vec<str>, index: u64) {
+    app.chat.transcript.follow()
+    app.chat.screen = screen
+    app.menu = tui.Menu { title: title.clone(), labels, index }
+}
+
+@derive(Copy)
+priv enum StopCause { Failed, Cancelled, CancelledByMain }
+
+priv fn stop(mut app: App, reason: str, cause: StopCause = .Failed) {
+    app.chat.notice = ""
+    let by_main = cause is .CancelledByMain
+    app.chat.foreground = if cause is .Failed { .Error } else { .Idle }
+    app.chat.tab_turn = TabTurn { outcome: if cause is .Failed { .Failed } else { .None } }
+    app.chat.compact.waiting = false
+    if !by_main { app.chat.paused = true }
+    app.chat.turn_start = .None
+    app.chat.elapsed = 0
+    app.chat.action_failed = false
+    app.chat.active = .None
+    app.chat.siblings = std.VecDeque.new()
+    app.chat.transcript.follow()
+    app.chat.transcript.dismiss_preview()
+    if !app.chat.streaming.is_empty() {
+        app.chat.transcript.push(ASSISTANT, "\n${app.chat.streaming}")
+        app.chat.streaming = ""
+        app.chat.transcript.push("  ! ", "Interrupted response · not saved")
+    }
+    let before = app.chat.session.history.len()
+    let record_stop = !by_main && has_session_input(app.chat)
+    let dropped = app.chat.session.stop_inputs(record_stop)
+    show_undispatched(mut app, before)
+    line(mut app, "  ! ", reason)
+    for item in dropped {
+        if item.peer && (try decode_letter(item.text)) is .Ok(letter) {
+            line(mut app, "  not delivered · ${letter.sender}  ", letter.message)
+        } else { line(mut app, "  not sent  ", item.text) }
+    }
+    app.chat.job = .None
+    if !by_main && app.chat.screen != .Help { app.chat.screen = .Chat }
+    app.chat.working = ""
+}

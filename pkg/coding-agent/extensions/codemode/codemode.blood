@@ -1,0 +1,117 @@
+namespace coding_agent
+
+priv fn codemode_available() -> bool needs { std.sys.Process, std.sys.Fs } { codemode.host.available() }
+
+priv fn codemode_tool(approval: Approval) -> ai.Tool {
+    let bash = if approval is .Auto { "Tools.bash(command: str, reason: str, risk: str, approved: bool) with risk low/medium/high/unknown; false skips the command" }
+        else { "Tools.bash(command: str)" }
+    let tool = ai.Tool {
+        name: "codemode"
+        parameters: ["language", "code"]
+        description: "Run a Blood function body (16 KiB) returning str. Up to 32 sequential project calls, 120 s including compilation. Use ? on each call: Tools.read(path: str, offset: Option<u64> = .None, limit: Option<u64> = .None) for text, Tools.write(path: str, content: str), Tools.edit(path: str, edits: Vec<Edit>) with Edit { old_text: str, new_text: str }, $bash. Bash runs unsandboxed. Errors, skips and truncation raise ToolError { status: str, output: str, truncated: bool }. Failed actions stop later actions. Changes are not rolled back. Only returned text (16 KiB) reaches you. Example: return Tools.read(\"index.txt\")?.trim()"
+    }
+    tool.types.insert("language", .StringEnum(["blood"]))
+    tool
+}
+
+priv fn guest_source(call: ai.Call, approval: Approval) -> Option<codemode.host.Source> {
+    let args = ai.validate_call([codemode_tool(approval)], call) ?? return .None
+    let code = args.get("code") ?? return .None
+    if code.len() > codemode.host.MAX_BYTES || code.trim().is_empty() || code.contains("\u{0}") { return .None }
+    .Some(codemode.host.Source { code, auto: approval is .Auto })
+}
+
+priv enum CodeModeEvent {
+    Start { call: ai.Call, approval: Approval }
+    Finish { status: ToolStatus, truncated: bool }
+}
+
+priv fn codemode_events() -> std.sync.Channel<CodeModeEvent> {
+    std.sync.Channel.new<CodeModeEvent>(2 * codemode.host.MAX_CALLS)
+}
+
+@derive(Copy)
+priv struct GuestRun {
+    approval: Approval
+    deadline: u64
+    failed: bool = false
+}
+
+priv fn codemode_failure(reason: str) -> ToolResult {
+    message_error("CodeMode: $reason. Changes may have been applied. Check before retrying.")
+}
+
+priv fn guest_action(mut run: GuestRun, call: ai.Call, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>)
+    -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = events.try_send(.Start { call: call.clone(), approval: run.approval })
+    let now = std.sys.Clock.now()
+    let result = if std.tasks.scope_cancelled() || now >= run.deadline {
+        ToolResult { status: .Interrupted, output: agent.INTERRUPTED.clone() }
+    } else if run.failed && call.name != "read" {
+        ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() }
+    } else { run.approval.run(call, project, dir, run.deadline - now) }
+    if result.status == .Error && std.tasks.scope_cancelled() {
+        result = ToolResult { status: .Interrupted, output: agent.INTERRUPTED.clone() }
+    }
+    if result.image.is_some() { result = message_error("CodeMode supports text only.") }
+    let _ = events.try_send(.Finish { status: result.status, truncated: result.truncated })
+    if result.status == .Error && call.name != "read" { run.failed = true }
+    move result
+}
+
+priv fn guest_call(request: codemode.host.Call, approval: Approval) -> Option<ai.Call> {
+    let name = request.name
+    if name != "read" && name != "write" && name != "edit" && name != "bash" { return .None }
+    let call = ai.Call { name: name.clone(), arguments: request.args_json.clone(), call_id: "${request.id}" }
+    let _ = ai.validate_call(tools(approval), call) ?? return .None
+    let _ = arguments(call, approval) ?? return .None
+    .Some(move call)
+}
+
+priv fn dispatch_guest(mut run: GuestRun, request: codemode.host.Call, project: std.os.Fd, dir: str,
+    events: std.sync.Channel<CodeModeEvent>, config_path: str) -> Result<codemode.host.Reply, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let call = guest_call(request, run.approval) ?? return .Err("invalid tool request or runner message")
+    if (try check_config_path(dir, config_path)).is_err() { return .Err("configuration directory changed") }
+    let result = guest_action(mut run, call, project, dir, events)
+    let status: codemode.host.Status = match result.status {
+        .Ok => .Ok
+        .Skipped => .Skipped
+        .Error => .Error
+        .Interrupted => return .Err("interrupted")
+    }
+    .Ok(codemode.host.Reply { status, output: move result.output, truncated: result.truncated })
+}
+
+priv fn guest_result(move outcome: codemode.host.Outcome, failed: bool) -> ToolResult {
+    match move outcome {
+        .Unavailable => message_error("CodeMode runner unavailable.")
+        .Aborted(reason) => codemode_failure(reason)
+        .Done(output) => if failed { codemode_failure("an action failed") } else { ToolResult { output } }
+        .Skipped => if failed { codemode_failure("an action failed") } else {
+            ToolResult { status: .Skipped, output: "CodeMode: Bash skipped by model. Earlier changes remain in effect." }
+        }
+        .Error(reason) => codemode_failure(if failed { "an action failed" } else { reason })
+    }
+}
+
+priv fn run_codemode(call: ai.Call, approval: Approval, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>,
+    config_path: str, enabled: bool) -> ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !enabled { return message_error("CodeMode unavailable. Requires Main and the optional runner.") }
+    try {
+        with_timeout(std.time.nanos(codemode.host.TIMEOUT_NS)) {
+            run_guest(call, approval, project, dir, events, config_path)
+        }
+    } catch { std.tasks.Timeout { .. } => codemode_failure("timed out") }
+}
+
+priv fn run_guest(call: ai.Call, approval: Approval, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>,
+    config_path: str) -> ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let source = guest_source(call, approval) ?? return message_error("CodeMode requires language blood and 1–16384 bytes of Blood code.")
+    let run = GuestRun { approval, deadline: 0 }
+    let outcome = codemode.host.run(source) { request, deadline =>
+        run.deadline = deadline
+        dispatch_guest(mut run, request, project, dir, events, config_path)
+    }
+    guest_result(move outcome, run.failed)
+}

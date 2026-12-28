@@ -1,0 +1,446 @@
+namespace coding_agent
+
+// A pinned descriptor still works after a rename. Do not let an old session
+// treat a new ~/.bd as project data or save credentials to the retired location.
+priv fn check_config(app: App) needs { std.sys.Fs } fails { StorageError } {
+    check_config_path(app.dir, app.config_path)?
+}
+
+// A turn spans all model/tool jobs. Polling already wakes for input while
+// busy; only repaint the active status row, without moving the editor caret.
+priv fn tick(mut app: App) -> bool needs { std.sys.Clock } {
+    let .Some(start) = app.chat.turn_start else { return false }
+    let now = std.sys.Clock.now()
+    if now - app.chat.last_tick < 125_000_000 { return false }
+    app.chat.elapsed = now - start
+    app.chat.last_tick = now
+    true
+}
+
+priv fn start_turn(mut app: App) needs { std.sys.Clock } {
+    app.chat.tab_turn = TabTurn {}
+    app.chat.last_tick = std.sys.Clock.now()
+    app.chat.turn_start = .Some(app.chat.last_tick)
+    app.chat.changed = Set.new()
+    app.chat.elapsed = 0
+}
+
+priv fn refresh_project_location(mut app: App) needs { std.sys.Fs } {
+    if app.project_anchor.is_empty() { return }
+    let project = std.sys.Fs.open("${app.project_anchor}/.", .ReadNonBlockNoFollow) ?? { app.cwd = ""; return }
+    defer std.sys.Fs.close_quiet(move project)
+    app.cwd = project_location(project)
+}
+
+priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut scan: PathScan, busy: bool) -> Option<tui.Key>
+    needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Tty, std.sys.Clock } fails { std.sys.IoError, StorageError } {
+    let keys = loop {
+        if poll_paths(mut app, mut scan) { render(mut app, terminal)? }
+        let events = terminal.read(busy || app.paths.pending)?
+        let (cols, rows) = terminal.size()
+        if cols != app.cols || rows != app.rows {
+            if busy { let _ = tick(mut app) }
+            render(mut app, terminal)?
+            // Input collected before a resize referred to the previous page.
+            if (app.chat.screen is .TrustSkills || confirming(app.chat.screen) || llama_confirming(app)) && events.contains(.Enter) { return .None }
+        } else if busy && !events.is_empty() {
+            let _ = tick(mut app)
+        } else if busy && rows >= 3 && cols > 1 && app.chat.turn_start.is_some() {
+            let before = if app.progress_row > 0 { progress(app, cols - 1) } else { header(app, cols - 1) }
+            if tick(mut app) {
+                let after = if app.progress_row > 0 { progress(app, cols - 1) } else { header(app, cols - 1) }
+                if before != after { std.sys.Stdio.write_out(themed(app.light, "\x1b7$after\x1b[K\x1b8"))? }
+            }
+        }
+        if !events.is_empty() { break move events }
+        if busy { return .None }
+    }
+    check_config(app)?
+    for physical in keys {
+        let key = bound_key(app, physical)
+        if key is .Shortcut("") { continue }
+        // Stop the worker first so that it can snapshot completed operations.
+        if app.chat.flight.is_some() && stops_work(app, key) { return .Some(move key) }
+        if key is .External && app.chat.screen is .Chat {
+            if chat_busy(app.chat) || peers_busy(app) {
+                app.chat.notice = BUSY_COMMAND.clone()
+                continue
+            }
+            app.chat.notice = ""
+            if !external_editor(mut app, mut terminal)? { continue }
+            check_config(app)?
+            render(mut app, terminal)?
+            return .None
+        }
+        let was_confirming = confirming(app.chat.screen) || llama_confirming(app)
+        let previous = app.chat.screen
+        let auth_command = submits_account_command(app, key)
+        let provider = app.settings.provider.clone()
+        let binding = app.binding
+        chat_key(mut app, pins, key)
+        // Render any new trust choices before accepting another key.
+        if app.lifecycle is .Reload { .. } { return .None }
+        save_session(mut app)
+        // Consent must come in a separate read after the command was displayed.
+        if was_confirming != (confirming(app.chat.screen) || llama_confirming(app)) {
+            render(mut app, terminal)?
+            return .None
+        }
+        let auth_boundary = auth_command || (app.chat.screen != previous && (account_screen(previous) || account_screen(app.chat.screen)))
+        if auth_boundary { terminal.discard_partial_paste() }
+        if app.lifecycle is .Quit || app.chat.job.is_some() { return .None }
+        if auth_boundary || app.settings.provider != provider || app.binding != binding { break }
+        if app.chat.screen != previous && (previous is .Tree | .Fork | .Resumes | .Models || app.chat.screen is .Tree | .Fork | .Resumes | .Models) { break }
+    }
+    if busy { render(mut app, terminal)? }
+    .None
+}
+
+priv fn finish_jobs(mut app: App, move traces: Vec<Trace>, mut done: Map<u64, Finished>, retries: u64 = 0) needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0
+    for trace in move traces {
+        if i > 0 { app.chat.active = app.chat.siblings.pop_front() }
+        let outcome = if done.remove(i) is .Some(item) {
+            if app.settings.debug {
+                trace_reply(mut trace, item.reply)
+                trace.duration_ms = .Some(item.duration_ms)
+            }
+            if app.chat.active.take() is .Some(a) {
+                a.duration_ms = item.duration_ms
+                app.chat.active = .Some(move a)
+            }
+            receive(mut app, move item.reply, retries)
+        } else if app.chat.active.is_some() {
+            receive(mut app, .Tool(ToolResult { output: agent.INTERRUPTED.clone(), status: .Interrupted }))
+        } else { Outcome.Cancelled }
+        log_event(mut app, .Finish { trace, outcome })
+        i += 1
+    }
+}
+
+priv fn route_summary(mut app: App, move result: Summary) needs { std.sys.Clock, std.sys.Fs } {
+    if result.ticket.owner == app.chat.id {
+        accept_summary(mut app, move result)
+        return
+    }
+    for i in 0..app.peers.len() {
+        if app.peers[i].id != result.ticket.owner { continue }
+        swap_chat(mut app, i)
+        accept_summary(mut app, move result)
+        swap_chat(mut app, i)
+        return
+    }
+}
+
+priv fn advance(mut app: App, lanes: [Lane], project: std.os.Fd, summaries: std.sync.Channel<Snapshot>, mut current: Option<Ticket>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { StorageError } {
+    let lane: view Lane = lanes[app.chat.lane]
+    let changed = poll_job(mut app, lane, false)?
+    if app.chat.flight.is_some() {
+        save_session(mut app)
+        return changed
+    }
+    app.chat.compact.now = std.sys.Clock.now()
+    let was_busy = chat_busy(app.chat)
+    schedule(mut app)
+    if app.chat.session.busy() && app.chat.turn_start.is_none() { start_turn(mut app) }
+    if app.chat.compact.waiting && app.chat.compact.wait_trace.is_none() {
+        let trace = start_trace(mut app, .Wait)
+        app.chat.compact.wait_trace = .Some(trace)
+    } else if !app.chat.compact.waiting && app.chat.compact.wait_trace.take() is .Some(trace) {
+        let outcome: Outcome = if app.chat.job.is_some() { .Ok } else { .Cancelled }
+        log_event(mut app, .Finish { trace, outcome })
+    }
+    save_session(mut app)
+    if current.is_none() && app.chat.compact.queued.take() is .Some(snapshot) {
+        check_config(app)?
+        let trigger: CompactTrigger = if snapshot.ticket.manual { .Manual }
+            else if app.chat.compact.waiting { .Capacity } else { .Threshold }
+        let trace = start_trace(mut app, .Compact(trigger))
+        if summaries.try_send(move snapshot) is .Err(.Full { item }) | .Err(.Closed { item }) {
+            finish_compaction(mut app, Summary { ticket: item.ticket, response: .None })
+            log_event(mut app, .Finish { trace, outcome: .Cancelled })
+        } else {
+            current = app.chat.compact.active.clone()
+            app.chat.compact.trace = .Some(trace)
+        }
+        changed = true
+    }
+    if app.chat.job.take() is .Some(job) {
+        check_config(app)?
+        if !(job is .Model { .. }) || reserve_request(mut app) { start_job(mut app, lanes, project, move job)? }
+        save_session(mut app)
+        changed = true
+    }
+    changed || (was_busy && !chat_busy(app.chat))
+}
+
+priv fn polling(app: App) -> bool {
+    if agent_active(app.chat) { return true }
+    for peer in app.peers { if agent_active(peer) { return true } }
+    false
+}
+
+priv fn branch_name() -> str needs { std.sys.Process } {
+    // Read only the ref; background status scans can invoke checkout-specific filters.
+    let cmd = std.sys.argv_command(["/usr/bin/git", "symbolic-ref", "--quiet", "--short", "HEAD"])
+    cmd.stdout = .Capture
+    cmd.timeout_ns = 250_000_000
+    let result = std.sys.Process.run(cmd) ?? return ""
+    tui.label(result.stdout.trim(), 32)
+}
+
+// Only one summary runs at a time. Waiting snapshots stay with their owners.
+// Replacing a conversation cancels its summary, never another chat's model or tools.
+priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut scan: PathScan,
+    project: std.os.Fd, slots: [Lane], gate: std.sync.Channel<bool>) needs {
+    std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
+    std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
+} fails { std.sys.IoError, StorageError } {
+    let jobs = std.sync.Channel.new<Snapshot>(1)
+    defer std.sync.Channel.release(move jobs)
+    let results = std.sync.Channel.new<Summary>(1)
+    defer std.sync.Channel.release(move results)
+    let dir = app.dir.clone()
+    let current: Option<Ticket> = .None
+    scope {
+        let background = fork {
+            if (try jobs.recv()) is .Ok(snapshot) {
+                let _ = results.try_send(summarize(dir, move snapshot, gate))
+            }
+        }
+        defer background.cancel()
+        let redraw = true
+        while app.lifecycle is .Running {
+            if current is .Some(ticket) {
+                if !(agent_by_id(app, ticket.owner) is .Some(owner) && owner.compact.active == current) { break }
+                if results.try_recv() is .Ok(result) {
+                    route_summary(mut app, move result)
+                    break
+                }
+            }
+            if !app.local_shell.is_empty() {
+                run_shell(mut app, mut terminal, project)?
+                redraw = true
+            }
+            if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
+            // A background Main can close several tabs, including the selected
+            // one. Neither the remaining work nor the focus is tied to a slot.
+            let pending = [peer.id for peer in app.peers]
+            for id in pending {
+                let i = peer_index(app, id) ?? continue
+                let selected = app.chat.id
+                swap_chat(mut app, i)
+                defer {
+                    if peer_index(app, selected) is .Some(back) { swap_chat(mut app, back) }
+                    else { dismiss_completion(mut app) }
+                }
+                if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
+            }
+            report_status(mut app)
+            let busy = polling(app)
+            if !busy && (app.chat.notice == BUSY_EXIT || app.chat.notice == BUSY_COMMAND) { app.chat.notice = "" }
+            if redraw { render(mut app, terminal)? }
+            redraw = !busy
+            if input(mut app, mut pins, mut terminal, mut scan, busy)? is .Some(key) {
+                let lane = app.chat.lane
+                let _ = poll_job(mut app, slots[lane], true)?
+                on_key(mut app, key)
+                save_session(mut app)
+                redraw = true
+            }
+        }
+    }
+}
+
+priv fn event_loop(mut app: App, prompt: str, trust: bool) needs {
+    std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
+    std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
+} fails { std.sys.IoError, StorageError } {
+    let project = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move project)
+    app.project_anchor = fd_path(project) ?? ""
+    let scan = PathScan.new(project)
+    defer scan.close()
+    let terminal = tui.Terminal.open()?
+    defer terminal.close()
+    errdefer write_status(mut app, .Error)
+    log_event(mut app, .Startup)
+    let pins = SkillPins.new()
+    defer pins.close()
+    initialize_project(mut app, mut pins, project_location(project), trust, prompt.is_empty())
+    if !prompt.is_empty() { submit(mut app, prompt, false) }
+    let interactive = prompt.is_empty()
+    while !(app.lifecycle is .Quit) {
+        if app.lifecycle is .Reload { .. } {
+            check_config(app)?
+            rebuild(mut app, mut pins, project_location(project), interactive)
+        }
+        interactive = true
+        if app.lifecycle is .ReviewingSkills {
+            report_status(mut app)
+            render(mut app, terminal)?
+            let _ = input(mut app, mut pins, mut terminal, mut scan, false)?
+            continue
+        }
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let dir = app.dir.clone()
+        let config_path = app.config_path.clone()
+        let slots = lanes.view_linear()
+        scope {
+            let workers = fork {
+                let _ = std.tasks.for_n_bounded(AGENT_LIMIT, AGENT_LIMIT) { i =>
+                    run_lane(slots[i], project, dir, config_path, gate)
+                }
+            }
+            defer workers.cancel()
+            while app.lifecycle is .Running {
+                pump(mut app, mut pins, mut terminal, mut scan, project, slots, gate)?
+            }
+            if app.lifecycle is .Quit {
+                for i in 0..app.peers.len() {
+                    swap_chat(mut app, i)
+                    defer swap_chat(mut app, i)
+                    let lane = app.chat.lane
+                    let _ = poll_job(mut app, slots[lane], true)?
+                    on_key(mut app, .Eof)
+                    save_session(mut app)
+                }
+            }
+        }
+    }
+    report_status(mut app)
+}
+
+priv fn initial_prompt(args: [str]) -> Option<str> {
+    if args.is_empty() { return .Some("") }
+    if args.len() != 2 || (args[0] != "--prompt" && args[0] != "-p") { return .None }
+    let text = prompt_text(args[1])
+    if text.is_empty() { return .None }
+    .Some(move text)
+}
+
+@derive(Eq)
+priv struct Options {
+    trust: bool = false
+    resume: Option<str> = .None
+    fork_session: bool = false
+    prompt: str = ""
+}
+
+priv fn options(args: Vec<str>) -> Option<Options> {
+    let trust = args.get_view(0) == .Some("--trust-project-skills")
+    let start: u64 = if trust { 1 } else { 0 }
+    let resume: Option<str> = .None
+    let fork_session = args.get_view(start) == .Some("--fork")
+    if fork_session || args.get_view(start) == .Some("-r") || args.get_view(start) == .Some("--resume") {
+        let id = args.get_cloned(start + 1) ?? return .None
+        if !valid_session_id(id) { return .None }
+        resume = .Some(move id)
+        start += 2
+    }
+    let prompt = initial_prompt(args[start..]) ?? return .None
+    .Some(Options { trust, resume, fork_session, prompt })
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
+    std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
+} {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out(r#"Usage: bd [--trust-project-skills] [-r ID | --fork ID] [-p TEXT]
+
+Start an interactive coding agent in the current directory.
+At the prompt, type /login to sign in, / for commands or /help for shortcuts.
+Use /agent add NAME for a read-only teammate. Address @NAME or @all in chat.
+Use /tree to switch branches or /fork to start a separate session from a prompt.
+Use /exit or press Ctrl+D at an empty, idle prompt to quit.
+Use /trust to review project skill decisions saved in ~/.bd/trust.json.
+
+Options:
+  --trust-project-skills  Allow all project skill sources for this process only
+  -r, --resume ID         Continue the saved session by its full ID (printed on exit)
+      --fork ID           Copy a saved session and its branches to a new session
+  -p, --prompt TEXT       Send an initial message, skipping undecided skill sources
+  -h, --help              Show this help and exit
+
+Examples:
+  bd -p "print hello world"
+  bd -r 017f22e2-79b0-7cc3-98c4-dc0c0c07398f
+  bd --trust-project-skills -p "/skill:blood-cookbook Explain the tests"
+"#) ?? return 1
+        return 0
+    }
+    let .Some(opts) = options(args) else {
+        std.sys.Stdio.eprintln("Usage: bd [--trust-project-skills] [-r ID | --fork ID] [-p TEXT] (use the full session ID and nonempty text). See bd --help.")
+        return 2
+    }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("bd requires an interactive terminal.")
+        return 1
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+        std.sys.Stdio.eprintln("Set HOME to use ~/.bd.")
+        return 1
+    }
+    try {
+        let config = std.sys.Fs.open(open_dir(home)?, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move config)
+        let dir = "${directory_path(config)?}/."
+        let settings = load_settings(dir)?
+        let binding = saved_identity(dir, settings.provider)?
+        let app = bootstrap(dir, home, move settings, binding)
+        app.keys = load_keys(dir) catch {
+            StorageError.InvalidSettings => {
+                std.sys.Stdio.eprintln("Invalid ~/.bd/keybindings.json. Fix or remove the file to use the default bindings.")
+                return 1
+            }
+            e => { std.sys.Stdio.eprintln(storage_message(e)); return 1 }
+        }
+        if opts.resume is .Some(id) {
+            if opts.fork_session {
+                fork_by_id(mut app, id) catch {
+                    e => { std.sys.Stdio.eprintln("Cannot fork session. ${storage_message(e)}"); return 1 }
+                }
+            } else {
+                resume_by_id(mut app, id) catch {
+                    e => { std.sys.Stdio.eprintln(resume_message(e)); return 1 }
+                }
+            }
+        } else if app.detailed_ui { app.chat.transcript.toggle_tools() }
+        event_loop(mut app, opts.prompt, opts.trust)?
+        if resume_command(app) is .Some(command) {
+            std.sys.Stdio.write_out("To resume this session:\n$command\n") ?? return 1
+        }
+        0
+    } catch {
+        StorageError.StorageBusy => {
+            std.sys.Stdio.eprintln(BUSY_MESSAGE)
+            1
+        }
+        StorageError.ConfigChanged => {
+            std.sys.Stdio.eprintln("The ~/.bd directory changed. Restart bd.")
+            1
+        }
+        StorageError.InvalidSettings => {
+            std.sys.Stdio.eprintln("Invalid ~/.bd/settings.json. Check the provider and model. If set, approval must be 'yolo' or 'auto' and debug must be true or false. compaction_threshold must be an integer from 0 to 100. Optional thinking levels: off, minimal, low, medium, high, xhigh, max.")
+            std.sys.Stdio.eprintln("If set, markdown.mermaid must be 'streaming', 'final' or 'off' and markdown.latex must be true or false.")
+            1
+        }
+        StorageError.UnsafePermissions => {
+            std.sys.Stdio.eprintln("Check ~/.bd permissions: directory 0700, files 0600, no symlinks.")
+            1
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bd: could not open the project or terminal.")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln(storage_message(e))
+            1
+        }
+    }
+}

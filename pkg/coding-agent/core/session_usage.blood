@@ -1,0 +1,58 @@
+namespace coding_agent
+
+@derive(std.Json)
+priv struct Meter {
+    provider: str = ""
+    model: str = ""
+    usage: Option<ai.Usage> = .None
+}
+
+priv struct UsageTotals {
+    requests: u64 = 0
+    summaries: u64 = 0
+    missing: u64 = 0
+    input: u64 = 0
+    output: u64 = 0
+    tokens: u64 = 0
+    cached: u64 = 0
+    writes: u64 = 0
+    cache_reports: u64 = 0
+    write_reports: u64 = 0
+    cost: Option<f64> = .Some(0.0)
+}
+
+priv struct SessionUsage {
+    by_model: Map<str, UsageTotals> = Map.new()
+    total: UsageTotals = UsageTotals {}
+}
+
+priv fn add_usage_totals(mut totals: UsageTotals, usage: Option<ai.Usage>, summary: bool, cost: Option<f64>) {
+    totals.requests += 1
+    if summary { totals.summaries += 1 }
+    totals.cost = if totals.cost is .Some(before) && cost is .Some(estimate) { .Some(before + estimate) } else { .None }
+    let .Some(u) = usage else { totals.missing += 1; return }
+    totals.input = totals.input.saturating_add(u.input_tokens)
+    totals.output = totals.output.saturating_add(u.output_tokens)
+    totals.tokens = totals.tokens.saturating_add(u.total_tokens ?? u.input_tokens.saturating_add(u.output_tokens))
+    if u.input_tokens_details is .Some(details) {
+        if details.cached_tokens is .Some(n) {
+            totals.cached = totals.cached.saturating_add(n)
+            totals.cache_reports += 1
+        }
+        if details.cache_write_tokens is .Some(n) {
+            totals.writes = totals.writes.saturating_add(n.to_u64())
+            totals.write_reports += 1
+        }
+    }
+}
+
+priv fn add_usage(mut ledger: SessionUsage, meter: Meter, summary: bool) {
+    let provider = if meter.provider.is_empty() { "unknown" } else { meter.provider.clone() }
+    let model = if meter.model.is_empty() { "unknown" } else { meter.model.clone() }
+    let key = "$provider/$model"
+    let cost: Option<f64> = if meter.usage is .Some(u) { ai.estimate_cost(provider, model, u) } else { .None }
+    let row = ledger.by_model.lookup(key) ?? UsageTotals {}
+    add_usage_totals(mut row, meter.usage, summary, cost)
+    ledger.by_model.insert(move key, move row)
+    add_usage_totals(mut ledger.total, meter.usage, summary, cost)
+}

@@ -1,0 +1,174 @@
+namespace coding_agent
+
+test "compact traces report context, checkpoint and backoff without summary text" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let app = at_capacity(163200)
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        let trace = start_trace(mut app, .Compact(.Threshold))
+        let start = debug_line(app, .Start(trace))
+        assert start.event == "compact.start" && start.trigger == "threshold"
+        assert start.context_percent == .Some(60) && start.threshold_percent == .Some(60)
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        let done = debug_line(app, .Finish { trace, outcome: .Ok })
+        assert done.event == "compact.finish" && done.generation == .Some(1)
+        assert done.context_percent != start.context_percent && done.context_percent.is_some()
+        assert !std.json.encode(done).contains("summary only")
+        let failed = at_capacity(163200)
+        schedule(mut failed)
+        let .Some(job) = failed.chat.compact.queued.take() else { assert false; return }
+        finish_compaction(mut failed, Summary { ticket: job.ticket, response: .None })
+        let error = debug_line(failed, .Finish { trace, outcome: .Provider(.Timeout) })
+        assert error.failures == .Some(1) && error.retry_after_ms == .Some(30000)
+    }
+}
+
+test "logging uses only known fields, monotonic durations and safe error classifications" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let path = "$dir/debug.log"
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings {} }
+        log_event(mut app, .Startup)
+        assert !std.sys.Fs.exists(path)?
+        select_debug(mut app, true)
+        assert (std.sys.Fs.lstat(path)?.mode & 0o7777) == 0o600
+        let trace = start_trace(mut app, .Model)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 812_900_000 })
+        let outcome = receive(mut app, request_error(.Http { status: 429 }))
+        log_event(mut app, .Finish { trace, outcome })
+        let call = ai.Call { name: "SECRET\n", call_id: "SECRET", arguments: "SECRET" }
+        let tool = start_trace(mut app, operation(.Tool { call, approval: .Yolo }))
+        log_event(mut app, .Finish { trace: tool, outcome: .Cancelled })
+        let text = std.sys.Fs.read_text(path)?
+        let lines = text.lines()
+        assert lines.len() == 5 && !text.contains("SECRET") && text.ends_with("\n")
+        assert lines[0] == r#"{"ts_ms":0,"event":"debug.enabled"}"#
+        assert lines[1] == r#"{"ts_ms":0,"event":"model.start"}"#
+        let finish = std.json.decode<DebugLine>(lines[2])?
+        assert finish.event == "model.finish" && finish.ts_ms == 812 && finish.duration_ms == .Some(812)
+        assert finish.result == "error" && finish.error == "http" && finish.status == .Some(429)
+        assert finish.tool_calls.is_none() && finish.turn_id.is_none()
+        assert lines[3].contains(r#""tool":"unknown""#) && lines[4].contains("cancelled")
+        let cancelled = std.json.decode<DebugLine>(lines[4])?
+        assert cancelled.output_bytes.is_none() && cancelled.truncated.is_none()
+        select_debug(mut app, false)
+        log_event(mut app, .Startup)
+        assert std.sys.Fs.read_text(path)? == text
+        select_debug(mut app, true)
+        assert std.sys.Fs.read_text(path)?.starts_with(text) && std.sys.Fs.read_text(path)?.lines().len() == 6
+    }
+}
+
+test "model and tool traces keep the turn clock through the last reply without logging content" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings { debug: true } }
+        start_turn(mut app)
+        let model = start_trace(mut app, .Model)
+        let read = ai.Call { name: "read", call_id: "PRIVATE", arguments: r#"{"path":"PRIVATE","offset":null,"limit":null}"# }
+        let edit = ai.Call { name: "edit", call_id: "PRIVATE2", arguments: r#"{"path":"PRIVATE","edits":[{"old_text":"PRIVATE","new_text":""},{"old_text":"a","new_text":"b"}]}"# }
+        trace_reply(mut model, .Model(ai.Completion { text: "PRIVATE", usage: .None, calls: [read.clone(), edit.clone()] }))
+        log_event(mut app, .Finish { trace: model, outcome: .Ok })
+        let file = start_trace(mut app, .Tool(.Read), activity(read, .Yolo).ranged)
+        trace_reply(mut file, .Tool(ToolResult { output: "字" }))
+        log_event(mut app, .Finish { trace: file, outcome: .Ok })
+        let change = start_trace(mut app, .Tool(.Edit), .None, activity(edit, .Yolo).edit_count)
+        trace_reply(mut change, .Tool(ToolResult { output: "Error: PRIVATE", status: .Error }))
+        log_event(mut app, .Finish { trace: change, outcome: .ToolError })
+        let last = start_trace(mut app, .Model)
+        trace_reply(mut last, .Model(ai.Completion { text: "PRIVATE", usage: .None }))
+        app.chat.turn_start = .None
+        log_event(mut app, .Finish { trace: last, outcome: .Ok })
+        let text = std.sys.Fs.read_text("$dir/debug.log")?
+        assert !text.contains("PRIVATE") && !text.contains("字")
+        let lines = text.lines()
+        assert lines.len() == 8
+        for line in lines { assert std.json.decode<DebugLine>(line)?.turn_id == .Some(0) }
+        assert std.json.decode<DebugLine>(lines[1])?.tool_calls == .Some(2)
+        let result = std.json.decode<DebugLine>(lines[3])?
+        assert result.output_bytes == .Some(3) && result.ranged == .Some(false) && result.truncated == .Some(false)
+        assert result.edit_count.is_none() && result.tool_calls.is_none()
+        assert std.json.decode<DebugLine>(lines[5])?.edit_count == .Some(2)
+        assert std.json.decode<DebugLine>(lines[7])?.tool_calls == .Some(0)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+        start_turn(mut app)
+        assert start_trace(mut app, .Model).turn_id != last.turn_id
+    }
+}
+
+test "tool metrics use validated arguments and count raw image bytes" {
+    let read = activity(ai.Call { name: "read", call_id: "x", arguments: r#"{"path":"f","limit":1}"# }, .Yolo)
+    assert read.ranged == .Some(true)
+    let legacy = activity(ai.Call { name: "edit", call_id: "x", arguments: r#"{"path":"f","old_text":"a","new_text":"b"}"# }, .Yolo)
+    assert legacy.edit_count == .Some(1)
+    assert activity(ai.Call { name: "read", call_id: "x", arguments: r#"{"path":"f","offset":0}"# }, .Yolo).ranged.is_none()
+    assert activity(ai.Call { name: "edit", call_id: "x", arguments: "{}" }, .Yolo).edit_count.is_none()
+    let trace = Trace { operation: .Tool(.Read) }
+    trace_reply(mut trace, .Tool(ToolResult { output: "img", image: .Some(ai.Image { format: .Png, data: [137,80,78,71] }) }))
+    assert trace.output_bytes == .Some(7) && trace.truncated == .Some(false)
+    trace_reply(mut trace, .Tool(ToolResult { output: "Warning: output truncated\n[output truncated: middle omitted]\n" }))
+    assert trace.truncated == .Some(false)
+    trace_reply(mut trace, .Tool(ToolResult { output: "page", truncated: true }))
+    assert trace.truncated == .Some(true)
+}
+
+test "debug refuses links, non-private modes, directories and FIFOs without changing their targets" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings { debug: true } }
+        let path = "$dir/debug.log"
+        let target = home.join("private")?
+        let entry = debug_line(app, .Startup)
+        write_private(target, "original")?
+        std.sys.Fs.symlink(target, path)?
+        assert (try append_debug(app, entry)).is_err() && std.sys.Fs.read_link(path)? == target
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(path))?
+        assert (try append_debug(app, entry)).is_err() && std.sys.Fs.read_text(target)? == "original"
+        std.sys.Fs.remove(path)?
+        write_private(path, "old log")?
+        change_mode(path, 0o644)?
+        assert (try append_debug(app, entry)).is_err() && std.sys.Fs.read_text(path)? == "old log"
+        std.sys.Fs.remove(path)?
+        let cmd = std.sys.command("/usr/bin/mkfifo")
+        cmd.args.push(path.clone())
+        let _ = std.sys.Process.run(cmd)?
+        assert (try append_debug(app, entry)).is_err()
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        assert (try append_debug(app, entry)).is_err()
+    }
+}
+
+test "unsafe log warns once per activation without hiding Bash disclosure or blocking login" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let pin = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move pin)
+        let app = App { dir: "${directory_path(pin)?}/.", config_path: dir.clone(), settings: Settings { debug: true } }
+        std.sys.Fs.create_dir_mode("$dir/debug.log", 0o700)?
+        save_preference(dir, .Debug(true))?
+        log_event(mut app, .Startup)
+        let start = frame(mut app, 100, 24)
+        assert start.contains(LOG_WARNING) && plain_screen(start).contains("Bash (YOLO) runs as you")
+        select_debug(mut app, false)
+        select_debug(mut app, true)
+        submit_secret(mut app, "sk-not-logged")
+        assert app.binding.is_some() && app.settings.debug
+        assert app.chat.transcript.render(100, 24).split(LOG_WARNING).len() == 2
+        assert !app.chat.transcript.contains("sk-not-logged")
+        std.sys.Fs.rename(dir, home.join("old")?)?
+        let _ = open_dir(home.path())?
+        assert (try check_config(app)) is .Err(.ConfigChanged)
+        assert (try append_debug(app, debug_line(app, .Startup))) is .Err(.ConfigChanged)
+        assert !std.sys.Fs.exists("$dir/debug.log")?
+    }
+}

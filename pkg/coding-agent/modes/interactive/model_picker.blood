@@ -1,0 +1,211 @@
+namespace coding_agent
+
+priv struct ModelRow {
+    provider: str
+    model: str
+    search: str
+    name: str
+    efforts: Vec<ai.Effort>
+}
+
+priv struct ModelPicker {
+    rows: Map<str, ModelRow> = Map.new()
+    bindings: Map<str, [u8; 32]> = Map.new()
+    overrides: Map<str, ai.Effort> = Map.new()
+    order: Vec<str> = []
+    visible: Vec<str> = []
+    query: str = ""
+    saved: str = ""
+    target: str = ""
+    cleared: bool = false
+    levels: Vec<Option<ai.Effort>> = []
+}
+
+priv fn settings_id(settings: Settings) -> str { "${settings.provider}/${settings.model}" }
+
+priv fn model_rows(move models: Vec<ai.Model>) -> Map<str, ModelRow> {
+    let rows = Map.new<str, ModelRow>()
+    for model in move models {
+        if !(model.kind is .Chat) { continue }
+        let provider = model.provider.id()
+        let id = "$provider/${model.id}"
+        let search = std.text.lower("$id ${model.name} ${provider_label(model.provider)}")
+        rows.insert(move id, ModelRow { provider, model: move model.id, search, name: move model.name, efforts: move model.efforts })
+    }
+    rows
+}
+
+priv fn prepare_picker(mut app: App, screen: Screen) -> bool needs { std.sys.Fs } {
+    let bindings = provider_bindings(app.dir) catch {
+        e => { line(mut app, "  ! ", "Cannot list models. ${storage_message(e)}"); return false }
+    }
+    let saved = load_settings(app.dir) catch {
+        e => { line(mut app, "  ! ", "Cannot load defaults. ${storage_message(e)}"); return false }
+    }
+    let models = available_models(app, bindings)
+    let picker = ModelPicker { rows: model_rows(move models), saved: settings_id(saved) }
+    if screen is .Models {
+        picker.bindings = move bindings
+        picker.order = scoped_ids(picker.rows, app.chat.scope)
+    } else if screen is .ModelDefaults {
+        for id in saved.model_thinking.keys_view() { picker.order.push(id.clone()) }
+        for id in picker.rows.keys_view() {
+            if saved.model_thinking.contains(id) { continue }
+            if picker.rows.get_view(id) is .Some(row) && !row.efforts.is_empty() { picker.order.push(id.clone()) }
+        }
+        picker.overrides = move saved.model_thinking
+    } else { order_scope(mut picker, app.chat.scope) }
+    if picker.order.is_empty() {
+        let message = if picker.rows.is_empty() { "Use /login to configure a chat model." }
+            else { "No models with adjustable thinking." }
+        line(mut app, "  ! ", message)
+        return false
+    }
+    app.picker = move picker
+    true
+}
+
+priv fn exact_model(picker: ModelPicker, query: str) -> Option<str> {
+    let text = std.text.lower(query)
+    if (try query.find("/")) is .Ok(slash) && (try ai.provider(std.text.lower(query[..slash]))) is .Ok(provider) {
+        let id = "${provider.id()}/${query[slash + 1..]}"
+        if picker.rows.contains(id) {
+            if picker.order.contains(id) { return .Some(move id) }
+            return .None
+        }
+        let full: Option<str> = .None
+        for key in picker.rows.keys_view() {
+            if std.text.lower(key) != text { continue }
+            if full.is_some() { return .None }
+            full = .Some(key.clone())
+        }
+        if full is .Some(key) {
+            if picker.order.contains(key) { return move full }
+            return .None
+        }
+        if provider is .LlamaCpp { return .None }
+        let name = std.text.lower(query[slash + 1..])
+        for model in provider.models() {
+            if std.text.lower(model.id) == name { return .None }
+        }
+    }
+    for exact in [true, false] {
+        let found: Option<str> = .None
+        for id in picker.order {
+            let .Some(row) = picker.rows.get_view(id) else { continue }
+            if exact && row.model != query || !exact && std.text.lower(row.model) != text { continue }
+            if found.is_some() { return .None }
+            found = .Some(id.clone())
+        }
+        if found.is_some() { return move found }
+    }
+    .None
+}
+
+priv fn apply_model(mut app: App, id: str, persist: bool) needs { std.sys.Fs } {
+    let picker = std.mem.replace(mut app.picker, ModelPicker {})
+    let saved = load_settings(app.dir) catch {
+        e => return line(mut app, "  ! ", "Cannot load defaults. ${storage_message(e)}")
+    }
+    let .Some(row) = picker.rows.get_view(id) else { return }
+    let thinking = switch_thinking(row.efforts, saved, id, app.settings.thinking)
+    let choice = ModelChoice { provider: row.provider.clone(), model: row.model.clone(), thinking }
+    apply_choice(mut app, choice, persist, picker.bindings.lookup(row.provider))
+}
+
+priv fn select_model(mut app: App, id: str, persist: bool = false) needs { std.sys.Fs } {
+    if !prepare_picker(mut app, .Models) { return }
+    let query = id.trim()
+    if !query.is_empty() && exact_model(app.picker, query) is .Some(full) {
+        return apply_model(mut app, full, persist)
+    }
+    app.picker.query = move query
+    show_models(mut app, .Models)
+}
+
+priv fn model_menu(mut app: App) needs { std.sys.Fs } { select_model(mut app, "") }
+
+priv fn filter_models(mut app: App, key: tui.Key) {
+    let query = app.picker.query.clone()
+    match key {
+        .Text(text) if query.len() + text.len() <= 256 => query.push(text)
+        .Paste(text) if query.len() + text.len() <= 256 => query.push(text)
+        .Backspace if !query.is_empty() => query = query[..query.floor_char_boundary(query.len() - 1)].clone()
+        .KillStart => query = ""
+        _ => return
+    }
+    app.picker.query = move query
+    app.picker.target = ""
+    let screen = app.chat.screen
+    show_models(mut app, screen)
+}
+
+priv fn model_label(app: App, screen: Screen, id: str, position: u64) -> str {
+    let label = tui.single_line(id)
+    if screen is .ScopedModels {
+        let checked = if app.chat.scope.is_empty() { !app.picker.cleared } else { position < app.chat.scope.len() }
+        label = if checked { "[x] $label" } else { "[ ] $label" }
+    } else if screen is .ModelDefaults {
+        if app.picker.overrides.lookup(id) is .Some(level) { label.push(" · ${thinking_name(.Some(level))}") }
+    } else if id == app.picker.saved { label.push(" · default") }
+    if app.binding.is_some() && id == settings_id(app.settings) { label.push(" · current") }
+    if app.picker.rows.get_view(id) is .Some(row) {
+        if !row.name.is_empty() && row.name != row.model { label.push(" · ${tui.single_line(row.name)}") }
+    } else { label.push(" · unavailable") }
+    label
+}
+
+priv fn show_models(mut app: App, screen: Screen) {
+    let labels: Vec<str> = []
+    let visible: Vec<str> = []
+    let index: u64 = 0
+    let terms = std.text.split_whitespace(std.text.lower(app.picker.query))
+    let focus = if !app.picker.target.is_empty() { app.picker.target.clone() }
+        else if terms.is_empty() && !(screen is .ScopedModels) { settings_id(app.settings) } else { "" }
+    for i in 0..app.picker.order.len() {
+        let id: view str = app.picker.order[i]
+        if app.picker.rows.get_view(id) is .Some(row) {
+            if !model_matches(row.search, terms) { continue }
+        } else if !model_matches(std.text.lower(id), terms) { continue }
+        if id == focus { index = labels.len() }
+        labels.push(model_label(app, screen, id, i))
+        visible.push(id.to_owned())
+    }
+    let title = if labels.is_empty() { "No matches" }
+        else if screen is .ScopedModels { "Scoped models" }
+        else if screen is .ModelDefaults { "Default thinking per model" }
+        else { "Select model" }
+    if !app.picker.query.is_empty() { title.push(" · ${tui.single_line(app.picker.query)}") }
+    if !labels.is_empty() {
+        if screen is .ScopedModels { title.push(" · Ctrl+S save · ^A all ^X clear ^P provider Alt+↑↓ order") }
+        else if screen is .Models { title.push(" · Enter session · Ctrl+S default") }
+        if app.picker.query.is_empty() { title.push(" · Type to filter") }
+    }
+    app.picker.visible = move visible
+    choose(mut app, screen, title, move labels, index)
+}
+
+priv fn model_matches(search: str, terms: [str]) -> bool {
+    for term in terms { if !search.contains(term) { return false } }
+    true
+}
+
+priv fn picker_select(mut app: App, persist: bool) needs { std.sys.Fs } {
+    let screen = app.chat.screen
+    if screen is .ScopedModels {
+        if persist { return save_scope(mut app) }
+        return scope_action(mut app, .Toggle)
+    }
+    if screen is .Thinking | .ModelThinking {
+        let .Some(level) = app.picker.levels.get_cloned(app.menu.index) else { return }
+        app.chat.screen = .Chat
+        if screen is .ModelThinking { return save_model_thinking(mut app, level) }
+        return select_thinking(mut app, level, persist)
+    }
+    let .Some(id) = app.picker.visible.get_cloned(app.menu.index) else { return }
+    if screen is .ModelDefaults { return model_thinking_menu(mut app, id) }
+    if screen is .Models {
+        app.chat.screen = .Chat
+        apply_model(mut app, id, persist)
+    }
+}

@@ -1,0 +1,503 @@
+namespace coding_agent
+
+priv const BUSY_COMMAND: str = "Run when idle"
+priv const BUSY_EXIT: str = "Wait or stop to exit"
+priv const DRAFT_COMMAND: str = "Return to chat to run a command."
+
+priv fn suggesting(app: App) -> bool {
+    // Keep the built-in command names and the input visible together.
+    let fits = (app.cols == 0 || app.cols >= 12) && (app.rows == 0 || app.rows >= 2)
+    app.chat.screen is .Chat && !app.chat.suggestions.labels.is_empty() && fits
+}
+
+priv fn skill_input(app: App) -> bool {
+    if suggesting(app) && !app.file_menu {
+        return app.chat.suggestions.labels[app.chat.suggestions.index].starts_with(SKILL_PREFIX)
+    }
+    std.text.trim_start_view(app.chat.editor.text).starts_with(SKILL_PREFIX)
+}
+
+// A skill argument may end in Markdown whitespace or a final newline.
+priv fn prompt_text(text: str) -> str {
+    let start = std.text.trim_start_view(text)
+    if start.starts_with(SKILL_PREFIX) { return start.to_owned() }
+    text.trim()
+}
+
+priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let end = text.len()
+    let start = end
+    for pair in std.text.char_indices(text) {
+        let (at, scalar) = pair
+        if std.text.is_whitespace(scalar) {
+            end = at
+            start = at + std.text.scalar_len(text.byte(at))
+            if scalar == '\r' && start < text.len() && text.byte(start) == '\n' { start += 1 }
+            break
+        }
+    }
+    let args: view str = text[start..]
+    if skill_credentials(args) { return .Err(CREDENTIAL_WARNING.clone()) }
+    app.skills.expand(text[SKILL_PREFIX.len()..end], args, app.dir)
+}
+
+priv fn local_command(text: str) -> bool {
+    let start = std.text.trim_start_view(text)
+    (start.starts_with("/") && !start.starts_with(SKILL_PREFIX)) || shell_input(text)
+}
+
+priv fn blocked_command(app: App, text: str) -> bool {
+    if literal_input(app) || !local_command(text) || agent_command(text) { return false }
+    if chat_busy(app.chat) { return true }
+    let name = std.text.lower(text[..command_end(text)])
+    if name == "/login" || name == "/logout" || name == "/model" || name == "/thinking" ||
+        name == "/scoped-models" || name == "/session" { return false }
+    peers_busy(app) && text != "/help" && text != "/new" && text != "/compact" && text != "/resume" &&
+        text != "/tree" && text != "/fork" && text != "/exit"
+}
+
+priv fn fills_command(app: App) -> bool {
+    if app.file_menu || skill_input(app) { return false }
+    // Don't quit just because /exit is the first match for a partial name.
+    app.chat.session.busy() || app.chat.editing_follow.is_some() ||
+        (suggesting(app) && app.chat.suggestions.labels[app.chat.suggestions.index] == "/exit" && app.chat.editor.text != "/exit")
+}
+
+priv fn exit_blocker(app: App) -> str {
+    if chat_busy(app.chat) || peers_busy(app) { return BUSY_EXIT.clone() }
+    for peer in app.peers { if has_draft(peer) { return "Review drafts in ${peer.name} before exit" } }
+    if app.chat.editing_follow.is_some() { return "Esc back to drafts" }
+    if !app.chat.drafts.is_empty() { return "${key_label(app, .TakeQueue)} review drafts before exit" }
+    if !app.chat.attachment.is_empty() { return "Esc detach output before exit" }
+    if !app.chat.draft.text.is_empty() { return "↓ return to draft before exit" }
+    ""
+}
+
+priv fn request_exit(mut app: App) {
+    app.chat.notice = exit_blocker(app)
+    if !app.chat.editor.text.is_empty() {
+        complete(mut app)
+        if app.chat.notice.is_empty() { app.chat.notice = "Review your draft before exit" }
+    }
+    if app.chat.notice.is_empty() { app.lifecycle = .Quit }
+}
+
+priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    if text.is_empty() { return }
+    if agent_command(text) { return manage_agents(mut app, text) }
+    app.chat.startup_notices = false
+    app.chat.transcript.follow()
+    if text.starts_with("/") && blocked_command(app, text) {
+        app.chat.notice = BUSY_COMMAND.clone()
+        return
+    }
+    let manual = text.starts_with(SKILL_PREFIX)
+    if text.starts_with("/") && !manual {
+        let end = command_end(text)
+        let name = std.text.lower(text[..end])
+        let arg = text[end..].trim()
+        if skill_credentials(arg) { return line(mut app, "  ! ", CREDENTIAL_WARNING) }
+        if name == "/login" {
+            if arg.is_empty() { return login_menu(mut app) }
+            return account_menu(mut app, .Both, arg)
+        }
+        if name == "/model" { return select_model(mut app, arg) }
+        if name == "/thinking" { return thinking_command(mut app, arg) }
+        if !arg.is_empty() { return line(mut app, "  ! ", "Unexpected argument. Type / to browse commands.") }
+        match name {
+            "/exit" => request_exit(mut app)
+            "/help" => show_help(mut app)
+            "/compact" => manual_compact(mut app)
+            "/new" => {
+                reset_session(mut app)
+                app.chat.transcript = tui.Transcript.new()
+                if app.detailed_ui { app.chat.transcript.toggle_tools() }
+                app.chat.sent.clear()
+                app.chat.literal_sent.clear()
+                app.resume_hint = has_saved_chat(app)
+            }
+            "/resume" => resume_menu(mut app)
+            "/tree" => branch_menu(mut app, .Tree)
+            "/fork" => branch_menu(mut app, .Fork)
+            "/reload" => request_reload(mut app)
+            "/trust" => trust_menu(mut app, true)
+            "/logout" => account_menu(mut app, .Logout)
+            "/scoped-models" => scoped_models_menu(mut app)
+            "/session" => session_info(mut app)
+            "/llama" => llama_menu(mut app)
+            "/settings" => settings_menu(mut app)
+            _ => line(mut app, "  ! ", "Commands: type / to browse or /help for shortcuts. Use /exit to quit.")
+        }
+        return
+    }
+    if app.binding.is_none() {
+        line(mut app, "  ! ", "Use /login to sign in first.")
+        return
+    }
+    if addressed(mut app, text, follow) { return }
+    if text.starts_with("http://localhost:1455/") || text.starts_with("sk-") {
+        line(mut app, "  ! ", CREDENTIAL_WARNING)
+        return
+    }
+    let content = if manual {
+        let expanded = expand_skill(app, text)
+        match move expanded {
+            .Ok(message) => move message
+            .Err(error) => return line(mut app, "  ! ", error)
+        }
+    } else { text.clone() }
+    submit_content(mut app, text, move content, follow, if manual { .Skill } else { .Chat })
+}
+
+@derive(Copy)
+priv enum InputKind { Chat, Skill, Addressed }
+
+priv fn submit_content(mut app: App, text: str, move content: str, follow: bool, kind: InputKind) needs { std.sys.Clock } {
+    let index = app.chat.session.history.len()
+    let manual = kind is .Skill
+    if !(kind is .Addressed) && !app.chat.attachment.is_empty() && !app.chat.session.busy() {
+        // Restore the typed prompt, never the attached output, on history recall.
+        if !manual { app.chat.journal.attachments.insert(index, content.len()) }
+        content.push("\n\n")
+        content.push(app.chat.attachment)
+        app.chat.attachment = ""
+    }
+    app.chat.startup_notices = false
+    app.chat.paused = false
+    app.team_turn = !app.peers.is_empty()
+    app.requests = 0
+    app.messages = 0
+    let delivery = match kind {
+        .Addressed => app.chat.session.submit_literal(move content, follow)
+        .Skill => app.chat.session.submit_named(move content, follow, .Some(text.clone()))
+        .Chat => app.chat.session.submit(move content, follow)
+    }
+    if delivery == .Start {
+        if manual { app.chat.skill_commands.insert(index, text.clone()) }
+        app.chat.foreground = .Idle
+        start_turn(mut app)
+        app.chat.transcript.push_prompt(text, "", rendering(app.settings))
+        restore_preview(mut app)
+    } else {
+        record_input(mut app, text, follow, manual)
+    }
+    if kind is .Addressed { let _ = app.chat.literal_sent.insert(app.chat.sent.len()) }
+    app.chat.sent.push(text.clone())
+}
+
+priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    app.chat.transcript.follow()
+    let screen = app.chat.screen
+    if picker_screen(screen) { return picker_select(mut app, false) }
+    if screen is .Providers | .Logout { return begin_login(mut app, app.menu.index) }
+    if screen is .Llama { return llama_select(mut app) }
+    app.chat.screen = .Chat
+    let index = app.menu.index
+    match screen {
+        .Drafts => edit_draft(mut app, index)
+        .ConfirmShell => select_shell(mut app, index)
+        .ConfirmRecovery => select_recovery(mut app, index)
+        .TrustSkills => select_trust(mut app, index)
+        .Resumes => resume_chat(mut app, index)
+        .Tree | .Fork => select_branch(mut app, screen, index)
+        .Login => account_menu(mut app, if index == 0 { .Account } else { .Key })
+        .Settings => {
+            if index + 1 == app.menu.labels.len() { model_defaults_menu(mut app) }
+            else if index + 2 == app.menu.labels.len() { debug_menu(mut app) }
+            else if index == (if app.binding.is_none() { 1 } else { 5 }) { approval_menu(mut app) }
+            else if index == 2 {
+                let labels: Vec<str> = ["Off"]
+                for n in 1..101 { labels.push("$n%") }
+                choose(mut app, .Threshold, "Auto compact", move labels, app.settings.compaction_threshold)
+            }
+            else if index == 3 { mermaid_menu(mut app) }
+            else if index == 4 { latex_menu(mut app) }
+            else if index == (if app.binding.is_none() { 0 } else { 1 }) { login_menu(mut app) }
+            else { model_menu(mut app) }
+        }
+        .Threshold => {
+            if (try save_preference(app.dir, .Threshold(index))) is .Err(e) {
+                line(mut app, "  ! ", "Cannot save auto compact threshold. ${storage_message(e)}")
+            } else { app.settings.compaction_threshold = index }
+        }
+        .Mermaid => select_markdown(mut app, .Mermaid(MERMAID_MODES[index]))
+        .Latex => select_markdown(mut app, .Latex(index == 1))
+        .Approval => select_approval(mut app, if index == 0 { .Yolo } else { .Auto })
+        .Debug => select_debug(mut app, index == 1)
+        _ => {}
+    }
+}
+
+priv fn recall(mut app: App, older: bool) {
+    if older {
+        if app.chat.history_offset == app.chat.sent.len() { return }
+        if app.chat.history_offset == 0 {
+            app.chat.draft = std.mem.replace(mut app.chat.editor, tui.Editor.new())
+        }
+        app.chat.history_offset += 1
+    } else {
+        if app.chat.history_offset == 0 {
+            if app.chat.prefill is .Some(input) && input.literal {
+                app.chat.editor = tui.Editor.new()
+                app.chat.prefill = .None
+            }
+            return
+        }
+        // Clearing does not sever the history link: Undo can restore the
+        // original command, while Down on the cleared input returns to chat.
+        if app.chat.editor.text.is_empty() { app.chat.history_offset = 0 }
+        else { app.chat.history_offset -= 1 }
+        if app.chat.history_offset == 0 {
+            app.chat.editor = std.mem.replace(mut app.chat.draft, tui.Editor.new())
+            return
+        }
+    }
+    // Recall is not a paste or an undoable edit. Preserve exact Skill arguments.
+    let saved = app.chat.sent[app.chat.sent.len() - app.chat.history_offset]
+    app.chat.editor = tui.Editor.new()
+    app.chat.editor.text = if literal_input(app) { saved.clone() } else { chat_literal(saved.clone()) }
+}
+
+priv fn reset_recall(mut app: App) {
+    app.chat.history_offset = 0
+    app.chat.draft = tui.Editor.new()
+    app.chat.prefill = .None
+}
+
+// The foreground owner must snapshot any completed tools before cancellation.
+// Escape closes the innermost UI first; clearing chat never aborts a job.
+priv fn stops_work(app: App, key: tui.Key) -> bool {
+    if key is .Eof { return true }
+    if modal_job(app.chat) { return key is .Interrupt }
+    chat_busy(app.chat) && app.chat.screen is .Chat && key is .Escape &&
+        !suggesting(app) && !app.file_menu && app.chat.editing_follow.is_none()
+}
+
+priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    let prompt = prompt_text(app.chat.editor.text)
+    if prompt.is_empty() { return }
+    let queued = follow || app.chat.editing_follow == .Some(true)
+    if literal_input(app) {
+        if app.binding.is_none() { app.chat.notice = "Use /login to sign in first."; return }
+        if skill_credentials(prompt) {
+            app.chat.notice = CREDENTIAL_WARNING.clone()
+            let _ = app.chat.editor.take()
+            return
+        }
+        submit_content(mut app, prompt, prompt.clone(), queued, .Addressed)
+        if app.chat.editing_follow.is_some() { return finish_draft(mut app, true) }
+        let _ = app.chat.editor.take()
+        reset_recall(mut app)
+        return
+    }
+    if app.chat.editing_follow.is_some() && local_command(prompt) {
+        app.chat.notice = DRAFT_COMMAND.clone()
+        return
+    }
+    if blocked_command(app, prompt) {
+        app.chat.notice = BUSY_COMMAND.clone()
+        return
+    }
+    if shell_input(prompt) {
+        if app.chat.id != MAIN_ID { app.chat.notice = MAIN_SHELL_ONLY.clone(); return }
+        return confirm_shell(mut app)
+    }
+    dismiss_completion(mut app)
+    if app.chat.editing_follow.is_none() {
+        let _ = app.chat.editor.take()
+        if app.chat.history_offset > 0 && (prompt == "/reload" || prompt == "/help" || prompt == "/exit" ||
+            prompt == "/tree" || prompt == "/fork" || agent_command(prompt)) {
+            app.chat.editor = std.mem.replace(mut app.chat.draft, tui.Editor.new())
+            app.chat.history_offset = 0
+        } else { reset_recall(mut app) }
+    }
+    let before = app.chat.sent.len()
+    if prompt.starts_with("\\") && bang_prefix(prompt) { submit(mut app, prompt[1..].clone(), queued) }
+    else { submit(mut app, prompt, queued) }
+    if app.chat.editing_follow.is_some() && !agent_command(prompt) {
+        if app.chat.sent.len() > before { finish_draft(mut app, true) }
+        else if skill_credentials(prompt) { let _ = app.chat.editor.take() }
+    }
+}
+
+priv fn model_shortcut(mut app: App, action: str) needs { std.sys.Fs } {
+    if picker_screen(app.chat.screen) && action == "Ctrl+S" { return picker_select(mut app, true) }
+    if app.chat.screen is .ScopedModels {
+        match action {
+            "Ctrl+A" => scope_action(mut app, .EnableAll)
+            "Ctrl+X" => scope_action(mut app, .ClearAll)
+            "Ctrl+P" => scope_action(mut app, .Provider)
+            "Alt+Up" => scope_action(mut app, .Up)
+            "Alt+Down" => scope_action(mut app, .Down)
+            _ => {}
+        }
+        return
+    }
+    if !use_chat_keys(app) || app.chat.editing_follow.is_some() { return }
+    if choice_blocked(app.chat) { app.chat.notice = BUSY_COMMAND.clone(); return }
+    dismiss_completion(mut app)
+    match action {
+        "select_model" => model_menu(mut app)
+        "cycle_model" => cycle_model(mut app, false)
+        "cycle_model_back" => cycle_model(mut app, true)
+        "cycle_thinking" => cycle_thinking(mut app)
+        _ => {}
+    }
+}
+
+priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    if key is .AltDigit(_) || key is .Click { .. } {
+        if use_chat_keys(app) && tab_target(app, key) is .Some(id) { focus_agent(mut app, id) }
+        return
+    }
+    // A held Delete in the drafts picker must not discard another item or
+    // continue deleting from the parked editor once the last item is gone.
+    if key is .RepeatDelete {
+        if !app.chat.repeat_delete || !editing(app) { return }
+    } else { app.chat.repeat_delete = key is .Delete && editing(app) }
+    if app.chat.foreground is .Done || app.chat.foreground is .Error { app.chat.foreground = .Idle }
+    app.chat.notice = ""
+    if key is .Eof {
+        if app.chat.session.busy() { stop(mut app, "Interrupted. Already completed actions are not undone.", .Cancelled) }
+        app.lifecycle = .Quit
+        return
+    }
+    if app.chat.screen is .Help { return help_key(mut app, key) }
+    if app.chat.screen is .Resumes && resume_key(mut app, key) { return }
+    if key is .Shortcut(action) { return model_shortcut(mut app, action) }
+    if (app.chat.screen is .Tree | .Fork) && branch_filter(mut app, key) { return }
+    if key is .ToggleTools {
+        if app.chat.screen is .Chat { app.chat.transcript.toggle_tools() }
+        return
+    }
+    if key is .End && app.chat.screen is .Chat && app.chat.transcript.scrolled() && !suggesting(app) {
+        app.chat.transcript.follow()
+        return
+    }
+    let wheel = key is .WheelUp || key is .WheelDown
+    if wheel || key is .PageUp || key is .PageDown {
+        let up = key is .WheelUp || key is .PageUp
+        let rows = frame_rows(app.rows)
+        if suggesting(app) {
+            let step = if wheel { 1 } else { suggestion_page_size(rows, startup_warning(app, rows).len()) }
+            app.chat.suggestions.scroll(up, step)
+        } else if !editing(app) {
+            // The trust picker fits all choices or all but one, even with source details.
+            let step = if wheel { 1 } else if app.chat.screen is .TrustSkills { app.menu.labels.len() }
+                else if app.chat.screen is .Resumes { resume_layout(app.cols, available_rows(rows)).1 }
+                else { app.menu.page_size(available_rows(rows)) }
+            app.menu.scroll(up, step)
+        } else if wheel { app.chat.transcript.scroll(up, 3) }
+        else { app.chat.transcript.page(up) }
+        return
+    }
+    if app.chat.screen is .TrustSkills && (key is .Escape || key is .Interrupt) {
+        app.menu.index = 0
+        select(mut app)
+        return
+    }
+    if stops_work(app, key) {
+        withdraw(mut app)
+        stop(mut app, "Stopped. Already completed actions are not undone.", .Cancelled)
+        app.login = .None
+        return
+    }
+    if modal_job(app.chat) { return }
+    if key is .Escape || key is .Interrupt {
+        if app.chat.screen != .Chat {
+            let screen = app.chat.screen
+            if account_screen(screen) { return account_back(mut app, screen) }
+            if screen is .ModelThinking { return show_models(mut app, .ModelDefaults) }
+            if screen is .Llama { return llama_back(mut app) }
+            if picker_screen(screen) { app.picker = ModelPicker {} }
+            if app.chat.screen is .ConfirmRecovery { app.chat.compact.proposal = .None }
+            if app.chat.screen is .Resumes { app.resumes = .None }
+            if app.chat.screen is .Tree | .Fork { app.branches = .None }
+            app.chat.screen = .Chat
+            app.login = .None
+        } else if key is .Interrupt {
+            dismiss_completion(mut app)
+            app.chat.editor.apply(.Clear)
+        } else if suggesting(app) || app.file_menu {
+            dismiss_completion(mut app)
+        } else if app.chat.editing_follow.is_some() {
+            finish_draft(mut app, false)
+        } else if !app.chat.attachment.is_empty() {
+            app.chat.attachment = ""
+            app.chat.notice = "Shell output detached."
+        } else { dismiss_completion(mut app) }
+        return
+    }
+    if !editing(app) {
+        if key is .Enter { select(mut app) }
+        else if key is .Text(_) | .Paste(_) | .Backspace | .KillStart {
+            if app.chat.screen is .Models | .ScopedModels | .ModelDefaults { filter_models(mut app, key) }
+            else if app.chat.screen is .Providers | .Logout { filter_accounts(mut app, key) }
+            else if app.chat.screen is .Llama { llama_filter(mut app, key) }
+            else { app.menu.apply(key) }
+        }
+        else if app.chat.screen is .Drafts && key is .Delete {
+            let index = app.menu.index
+            discard_draft(mut app, index)
+            draft_menu(mut app, index)
+        } else { app.menu.apply(key) }
+        return
+    }
+    if app.chat.screen != .Chat {
+        if key is .External { app.chat.notice = "External editor unavailable for hidden input."; return }
+        if key is .Enter || key is .AltEnter {
+            let secret = app.chat.editor.take()
+            submit_secret(mut app, secret.trim())
+        } else if !(key is .ShiftEnter) { app.chat.editor.apply_hidden(key) }
+        return
+    }
+    if key is .CtrlD && app.chat.editor.text.is_empty() {
+        if app.chat.editing_follow.is_none() { request_exit(mut app) }
+        return
+    }
+    if key is .TakeQueue {
+        if app.chat.editing_follow.is_none() {
+            withdraw(mut app)
+            draft_menu(mut app, 0)
+        }
+        return
+    }
+    if suggesting(app) {
+        if key is .Up || key is .Down {
+            app.chat.suggestions.apply(key)
+            return
+        }
+        if key is .Tab || key is .Enter || key is .AltEnter {
+            let file = app.file_menu
+            let skill = skill_input(app)
+            if key is .AltEnter && !skill && !file { return }
+            let fill = fills_command(app)
+            accept_completion(mut app, key is .Tab)
+            if key is .Tab || file || fill { return }
+        }
+    } else if app.file_menu && (key is .Enter || key is .AltEnter || key is .Tab) {
+        return
+    }
+    if key is .Up || key is .Down {
+        let cols = if app.framed && app.cols > 2 { app.cols - 2 } else if app.cols == 0 { 80 } else { app.cols }
+        if app.chat.editor.move_visual(key, cols, app.framed) {
+            if app.file_menu { complete(mut app) }
+            return
+        }
+        if app.chat.editing_follow.is_some() { return }
+        let before = app.chat.history_offset
+        recall(mut app, key is .Up)
+        if before != app.chat.history_offset { complete(mut app) }
+        return
+    }
+    if key is .Enter || key is .AltEnter { return send_chat(mut app, key is .AltEnter) }
+    // Moving an @ query changes its token; no-op keys should not reopen dismissed menus.
+    let before = app.chat.editor.position()
+    let size = app.chat.editor.text.len()
+    if key is .ShiftEnter { app.chat.editor.apply(.Text("\n")) }
+    else if key is .CtrlD { app.chat.editor.apply(.Delete) }
+    else { app.chat.editor.apply(key) }
+    if size != app.chat.editor.text.len() || key is .Undo || (before != app.chat.editor.position() && app.file_menu) {
+        complete(mut app)
+    }
+}

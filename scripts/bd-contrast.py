@@ -22,15 +22,15 @@ def contrast(fg, bg):
 # A combined ink/fill sequence is one style, not two interchangeable colors.
 rgb = r'[34]8;2;\d+;\d+;\d+'
 colors = set()
-for folder in ('pkg/bd', 'pkg/tui'):
-    for path in (ROOT / folder).glob('*.blood'):
+for folder in ('pkg/coding-agent', 'pkg/tui'):
+    for path in (ROOT / folder).rglob('*.blood'):
         # Mermaid chooses its own ink for user-specified fills.
         if path.name in ('theme.blood', 'diagram_colors.blood') or path.name.endswith('_tests.blood'):
             continue
         colors.update(re.findall(rf'{rgb}(?:;{rgb})?', path.read_text()))
 
 palette = dict(re.findall(r'"([34]8;2;[\d;]+)" => "([34]8;2;[\d;]+)"',
-                          (ROOT / 'pkg/bd/theme.blood').read_text()))
+                          (ROOT / 'pkg/coding-agent/modes/interactive/theme.blood').read_text()))
 assert colors == palette.keys(), colors.symmetric_difference(palette)
 divider = '38;2;82;82;82'  # Decorative, never used for text.
 frame = '38;2;220;31;58'

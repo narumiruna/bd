@@ -1,12 +1,24 @@
 # Development
 
-[`cmd/bd`](../cmd/bd/) sets up the runtime and passes the command-line arguments to `bd_app.run` in [`pkg/bd`](../pkg/bd/). Keep application state, scheduling and terminal output in `pkg/bd`.
+[`cmd/bd`](../cmd/bd/) installs runtime services and passes the command-line arguments to `coding_agent.run`. [`pkg/coding-agent`](../pkg/coding-agent/) is the application. Its directories share the `coding_agent` namespace:
+
+- [`core/`](../pkg/coding-agent/core/) owns project tools, prompts, skills, settings, trust, session storage and replay, teammate rules and worker scheduling. Pass it the data it needs, not the interactive state or terminal widgets.
+- [`modes/interactive/`](../pkg/coding-agent/modes/interactive/) owns `App` and `Chat`, the event loop, commands, tabs, pickers and terminal output. It maps application events to [TUI components](../pkg/tui/).
+- [`extensions/codemode/`](../pkg/coding-agent/extensions/codemode/) connects the optional CodeMode runner to the four project tools. This is built into the application, not a dynamically loaded plugin.
+
+[`pkg/agent`](../pkg/agent/) owns the session state machine, context and input queues. It depends only on [`pkg/ai`](../pkg/ai/) for model and message types. Provider requests and responses belong in `ai`; team permissions and tool selection belong in `coding_agent`.
 
 [CodeMode](../pkg/codemode/) has three parts:
 
-- [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It defines the optional `bd` tool, probes the runner, validates [guest requests](codemode.md#guest-abi-v1) and dispatches project tools. `bd` selects Main, checks the configuration directory before each call and displays activity.
+- [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It probes and starts the runner, validates the private protocol and enforces the deadline. For each call it passes the ID, name, raw JSON arguments and shared deadline to the application handler. The handler validates [guest requests](codemode.md#guest-abi-v1) and checks the configuration directory before each action. Only Main can use the tool.
 - [`runtime/`](../pkg/codemode/runtime/) contains the installer, compiler adapter, guest bindings and Wasmtime runner.
 - The [`codemode` package](../pkg/codemode/package.blood) at the directory root is the standalone interpreter. It requires no capabilities. [`cmd/codemode`](../cmd/codemode/) implements the worker's JSON Lines protocol without depending on `codemode.host` or the optional runtime.
+
+## Update a Blood dependency on `coding_agent`
+
+The old dependency grant for project tools alone no longer covers the application. If your Blood workspace depends on `coding_agent`, add `.Env`, `.Scheduler`, `.Stdio` and `.Tty` to the existing `.Clock`, `.Fs`, `.Process` and `.Random` capabilities in both the caller's `caps` and its `Dep.caps`. Set `allow_ffi: true` on the dependency for the external editor's `bd_editor_interrupt` signal handler. See [the CLI manifest](../cmd/bd/package.blood) for the complete grant.
+
+These are package grants. They do not change the services required by individual tool functions or the permissions that `bd` gives to model tools. If you only run `bd`, no migration is needed.
 
 ## Check the workspace
 
@@ -24,7 +36,7 @@ blood lint
 
 The integration tests launch `./bin/codemode-worker` and `./bin/host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
 
-On Apple silicon Macs, build the binaries as above and run `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/bd pkg/coding-agent pkg/codemode/host` instead of the full Linux suite. These tests check the configuration directory, project tools, CodeMode host, skills and session storage. On macOS, `bd` uses volume and file IDs to access open files and directories on APFS. It checks each ID before use. On Linux, it uses `/proc/self/fd`. Blood callers of `coding_agent.local_bash` must provide both `std.sys.Fs` and `std.sys.Process`.
+On Apple silicon Macs, build the binaries as above and run `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/coding-agent pkg/codemode/host` instead of the full Linux suite. These tests check the configuration directory, project tools, CodeMode host, skills and session storage. On macOS, `bd` uses volume and file IDs to access open files and directories on APFS. It checks each ID before use. On Linux, it uses `/proc/self/fd`. Blood callers of `coding_agent.local_bash` must provide both `std.sys.Fs` and `std.sys.Process`.
 
 To run only the standalone interpreter tests, use `blood test pkg/codemode/*_tests.blood --engine vm`. This does not require either executable. `blood test pkg/codemode` also selects the native host tests.
 
@@ -48,7 +60,7 @@ To regenerate, run **both** commands without `--check`, then repeat the checks. 
 
 ## Verify provider and model commands offline
 
-Compare [first-login defaults](../pkg/bd/providers.blood) with `defaultModelPerProvider` in `@earendil-works/pi-coding-agent` 1.12.0 `dist/core/model-resolver.js`. The built-in catalog alone does not describe Pi's account methods or extensions. Check [account sign-in](provider-login.md) separately. Do not use a personal Pi or bd configuration.
+Compare [first-login defaults](../pkg/coding-agent/modes/interactive/providers.blood) with `defaultModelPerProvider` in `@earendil-works/pi-coding-agent` 1.12.0 `dist/core/model-resolver.js`. The built-in catalog alone does not describe Pi's account methods or extensions. Check [account sign-in](provider-login.md) separately. Do not use a personal Pi or bd configuration.
 
 At an authentication screen change, discard the remaining events from that read and call `terminal.discard_partial_paste()` on the open `tui.Terminal`. The decoder ignores the rest of a bracketed paste that started before the change. Test both a split opening marker and a split closing marker.
 

@@ -1,0 +1,116 @@
+namespace coding_agent
+
+priv fn picker_app(home: str) -> App needs { std.sys.Fs } fails { StorageError } {
+    let dir = open_dir(home)?
+    save_login(dir, key_settings(), fake_key())?
+    App { dir: dir.clone(), config_path: dir.clone(), settings: load_settings(dir)?, binding: .Some(identity(fake_key())) }
+}
+
+priv fn picker_fixture() -> ModelPicker fails { ai.Error } {
+    let rows = model_rows([
+        ai.Provider.OpenAI.model("gpt-5.4")?
+        ai.Provider.OpenAI.model("gpt-5.4-mini")?
+        ai.Provider.Azure.model("gpt-5.4")?
+        ai.Provider.OpenRouter.model("openai/gpt-oss-120b")?
+    ])
+    let order = scoped_ids(rows, [])
+    ModelPicker { rows, order }
+}
+
+test "model references prefer full IDs, preserve slashes and reject ambiguous bare IDs" {
+    let app = sample_app()
+    app.picker = picker_fixture()?
+    assert exact_model(app.picker, "GPT-5.4").is_none()
+    assert exact_model(app.picker, "AZURE/gPt-5.4") == .Some("azure/gpt-5.4")
+    assert exact_model(app.picker, "gpt-5.4-mini") == .Some("openai/gpt-5.4-mini")
+    assert exact_model(app.picker, "openai/gpt-oss-120b") == .Some("openrouter/openai/gpt-oss-120b")
+    assert exact_model(app.picker, "OPENROUTER/OPENAI/GPT-OSS-120B") == .Some("openrouter/openai/gpt-oss-120b")
+    show_models(mut app, .Models)
+    filter_models(mut app, .Text("OpenRouter OpenAI:界"))
+    assert app.picker.visible.is_empty() && app.menu.title.contains("No matches")
+    filter_models(mut app, .Backspace)
+    assert app.picker.visible == ["openrouter/openai/gpt-oss-120b"]
+    filter_models(mut app, .KillStart)
+    filter_models(mut app, .Text("GPT-5.4"))
+    assert app.picker.visible.len() == 3
+}
+
+test "an unavailable full reference cannot select a different provider's nested model ID" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings {} }
+        add_key(mut app, "openrouter", "test-only")
+        select_model(mut app, "openrouter/openai/gpt-oss-120b")
+        let before = current_choice(app)
+        let nested = "openrouter/openai/gpt-5.4-mini"
+        for scoped in [false, true] {
+            if scoped {
+                add_key(mut app, "openai", "sk-FAKE")
+                app.chat.scope = [nested.clone()]
+            }
+            for query in ["openai/gpt-5.4-mini", "OpenAI/GPT-5.4-MINI"] {
+                submit(mut app, "/model $query", false)
+                assert app.chat.screen is .Models && app.picker.visible.contains(nested)
+                assert current_choice(app) == before && app.chat.job.is_none()
+                on_key(mut app, .Escape)
+            }
+        }
+        select_model(mut app, nested)
+        assert settings_id(app.settings) == nested
+    }
+}
+
+test "case-distinct local model IDs require the exact spelling or a unique match" {
+    let rows = model_rows([ai.llama_model("Tiny")?, ai.llama_model("tiny")?, ai.llama_model("Big")?])
+    let picker = ModelPicker { order: scoped_ids(rows, []), rows }
+    assert exact_model(picker, "llama.cpp/tiny") == .Some("llama.cpp/tiny")
+    assert exact_model(picker, "LLAMA.CPP/Tiny") == .Some("llama.cpp/Tiny")
+    assert exact_model(picker, "llama.cpp/TINY").is_none()
+    assert exact_model(picker, "tiny") == .Some("llama.cpp/tiny")
+    assert exact_model(picker, "Tiny") == .Some("llama.cpp/Tiny")
+    assert exact_model(picker, "TINY").is_none()
+    assert exact_model(picker, "LLAMA.CPP/BIG") == .Some("llama.cpp/Big")
+    picker.order = ["llama.cpp/Tiny"]
+    assert exact_model(picker, "llama.cpp/tiny").is_none()
+}
+
+test "bare model IDs prefer a unique exact spelling across providers" {
+    let rows = model_rows([ai.provider("deepseek")?.model("deepseek-flash")?, ai.provider("minimax")?.model("DeepSeek-Flash")?])
+    let picker = ModelPicker { order: scoped_ids(rows, []), rows }
+    assert exact_model(picker, "deepseek-flash") == .Some("deepseek/deepseek-flash")
+    assert exact_model(picker, "DeepSeek-Flash") == .Some("minimax/DeepSeek-Flash")
+    assert exact_model(picker, "DEEPSEEK-FLASH").is_none()
+}
+
+test "model picker uses structured IDs, keeps selection local and checks the original provider binding" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        select_model(mut app, "retired-model")
+        picker_select(mut app, true)
+        assert app.chat.screen is .Models && app.menu.labels.is_empty() && app.settings == key_settings()
+        filter_models(mut app, .KillStart)
+        assert app.menu.labels[app.menu.index].contains("current") && app.menu.labels[app.menu.index].contains("default")
+        for i in 0..app.picker.visible.len() {
+            if app.picker.visible[i] == "openai/gpt-5.4" { app.menu.index = i; break }
+        }
+        app.menu.labels[app.menu.index] = "not an ID"
+        picker_select(mut app, false)
+        assert app.settings.model == "gpt-5.4" && load_settings(app.dir)? == key_settings()
+        assert app.chat.screen is .Chat && app.chat.job.is_none() && app.chat.session.history.len() == 1
+        model_menu(mut app)
+        assert app.menu.labels[app.menu.index].contains("current") && !app.menu.labels[app.menu.index].contains("default")
+        picker_select(mut app, true)
+        assert load_settings(app.dir)?.model == "gpt-5.4" && load_settings(app.dir)?.thinking.is_none()
+        model_menu(mut app)
+        filter_models(mut app, .Text("gpt-5.4-mini"))
+        save_login(app.dir, key_settings(), .ApiKey { key: "fake-change" }, .None, false)?
+        picker_select(mut app, false)
+        assert app.settings.model == "gpt-5.4" && app.binding == .Some(identity(fake_key()))
+        select_model(mut app, "OPENAI/GPT-5.4-MINI")
+        assert app.settings.model == "gpt-5.4-mini" && app.binding != .Some(identity(fake_key()))
+    }
+}

@@ -1,0 +1,68 @@
+namespace coding_agent
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+priv enum ToolKind { Read, Write, Edit, Bash, Codemode, Agents, Unknown }
+
+@derive(Copy)
+priv enum CompactTrigger { Manual, Threshold, Capacity }
+
+@derive(Copy)
+priv enum Operation { Login, Router, Model, Compact(CompactTrigger), Wait, Tool(ToolKind) }
+
+priv fn operation(job: Job) -> Operation {
+    match job {
+        .Login { .. } => .Login
+        .Router(_) => .Router
+        .Model { .. } => .Model
+        .Tool { call, .. } => .Tool(match call.name {
+            "read" => .Read
+            "write" => .Write
+            "edit" => .Edit
+            "bash" => .Bash
+            "codemode" => .Codemode
+            _ => if communication(call.name) { .Agents } else { .Unknown }
+        })
+    }
+}
+
+@derive(Copy)
+priv enum Outcome { Ok, Cancelled, Skipped, ToolError, StorageError, Provider(ai.Error) }
+
+priv struct Trace {
+    operation: Operation
+    started: u64 = 0
+    issue: Option<ai.StreamIssue> = .None
+    position_reason: Option<ai.TextPositionReason> = .None
+    text_range: Option<ai.TextRange> = .None
+    retry_after_ms: Option<u64> = .None
+    duration_ms: Option<u64> = .None
+    turn_id: Option<u64> = .None
+    usage: Option<ai.Usage> = .None
+    tool_calls: Option<u64> = .None
+    output_bytes: Option<u64> = .None
+    truncated: Option<bool> = .None
+    ranged: Option<bool> = .None
+    edit_count: Option<u64> = .None
+}
+
+// Measure the worker result before encoding for the model.
+priv fn trace_reply(mut trace: Trace, reply: Reply) {
+    match reply {
+        .Error(failure) => {
+            trace.issue = failure.issue
+            trace.position_reason = failure.position_reason
+            trace.text_range = failure.text_range
+        }
+        .Model(response) => {
+            trace.usage = response.usage
+            trace.tool_calls = .Some(response.calls.len())
+        }
+        .Tool(result) => {
+            let bytes = if result.image is .Some(image) { image.data.len() } else { 0 }
+            trace.output_bytes = .Some(result.output.len() + bytes)
+            trace.truncated = .Some(result.truncated)
+        }
+        _ => {}
+    }
+}

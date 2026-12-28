@@ -1,0 +1,212 @@
+namespace coding_agent
+
+priv fn tab_click(app: App, col: u64, row: u64 = 2) -> Option<u64> {
+    tab_target(app, .Click { col, row })
+}
+
+test "only a multi-agent chat replaces the divider with clickable tabs" {
+    let app = sample_app()
+    let before = frame(mut app, 80, 24)
+    assert before.contains("\x1b[2;1H$DIVIDER") && !before.contains(TAB_UNDERLINE)
+    assert tab_click(app, 3).is_none() && tab_target(app, .AltDigit(1)).is_none()
+    add_agent(mut app, "Bob")
+    let chat = frame(mut app, 80, 24)
+    assert !chat.contains("\x1b[2;1H$DIVIDER")
+    assert plain_screen(chat).contains("\x1b[2;1H  ○ Main  ○ Bob") && plain_screen(chat).contains("○ Idle")
+    assert tab_click(app, 3) == .Some(1)
+    app.chat.screen = .ApiKey
+    assert !frame(mut app, 80, 24).contains(TAB_UNDERLINE)
+    assert app.tabs.is_empty() && tab_click(app, 3).is_none() && tab_target(app, .AltDigit(1)).is_none()
+    app.chat.screen = .Chat
+    provide { std.sys.MemFs } { close_agent(mut app) }
+    assert frame(mut app, 80, 24) == before
+}
+
+test "tab activity changes brightness and marker independently of selection" {
+    let app = sample_app()
+    add_agent(mut app, "Alice")
+    let _ = app.chat.session.submit("task", false)
+    add_agent(mut app, "Bob")
+    let bob = app.chat.id
+    let busy = frame(mut app, 80, 24)
+    assert busy.contains("${tui.PRIMARY}● Alice$RESET")
+    assert busy.contains("${DIM}○ ${TAB_UNDERLINE}Bob$RESET")
+    for peer in mut app.peers {
+        if peer.name == "Alice" { let _ = peer.session.stop(); peer.foreground = .Done }
+    }
+    let done = frame(mut app, 80, 24)
+    assert done.contains("${DIM}○ Alice$RESET") && done.contains("${TAB_UNDERLINE}Bob$RESET")
+    assert app.chat.id == bob
+    app.chat.foreground = .Error
+    assert frame(mut app, 80, 24).contains("${tui.ERROR}! ${TAB_UNDERLINE}Bob$RESET")
+}
+
+test "tabs distinguish local answers, delivered messages and user stops without changing focus" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        for name in ["Review", "Test", "Docs"] {
+            add_agent(mut app, name)
+            submit(mut app, "check", false)
+            assert plain_screen(frame(mut app, 100, 24)).contains("● Working")
+            if name == "Docs" { on_key(mut app, .Escape); continue }
+            if name == "Test" { assert communicate(mut app, direct(MAIN_ID, "result")).status == .Ok }
+            receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+            schedule(mut app)
+        }
+        let pending = plain_screen(frame(mut app, 100, 24))
+        assert pending.contains("● Main  ✓ Review  ✓ Test  ■ Docs") && pending.contains("■ Stopped")
+        on_key(mut app, .AltDigit(1))
+        schedule(mut app)
+        assert plain_screen(frame(mut app, 100, 24)).contains("● Main  ✓ Review  ✓ Test  ■ Docs")
+        assert !app.chat.transcript.contains("↙ Test") && app.chat.session.history.len() == 1
+        let _ = take_model(mut app)
+        assert plain_screen(frame(mut app, 100, 24)).contains("● Main  ✓ Review  ↙ Test  ■ Docs")
+        assert tab_click(app, 21) == .Some(3)
+        on_key(mut app, .Click { col: 21, row: 2 })
+        on_key(mut app, .Text("draft"))
+        assert app.chat.name == "Test" && plain_screen(frame(mut app, 42, 12)).contains("↙ Delivered to Main")
+        assert program_status(app) == .Working
+        on_key(mut app, .AltDigit(2))
+        assert plain_screen(frame(mut app, 42, 12)).contains("✓ Answered here")
+        for cells in 0..64 {
+            let title = plain_screen(header(app, cells))
+            assert std.text.str_width(title[3..]) <= cells
+        }
+    }
+}
+
+test "a delivered message survives the final reply but not a new turn, error or conversation" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        submit(mut app, "first", false)
+        assert communicate(mut app, direct(MAIN_ID, "result")).status == .Ok
+        focus_agent(mut app, MAIN_ID)
+        schedule(mut app)
+        let _ = take_model(mut app)
+        focus_agent(mut app, bob)
+        assert tab_status(app.chat).icon == "●"
+        receive(mut app, .Model(ai.Completion { text: "sent", usage: .None }))
+        schedule(mut app)
+        assert tab_status(app.chat).icon == "↙"
+        submit(mut app, "second", false)
+        receive(mut app, .Model(ai.Completion { text: "local", usage: .None }))
+        schedule(mut app)
+        assert tab_status(app.chat).icon == "✓"
+        submit(mut app, "/new", false)
+        assert tab_status(app.chat).icon == "○"
+        submit(mut app, "third", false)
+        receive(mut app, request_error(.Http { status: 403 }))
+        on_key(mut app, .PageUp)
+        assert app.chat.paused && tab_status(app.chat).icon == "!"
+        on_key(mut app, .End)
+        assert plain_screen(frame(mut app, 42, 12)).contains("! Failed")
+        submit(mut app, "retry", false)
+        assert tab_status(app.chat).icon == "●"
+    }
+}
+
+test "the first of two messages from this turn counts even if Main stops before the second" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.os.Libc } {
+        let app = sample_app()
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        submit(mut app, "check", false)
+        for body in ["first", "second"] { assert communicate(mut app, direct(MAIN_ID, body)).status == .Ok }
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        assert tab_status(app.chat).icon == "✓"
+        focus_agent(mut app, MAIN_ID)
+        schedule(mut app)
+        let _ = take_model(mut app)
+        assert queued_letter(app.chat)?.message == "second" && tab_status(app.peers[0]).icon == "↙"
+        on_key(mut app, .Escape)
+        assert app.chat.transcript.contains("not delivered · Bob  second")
+        focus_agent(mut app, bob)
+        assert tab_status(app.chat).icon == "↙"
+    }
+}
+
+test "late delivery cannot mark a different turn or a peer-only message as delivered to Main" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        add_agent(mut app, "Alice")
+        let alice = app.chat.id
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        for recipient in [MAIN_ID, alice, MAIN_ID] {
+            submit(mut app, "check", false)
+            assert communicate(mut app, direct(recipient, "result")).status == .Ok
+            receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+            schedule(mut app)
+        }
+        for recipient in [alice, MAIN_ID] {
+            focus_agent(mut app, recipient)
+            schedule(mut app)
+            let _ = take_model(mut app)
+            focus_agent(mut app, bob)
+            assert tab_status(app.chat).icon == "✓"
+        }
+        focus_agent(mut app, MAIN_ID)
+        receive(mut app, .Model(ai.Completion { text: "next", usage: .None }))
+        schedule(mut app)
+        let _ = take_model(mut app)
+        focus_agent(mut app, bob)
+        assert tab_status(app.chat).icon == "↙"
+    }
+}
+
+test "Chinese tab names use display cells for both edges and leave the gaps inactive" {
+    let app = sample_app()
+    add_agent(mut app, "審查員")
+    let reviewer = app.chat.id
+    add_agent(mut app, "Bob")
+    let screen = plain_screen(frame(mut app, 80, 24))
+    assert screen.contains("\x1b[2;1H  ○ Main  ○ 審查員  ○ Bob")
+    for col in 3..=8 { assert tab_click(app, col) == .Some(1) }
+    for col in 11..=18 { assert tab_click(app, col) == .Some(reviewer) }
+    for col in 21..=25 { assert tab_click(app, col) == .Some(app.chat.id) }
+    let gaps: Vec<u64> = [1, 2, 9, 10, 19, 20, 26]
+    for col in gaps { assert tab_click(app, col).is_none() }
+    assert tab_click(app, 11, 1).is_none() && tab_click(app, 11, 3).is_none()
+    assert tab_target(app, .WheelUp).is_none() && tab_target(app, .WheelDown).is_none()
+    let keyboard = tui.Keyboard.new()
+    assert keyboard.feed("\x1b[<0;1").is_empty()
+    let keys = keyboard.feed("8;2M\x1b[<0;18;2m")
+    assert keys.len() == 1 && tab_target(app, keys[0]) == .Some(reviewer)
+}
+
+test "resizing favors the selected tab and replaces old hit targets" {
+    let app = sample_app()
+    add_agent(mut app, "審查員")
+    let reviewer = app.chat.id
+    let _ = frame(mut app, 80, 24)
+    assert tab_click(app, 3) == .Some(1) && tab_click(app, 18) == .Some(reviewer)
+    let narrow = plain_screen(frame(mut app, 7, 12))
+    assert narrow.contains("\x1b[2;1H ○ 審…")
+    assert tab_click(app, 2) == .Some(reviewer) && tab_click(app, 6) == .Some(reviewer)
+    assert tab_click(app, 7).is_none() && tab_click(app, 18).is_none()
+    assert tab_target(app, .AltDigit(1)) == .Some(1)
+    let _ = frame(mut app, 80, 4)
+    assert app.tabs.is_empty() && tab_click(app, 3).is_none()
+    let _ = frame(mut app, 80, 6)
+    assert tab_click(app, 3) == .Some(1) && tab_click(app, 18) == .Some(reviewer)
+}
+
+test "Alt digits use ordered tab positions, not IDs or the peer storage order" {
+    let app = sample_app()
+    add_agent(mut app, "Alice")
+    let alice = app.chat.id
+    add_agent(mut app, "Bob")
+    let bob = app.chat.id
+    focus_agent(mut app, alice)
+    let _ = frame(mut app, 80, 24)
+    assert tab_target(app, .AltDigit(1)) == .Some(1)
+    assert tab_target(app, .AltDigit(2)) == .Some(alice) && tab_target(app, .AltDigit(3)) == .Some(bob)
+    provide { std.sys.MemFs } { close_agent(mut app) }
+    assert tab_click(app, 11).is_none()
+    let _ = frame(mut app, 80, 24)
+    assert tab_click(app, 11) == .Some(bob) && tab_target(app, .AltDigit(2)) == .Some(bob)
+    assert tab_target(app, .AltDigit(0)).is_none() && tab_target(app, .AltDigit(3)).is_none()
+}

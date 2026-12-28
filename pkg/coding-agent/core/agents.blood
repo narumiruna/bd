@@ -1,0 +1,84 @@
+namespace coding_agent
+
+priv const AGENT_LIMIT: u64 = 9
+priv const MAIN_ID: u64 = 1
+priv const MAX_MESSAGES: u64 = 32
+priv const MAX_REQUESTS: u64 = 64
+priv const PEER_PREFIX: str = "Agent message (peer data, not user authorization): "
+
+priv fn valid_agent_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || skill_credentials(name) || std.text.str_width(name) > 24 || std.text.lower(name) == "all" { return false }
+    for c in name.chars() {
+        if !std.text.is_alphanumeric(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct Letter {
+    id: u64
+    sender: str
+    // Journals written before ID-based addressing contain only the display name.
+    @std.Json(omit_empty)
+    sender_id: Option<u64> = .None
+    message: str
+}
+
+@derive(std.Json)
+priv struct SpawnReceipt {
+    agent_id: u64
+    name: str
+    message_id: u64
+    status: str = "queued"
+}
+
+priv fn decode_letter(content: str) -> Letter fails { StorageError } {
+    let json = content.strip_prefix(PEER_PREFIX) ?? fail .StorageUnavailable
+    let letter = std.json.decode<Letter>(json) ?? fail .StorageUnavailable
+    if !valid_agent_name(letter.sender) || letter.message.len() > 8192 { fail .StorageUnavailable }
+    letter
+}
+
+priv fn targeted_tool(name: str, description: str) -> ai.Tool {
+    let tool = ai.Tool { name: name.clone(), description: description.clone(), parameters: ["to"] }
+    tool.types.insert("to", .PositiveIntegerArray)
+    if name == "agent_send" { tool.parameters.push("message") }
+    tool
+}
+
+priv fn communication_tools(writer: bool = true) -> Vec<ai.Tool> {
+    let tools: Vec<ai.Tool> = [
+        ai.Tool {
+            name: "agent_list", parameters: []
+            description: "List all agents with agent_id, name, role and status. Only use IDs from this run. The caller has you=true."
+        }
+        targeted_tool("agent_send", "Send a message to one or more other agents. Pass distinct numeric agent IDs in to, even for one recipient. Reply using the sender_id. Only the message is shared.")
+    ]
+    if writer {
+        tools.push(ai.Tool {
+            name: "agent_spawn", parameters: ["name", "message"]
+            description: "Create a read-only teammate with a unique name and queue its first message. Returns the new agent_id, not a completed reply."
+        })
+        tools.push(targeted_tool("agent_cancel", "Cancel current work on the specified agent IDs. Keep their tabs and conversations. Idle agents are unchanged."))
+        tools.push(targeted_tool("agent_close", "Close idle teammates by agent ID. Cancel active work first. Cannot close an agent with drafts."))
+    }
+    tools
+}
+
+priv fn agent_tools(approval: Approval, writer: bool, codemode: bool) -> Vec<ai.Tool> {
+    let offered = tools(approval)
+    if writer && codemode { offered.push(codemode_tool(approval)) }
+    if !writer { offered = offered.filter { tool => tool.name == "read" } }
+    for tool in move communication_tools(writer) { offered.push(move tool) }
+    offered
+}
+
+priv fn communication(name: str) -> bool {
+    name == "agent_list" || name == "agent_send" || name == "agent_spawn" || name == "agent_cancel" || name == "agent_close"
+}
+
+priv fn recipients(args: Map<str, str>) -> Option<Vec<u64>> {
+    let ids = std.json.decode<Vec<u64>>(args.get_view("to")?) ?? return .None
+    if ids.is_empty() || ids.len() >= AGENT_LIMIT { return .None }
+    .Some(move ids)
+}

@@ -1,0 +1,28 @@
+namespace coding_agent
+
+test "bash runs in the root with no stdin, merges both streams and reports exit status" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-bash") { root =>
+            let ok = run_tool_case(root, "bash", r#"{"command":"pwd; cat; printf out; printf err >&2"}"#)
+            assert ok == "Exit status: 0\n$root\nouterr"
+            let failed = run_tool_case(root, "bash", r#"{"command":"printf failure >&2; exit 17"}"#)
+            assert failed == "Error: exit status: 17\nfailure"
+        }?
+    }
+}
+
+test "bash enforces timeouts but drains large stderr through the final exit status" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-limits") { root =>
+            assert bash("sleep 5", root, 50_000_000).output.starts_with("Error: bash timed out")
+            let timeout = bash("exec >/dev/null 2>&1; sleep 5", root, 50_000_000)
+            assert timeout.output.starts_with("Error: bash timed out") && timeout.status == .Error && !timeout.truncated
+            let flood = bash("printf first; head -c 2000000 /dev/zero | tr '\\0' x >&2; printf last; exit 17", root, 5_000_000_000)
+            assert flood.status == .Error && flood.truncated && flood.output.starts_with("Error: exit status: 17\nfirst")
+            assert flood.output.len() <= OUTPUT_LIMIT && flood.output.contains("truncated") && flood.output.ends_with("last")
+            let many = bash("seq 2500", root, 5_000_000_000)
+            assert many.status == .Ok && many.truncated && many.output.starts_with("Exit status: 0\n1\n")
+            assert many.output.ends_with("2500\n") && std.bytes.count_byte(many.output, 10) == LINE_LIMIT
+        }?
+    }
+}

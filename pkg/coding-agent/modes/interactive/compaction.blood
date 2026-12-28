@@ -1,0 +1,180 @@
+namespace coding_agent
+
+priv struct Compaction {
+    epoch: u64 = 0
+    serial: u64 = 0
+    active: Option<Ticket> = .None
+    queued: Option<Snapshot> = .None
+    waiting: bool = false
+    trace: Option<Trace> = .None
+    wait_trace: Option<Trace> = .None
+    failures: u64 = 0
+    retry_at: u64 = 0
+    now: u64 = 0
+    sent_generation: u64 = 0
+    measured_at: u64 = 0
+    measured: u64 = 0
+    percent: u64 = 0
+    proposal: Option<LocalCheckpoint> = .None
+}
+
+priv fn invalidate_chat(mut chat: Chat) {
+    if chat.foreground is .Compacting { chat.foreground = .Idle }
+    chat.compact = Compaction { epoch: chat.compact.epoch + 1 }
+}
+
+priv fn invalidate_compaction(mut app: App) { invalidate_chat(mut app.chat) }
+
+priv fn finish_compaction(mut app: App, move result: Summary) {
+    let t = result.ticket
+    if !(app.chat.compact.active is .Some(active) && active == t) { return }
+    app.chat.compact.active = .None
+    let foreground = t.manual && app.chat.foreground is .Compacting
+    if foreground { app.chat.foreground = .Idle }
+    if t.epoch != app.chat.compact.epoch || t.binding != app.binding || t.generation != app.chat.session.generation() { return }
+    if result.response is .Some(answer) { record_usage(mut app, answer, true) }
+    if move result.response is .Some(reply) && app.chat.session.commit(t.generation, t.boundary, move reply) {
+        if foreground { app.chat.foreground = .Done }
+        app.chat.compact.measured = 0
+        app.chat.compact.failures = 0
+        app.chat.compact.retry_at = 0
+        let before = app.chat.compact.percent
+        update_percent(mut app)
+        let message = if t.manual { "Context compacted" } else { "Auto · Context compacted" }
+        line(mut app, "  ✓ ", "$message · $before% → ${app.chat.compact.percent}%")
+    } else if t.manual {
+        if foreground { app.chat.foreground = .Error }
+        let message = if result.failure is .Provider(.RequestTooLarge) { explain(.RequestTooLarge) }
+            else { "Could not compact context. The conversation is unchanged." }
+        line(mut app, "  ! ", message)
+    } else {
+        app.chat.compact.failures += 1
+        app.chat.compact.retry_at = app.chat.compact.now + app.chat.compact.failures * 30_000_000_000
+    }
+}
+
+priv fn input_tokens(app: App) -> u64 {
+    if app.chat.compact.measured > 0 {
+        return app.chat.compact.measured + agent.estimate(app.chat.session.history[app.chat.compact.measured_at..app.chat.session.history.len()])
+    }
+    ai.tool_tokens(available_tools(app)) + app.chat.session.estimate_context()
+}
+
+priv fn update_percent(mut app: App) {
+    let provider = active_provider(app) ?? return
+    let model = selected_model(app, provider, app.settings.model, app.binding) ?? return
+    app.chat.compact.percent = input_tokens(app) * 100 / model.context_window
+}
+
+priv fn queue_summary(mut app: App, model: ai.Model, move frozen: Vec<ai.Item>, tokens: u64, manual: bool,
+    credential: Option<ai.Credential> = .None) fails { ai.Error } {
+    let prompt = ai.Item.Message(ai.Message { role: .Developer, content: handoff_prompt() })
+    let effort = effective_thinking(app.settings)
+    frozen.push(prompt.clone())
+    let tools = available_tools(app)
+    ai.check_fit(model, frozen, tools, effort, .Disabled, credential)?
+    if tokens + agent.estimate([prompt]) + std.num.min(8192, model.context_window / 8) > model.context_window { return }
+    app.chat.compact.serial += 1
+    let ticket = Ticket { owner: app.chat.id, epoch: app.chat.compact.epoch, generation: app.chat.session.generation(), manual,
+        id: app.chat.compact.serial, boundary: app.chat.session.history.len(), binding: app.binding }
+    if manual { app.chat.foreground = .Compacting }
+    app.chat.compact.active = .Some(ticket.clone())
+    app.chat.compact.queued = .Some(Snapshot { ticket, model: model.clone(), input: move frozen, effort, tools })
+}
+
+priv fn preflight_error(error: ai.Error) -> str {
+    if error is .InvalidResponse { return "Cannot send invalid conversation history." }
+    explain(error)
+}
+
+priv fn manual_compact(mut app: App) needs { std.sys.Fs } {
+    if app.chat.compact.active.is_some() {
+        line(mut app, "  ! ", "Compaction is already in progress.")
+        return
+    }
+    let start = compact_start(app.chat.session)
+    if app.chat.session.history.len() <= start {
+        line(mut app, "  ! ", "Nothing new to compact.")
+        return
+    }
+    let provider = active_provider(app) ?? {
+        line(mut app, "  ! ", "Use /login to sign in first.")
+        return
+    }
+    let model = selected_model(app, provider, app.settings.model, app.binding) ?? {
+        line(mut app, "  ! ", "Unknown model. Use /model to select another.")
+        return
+    }
+    let input = agent_context(app, app.chat.session)
+    let tokens = input_tokens(app)
+    // A worker can hit the final limit with unusually large headers. Recheck
+    // this exact context rather than remembering a failure across turns.
+    let login = bound_login(app.dir, model.provider, app.binding) catch {
+        e => return line(mut app, "  ! ", storage_message(e))
+    }
+    let credential = Option.Some(move login)
+    try {
+        ai.check_fit(model, input, available_tools(app), effective_thinking(app.settings), .Parallel, credential)?
+        queue_summary(mut app, model, move input, tokens, true, credential)?
+    } catch {
+        ai.Error.RequestTooLarge => return offer_recovery(mut app, model, start, credential)
+        e => return line(mut app, "  ! ", preflight_error(e))
+    }
+    if app.chat.compact.active.is_none() {
+        line(mut app, "  ! ", "Cannot compact: the conversation exceeds the token limit.")
+    }
+}
+
+priv fn plan_request(mut app: App, model: ai.Model) {
+    let input = agent_context(app, app.chat.session)
+    let tools = available_tools(app)
+    let boundary = input.len()
+    let committed = input_tokens(app)
+    if app.chat.session.peek_steer() is .Some(msg) { input.push(.Message(msg.to_owned())) }
+    let tokens = committed + agent.estimate(input[boundary..input.len()])
+    let window = model.context_window
+    let effort = effective_thinking(app.settings)
+    let threshold = app.settings.compaction_threshold
+    app.chat.compact.percent = committed * 100 / window
+    // Keep more headroom for a normal turn than for a bounded handoff.
+    let fit = try ai.check_fit(model, input, tools, effort, .Parallel)
+    let safe = fit.is_ok() && tokens + reply_reserve(model) <= window
+    let enabled = threshold > 0 && app.chat.session.history.len() > compact_start(app.chat.session) &&
+        app.chat.compact.failures < 3 && app.chat.compact.now >= app.chat.compact.retry_at
+    if fit.is_ok() && enabled && !app.chat.compact.waiting && app.chat.compact.active.is_none() && (!safe || tokens * 100 >= window * threshold) {
+        queue_summary(mut app, model, input.slice(0, boundary), committed, false) ?? ()
+    }
+    if !safe {
+        if app.chat.compact.active.is_some() { app.chat.compact.waiting = true; return }
+        if fit is .Err(error) { return stop(mut app, preflight_error(error)) }
+        let reason = if threshold == 0 { "automatic compaction is disabled" }
+            else if app.chat.compact.failures >= 3 { "compaction failed three times; retries exhausted" }
+            else if app.chat.compact.now < app.chat.compact.retry_at { "compaction failed and is in backoff" }
+            else if app.chat.compact.waiting { "the remaining context is still too large after compaction" }
+            else { "the complete snapshot exceeds the token limit" }
+        stop(mut app, "Cannot send request: $reason. Use /new to start a fresh conversation.")
+        return
+    }
+    app.chat.compact.waiting = false
+    app.chat.compact.sent_generation = app.chat.session.generation()
+    app.chat.job = .Some(.Model { model: model.clone(), effort, input: move input, tools, binding: app.binding, approval: app.settings.approval })
+}
+
+priv fn accept_summary(mut app: App, move result: Summary) needs { std.sys.Clock, std.sys.Fs } {
+    app.chat.compact.now = std.sys.Clock.now()
+    if !(app.chat.compact.active is .Some(active) && active == result.ticket) { return }
+    if (try check_config(app)).is_err() || (saved_identity(app.dir, app.settings.provider) ?? .None) != result.ticket.binding {
+        result.response = .None
+        result.failure = .StorageError
+    }
+    let failure = result.failure
+    let generation = app.chat.session.generation()
+    let usage: Option<ai.Usage> = if result.response is .Some(reply) { reply.usage } else { .None }
+    finish_compaction(mut app, move result)
+    if app.chat.compact.trace.take() is .Some(started) {
+        let trace = started
+        trace.usage = usage
+        let outcome: Outcome = if generation != app.chat.session.generation() { .Ok } else { failure }
+        log_event(mut app, .Finish { trace, outcome })
+    }
+}
