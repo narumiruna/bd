@@ -390,7 +390,7 @@ To send a new prompt immediately, add `-p "next task"` after the ID. If `bd` can
 
 If you don't have the ID, enter `/resume` while idle. It starts in **Current** each time. The directory must match exactly. Two subdirectories of the same Git repository count as different projects. If you rename the directory while bd is running, new conversations use the new path. Press Tab for **All** to find conversations saved under the old path or in other directories. Both lists can include conversations from other logins.
 
-The picker shows the title first. At 72 columns or more, the project (in **All**) and the last update time (UTC) appear on the right. In narrower terminals, they move below the title when there is room for two lines. Resizing keeps the same conversation selected.
+The picker shows the title first. At 72 columns or more, the project (in **All**) and the last update time (UTC) appear on the right. In narrower terminals, they move below the title when there is room for two lines. On very narrow screens, bd gives the project label priority over the time. Resizing keeps the same conversation selected.
 
 **Resuming restores history, not the working directory.** For example, if you start `bd` in `team-a/api` and select a conversation labeled `team-b/api`, tools still run in `team-a/api`. Both `/resume` and `bd -r` continue the selected journal with your current login, model and skill permissions. Neither replays tools. Outstanding calls are marked interrupted but may have had side effects. Unsent steers and follow-ups appear in submission order for review only. Truncated JSON records and journals over 64 MiB cannot be resumed.
 

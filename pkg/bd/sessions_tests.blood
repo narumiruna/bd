@@ -359,6 +359,7 @@ test "/resume pages through distinct safe project labels when every journal is e
         on_key(mut app, .Enter)
         assert app.chat.screen is .Resumes
         on_key(mut app, .Tab)
+        let wide = plain_screen(frame(mut app, 110, 24))
         let seen = Set.new<str>()
         if app.resumes is .Some(picker) {
             for chat in picker.chats {
@@ -369,7 +370,6 @@ test "/resume pages through distinct safe project labels when every journal is e
         }
         assert seen.len() == 10 && seen.contains("甲/src/api") && seen.contains("乙/src/api")
         assert seen.contains("/api") && seen.contains("/")
-        let wide = plain_screen(frame(mut app, 110, 24))
         assert wide.contains("one/長") && wide.contains("two/長") && wide.contains("unsafe␛[2J↵name")
         assert wide.contains("-alpha/api") && wide.contains("-beta/api")
         let narrow = plain_screen(frame(mut app, 42, 12))
@@ -414,9 +414,36 @@ test "/resume keeps project names distinct and timestamps visible at 42 columns"
         let stat = std.sys.Fs.lstat(home.path())?
         let a = "/abcdefghijklmnop\nproject"
         let b = "/abcdefghijklmnop↵project"
-        let labels = project_labels([SavedChat { name: "a", cwd: a.clone(), stat }, SavedChat { name: "b", cwd: b.clone(), stat }])
-        assert labels.get(a)? != labels.get(b)?
-        for path in [a, b] { assert std.text.str_width(labels.get(path)?) <= 24 }
+        let chats = [SavedChat { name: "a", cwd: a.clone(), stat }, SavedChat { name: "b", cwd: b.clone(), stat }]
+        for cells in [24u64, 11, 3] {
+            let labels = project_labels(chats, cells)
+            assert labels.get(a)? != labels.get(b)?
+            assert std.text.str_width(labels.get(a)?) <= cells && std.text.str_width(labels.get(b)?) <= cells
+        }
+    }
+}
+
+test "/resume keeps distinguishing project suffixes when resizing below 27 columns" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        for suffix in ["a", "b"] {
+            app.cwd = "/work/very-long-project-name-$suffix"
+            branch_turn(mut app, "same", "done")
+            submit(mut app, "/new", false)
+        }
+        submit(mut app, "/resume", false)
+        on_key(mut app, .Tab)
+        let wide = plain_screen(frame(mut app, 80, 12))
+        let selected = app.menu.index
+        let narrow = plain_screen(frame(mut app, 26, 12))
+        assert narrow.contains("very-long-project-name-a") && narrow.contains("very-long-project-name-b")
+        for cols in [18u64, 12] {
+            let smaller = plain_screen(frame(mut app, cols, 12))
+            assert smaller.contains("-a") && smaller.contains("-b")
+        }
+        assert plain_screen(frame(mut app, 80, 12)) == wide && app.menu.index == selected
     }
 }
 
