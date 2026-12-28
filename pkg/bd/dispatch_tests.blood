@@ -17,10 +17,10 @@ test "parallel file groups respect normalized targets and categories; ordered re
                 ai.Call { call_id: "e", name: "read", arguments: r#"{"path":"dir/missing"}"# }
                 ai.Call { call_id: "f", name: "read", arguments: r#"{"path":"dir/b"}"# }
                 ai.Call { call_id: "g", name: "read", arguments: r#"{"path":"dir/a"}"# }
-                ai.Call { call_id: "h", name: "bash", arguments: r#"{"command":"touch not-run"}"# }
+                ai.Call { call_id: "h", name: "bash", arguments: r#"{"command":"touch ran; printf finished"}"# }
             ]
             receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls }))
-            for expected in [2u64, 2, 3] {
+            for expected in [2u64, 2, 3, 1] {
                 schedule(mut app)
                 let .Some(job) = app.chat.job.take() else { assert false; return }
                 let jobs = dispatch(app.chat.session, move job, project)
@@ -45,7 +45,7 @@ test "parallel file groups respect normalized targets and categories; ordered re
                 assert !app.chat.action_failed
             }
             schedule(mut app)
-            let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
+            let input = take_model(mut app)
             assert input.len() == 19 && app.chat.session.queued() == 1
             for i in 0..8 {
                 assert input[2 + i] is .Call(c) && input[10 + i] is .Output { call_id, .. } && call_id == c.call_id
@@ -53,9 +53,9 @@ test "parallel file groups respect normalized targets and categories; ordered re
             assert input[14] is .Output { output, .. } && output.starts_with("Error:")
             assert input[15] is .Output { output: "File contents:\nError: sample", .. }
             assert input[16] is .Output { output: "new", .. }
-            assert input[17] is .Output { output: "Skipped: the user changed the task.", .. }
+            assert input[17] is .Output { output, .. } && output.contains("finished")
             assert input[18] is .Message(m) && m.content == "stop here"
-            assert !std.sys.Fs.exists("$root/not-run")? && std.sys.Fs.read_text("$root/dir/d")? == "ok"
+            assert std.sys.Fs.exists("$root/ran")? && std.sys.Fs.read_text("$root/dir/d")? == "ok"
         }?
     }
 }

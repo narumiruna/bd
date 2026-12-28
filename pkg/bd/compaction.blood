@@ -90,11 +90,10 @@ priv fn update_percent(mut app: App) {
     app.chat.compact.percent = input_tokens(app) * 100 / model.context_window
 }
 
-priv fn queue_summary(mut app: App, model: ai.Model, input: Vec<ai.Item>, tokens: u64, manual: bool,
+priv fn queue_summary(mut app: App, model: ai.Model, move frozen: Vec<ai.Item>, tokens: u64, manual: bool,
     credential: Option<ai.Credential> = .None) fails { ai.Error } {
     let prompt = ai.Item.Message(ai.Message { role: .Developer, content: coding_agent.handoff_prompt() })
     let effort = effective_thinking(app.settings)
-    let frozen = input.clone()
     frozen.push(prompt.clone())
     let tools = available_tools(app)
     ai.check_fit(model, frozen, tools, effort, .Disabled, credential)?
@@ -112,12 +111,16 @@ priv fn preflight_error(error: ai.Error) -> str {
     explain(error)
 }
 
+priv fn compact_start(session: agent.Session) -> u64 {
+    if session.checkpoint is .Some(cp) { cp.boundary } else { 1 }
+}
+
 priv fn manual_compact(mut app: App) needs { std.sys.Fs } {
     if app.chat.compact.active.is_some() {
         line(mut app, "  ! ", "Compaction is already in progress.")
         return
     }
-    let start = if app.chat.session.checkpoint is .Some(cp) { cp.boundary } else { 1 }
+    let start = compact_start(app.chat.session)
     if app.chat.session.history.len() <= start {
         line(mut app, "  ! ", "Nothing new to compact.")
         return
@@ -140,7 +143,7 @@ priv fn manual_compact(mut app: App) needs { std.sys.Fs } {
     let credential = Option.Some(move login)
     try {
         ai.check_fit(model, input, available_tools(app), effective_thinking(app.settings), .Parallel, credential)?
-        queue_summary(mut app, model, input, tokens, true, credential)?
+        queue_summary(mut app, model, move input, tokens, true, credential)?
     } catch {
         ai.Error.RequestTooLarge => return offer_recovery(mut app, model, start, credential)
         e => return line(mut app, "  ! ", preflight_error(e))
@@ -153,17 +156,21 @@ priv fn manual_compact(mut app: App) needs { std.sys.Fs } {
 priv fn plan_request(mut app: App, model: ai.Model) {
     let input = agent_context(app, app.chat.session)
     let tools = available_tools(app)
-    let tokens = input_tokens(app)
+    let boundary = input.len()
+    let committed = input_tokens(app)
+    if app.chat.session.peek_steer() is .Some(msg) { input.push(.Message(msg.to_owned())) }
+    let tokens = committed + agent.estimate(input[boundary..input.len()])
     let window = model.context_window
     let effort = effective_thinking(app.settings)
     let threshold = app.settings.compaction_threshold
-    app.chat.compact.percent = tokens * 100 / window
+    app.chat.compact.percent = committed * 100 / window
     // Keep more headroom for a normal turn than for a bounded handoff.
     let fit = try ai.check_fit(model, input, tools, effort, .Parallel)
     let safe = fit.is_ok() && tokens + std.num.min(model.max_tokens, 16384) <= window
-    let enabled = threshold > 0 && app.chat.compact.failures < 3 && app.chat.compact.now >= app.chat.compact.retry_at
+    let enabled = threshold > 0 && app.chat.session.history.len() > compact_start(app.chat.session) &&
+        app.chat.compact.failures < 3 && app.chat.compact.now >= app.chat.compact.retry_at
     if fit.is_ok() && enabled && !app.chat.compact.waiting && app.chat.compact.active.is_none() && (!safe || tokens * 100 >= window * threshold) {
-        queue_summary(mut app, model, input, tokens, false) ?? ()
+        queue_summary(mut app, model, input.slice(0, boundary), committed, false) ?? ()
     }
     if !safe {
         if app.chat.compact.active.is_some() { app.chat.compact.waiting = true; return }

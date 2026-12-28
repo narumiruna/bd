@@ -123,7 +123,8 @@ test "capacity wait retains the model step, handles input, and stops safely when
         assert app.chat.session.queued() == 1 && app.chat.session.history.len() == 2
         finish_compaction(mut app, handoff_result(snapshot.ticket))
         schedule(mut app)
-        assert app.chat.job.take() is .Some(.Model { input, .. }) && input.len() == 3 && input[2] is .Message(m) && m.content == "steer"
+        let input = take_model(mut app)
+        assert input.len() == 3 && input[2] is .Message(m) && m.content == "steer"
         assert !app.chat.compact.waiting && app.chat.session.queued() == 0
         let interrupted = at_capacity(260000)
         schedule(mut interrupted)
@@ -140,7 +141,132 @@ test "capacity wait retains the model step, handles input, and stops safely when
     }
 }
 
-test "the first request after a capacity wait includes peer and user steers before follow-ups" {
+test "a peer steer cannot trigger a summary without new committed history" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        for checkpoint in [false, true] {
+            let app = sample_app()
+            app.settings.model = "gpt-4o"
+            app.settings.compaction_threshold = 1
+            add_agent(mut app, "Bob")
+            let bob = app.chat.id
+            if checkpoint {
+                submit(mut app, "earlier", false)
+                receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+                schedule(mut app)
+                assert app.chat.session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 3, summary: "history" })
+            }
+            focus_agent(mut app, MAIN_ID)
+            assert communicate(mut app, direct(bob, std.text.repeat("a", 6000))).status == .Ok
+            focus_agent(mut app, bob)
+            schedule(mut app)
+            assert app.chat.compact.active.is_none() && app.chat.compact.queued.is_none()
+            let input = take_model(mut app)
+            assert app.chat.compact.percent >= 1 && input.len() == (if checkpoint { 3 } else { 2 })
+        }
+    }
+}
+
+test "foreground capacity includes the queued steer without acknowledging a rejected request" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = at_capacity(1)
+        let model = ai.Provider.OpenAI.model(app.settings.model)?
+        app.chat.compact.measured = model.context_window - std.num.min(model.max_tokens, 16384)
+        app.settings.compaction_threshold = 0
+        add_agent(mut app, "Bob")
+        let fill = std.text.repeat("x", 6000)
+        assert communicate(mut app, direct(MAIN_ID, "no room$fill")).status == .Ok
+        focus_agent(mut app, MAIN_ID)
+        schedule(mut app)
+        assert app.chat.job.is_none() && app.chat.flight.is_none() && app.requests == 0
+        assert app.chat.transcript.contains("not delivered · Bob  no room") && app.chat.transcript.contains("disabled")
+        assert app.chat.journal.received.is_empty() && app.chat.session.history.len() == 3
+        assert app.chat.session.history[2] is .Message(m) && m.content == agent.STOP_NOTICE
+        assert app.chat.compact.percent == input_tokens(app) * 100 / model.context_window
+    }
+}
+
+test "capacity waits keep the selected steer verbatim outside the handoff" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        for peer in [true, false] {
+            let app = at_capacity(260000)
+            if peer {
+                add_agent(mut app, "Bob")
+                assert communicate(mut app, direct(MAIN_ID, "original")).status == .Ok
+                focus_agent(mut app, MAIN_ID)
+            } else { submit(mut app, "original", false) }
+            let .Some(candidate) = app.chat.session.peek_steer() else { assert false; return }
+            let original = candidate.content.clone()
+            schedule(mut app)
+            let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+            assert app.chat.compact.waiting && snapshot.ticket.boundary == 2 && snapshot.input.len() == 3
+            assert snapshot.input[2] is .Message(m) && m.role == .Developer && m.content == coding_agent.handoff_prompt()
+            assert app.chat.session.history.len() == 2 && !app.chat.transcript.contains("original")
+            submit(mut app, "second", false)
+            finish_compaction(mut app, handoff_result(snapshot.ticket))
+            schedule(mut app)
+            assert app.chat.session.queued() == 2 && app.chat.session.history.len() == 2
+            let input = take_model(mut app)
+            assert input.len() == 3 && input[1] is .Message(m) && m.content.contains("summary only")
+            assert input[2] is .Message(m) && m.content == original && m.role == (if peer { .Assistant } else { .User })
+            assert app.chat.session.history.len() == 3 && app.chat.journal.received.contains(2) == peer
+            assert app.chat.session.queued() == 1 && app.chat.session.queued_input(0) is .Some(item) && item.text == "second"
+        }
+    }
+}
+
+test "withdrawing the last steer during compaction ends the turn even if a follow-up arrives" {
+    provide { std.sys.Host, std.os.Libc } {
+        for scenario in ["local", "delivered", "follow-up"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = compaction_app(home.path())?
+            let project = std.sys.Fs.open(home.path(), .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let lanes = new_lanes()
+            defer release_lanes(move lanes)
+            let slots = lanes.view_linear()
+            let summaries = std.sync.Channel.new<Snapshot>(1)
+            defer std.sync.Channel.release(move summaries)
+            let current: Option<Ticket> = .None
+            add_agent(mut app, "Bob")
+            let bob = app.chat.id
+            submit(mut app, std.text.repeat("goal ", 100), false)
+            if scenario != "local" {
+                assert communicate(mut app, direct(MAIN_ID, "result")).status == .Ok
+                focus_agent(mut app, MAIN_ID)
+                schedule(mut app)
+                let _ = take_model(mut app)
+                focus_agent(mut app, bob)
+            }
+            submit(mut app, "withdraw", false)
+            let usage = ai.Usage { input_tokens: 260000, output_tokens: 50, total_tokens: .None }
+            receive(mut app, .Model(ai.Completion { text: "finished", usage: .Some(usage) }))
+            schedule(mut app)
+            let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+            assert app.chat.compact.waiting && tab_status(app.chat).icon == "●"
+            withdraw(mut app)
+            if scenario == "follow-up" { submit(mut app, "next task", true) }
+            app.chat.elapsed = 2_000_000_000
+            finish_compaction(mut app, handoff_result(snapshot.ticket))
+            assert advance(mut app, slots, project, summaries, mut current)?
+            assert !app.chat.compact.waiting && app.chat.drafts[0].text == "withdraw"
+            assert app.chat.transcript.contains("Completed in 2s")
+            if scenario == "follow-up" {
+                assert app.chat.turn_start.is_some() && app.chat.elapsed == 0 && app.chat.tab_turn.first_to_main.is_none()
+                let lane: view Lane = slots[app.chat.lane]
+                let .Ok(batch) = lane.start.try_recv() else { assert false; return }
+                assert batch.jobs[0] is .Model { input, .. } && input.len() == 3 && input[2] is .Message(m) && m.content == "next task"
+                reply_on_lane(lane, move batch, .Model(ai.Completion { text: "local reply", usage: .None }))
+                assert advance(mut app, slots, project, summaries, mut current)?
+                assert app.chat.session.history.len() == 5
+            } else { assert app.chat.session.history.len() == 3 }
+            assert !app.chat.session.busy() && app.chat.flight.is_none() && app.chat.job.is_none()
+            assert tab_status(app.chat).icon == (if scenario == "delivered" { "↙" } else { "✓" })
+        }
+    }
+}
+
+test "after a capacity wait peer and user steers arrive separately before follow-ups" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = at_capacity(260000)
         schedule(mut app)
@@ -155,10 +281,14 @@ test "the first request after a capacity wait includes peer and user steers befo
         assert app.chat.session.queued() == 3 && app.chat.job.is_none()
         finish_compaction(mut app, handoff_result(snapshot.ticket))
         schedule(mut app)
-        let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
-        assert input.len() == 4 && input[1] is .Message(m) && m.content.contains("summary only")
+        let input = take_model(mut app)
+        assert input.len() == 3 && input[1] is .Message(m) && m.content.contains("summary only")
         assert input[2] is .Message(m) && m.role == .Assistant && m.content.contains("peer update")
-        assert input[3] is .Message(m) && m.role == .User && m.content == "correction"
+        assert app.chat.session.queued() == 2
+        receive(mut app, .Model(ai.Completion { text: "answer", usage: .None }))
+        schedule(mut app)
+        let next = take_model(mut app)
+        assert next.len() == 5 && next[4] is .Message(m) && m.role == .User && m.content == "correction"
         assert app.chat.session.queued() == 1 && app.chat.session.queued_input(0) is .Some(item) && item.follow
     }
 }
@@ -195,7 +325,7 @@ test "a late handoff preserves an executing tool, queued steering and its output
         assert app.chat.session.queued() == 1 && app.chat.active.is_some()
         receive(mut app, .Tool(coding_agent.ToolResult { output: "result" }))
         schedule(mut app)
-        let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
+        let input = take_model(mut app)
         assert input.len() == 5 && input[1] is .Message(m) && m.content.contains("summary only")
         assert input[2] is .Call(c) && c.call_id == "id"
         assert input[3] is .Output { call_id: "id", output: "result" }
@@ -435,12 +565,12 @@ test "a late summary cannot cover new results; local recovery preserves the rema
             submit(mut app, "continue once", false)
             schedule(mut app)
             let .Some(.Model { input, .. }) = app.chat.job.take() else { assert false; return }
-            assert input.len() == 7 && input[1] is .Message(m) && m.content.split("summary only").len() == 2
+            assert input.len() == 6 && input[1] is .Message(m) && m.content.split("summary only").len() == 2
             assert input[2] is .Call(c) && c.call_id == "read-1"
             assert input[3] is .ImageOutput { call_id: "read-1", output: "payload-1", .. }
-            assert input[4] is .Message(m) && m.content == "keep the index intact"
-            assert input[5] is .Message(m) && m.content == agent.STOP_NOTICE
-            assert input[6] is .Message(m) && m.content == "continue once"
+            assert app.chat.transcript.contains("keep the index intact")
+            assert input[4] is .Message(m) && m.content == agent.STOP_NOTICE
+            assert input[5] is .Message(m) && m.content == "continue once"
         }
     }
 }

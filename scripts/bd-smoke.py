@@ -35,6 +35,7 @@ elif peer=$(/usr/bin/grep -om1 'You are agent[123][.]' /mock/incoming-$$); then
 fi
 /usr/bin/mv /mock/incoming-$$ ${prefix}request
 until [ -e ${prefix}reply ]; do
+    [[ -e /mock/curl-count && $SECONDS -lt 120 ]] || exit 1
     if [ -e ${prefix}chunk ]; then
         /usr/bin/cat ${prefix}chunk
         /usr/bin/rm ${prefix}chunk
@@ -211,16 +212,20 @@ def result(*items):
     return {"status": "completed", "output": items}
 
 
+def tool_items(calls, outputs):
+    items = [{key: value for key, value in item.items() if key != "status"} for item in calls]
+    for item, output in zip(calls, outputs, strict=True):
+        items.append({"type": "function_call_output", "call_id": item["call_id"], "output": output})
+    return items
+
+
 def tool_round(t, request, item, output):
     t.respond(result(item))
     following = json.loads(t.request()[1])
     assert following["model"] == request["model"]
     assert json.dumps(following["tools"]) == json.dumps(request["tools"])
     # No review turn, history rewrite, duplicate output or substituted call ID.
-    assert following["input"] == request["input"] + [
-        {key: value for key, value in item.items() if key != "status"},
-        {"type": "function_call_output", "call_id": item["call_id"], "output": output},
-    ]
+    assert following["input"] == request["input"] + tool_items([item], [output])
     return following
 
 
@@ -375,12 +380,12 @@ def status_round(t):
     assert t.proc.wait(timeout=4) == 0 and t.statuses() == ["working", "idle"]
 
 
-def discard_stopped(t, text):
+def discard_stopped(t, text, *, kind="Follow-up"):
     stopped = t.chat_frame("Stopped. Already completed actions are not undone.", "1 draft", "retrieve")
-    assert "1 queued" not in stopped and "Follow-up  " not in stopped
+    assert "1 queued" not in stopped and kind + "  " not in stopped
     t.send(CTRL_D + ALT_Q)  # A retained draft prevents exit.
     t.expect("Retrieved drafts")
-    t.expect("Follow-up  " + text)
+    t.expect(kind + "  " + text)
     t.send(DELETE)
     t.chat_frame("Ask bd to work")
 
@@ -926,9 +931,12 @@ def action_hints_round(t):
     t.close()
 
 
-def users(t):
-    history = json.loads(t.request()[1])["input"]
+def user_texts(history):
     return [item["content"][0]["text"] for item in history if item.get("role") == "user"]
+
+
+def users(t):
+    return user_texts(json.loads(t.request()[1])["input"])
 
 
 def check_agent_prompt(request):
@@ -1085,6 +1093,7 @@ def start_team(t):
     receipts = [item for item in main["input"] if item["type"] == "function_call_output"]
     assert [item["call_id"] for item in receipts] == [f"start-{name}" for name in peers]
     # All four requests must be in flight before we let any teammate answer.
+    starts = {}
     for n, name in enumerate(peers, 1):
         receipt = json.loads(receipts[n - 1]["output"])
         assert type(receipt["agent_id"]) is int and type(receipt["message_id"]) is int
@@ -1095,8 +1104,9 @@ def start_team(t):
         assert "Private Main context" not in body and len(request["input"]) == 2
         assert letters(request["input"]) == [{"id": n, "sender_id": 1, "sender": "Main", "message": f"Say hello {n}"}]
         assert [tool["name"] for tool in request["tools"]] == ["read", "agent_list", "agent_send"]
+        starts[name] = request["input"]
     t.chat_frame("● Main", "● agent1", "● agent2", "● agent3", "Start agent3")
-    return peers
+    return starts
 
 
 def spawn_round(t):
@@ -1109,34 +1119,113 @@ def spawn_round(t):
     check_main_roster(roster["output"], (2, "agent1", "working"), (3, "agent2", "working"), (4, "agent3", "working"))
     assert receipt["call_id"] == "pair" and receipt["output"] == "Queued #4 for agent1, agent3."
     # Keep Main waiting while each worker independently reports its result.
-    for n, name in enumerate(peers, 1):
+    pair = {"id": 4, "sender_id": 1, "sender": "Main", "message": "Only these two"}
+    for n, (name, before) in enumerate(peers.items(), 1):
         prefix = name + "-"
-        t.respond(result(call("agent_send", f"reply-{n}", to=[1], message=f"Hello {n}!")), prefix=prefix)
-        following = json.loads(t.request(prefix)[1])
-        pair = {"id": 4, "sender_id": 1, "sender": "Main", "message": "Only these two"}
-        assert letters(following["input"])[1:] == ([pair] if n + 1 in selected else [])
-        if n + 1 in selected:
-            # The group message steered this peer before its proposed reply could run.
-            skipped = following["input"][-2]
-            assert skipped["call_id"] == f"reply-{n}" and skipped["output"].startswith("Skipped:")
-            output = agent_call(t, "agent_send", f"revised-{n}", prefix=prefix, to=[1], message=f"Hello {n}!")
-        else:
-            output = following["input"][-1]["output"]
-        assert output == f"Queued #{n + 4} for Main."
+        report = call("agent_send", f"reply-{n}", to=[1], message=f"Hello {n}!")
+        t.respond(result(report), prefix=prefix)
+        following = json.loads(t.request(prefix)[1])["input"]
+        sent = before + tool_items([report], [f"Queued #{n + 4} for Main."])
+        assert following[:len(sent)] == sent, following[len(before):]
+        expected = [pair] if n + 1 in selected else []
+        delivered = following[len(sent):]
+        assert len(delivered) == len(expected) and letters(delivered) == expected, delivered
         t.respond(result(message("Sent")), prefix=prefix)
-    t.chat_frame("● Main  ✓ agent1  ✓ agent2  ✓ agent3", "↗ agent1, agent3")
-    # Peer steers also supersede a writer's undispatched work, not just peer replies.
-    t.respond(result(call("write", "stale", path="obsolete", content="should not run")))
-    history = json.loads(t.request()[1])["input"]
-    assert history[-4]["call_id"] == "stale" and history[-4]["output"].startswith("Skipped:")
-    assert not (t.root / "project/obsolete").exists()
-    answers = letters(history)
-    assert answers == [{"id": n + 4, "sender_id": n + 1, "sender": name, "message": f"Hello {n}!"}
-                       for n, name in enumerate(peers, 1)]
+    t.chat_frame("● Main  ✓ agent1  ✓ agent2  ✓ agent3", "↗ agent1, agent3", "3 queued")
+    write = call("write", "report", path="report", content="ready")
+    t.respond(result(write))
+    history = main["input"]
+    tabs = ["✓ " + name for name in peers]
+    for n, name in enumerate(peers, 1):
+        following = json.loads(t.request()[1])["input"]
+        assert following[:len(history)] == history
+        added = following[len(history):]
+        if n == 1:
+            assert added[:-1] == tool_items([write], ["Wrote 5 bytes."]), added
+            assert (t.root / "project/report").read_text() == "ready"
+        else:
+            assert len(added) == 2 and added[0]["content"][0]["text"] == f"Received {n - 1}", added
+        assert letters(added[-1:]) == [{"id": n + 4, "sender_id": n + 1, "sender": name, "message": f"Hello {n}!"}]
+        tabs[n - 1] = "↙ " + name
+        t.chat_frame("● Main  " + "  ".join(tabs), f"↙ {name}  Hello {n}!")
+        history = following
+        if n < len(peers):
+            t.respond(result(message(f"Received {n}")))
     t.respond(result(message("Three replies received")))
     t.chat_frame("✓ Main  ↙ agent1  ↙ agent2  ↙ agent3", "Three replies received", "Ask bd to work")
     t.send(ESC + b"2")
     t.chat_frame("↙ Delivered to Main", "Say hello 1", "Sent")
+    t.close()
+    assert (t.root / "curl-count").stat().st_size == 12
+
+
+def gated_batch(t, *, peer=False, five_bash=False, cancel=False):
+    t.start(private=True)
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    t.send("Run the batch\r")
+    if peer:
+        t.request()
+        t.respond(result(call("agent_spawn", "start", name="agent1", message="Report")))
+        t.request("agent1-")
+    before = json.loads(t.request()[1])["input"]
+    project = t.root / "project"
+    marker = project / "marker"
+    gate = "touch started; until test -e release; do (( SECONDS < 30 )) || exit 1; sleep .02; done; printf ready"
+    calls = [call("bash", "gate", command=gate)]
+    outputs = ["Exit status: 0\nready"]
+    if five_bash:
+        for n in range(2, 5):
+            calls.append(call("bash", f"sibling-{n}", command=f"printf {n}"))
+            outputs.append(f"Exit status: 0\n{n}")
+        calls.append(call("bash", "fifth", command="printf fifth >> marker"))
+        outputs.append("Exit status: 0\n")
+    else:
+        calls.append(call("write", "write", path="marker", content="written"))
+        outputs.append("Wrote 7 bytes.")
+    t.respond(result(*calls))
+    deadline = time.monotonic() + 6
+    while not (project / "started").exists():
+        assert time.monotonic() < deadline, "Bash gate did not start"
+        t.read(0.02)
+    activity = "3 of 4 finished" if five_bash else "Running Bash"
+    t.chat_frame(activity, "Esc stop")
+    if peer:
+        sent = agent_call(t, "agent_send", "report", prefix="agent1-", to=[1], message="Redirect")
+        assert sent == "Queued #2 for Main."
+        t.respond(result(message("Sent")), prefix="agent1-")
+        t.chat_frame(activity, "● Main  ✓ agent1", "Steering · agent1  Redirect", "1 queued")
+    else:
+        t.send("Redirect\r")
+        t.chat_frame(activity, "Steering  Redirect", "1 queued")
+        if five_bash:
+            t.send("Then summarize\r")
+            t.chat_frame(activity, "Steering  Then summarize", "2 queued")
+    assert not marker.exists() and not (t.root / "request").exists()
+    if cancel:
+        t.send(ESC)
+        discard_stopped(t, "Redirect", kind="Steering")
+        t.close()
+        assert not marker.exists() and (t.root / "curl-count").stat().st_size == 1
+        finished = [(row["tool"], row["result"]) for row in check_debug_log(log) if row["event"] == "tool.finish"]
+        assert finished == [("bash", "cancelled")]
+        return
+    (project / "release").touch()
+    history = json.loads(t.request()[1])["input"]
+    assert history[:-1] == before + tool_items(calls, outputs), history[len(before):]
+    assert marker.read_text() == ("fifth" if five_bash else "written")
+    if peer:
+        assert letters(history[-1:]) == [{"id": 2, "sender_id": 2, "sender": "agent1", "message": "Redirect"}]
+        t.chat_frame("● Main  ↙ agent1", "↙ agent1  Redirect")
+    else:
+        assert user_texts(history[-1:]) == ["Redirect"]
+        if five_bash:
+            t.respond(result(message("Redirected")))
+            following = json.loads(t.request()[1])["input"]
+            assert following[:-2] == history and following[-2]["content"][0]["text"] == "Redirected"
+            assert user_texts(following[-1:]) == ["Then summarize"]
+    t.respond(result(message("Batch complete")))
+    t.chat_frame("Batch complete", "Ask bd to work")
     t.close()
 
 
@@ -1206,7 +1295,8 @@ def busy_skills(t):
     first = "review current tui UI"
     extra = " for each finding, create an interative html for me"
     t.start("/mock/project", "-p", name + " " + first)
-    initial, = users(t)
+    before = json.loads(t.request()[1])["input"]
+    initial, = user_texts(before)
     assert initial.endswith(first)
     t.send(UP + SHIFT_ENTER + extra.encode())
     t.chat_frame(name + " " + first, extra, "Enter steer", "Alt+Enter queue")
@@ -1234,11 +1324,17 @@ def busy_skills(t):
         t.send(command + "\r")
         t.chat_frame(error, "4 queued")
     assert b"sk-smoke-private" not in t.transcript and not (t.root / "request").exists()
-    t.respond(result(call("bash", "skipped", command="touch should-not-run")))
+    item = call("bash", "skill", command="printf once >> skill-run")
+    t.respond(result(item))
+    history = json.loads(t.request()[1])["input"]
+    assert history[:-1] == before + tool_items([item], ["Exit status: 0\n"])
+    assert user_texts(history[-1:]) == [initial + "\n" + extra]
+    assert (t.root / "project/skill-run").read_text() == "once"
+    t.respond(result(message("First steer received")))
     steered = users(t)
     assert len(steered) == 3 and steered[:2] == [initial, initial + "\n" + extra]
     assert steered[2].endswith("</skill>") and all(text.count(marker) == 1 for text in steered)
-    assert not (t.root / "project/should-not-run").exists()
+    assert "Steering  " not in t.chat_frame("2 queued", "Follow-up  " + name)
     t.respond(result(message("Steered")))
     follow = users(t)
     assert follow == steered + [steered[2]]
@@ -2018,10 +2114,11 @@ def run(t):
     t.expect("Follow-up  next")
     t.send("change\r")
     t.chat_frame("Steering  change", "Follow-up  next", "2 queued")
-    t.respond(result(call("bash", "skip", command="touch skipped")))
+    item = call("bash", "before-change", command="printf once >> before-change")
+    t.respond(result(item))
     history = json.loads(t.request()[1])["input"]
-    assert history[-2]["call_id"] == "skip" and "Skipped" in history[-2]["output"]
-    assert history[-1]["content"][0]["text"] == "change"
+    assert history[:-1] == req["input"] + tool_items([item], ["Exit status: 0\n"]), history[len(req["input"]):]
+    assert user_texts(history[-1:]) == ["change"]
     for name in ("alias/auth.json", "alias-file", "alias-trust"):
         t.respond(result(call("read", name, path=name)))
         _, data = t.request()
@@ -2057,7 +2154,7 @@ def run(t):
     t.expect("choose another model")
     assert t.statuses() == ["idle", "working", "done", "working", "error"]
     project = t.root / "original/project"
-    assert not (project / "skipped").exists()
+    assert (project / "before-change").read_text() == "once"
     assert (t.root / "project/note.txt").read_text() == "outside"
     assert (project / "note.txt").read_text() == "after"
 
@@ -2360,6 +2457,11 @@ if __name__ == "__main__":
     smoke(action_hints_round)
     smoke(agents_round)
     smoke(spawn_round)
+    smoke(gated_batch)
+    smoke(lambda t: gated_batch(t, peer=True))
+    smoke(lambda t: gated_batch(t, five_bash=True))
+    smoke(lambda t: gated_batch(t, peer=True, five_bash=True))
+    smoke(lambda t: gated_batch(t, cancel=True))
     smoke(agent_control_round)
     smoke(input_round)
     smoke(shell_round)
