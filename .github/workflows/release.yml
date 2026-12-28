@@ -17,6 +17,9 @@ jobs:
   release:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.changenote.outputs.release-commit }}
+      releases: ${{ steps.changenote.outputs.releases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,7 +27,58 @@ jobs:
       - name: Match Changenote's temporary Git repositories to the checkout
         run: echo "GIT_DEFAULT_HASH=$(git rev-parse --show-object-format)" >> "$GITHUB_ENV"
       - uses: changenote/action@2e026574151eaa6157d2be6e1dc597e6ca8e4a98 # v0.6.0
+        id: changenote
         with:
           version: v0.18.0
           push-git-tags: 'true'
           create-github-releases: 'true'
+
+  binary:
+    needs: release
+    if: needs.release.outputs.commit != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+          - runner: macos-15
+            target: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ fromJSON(needs.release.outputs.releases)[0].tag }}
+      ARCHIVE: bd-${{ matrix.target }}.tar.gz
+    steps:
+      - name: Check for missing release assets
+        id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state == "uploaded") | .name')
+          if ! grep -Fxq "$ARCHIVE" <<< "$assets" || ! grep -Fxq "$ARCHIVE.sha256" <<< "$assets"; then
+            echo 'missing=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.assets.outputs.missing == 'true'
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
+        if: steps.assets.outputs.missing == 'true'
+      - name: Build and package bd for ${{ matrix.target }}
+        if: steps.assets.outputs.missing == 'true'
+        run: |
+          blood pkg fetch
+          blood build bd.main --release -o bin/bd
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            lipo bin/bd -verify_arch arm64
+          fi
+          tar -czf "$ARCHIVE" -C bin bd
+          shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+      - name: Upload binary and checksum
+        if: steps.assets.outputs.missing == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
