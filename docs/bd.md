@@ -465,7 +465,7 @@ The second read uses the first result without another model request. Keep both f
 
 `bd` schedules the program on its own, not in a parallel group. Each tool finishes before the next starts. A program can handle a read error or an Auto skip and continue. If a write, edit, Bash command or MCP action fails, the program can still read, but `bd` blocks later actions and reports the whole call as an error, even if the program catches the failure. The usual rule for skipping undispatched actions in the same model response also applies.
 
-The terminal shows the steps in order. Press **Ctrl+O** to inspect paths, commands and Auto decisions. Successful writes and edits count toward the changed files even if a later step fails.
+The terminal shows the steps in order and labels each CodeMode call with its language, even when you resume with a different language selected. Press **Ctrl+O** to inspect paths, commands and Auto decisions. Successful writes and edits count toward the changed files even if a later step fails.
 
 The provider and the plaintext [session journal](#settings-and-saved-conversations) can receive the program and one result: the returned text or a status report. `bd` does not automatically add intermediate file contents, command output or MCP results to the conversation. The program can still return that data or send it elsewhere through Bash.
 

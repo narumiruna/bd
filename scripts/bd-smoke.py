@@ -4122,7 +4122,7 @@ return "no"'''
         item, = call_row["tool_calls"]
         assert item["id"] == uid and item["function"]["name"] == "codemode"
         assert output == {"role": "tool", "tool_call_id": uid, "content": expected}, output
-        frame = t.chat_frame(f"Checked {uid}", "✓ CodeMode", target)
+        frame = t.chat_frame(f"Checked {uid}", "✓ CodeMode   blood-script", target)
         steps.extend(["index.txt", target])
         assert re.findall(r"✓ Read +([^\r\n]+)", frame) == steps, frame
         journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
