@@ -151,7 +151,11 @@ The welcome screen shows `/login` to sign in and `/` to browse commands. With an
 
 The Blood theme uses a red `◆ bd` label for replies. Your messages appear on the right with a red bar on each line. In a transcript at least 60 columns wide, a message uses up to 72% of the available width. In smaller windows, it can use the full width. Resizing rewraps the conversation without changing the saved text.
 
-Replies start at the left edge. A short line follows each heading when space permits. Inline code has a shaded background. Fenced code uses the full row, including blank lines. Type `/` to see commands. The highlight covers the selected command and its description. In `/settings`, current values line up in a separate column.
+Replies start at the left edge. A short line follows each heading when space permits. Inline code has a shaded background. Fenced code uses the full row, including blank lines.
+
+`bd` highlights fenced code as replies stream in, when they finish and when you reopen a conversation. In `diff` and `patch` blocks, added lines appear green and removed lines appear red. The `+` and `-` markers stay visible. Other supported languages include Blood, Python, JavaScript, TypeScript, Rust, Shell, JSON and SQL. If the language is missing or unknown, `bd` shows plain code. Previews over 64 KiB wait for the completed reply before highlighting. Highlighting does not change saved messages or tool output.
+
+Type `/` to see commands. The highlight covers the selected command and its description. In `/settings`, current values line up in a separate column.
 
 The footer shows the actions available now. At an empty idle prompt, look for `/help` and `Ctrl+D exit`. Start typing to see the clear shortcut. While a task runs, `Esc stop` replaces the exit hint. If a menu is open, Esc closes it first. Ctrl+D at an empty prompt during a task shows `Wait or stop to exit`. It does not schedule an exit. In narrow windows, shortcuts take priority over model details.
 

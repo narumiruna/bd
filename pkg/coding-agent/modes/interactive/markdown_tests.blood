@@ -39,6 +39,37 @@ test "Markdown settings affect the preview, committed reply and restored transcr
     }
 }
 
+test "diff colors survive resume but never enter the saved reply or model history" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        app.config_path = app.dir.clone()
+        let reply = "```diff\n- before\n+ after\n```"
+        submit(mut app, "compare", false)
+        schedule(mut app)
+        let _ = app.chat.job.take()
+        preview_reply(mut app, reply)
+        let preview = app.chat.transcript.render(80, 24)
+        let _ = receive(mut app, .Model(ai.Completion { text: reply.clone(), usage: .None }))
+        let done = app.chat.transcript.render(80, 24)
+        assert app.chat.session.next() is .Idle
+        save_session(mut app)
+        let path = "${app.dir}/sessions/${app.chat.journal.name}"
+        let original = std.sys.Fs.read_text(path)?
+        assert original.contains("```diff") && !original.contains("38;2;")
+        submit(mut app, "/new", false)
+        submit(mut app, "/resume", false)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.chat.session.history[2] is .Message(msg) && msg.content == reply
+        assert std.sys.Fs.read_text(path)? == original
+        for page in [preview, done, app.chat.transcript.render(80, 24)] {
+            assert page.contains("${tui.ERROR}- before") && page.contains("${tui.SUCCESS}+ after")
+        }
+    }
+}
+
 test "a streamed formula and a split Mermaid header render before the reply is saved" {
     provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
