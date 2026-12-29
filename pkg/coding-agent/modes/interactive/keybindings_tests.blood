@@ -86,6 +86,34 @@ test "model pickers keep physical save and scope keys independent of chat overri
     assert key_label(app, .Shortcut("Ctrl+P")).is_empty()
 }
 
+test "Ctrl+L lends the cursor to model search without touching the draft or history" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        app.keys = parse_keys(r#"{"clear":"Ctrl+R","toggle_tools":"Ctrl+C"}"#, false)?
+        on_key(mut app, .Text("保留!"))
+        on_key(mut app, .Left)
+        let keyboard = tui.Keyboard.new()
+        for cancel in [tui.Key.Escape, .Interrupt] {
+            for key in keyboard.feed("\x0cmini") {
+                let mapped = bound_key(app, key)
+                on_key(mut app, mapped)
+            }
+            assert app.chat.screen is .Models && app.chat.editor.position() == "保留".len()
+            let view = plain_screen(frame(mut app, 110, 24))
+            assert view.contains("❯ mini") && !view.contains("保留") && view.ends_with("\x1b[7G\x1b[?25h")
+            on_key(mut app, .Down)
+            let back = bound_key(app, cancel)
+            on_key(mut app, back)
+            assert app.chat.screen is .Chat && app.chat.editor.text == "保留!" && app.chat.editor.position() == "保留".len()
+            assert frame(mut app, 110, 24).ends_with("\x1b[9G\x1b[?25h")
+            assert app.settings == key_settings() && load_settings(app.dir)? == key_settings()
+            assert app.chat.session.history.len() == 1 && app.chat.sent.is_empty() && app.chat.job.is_none()
+        }
+    }
+}
+
 test "model and scope controls cannot submit or change hidden input" {
     provide { std.sys.Host, std.os.Libc } {
         let app = sample_app()
@@ -171,7 +199,7 @@ test "chat mappings cannot change hidden fields, confirmations, or selection scr
     app.keys = parse_keys(r#"{"submit":"Ctrl+R","external":"Enter","clear":"Alt+T","toggle_tools":"Ctrl+C"}"#, false)?
     assert bound_key(app, .Enter) is .External && bound_key(app, .Interrupt) is .ToggleTools
     assert key_label(app, .Enter) == "Ctrl+R" && key_label(app, .ToggleTools) == "Ctrl+C"
-    for screen in [Screen.ApiKey, .Callback, .Login, .Settings, .TrustSkills, .Drafts, .ConfirmShell] {
+    for screen in [Screen.ApiKey, .Callback, .Login, .Settings, .Trust, .TrustDefault, .Drafts, .ConfirmShell] {
         app.chat.screen = screen
         assert key_label(app, .Enter) == "Enter" && key_label(app, .Interrupt) == "Ctrl+C"
         for key in [tui.Key.Enter, .Shortcut("Ctrl+R"), .External, .Interrupt, .Escape, .CtrlD, .Eof] {

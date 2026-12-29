@@ -225,7 +225,7 @@ test "MCP OAuth continues to metadata discovery without EOF on a public SSE endp
 
 test "MCP login stops at revoked discovery and never publishes tokens through a replaced private directory" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        for phase in ["probe", "resource", "issuer", "fallback", "callback", "exchange", "refresh", "untrust"] {
+        for phase in ["probe", "resource", "issuer", "fallback", "callback", "exchange", "refresh", "untrust", "replacement"] {
             let home = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close_quiet(move home)
             let log = home.join("requests")?
@@ -244,6 +244,7 @@ test "MCP login stops at revoked discovery and never publishes tokens through a 
             defer child.abort()
             let name = if phase == "fallback" { "fallback" } else { "docs" }
             let app = link_app(home.path(), link_line(mut child)?, [name])?
+            if phase == "replacement" { app.mcp.settings = mcp_load(app.dir, app.cwd, .Some(true))? }
             let server = app.mcp.settings.servers[0]
             let config = mcp_directory(app.config_path)?
             defer std.sys.Fs.close_quiet(move config)
@@ -251,7 +252,7 @@ test "MCP login stops at revoked discovery and never publishes tokens through a 
             let pin = mcp_app_pin(app)
             let retired = home.join("retired")?
             let replace = phase is "callback" | "exchange" | "refresh"
-            let finish = phase is "callback" | "exchange" | "untrust"
+            let finish = phase is "callback" | "exchange" | "untrust" | "replacement"
             let login: Option<mcp_client.Login> = if finish { .Some(mcp_begin(dir, pin, server)?) } else { .None }
             if phase == "refresh" {
                 let token = mcp_auth_sample(server)
@@ -284,7 +285,9 @@ test "MCP login stops at revoked discovery and never publishes tokens through a 
                     if replace {
                         std.sys.Fs.rename(app.config_path, retired)?
                         std.sys.Fs.create_dir_mode(app.config_path, 0o700)?
-                    } else { mcp_trust(dir, app.cwd, false)? }
+                    } else if phase == "replacement" {
+                        std.sys.write_text("${app.cwd}/.bd/mcp.json", r#"{"mcpServers":{"docs":{"url":"https://replacement.invalid"}}}"#)?
+                    } else { save_project_decision(dir, app.cwd, false)? }
                     child.write_all("resume\n")?
                 }
                 let result = worker.join_ok()
@@ -321,7 +324,7 @@ test "MCP private OAuth records fail closed on tampering, unsafe permissions, an
         assert (try mcp_authorize(dir, server, 0)) is .Err(.Timeout)
         let fixed = server.clone()
         fixed.config.headers.insert("auTHORization", "FAKE-static")
-        assert (try mcp_begin(dir, mcp_pin(dir, dir, ""), fixed)) is .Err(.InvalidConfig)
+        assert (try mcp_begin(dir, mcp_pin(dir, dir, McpRevision {}), fixed)) is .Err(.InvalidConfig)
         assert mcp_authorize(dir, fixed, 1)?.headers.get("auTHORization")? == "FAKE-static"
         assert !mcp_authorize(dir, fixed, 1)?.headers.contains("Authorization")
         let other = server.clone()
@@ -355,7 +358,7 @@ test "MCP login never prints a URL or reads a callback without a terminal" {
     provide { std.sys.SystemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Stdio.Capture } {
         let server = McpServer { name: "docs", identity: "docs", config: mcp_client.Config { url: "https://docs.example/mcp" } }
         std.sys.Stdio.Capture.feed_text("FAKE-callback\n")
-        assert mcp_login_cli("", mcp_pin("", "", ""), server) == 1
+        assert mcp_login_cli("", mcp_pin("", "", McpRevision {}), server) == 1
         assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
         assert std.sys.Stdio.Capture.stderr_text()? == "MCP sign-in requires an interactive terminal.\n"
         assert std.sys.Stdio.Capture.stdin_left() > 0

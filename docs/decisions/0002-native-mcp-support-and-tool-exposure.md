@@ -34,7 +34,7 @@ Report each call as tool activity. Preserve `content`, `structuredContent`, and 
 
 ### Configuration and exposure
 
-Use the `mcpServers` format and [tool exposure rules from Pi 1.12.0](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/mcp.md#control-tool-exposure). Read `~/.bd/mcp.json` and, only after separate approval, the project's `.bd/mcp.json`. Trusting [project skills](../bd.md#agent-skills) does not authorize starting a server. Do not read Pi's private configuration or credentials.
+Use the `mcpServers` format and [tool exposure rules from Pi 1.12.0](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/mcp.md#control-tool-exposure). Read `~/.bd/mcp.json` and, only in a [trusted folder](../bd.md#project-trust), the project's `.bd/mcp.json`. The same directory decision covers Skills and MCP, including future changes. Keep file revisions for stale-call checks, not as separate approvals. Do not read Pi's private configuration or credentials.
 
 Example with a local fixture server:
 

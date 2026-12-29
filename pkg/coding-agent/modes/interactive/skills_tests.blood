@@ -3,8 +3,8 @@ namespace coding_agent
 test "startup trust is explicit and is never inferred from prompt text" {
     assert options([]) == .Some(Options {})
     assert options(["-p", "--trust-project-skills"]) == .Some(Options { prompt: "--trust-project-skills" })
-    assert options(["--trust-project-skills"]) == .Some(Options { trust: true })
-    assert options(["--trust-project-skills", "--prompt", "/skill:check"]) == .Some(Options { trust: true, prompt: "/skill:check" })
+    assert options(["--trust-project-skills"]).is_none()
+    assert options(["--trust-project-skills", "--prompt", "/skill:check"]).is_none()
     assert options(["--trust-project-skills", "--trust-project-skills"]).is_none()
 }
 
@@ -49,13 +49,13 @@ test "reload waits for skill review and skipping does not grant access" {
         submit(mut app, "/reload", false)
         let cwd = app.cwd.clone()
         rebuild(mut app, mut pins, move cwd, true)
-        assert app.lifecycle is .ReviewingSkills && app.chat.screen is .TrustSkills
-        assert frame(mut app, 110, 24).contains("Trust project skills?") && !app.chat.transcript.contains("✓ Reloaded")
+        assert app.lifecycle is .Reloading && app.chat.screen is .Trust
+        assert frame(mut app, 110, 24).contains("Trust project folder?") && !app.chat.transcript.contains("✓ Reloaded")
         chat_key(mut app, pins, .Escape)
         assert app.lifecycle is .Running && app.chat.transcript.contains("✓ Reloaded · Conversation kept")
         assert app.chat.transcript.render_scrollable(110, 24).split("✓ Reloaded").len() == 2
         assert key_label(app, .Enter) == "Ctrl+R"
-        assert !app.skills.prompt().contains("private-guide") && !std.sys.Fs.exists("${app.dir}/trust.json")?
+        assert !app.skills.prompt().contains("private-guide") && !std.sys.Fs.exists("${app.dir}/project-trust.json")?
     }
 }
 
@@ -150,94 +150,81 @@ test "reload replaces the skill catalog and invalidates an outstanding handoff; 
         assert app.chat.suggestions.labels == ["/skill:check-workspace", "/skill:updated"]
         on_key(mut app, .Clear)
         std.sys.Fs.remove(guide)?
-        refresh_skills(mut app, mut pins, false, true)
+        refresh_skills(mut app, mut pins, true)
         assert !app.skills.prompt().contains("Fresh summary") && app.skills.items.len() == 1
         assert app.chat.session.generation() == 1 && app.chat.sent == [long.clone()]
     }
 }
 
-test "a new or replaced project root requires fresh consent even after startup trust" {
+test "trust follows the project path on reload but does not follow a working directory move" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = skill_command_app(home.path())?
         let pins = SkillPins.new()
         defer pins.close()
-        let root = "${app.cwd}/.agents/skills"
-        refresh_skills(mut app, mut pins, true, false)
-        let file = "$root/task/SKILL.md"
-        std.sys.Fs.make_dir_all("$root/task")?
-        std.sys.write_text(file, "---\ndescription: Initial project\n---\nBody")?
-        refresh_skills(mut app, mut pins, false, true)
-        assert app.chat.screen is .TrustSkills && !app.skills.prompt().contains("Initial project")
-        let notice = frame(mut app, 100, 24)
-        assert notice.contains("Trust project skills?") && notice.replace("\r\n", "").contains(root)
+        let root = project_guide(app.cwd, "initial")?
+        refresh_skills(mut app, mut pins, true)
+        let _ = frame(mut app, 110, 24)
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
-        assert frame(mut app, 100, 24).contains("without a sandbox.")
-        assert app.skills.prompt().contains("Initial project")
-        std.sys.Fs.make_dir_all("$root/second")?
-        std.sys.write_text("$root/second/SKILL.md", "---\ndescription: Added skill\n---\nBody")?
-        refresh_skills(mut app, mut pins, false, true)
-        assert app.chat.screen is .Chat && app.skills.prompt().contains("Added skill")
+        assert app.project_trusted && app.skills.prompt().contains("Guide for initial")
         std.sys.Fs.rename(root, "$root-old")?
-        std.sys.Fs.make_dir_all("$root/task")?
-        std.sys.write_text(file, "---\ndescription: Replacement\n---\nBody")?
-        refresh_skills(mut app, mut pins, false, true)
-        assert app.chat.screen is .TrustSkills
+        let _ = project_guide(app.cwd, "replacement")?
+        refresh_skills(mut app, mut pins, true)
+        assert app.chat.screen is .Chat && app.skills.prompt().contains("Guide for replacement")
+        let renamed = "${app.cwd}-renamed"
+        std.sys.Fs.rename(app.cwd, renamed)?
+        app.cwd = move renamed
+        refresh_skills(mut app, mut pins, true)
+        assert app.chat.screen is .Trust && !app.project_trusted
         chat_key(mut app, pins, .Escape)
-        assert !app.skills.prompt().contains("Replacement") && !app.skills.prompt().contains("Initial project")
-        assert app.skills.items.len() == 2 && app.chat.session.history.len() == 1
+        assert !app.skills.prompt().contains("Guide for replacement") && app.skills.items.len() == 2
     }
 }
 
-test "a short terminal pages through project sources before trust is actionable" {
+test "a short terminal pages through project scope and risks before trust is actionable" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = skill_command_app(home.path())?
         let pins = SkillPins.new()
         defer pins.close()
-        let repo = app.cwd.clone()
-        std.sys.Fs.create_dir("$repo/.git")?
-        app.cwd = "$repo/child/nested"
-        for base in [repo.clone(), "$repo/child", app.cwd.clone()] {
-            std.sys.Fs.make_dir_all("$base/.agents/skills/task")?
-        }
-        std.sys.write_text("$repo/.agents/skills/task/SKILL.md", "---\ndescription: Trusted\n---\nBody")?
-        refresh_skills(mut app, mut pins, false, true)
+        app.cwd = "${app.cwd}/child/nested"
+        let _ = project_guide(app.cwd, "guide")?
+        refresh_skills(mut app, mut pins, true)
         assert !frame(mut app, 22, 4).contains("Trust (")
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
-        assert app.chat.screen is .TrustSkills && !app.skills.prompt().contains("Trusted")
+        assert app.chat.screen is .Trust && !app.project_trusted
         let small = frame(mut app, 40, 6)
-        assert small.contains("Next sources") && !small.contains("Trust (")
-        let cols = app.cwd.len() + 30
-        let first = frame(mut app, cols, 6)
-        assert first.contains("$repo/child/nested/.agents/skills") && first.contains("$repo/child/.agents/skills")
-        assert first.contains("Next sources") && !first.contains("Trust (")
+        assert small.contains("Next") && !small.contains("Trust (")
         chat_key(mut app, pins, .Down)
-        assert frame(mut app, cols, 6).contains("→ Next sources")
-        let larger = frame(mut app, cols, 7)
-        assert larger.contains("Trust (this run only)") && larger.contains("→ Skip for now")
+        let larger = frame(mut app, 110, 24)
+        assert larger.contains("Trust (this session only)") && larger.contains("→ Do not trust (this session only)")
         chat_key(mut app, pins, .Enter)
-        assert app.chat.screen is .Chat && !app.skills.prompt().contains("Trusted")
-        refresh_skills(mut app, mut pins, false, true)
-        let _ = frame(mut app, cols, 6)
-        chat_key(mut app, pins, .Down)
-        chat_key(mut app, pins, .Enter)
-        chat_key(mut app, pins, .Down)
-        chat_key(mut app, pins, .Enter)
-        assert app.chat.screen is .TrustSkills && !app.skills.prompt().contains("Trusted")
-        let last = frame(mut app, cols, 6)
-        assert last.contains("$repo/.agents/skills") && last.contains("Trust (this run only)")
+        assert app.chat.screen is .Chat && !app.project_trusted
+        app.trust_cwd = ""
+        refresh_skills(mut app, mut pins, true)
+        let pages = ""
+        for _ in 0..30 {
+            let page = frame(mut app, 42, 6)
+            pages.push(page)
+            if !page.contains("Next") { break }
+            chat_key(mut app, pins, .Down)
+            chat_key(mut app, pins, .Enter)
+            chat_key(mut app, pins, .Down)
+            chat_key(mut app, pins, .Enter)
+            assert app.chat.screen is .Trust && !app.project_trusted
+        }
+        assert pages.contains("network") && pages.contains("Trust (this session only)")
         chat_key(mut app, pins, .PageDown)
-        assert frame(mut app, cols, 6).contains("→ Do not trust (remember)")
+        assert frame(mut app, 42, 6).contains("→ Do not trust")
         chat_key(mut app, pins, .PageUp)
         assert app.menu.index == 0
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
-        assert app.chat.screen is .Chat && app.skills.prompt().contains("Trusted")
+        assert app.project_trusted && app.skills.prompt().contains("Guide for guide")
     }
 }
 
@@ -249,8 +236,8 @@ test "command paging uses the current height even before the first chat frame" {
         let pins = SkillPins.new()
         defer pins.close()
         let _ = project_guide(app.cwd, "task")?
-        refresh_skills(mut app, mut pins, false, true)
-        assert frame(mut app, 100, 12).contains("→ Skip for now")
+        refresh_skills(mut app, mut pins, true)
+        assert frame(mut app, 100, 12).contains("→ Do not trust")
         chat_key(mut app, pins, .Enter)
         chat_key(mut app, pins, .Text("/"))
         chat_key(mut app, pins, .PageDown)
@@ -267,7 +254,7 @@ test "a startup skill notice preserves the debug failure and Bash disclosures" {
         defer pins.close()
         std.sys.write_text("${app.home}/.agents/skills/check/SKILL.md", "broken")?
         app.debug_warned = true
-        refresh_skills(mut app, mut pins, false, true)
+        refresh_skills(mut app, mut pins, true)
         let small = frame(mut app, 80, 3)
         assert small.contains(LOG_WARNING) && small.contains("No sandbox.") && small.contains("outside the project")
         let wide = frame(mut app, 100, 24)
@@ -283,7 +270,7 @@ test "command suggestions start below the two Bash disclosure rows" {
         on_key(mut app, .Text("/"))
         let screen = frame(mut app, 80, 7)
         assert screen.contains("No sandbox.") && screen.contains("outside the project") && screen.contains("→ /model")
-        assert screen.contains("\x1b[4;1H\x1b[K${tui.BADGE}→ /model") && screen.contains("\x1b[5;1H")
+        assert screen.contains("\x1b[5;1H\x1b[K${tui.BADGE}→ /model") && screen.contains("\x1b[4;1H")
         let short = frame(mut app, 80, 6)
         assert short.contains("outside the project") && short.contains("→ /model") && !short.contains("View settings")
         on_key(mut app, .PageDown)
@@ -304,7 +291,7 @@ test "a fresh session includes the current skill catalog in the context meter" {
             std.sys.Fs.make_dir_all(dir)?
             std.sys.write_text("$dir/SKILL.md", "---\ndescription: $description\n---\nBody")?
         }
-        refresh_skills(mut app, mut pins, false, true)
+        refresh_skills(mut app, mut pins, true)
         let percent = app.chat.compact.percent
         assert percent > 0
         submit(mut app, "/new", false)
@@ -320,7 +307,7 @@ test "the picker uses the typed command even when the first expanded message spa
         let pins = SkillPins.new()
         defer pins.close()
         std.sys.write_text("${app.home}/.agents/skills/check/SKILL.md", "---\ndescription: Large\n---\n${std.text.repeat("大", 10000)}")?
-        refresh_skills(mut app, mut pins, false, true)
+        refresh_skills(mut app, mut pins, true)
         assert app.skills.items.len() == 2
         submit(mut app, "/skill:check test", false)
         assert app.chat.session.history.len() == 2

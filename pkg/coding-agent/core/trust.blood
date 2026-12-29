@@ -1,75 +1,114 @@
 namespace coding_agent
 
-@derive(Copy, Eq)
-priv enum SkillTrust { Ask, Once, Always, Never }
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+priv enum ProjectTrust { Ask, Always, Never }
 
-priv struct SkillTrustEntry {
-    root: SkillRoot
-    trust: SkillTrust
+@derive(Eq)
+priv struct ProjectDecision {
+    path: str
+    trusted: bool
 }
 
-// A path alone would silently transfer approval to a replacement checkout.
-// Use the identity from discovery, not a new lookup after the user answers.
 @derive(Copy, std.Json)
 @std.Json(deny_unknown_fields)
-priv struct SavedTrust {
+priv struct LegacySkillTrust {
     trusted: bool
     device: u64
     inode: u64
 }
 
-priv fn read_trust(dir: str) -> Map<str, SavedTrust> needs { std.sys.Fs } fails { StorageError } {
-    let .Some(json) = read_private("$dir/trust.json")? else { return Map.new() }
-    let saved: Map<str, SavedTrust> = Map.new()
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LegacyMcpApproval {
+    folder: str
+    file: str
+    digest: str
+    denied: bool = false
+}
+
+priv fn valid_trust_path(path: str) -> bool {
+    std.path.is_abs(path) && !path.contains("\u{0}") && std.path.normalize(path) == path
+}
+
+priv fn trust_records<T: std.Json>(json: str) -> Map<str, T> fails { StorageError } {
+    let saved: Map<str, T> = Map.new()
     let cursor = std.json.Cursor.new(json)
     while (cursor.next_field() ?? fail .InvalidTrust) is .Some(field) {
         let path = field.key_str() ?? fail .InvalidTrust
-        if !path.starts_with("/") || !path.ends_with("/.agents/skills") || std.path.normalize(path) != path || saved.contains(path) {
-            fail .InvalidTrust
-        }
-        let record = field.value.decode<SavedTrust>() ?? fail .InvalidTrust
-        saved.insert(move path, record)
+        if !valid_trust_path(path) || saved.contains(path) { fail .InvalidTrust }
+        saved.insert(move path, field.value.decode<T>() ?? fail .InvalidTrust)
     }
     if !cursor.at_end() { fail .InvalidTrust }
     move saved
 }
 
-priv fn load_trust(dir: str) -> Map<str, SavedTrust> needs { std.sys.Fs } fails { StorageError } {
-    let lock = lock_dir(dir, .SharedNonBlocking)?
-    defer std.sys.Fs.close_quiet(move lock)
-    read_trust(directory_path(lock)?)?
-}
-
-priv fn saved_trust(saved: Map<str, SavedTrust>, root: SkillRoot) -> SkillTrust {
-    let .Some(record) = saved.get_view(root.path) else { return .Ask }
-    let id = root.file_id()
-    if record.device != id.dev || record.inode != id.low { return .Ask }
-    if record.trusted { .Always } else { .Never }
-}
-
-priv fn review_source(source: SkillTrustEntry, manage: bool) -> bool {
-    !source.root.personal && (manage || source.trust == .Ask)
-}
-
-priv fn save_trust(config_dir: str, sources: [SkillTrustEntry], manage: bool, decision: SkillTrust) needs { std.sys.Fs } fails { StorageError } {
-    let lock = lock_dir(config_dir, .ExclusiveNonBlocking)?
-    defer std.sys.Fs.close_quiet(move lock)
-    let dir = directory_path(lock)?
-    let saved = read_trust(dir)?
-    let before = saved.len()
-    for source in sources {
-        if !review_source(source, manage) { continue }
-        let root = source.root
-        if decision == .Ask {
-            if saved_trust(saved, root) != .Ask { let _ = saved.remove(root.path) }
-        } else {
-            let id = root.file_id()
-            let current = std.sys.Fs.lstat(root.path) ?? fail .SkillRootChanged
-            if current.kind != .Dir || current.file_id() != .Some(id) { fail .SkillRootChanged }
-            saved.insert(root.path.clone(), SavedTrust { trusted: decision == .Always, device: id.dev, inode: id.low })
+priv fn project_decisions(root: str, cwd: str) -> Map<str, bool> needs { std.sys.Fs } fails { StorageError } {
+    if !valid_trust_path(cwd) { fail .ConfigChanged }
+    if read_private("$root/project-trust.json")? is .Some(json) { return trust_records<bool>(json)? }
+    let saved: Map<str, bool> = Map.new()
+    if read_private("$root/trust.json")? is .Some(json) {
+        trust_records<LegacySkillTrust>(json)?.for_each { path, record =>
+            if !path.ends_with("/.agents/skills") { fail .InvalidTrust }
+            if !record.trusted {
+                let agents = std.path.parent(path) ?? fail .InvalidTrust
+                saved.insert(std.path.parent(agents) ?? fail .InvalidTrust, false)
+            }
         }
     }
-    if decision == .Ask && saved.len() == before { return }
+    if read_private("$root/mcp-trust.json")? is .Some(json) {
+        trust_records<LegacyMcpApproval>(json)?.for_each { path, record =>
+            if record.denied { saved.insert(path.clone(), false) }
+        }
+    }
+    move saved
+}
+
+priv fn nearest_decision(saved: Map<str, bool>, cwd: str) -> Option<ProjectDecision> {
+    let path = cwd.clone()
+    loop {
+        if saved.lookup(path) is .Some(trusted) { return .Some(ProjectDecision { path: move path, trusted }) }
+        path = std.path.parent(path) ?? return .None
+    }
+}
+
+priv fn read_project_decision(root: str, cwd: str) -> Option<ProjectDecision> needs { std.sys.Fs } fails { StorageError } {
+    nearest_decision(project_decisions(root, cwd)?, cwd)
+}
+
+priv fn load_project_decision(dir: str, cwd: str) -> Option<ProjectDecision> needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    read_project_decision(directory_path(lock)?, cwd)?
+}
+
+priv fn write_project_decisions(root: str, saved: Map<str, bool>) needs { std.sys.Fs } fails { StorageError } {
     let json = std.json.format_pretty(std.json.encode(saved)) ?? fail .StorageUnavailable
-    write_private("$dir/trust.json", "$json\n", .TrustNotSynced)?
+    write_private("$root/project-trust.json", "$json\n", .TrustNotSynced)?
+}
+
+priv fn save_project_decision(dir: str, cwd: str, trusted: bool, parent: bool = false) needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let root = directory_path(lock)?
+    let saved = project_decisions(root, cwd)?
+    if parent {
+        if !trusted { fail .InvalidTrust }
+        saved.insert(std.path.parent(cwd) ?? fail .InvalidTrust, true)
+        let _ = saved.shift_remove(cwd)
+    } else {
+        saved.insert(cwd.clone(), trusted)
+    }
+    write_project_decisions(root, saved)?
+}
+
+priv fn save_implicit_trust(dir: str, cwd: str) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let root = directory_path(lock)?
+    let saved = project_decisions(root, cwd)?
+    if nearest_decision(saved, cwd).is_some() { return false }
+    saved.insert(cwd.clone(), true)
+    write_project_decisions(root, saved)?
+    true
 }

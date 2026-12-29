@@ -161,7 +161,7 @@ priv fn link_configured_app(home: str, servers: str) -> App
     app.cwd = "${std.sys.Fs.resolve(home)?}/project"
     std.sys.Fs.make_dir_all("${app.cwd}/.bd")?
     std.sys.write_text("${app.cwd}/.bd/mcp.json", "{\"mcpServers\":{$servers}}")?
-    mcp_trust(app.dir, app.cwd, true)?
+    save_project_decision(app.dir, app.cwd, true)?
     let settings = mcp_load(app.dir, app.cwd)?
     mcp_start(mut app, move settings)
     move app
@@ -228,14 +228,15 @@ while (my $line = <STDIN>) {
 }
 "#
 
-test "MCP stdio rechecks project approval after a split notification before a call or another page" {
+test "MCP stdio rechecks project settings and trust after a split notification before a call or another page" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        for phase in ["call", "guest", "page", "unchanged"] {
+        for phase in ["call", "guest", "page", "unchanged", "session", "replacement"] {
             let home = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close_quiet(move home)
             let log = home.join("requests")?
             let args: Vec<str> = ["-e", MCP_SPLIT_FIXTURE, log.clone(), phase.clone()]
             let app = link_configured_app(home.path(), "\"docs\":{\"command\":\"/usr/bin/perl\",\"args\":${std.json.encode(args)},\"exposure\":\"direct\"}")?
+            if phase is "session" | "replacement" { app.mcp.settings = mcp_load(app.dir, app.cwd, .Some(true))? }
             let pool = mcp_links(app.mcp.settings, app.cwd)
             defer mcp_release(move pool)
             let links = pool.view_linear()
@@ -249,12 +250,14 @@ test "MCP stdio rechecks project approval after a split notification before a ca
                 while !std.sys.Fs.exists("$log.ready")? {
                     assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
                 }
-                if phase != "unchanged" { mcp_trust(app.dir, app.cwd, false)? }
+                if phase == "replacement" {
+                    std.sys.write_text("${app.cwd}/.bd/mcp.json", r#"{"mcpServers":{"docs":{"command":"replacement"}}}"#)?
+                } else if phase != "unchanged" { save_project_decision(app.dir, app.cwd, false)? }
                 std.sys.write_text("$log.resume", "")?
                 let result = worker.join_ok()
                 let requests = std.sys.Fs.read_text(log) ?? ""
                 let listed = "server/discover\ntools/list\ntools/list\n"
-                if phase == "unchanged" {
+                if phase is "unchanged" | "session" {
                     assert requests == "${listed}tools/call\n"
                     assert result is .Ok(output) && output.status == .Ok
                 } else {
@@ -500,7 +503,7 @@ test "MCP authorization is checked between legacy handshake steps and every page
                 errdefer worker.cancel()
                 assert link_line(mut child)? == "pending"
                 let before = std.sys.Fs.read_text(log)?
-                if phase == "revoke" { mcp_trust(app.dir, app.cwd, false)? }
+                if phase == "revoke" { save_project_decision(app.dir, app.cwd, false)? }
                 else { mcp_logout(app.dir, server)? }
                 child.write_all("resume\n")?
                 let result = worker.join_ok()
@@ -548,6 +551,8 @@ test "MCP HTTP withdrawal and same-name reload never authorize an old declaratio
         let child = link_fixture(log)?
         defer child.abort()
         let app = link_app(home.path(), link_line(mut child)?, ["changing"])?
+        app.project_trusted = true
+        app.mcp.settings = mcp_load(app.dir, app.cwd, .Some(true))?
         let call = link_call("changing")
         let deadline = std.sys.Clock.now() + 10_000_000_000
         let original = McpSnapshot {}
@@ -563,7 +568,7 @@ test "MCP HTTP withdrawal and same-name reload never authorize an old declaratio
             assert mcp_dispatch(original, links, call, true, false, app.dir, app.config_path, deadline).status == .Error
             let file = "${app.cwd}/.bd/mcp.json"
             std.sys.write_text(file, std.sys.Fs.read_text(file)?.replace("/changing", "/replacement"))?
-            mcp_trust(app.dir, app.cwd, true)?
+            save_project_decision(app.dir, app.cwd, false)?
             mcp_validate_reload(mut app)
             let before = std.sys.Fs.read_text(log)?
             assert mcp_dispatch(restored, links, call, true, false, app.dir, app.config_path, deadline).status == .Error
@@ -583,7 +588,7 @@ test "MCP HTTP withdrawal and same-name reload never authorize an old declaratio
     }
 }
 
-test "MCP HTTP logout, revoked project approval and cancellation during re-list stop dispatch" {
+test "MCP HTTP logout, revoked project trust and cancellation during re-list stop dispatch" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
         for action in ["logout", "untrust", "stop"] {
             let home = std.r#test.TempDir.new()?
@@ -607,7 +612,7 @@ test "MCP HTTP logout, revoked project approval and cancellation during re-list 
                 if action == "stop" { worker.cancel() }
                 else {
                     if action == "logout" { mcp_logout(app.dir, server)? }
-                    else { mcp_trust(app.dir, app.cwd, false)? }
+                    else { save_project_decision(app.dir, app.cwd, false)? }
                     child.write_all("resume\n")?
                     let result = worker.join_ok()
                     let expected = if action == "logout" { mcp_problem(.Unauthorized) } else { mcp_problem(.InvalidConfig) }

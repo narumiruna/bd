@@ -52,6 +52,51 @@ test "bd mcp add and remove preserve unrelated content and never start a server"
     }
 }
 
+test "bd mcp rejects obsolete trust commands before creating any files" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+        std.sys.Tty.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("HOME", tmp.path())
+        assert mcp_cli(["mcp", "trust"]) == 2 && mcp_cli(["mcp", "untrust"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/trust")
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+    }
+}
+
+test "bd mcp list login and logout use only the nearest saved project decision" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Tty.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = open_dir(tmp.path())?
+        let parent = tmp.join("parent")?
+        let cwd = "$parent/project"
+        std.sys.Fs.make_dir_all("$cwd/.bd")?
+        let project = mcp_directory(cwd)?
+        defer std.sys.Fs.close_quiet(move project)
+        let file = "$cwd/.bd/mcp.json"
+        write_private("$dir/settings.json", r#"{"defaultProjectTrust":"always"}"#)?
+        for decision in ["none", "inherited", "denied"] {
+            if decision == "inherited" {
+                save_project_decision(dir, parent, true)?
+                write_private("$dir/settings.json", r#"{"defaultProjectTrust":"never"}"#)?
+            }
+            if decision == "denied" { save_project_decision(dir, cwd, false)? }
+            let allowed = decision == "inherited"
+            provide { std.sys.Stdio.Capture } {
+                std.sys.write_text(file, r#"{"mcpServers":{"site":{"url":"https://example.invalid","enabled":false}}}"#)?
+                assert mcp_cli_run(["mcp", "list", "--json"], dir, dir, project)? == 0
+                let listing = std.json.decode<McpList>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert listing.servers.is_empty() != allowed
+                std.sys.write_text(file, r#"{"mcpServers":{"site":{"url":"https://example.invalid"}}}"#)?
+                assert mcp_cli_run(["mcp", "login", "site"], dir, dir, project)? == 1
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("interactive terminal") == allowed
+                assert mcp_cli_run(["mcp", "logout", "site"], dir, dir, project)? == (if allowed { 0 } else { 1 })
+            }
+        }
+    }
+}
+
 test "bd mcp handles an empty HOME and routes HTTP login and logout without starting a session" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed,
         std.sys.Tty.Live, std.sys.Stdio.Capture } {
@@ -98,13 +143,11 @@ test "bd mcp list applies idle timeouts per request, isolates failures and print
         assert mcp_cli_run(["mcp", "list", "--json"], dir, dir, project)? == 1
         let output = std.sys.Stdio.Capture.stdout_text()?
         let listing = std.json.decode<McpList>(output)?
-        assert listing.warning.contains("bd mcp trust") && listing.servers.len() == 4
+        assert listing.warning.contains("/trust") && listing.servers.len() == 4
         assert listing.servers[0].name == "docs" && listing.servers[0].status == "connected" && listing.servers[0].tools == 1
         assert listing.servers[1].status == "invalid" && listing.servers[2].status == "failed"
         assert listing.servers[3].status == "disabled" && !std.sys.Fs.exists(marker)?
         assert !output.contains("fake-") && !output.contains("private") && !output.contains("untrusted")
         assert std.sys.Stdio.Capture.stderr_text()?.is_empty() && std.sys.Fs.read_text(log)? == "server/discover\ntools/list\n"
-        assert mcp_cli_run(["mcp", "trust"], dir, dir, project)? == 0 && mcp_load(dir, cwd)?.servers.len() == 5
-        assert mcp_cli_run(["mcp", "untrust"], dir, dir, project)? == 0 && mcp_load(dir, cwd)?.servers.len() == 4
     }
 }

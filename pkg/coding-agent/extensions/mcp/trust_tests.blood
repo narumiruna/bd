@@ -10,7 +10,18 @@ priv layer NoProjectSecret: std.sys.Env needs { std.sys.Env } {
     ..
 }
 
-test "MCP project approval is separate, revision bound and required before environment access" {
+priv layer NoProjectMcpRead: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("/mcp.json") {
+            let resolved = std.sys.Fs.resolve(path) ?? ""
+            assert !resolved.ends_with("/project/.bd/mcp.json")
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "MCP disk policy requires saved folder trust before project file or environment access" {
     provide { std.sys.SystemFs, std.sys.Env.Test } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -20,27 +31,64 @@ test "MCP project approval is separate, revision bound and required before envir
         let empty = mcp_load(dir, cwd)?
         assert empty.servers.is_empty() && empty.warning.is_empty() && std.sys.Fs.list(dir)?.is_empty()
         assert empty.revision == mcp_revision(dir, cwd)?
-        write_private("$dir/trust.json", "{}")?
         std.sys.write_text("$cwd/.bd/mcp.json", MCP_LOCAL_FIXTURE)?
         std.sys.Env.Test.set("PROJECT_KEY", "synthetic-secret")
-        provide { NoProjectSecret } {
+        provide { NoProjectSecret, NoProjectMcpRead } {
             let skipped = mcp_load(dir, cwd)?
-            assert skipped.servers.is_empty() && skipped.warning.contains("bd mcp trust")
+            assert skipped.servers.is_empty() && skipped.warning.contains("/trust")
             assert skipped.revision == mcp_revision(dir, cwd)? && skipped.revision != empty.revision
-            mcp_trust(dir, cwd, true)?
-            assert skipped.revision != mcp_revision(dir, cwd)?
         }
-        let saved = read_private("$dir/mcp-trust.json")? ?? ""
-        assert !saved.is_empty() && !saved.contains("PROJECT_KEY") && !saved.contains("synthetic-secret")
-        let approved = mcp_load(dir, cwd)?
-        assert approved.warning.is_empty() && approved.servers.len() == 1 && approved.servers[0].project
-        assert approved.servers[0].config.env == ["KEY=synthetic-secret"]
-        assert approved.servers[0].revision == approved.revision && mcp_revision(dir, cwd)? == approved.revision
+        save_project_decision(dir, tmp.path(), true)?
+        let trusted = mcp_load(dir, cwd)?
+        assert trusted.warning.is_empty() && trusted.servers.len() == 1 && trusted.servers[0].project
+        assert trusted.servers[0].config.env == ["KEY=synthetic-secret"]
+        assert trusted.servers[0].revision == trusted.revision && mcp_revision(dir, cwd)? == trusted.revision
         write_private("$dir/mcp-auth.json", "[]")?
-        assert mcp_revision(dir, cwd)? == approved.revision
-        mcp_trust(dir, cwd, false)?
+        assert mcp_revision(dir, cwd)? == trusted.revision
+        save_project_decision(dir, cwd, false)?
+        provide { NoProjectSecret, NoProjectMcpRead } {
+            assert mcp_load(dir, cwd)?.servers.is_empty() && mcp_revision(dir, cwd)? != trusted.revision
+            assert !mcp_pin_current(mcp_pin(dir, cwd, trusted.revision), dir)
+        }
+        assert read_private("$dir/mcp-trust.json")?.is_none()
+    }
+}
+
+test "MCP session decisions stay fixed across saves and leave personal settings available" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let cwd = home.join("project")?
+        std.sys.Fs.make_dir_all("$cwd/.bd")?
+        std.sys.write_text("$cwd/.bd/mcp.json", MCP_LOCAL_FIXTURE)?
+        write_private("$dir/mcp.json", r#"{"mcpServers":{"docs":{"command":"personal"}}}"#)?
+        std.sys.Env.Test.set("PROJECT_KEY", "fixture")
+        let allowed = mcp_load(dir, cwd, .Some(true))?
+        let pin = mcp_pin(dir, cwd, allowed.revision)
+        assert allowed.servers[0].project && pin.revision.policy == .Some(true)
+        assert read_private("$dir/project-trust.json")?.is_none()
+        save_project_decision(dir, cwd, false)?
+        assert mcp_pin_current(pin, dir) && mcp_load(dir, cwd, .Some(true))?.revision == allowed.revision
+        let saved = read_private("$dir/project-trust.json")?
+        mcp_update(dir, cwd, allowed.servers[0], false, .Hidden)?
+        assert !mcp_pin_current(pin, dir) && read_private("$dir/project-trust.json")? == saved
+        std.sys.write_text("$cwd/.bd/mcp.json", MCP_LOCAL_FIXTURE)?
+        provide { NoProjectSecret, NoProjectMcpRead } {
+            let denied = mcp_load(dir, cwd, .Some(false))?
+            assert denied.servers.len() == 1 && denied.servers[0].config.command == "personal"
+            assert denied.revision.policy == .Some(false)
+            save_project_decision(dir, cwd, true)?
+            assert mcp_pin_current(mcp_pin(dir, cwd, denied.revision), dir)
+            assert mcp_load(dir, cwd, .Some(false))?.revision == denied.revision
+            mcp_update(dir, cwd, denied.servers[0], false, .Hidden)?
+        }
+        let current = mcp_load(dir, cwd, .Some(true))?
+        std.sys.Fs.rename("$cwd/.bd/mcp.json", "$cwd/moved")?
+        std.sys.Fs.symlink("$cwd/moved", "$cwd/.bd/mcp.json")?
         provide { NoProjectSecret } {
-            assert mcp_load(dir, cwd)?.servers.is_empty() && mcp_revision(dir, cwd)? != approved.revision
+            assert !mcp_load(dir, cwd, .Some(true))?.servers[0].project
+            assert !mcp_pin_current(mcp_pin(dir, cwd, current.revision), dir)
         }
     }
 }
@@ -69,7 +117,7 @@ test "background MCP checks do not contend with model login or settings saves" {
     }
 }
 
-test "MCP approval does not follow project, directory or configuration replacement" {
+test "MCP folder trust survives replacements but old pins and edits do not" {
     provide { std.sys.SystemFs, std.sys.Env.Test } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -80,38 +128,31 @@ test "MCP approval does not follow project, directory or configuration replaceme
         std.sys.Fs.make_dir_all(local)?
         std.sys.write_text(file, MCP_LOCAL_FIXTURE)?
         std.sys.Env.Test.set("PROJECT_KEY", "synthetic-secret")
-        mcp_trust(dir, cwd, true)?
+        save_project_decision(dir, cwd, true)?
         let before = mcp_load(dir, cwd)?
-        let pinned = mcp_directory(cwd)?
-        defer std.sys.Fs.close_quiet(move pinned)
         std.sys.Fs.rename(cwd, "$cwd-old")?
         std.sys.Fs.make_dir_all(cwd)?
         std.sys.Fs.rename("$cwd-old/.bd", local)?
-        assert mcp_load(dir, cwd)?.servers.is_empty() && mcp_revision(dir, cwd)? != before.revision
-        assert (try mcp_trust(dir, cwd, true, mcp_location(pinned, cwd)?)) is .Err(.ConfigChanged)
-        mcp_trust(dir, cwd, true)?
-        assert mcp_load(dir, cwd)?.servers[0].identity != before.servers[0].identity
+        assert !mcp_pin_current(mcp_pin(dir, cwd, before.revision), dir)
+        let replaced = mcp_load(dir, cwd)?
+        assert replaced.servers[0].identity != before.servers[0].identity
         std.sys.Fs.rename(local, "$cwd/previous")?
         std.sys.Fs.make_dir_all(local)?
         std.sys.Fs.rename("$cwd/previous/mcp.json", file)?
-        assert mcp_load(dir, cwd)?.servers.is_empty()
-        mcp_trust(dir, cwd, true)?
-        std.sys.write_text(file, MCP_LOCAL_FIXTURE)?
-        assert mcp_load(dir, cwd)?.servers.is_empty()
-        mcp_trust(dir, cwd, true)?
+        assert !mcp_pin_current(mcp_pin(dir, cwd, replaced.revision), dir)
+        let same = mcp_load(dir, cwd)?
+        assert same.servers[0].identity != replaced.servers[0].identity
+        write_private(file, MCP_LOCAL_FIXTURE)?
+        assert !mcp_pin_current(mcp_pin(dir, cwd, same.revision), dir)
         let trusted = mcp_load(dir, cwd)?
-        let approval = read_private("$dir/mcp-trust.json")? ?? ""
-        let digest = mcp_digest(MCP_LOCAL_FIXTURE)
-        assert approval.contains(digest)
-        write_private("$dir/mcp-trust.json", approval.replace(digest, mcp_digest("different")))?
-        provide { NoProjectSecret } { assert mcp_load(dir, cwd)?.servers.is_empty() }
-        write_private("$dir/mcp-trust.json", approval)?
+        assert trusted.servers[0].identity != same.servers[0].identity
         std.sys.write_text(file, MCP_LOCAL_FIXTURE.replace("fixture", "other"))?
         provide { NoProjectSecret } {
-            assert mcp_load(dir, cwd)?.servers.is_empty() && mcp_revision(dir, cwd)? != trusted.revision
+            assert mcp_revision(dir, cwd)? != trusted.revision
             assert (try mcp_update(dir, cwd, trusted.servers[0], false, .Direct)) is .Err(.ConfigChanged)
             assert std.sys.Fs.read_text(file)?.contains("other")
         }
+        assert mcp_load(dir, cwd)?.servers[0].config.command == "other"
     }
 }
 
@@ -125,29 +166,28 @@ test "MCP never follows linked project settings or treats the personal directory
         let file = "$local/mcp.json"
         std.sys.Fs.make_dir_all(local)?
         std.sys.write_text(file, MCP_LOCAL_FIXTURE)?
-        mcp_trust(dir, cwd, true)?
+        save_project_decision(dir, tmp.path(), true)?
         std.sys.Fs.symlink(cwd, "$cwd-link")?
-        assert (try mcp_load(dir, "$cwd-link")).is_err() && (try mcp_trust(dir, "$cwd-link", true)).is_err()
+        assert (try mcp_load(dir, "$cwd-link")).is_err()
         std.sys.Fs.rename(local, "$cwd/old")?
         std.sys.Fs.symlink("$cwd/old", local)?
-        assert (try mcp_trust(dir, cwd, true)).is_err() && mcp_load(dir, cwd)?.servers.is_empty()
+        assert mcp_load(dir, cwd)?.servers.is_empty()
         std.sys.Fs.remove(local)?
         std.sys.Fs.rename("$cwd/old", local)?
         std.sys.Fs.rename(file, "$cwd/target")?
         std.sys.Fs.symlink("$cwd/target", file)?
-        assert (try mcp_trust(dir, cwd, true)).is_err() && mcp_load(dir, cwd)?.servers.is_empty()
+        assert mcp_load(dir, cwd)?.servers.is_empty()
         std.sys.Fs.remove(file)?
         std.sys.Fs.link_os(std.path.OsPath.from_str("$cwd/target"), std.path.OsPath.from_str(file))?
-        assert (try mcp_trust(dir, cwd, true)).is_err() && mcp_load(dir, cwd)?.servers.is_empty()
+        assert mcp_load(dir, cwd)?.servers.is_empty()
         write_private("$dir/mcp.json", r#"{"mcpServers":{"user":{"command":"personal"}}}"#)?
         let home = mcp_load(dir, tmp.path())?
         assert home.servers.len() == 1 && !home.servers[0].project && home.warning.is_empty()
-        assert (try mcp_trust(dir, tmp.path(), true)).is_err()
         assert mcp_load(dir, cwd)?.servers[0].identity != home.servers[0].identity
     }
 }
 
-test "MCP managed project edits keep overrides partial and cannot approve unrelated changes" {
+test "MCP managed project edits keep overrides partial and refuse stale edits" {
     provide { std.sys.SystemFs, std.sys.Env.Test } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -158,7 +198,7 @@ test "MCP managed project edits keep overrides partial and cannot approve unrela
         let personal = r#"{"mcpServers":{"docs":{"url":"https://user.invalid","headers":{"X-Key":"fake-secret"}}}}"#
         write_private("$dir/mcp.json", personal)?
         std.sys.write_text(file, r#"{"mcpServers":{"docs":{"enabled":false},"extra":{"command":"safe"}}}"#)?
-        mcp_trust(dir, cwd, true)?
+        save_project_decision(dir, cwd, true)?
         let entry = mcp_load(dir, cwd)?.servers[0]
         assert entry.project && !entry.enabled
         mcp_update(dir, cwd, entry, true, .Direct)?
@@ -171,11 +211,11 @@ test "MCP managed project edits keep overrides partial and cannot approve unrela
         assert (try mcp_update(dir, cwd, entry, false, .Hidden)) is .Err(.ConfigChanged)
         std.sys.write_text(file, text.replace("safe", "replacement"))?
         assert (try mcp_update(dir, cwd, new.servers[0], false, .Hidden)) is .Err(.ConfigChanged)
-        assert !mcp_load(dir, cwd)?.servers[0].project && std.sys.Fs.read_text(file)?.contains("replacement")
+        assert mcp_load(dir, cwd)?.servers[1].config.command == "replacement" && std.sys.Fs.read_text(file)?.contains("replacement")
     }
 }
 
-test "MCP validates newly enabled personal and overridden servers before publishing settings or approval" {
+test "MCP validates newly enabled personal and overridden servers before publishing settings" {
     provide { std.sys.SystemFs, std.sys.Env.Test } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -188,8 +228,8 @@ test "MCP validates newly enabled personal and overridden servers before publish
         let project = r#"{"mcpServers":{"remote":{"enabled":false}}}"#
         write_private("$dir/mcp.json", personal)?
         std.sys.write_text("$cwd/.bd/mcp.json", project)?
-        mcp_trust(dir, cwd, true)?
-        let approval = read_private("$dir/mcp-trust.json")?
+        save_project_decision(dir, cwd, true)?
+        let saved = read_private("$dir/project-trust.json")?
         let settings = provide { NoProjectSecret } { mcp_load(dir, cwd)? }
         assert !settings.servers[0].project && settings.servers[1].project
         for server in settings.servers {
@@ -197,7 +237,7 @@ test "MCP validates newly enabled personal and overridden servers before publish
             assert (try mcp_update(dir, cwd, server, true, server.exposure)) is .Err(.InvalidSettings)
             assert read_private("$dir/mcp.json")? == .Some(personal.clone())
             assert std.sys.Fs.read_text("$cwd/.bd/mcp.json")? == project
-            assert read_private("$dir/mcp-trust.json")? == approval && mcp_revision(dir, cwd)? == settings.revision
+            assert read_private("$dir/project-trust.json")? == saved && mcp_revision(dir, cwd)? == settings.revision
         }
         std.sys.Env.Test.set("PROJECT_KEY", "invalid\nheader")
         assert (try mcp_update(dir, cwd, settings.servers[1], true, .Direct)) is .Err(.InvalidSettings)
@@ -212,7 +252,7 @@ test "MCP validates newly enabled personal and overridden servers before publish
     }
 }
 
-test "MCP concurrent replacement during a managed project edit does not receive approval" {
+test "MCP concurrent replacement during a managed project edit fails confirmation" {
     provide { std.sys.SystemFs, std.sys.Env.Test } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -220,24 +260,22 @@ test "MCP concurrent replacement during a managed project edit does not receive 
         let cwd = tmp.join("project")?
         std.sys.Fs.make_dir_all("$cwd/.bd")?
         std.sys.write_text("$cwd/.bd/mcp.json", r#"{"mcpServers":{"docs":{"command":"old"}}}"#)?
-        mcp_trust(dir, cwd, true)?
-        let approval = read_private("$dir/mcp-trust.json")?
+        save_project_decision(dir, cwd, true)?
         let lock = lock_dir(dir, .ExclusiveNonBlocking)?
         defer std.sys.Fs.close_quiet(move lock)
         let root = directory_path(lock)?
         let expected = mcp_input(root, cwd)?
-        assert expected.project.is_some() && expected.approval.is_some()
+        assert expected.project.is_some()
         let edit = r#"{"mcpServers":{"docs":{"command":"old","enabled":false,"exposure":"hidden"}}}"#
         expected.project = .Some(edit.clone())
         let file = "$cwd/.bd/mcp.json"
         write_private(file, edit)?
         assert std.sys.Fs.read_text(file)? == edit
         std.sys.write_text(file, MCP_LOCAL_FIXTURE)?
-        assert mcp_input(root, cwd, true)?.project == .Some(MCP_LOCAL_FIXTURE.clone())
+        assert mcp_input(root, cwd)?.project == .Some(MCP_LOCAL_FIXTURE.clone())
         assert (try mcp_confirm_project_edit(root, cwd, expected)) is .Err(.ConfigChanged)
         assert std.sys.Fs.read_text(file)? == MCP_LOCAL_FIXTURE
-        assert approval == read_private("$dir/mcp-trust.json")?
-        provide { NoProjectSecret } { assert mcp_settings(mcp_input(root, cwd)?)?.servers.is_empty() }
+        assert mcp_input(root, cwd)?.revision != expected.revision
     }
 }
 
@@ -264,6 +302,6 @@ test "MCP private edits preserve raw references and require current safe files" 
         assert (try mcp_load(dir, cwd)).is_err()
         std.sys.Fs.remove(path)?
         std.sys.Fs.symlink("$dir/old", "$dir/mcp-trust.json")?
-        assert (try mcp_load(dir, cwd)).is_err() && (try mcp_trust(dir, cwd, false)).is_err()
+        assert (try mcp_load(dir, cwd)).is_err() && (try save_project_decision(dir, cwd, false)).is_err()
     }
 }

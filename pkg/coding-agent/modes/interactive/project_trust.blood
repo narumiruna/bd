@@ -1,0 +1,207 @@
+namespace coding_agent
+
+@derive(Copy, Eq)
+priv enum TrustChoice { Cancel, Once, Allow, Parent, Deny }
+
+priv struct TrustReview {
+    managing: bool = false
+    saved: Option<ProjectDecision> = .None
+    sources: Vec<(str, std.sys.Stat)> = []
+    offset: u64 = 0
+    next: Option<u64> = .None
+    choice: Option<TrustChoice> = .None
+}
+
+priv fn project_entry(folder: str, name: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.sys.Fs.lstat(folder) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        e => fail e
+    }
+    if parent.kind != .Dir { return .None }
+    let file = std.sys.Fs.lstat(std.path.join(folder, name)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        e => fail e
+    }
+    .Some(file)
+}
+
+priv fn project_sources(cwd: str, home: str) -> Vec<(str, std.sys.Stat)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sources: Vec<(str, std.sys.Stat)> = []
+    let user = std.sys.Fs.resolve(home)?
+    let config = std.path.join(cwd, ".bd")
+    if cwd != user && project_entry(config, "mcp.json")? is .Some(file) {
+        sources.push((std.path.join(config, "mcp.json"), file))
+    }
+    let path = cwd.clone()
+    loop {
+        if path != user {
+            let folder = std.path.join(path, ".agents")
+            if project_entry(folder, "skills")? is .Some(root) {
+                sources.push((std.path.join(folder, "skills"), root))
+            }
+        }
+        path = std.path.parent(path) ?? break
+    }
+    move sources
+}
+
+priv fn decide_project(mut app: App, ask: bool) needs { std.sys.Fs } {
+    app.project_trusted = false
+    app.save_on_reload = false
+    app.trust_cwd = app.cwd.clone()
+    if app.cwd.is_empty() { return }
+    if app.trust_override is .Some(allow) { app.project_trusted = allow; return }
+    let saved = load_project_decision(app.dir, app.cwd) catch {
+        e => return startup_notice(mut app, "Cannot read project trust. ${storage_message(e)}")
+    }
+    if saved is .Some(decision) { app.project_trusted = decision.trusted; return }
+    let sources = project_sources(app.cwd, app.home) catch {
+        e => return startup_notice(mut app, "Cannot check project resources (${e.kind}). Project resources skipped.")
+    }
+    if sources.is_empty() {
+        app.project_trusted = app.lifecycle is .Running
+        app.save_on_reload = app.project_trusted
+        return
+    }
+    match app.settings.project_trust ?? .Ask {
+        .Always => app.project_trusted = true
+        .Never => {}
+        .Ask => if ask {
+            app.review = TrustReview { sources }
+            choose(mut app, .Trust, "Trust project folder?", ["Do not trust (this session only)"], 0)
+        }
+    }
+}
+
+priv fn remember_reload(mut app: App) needs { std.sys.Fs } {
+    if !app.save_on_reload || !app.project_trusted || !app.mcp.settings.warning.is_empty() { return }
+    refresh_project_location(mut app)
+    if app.cwd.is_empty() || app.trust_cwd != app.cwd { return }
+    let sources = project_sources(app.cwd, app.home) catch {
+        e => return startup_notice(mut app, "Cannot check project resources (${e.kind}). Trust not saved.")
+    }
+    if sources.is_empty() { return }
+    app.save_on_reload = false
+    let saved = save_implicit_trust(app.dir, app.cwd) catch {
+        e => return startup_notice(mut app, "Cannot save project trust. ${storage_message(e)}")
+    }
+    if saved { line(mut app, "  bd  ", "Saved project trust after reload.") }
+}
+
+priv fn trust_menu(mut app: App) needs { std.sys.Fs } {
+    refresh_project_location(mut app)
+    if app.cwd.is_empty() || app.cwd != app.trust_cwd {
+        return line(mut app, "  ! ", "Working directory changed. Use /reload before managing trust.")
+    }
+    let saved = load_project_decision(app.dir, app.cwd) catch {
+        e => return line(mut app, "  ! ", "Cannot read project trust. ${storage_message(e)}")
+    }
+    app.review = TrustReview { managing: true, saved }
+    choose(mut app, .Trust, "Project trust", ["Cancel"], 0)
+}
+
+priv fn select_trust(mut app: App, index: u64) {
+    if app.review.next.is_none() { app.chat.screen = .Trust; app.menu.index = 0; return }
+    if index == 0 { app.review.choice = .Some(.Cancel); return }
+    if app.review.next != .Some(0) {
+        app.chat.screen = .Trust
+        app.menu.index = 0
+        if app.review.next.take() is .Some(next) { app.review.offset = next }
+        return
+    }
+    let first: u64 = if app.review.managing { 1 } else { 2 }
+    app.review.choice = .Some(if index < first { .Once } else if index == first { .Allow }
+        else if index + 1 == app.menu.labels.len() { .Deny } else { .Parent })
+}
+
+priv fn apply_trust(mut app: App, choice: TrustChoice) needs { std.sys.Fs } {
+    if choice == .Cancel { return }
+    refresh_project_location(mut app)
+    if app.cwd.is_empty() || app.trust_cwd != app.cwd || (!app.review.managing &&
+        (try project_sources(app.cwd, app.home)) != .Ok(std.mem.take(mut app.review.sources))) {
+        return startup_notice(mut app, "Project changed during review. Trust not saved. Restart bd to review it again.")
+    }
+    let allow = choice != .Deny
+    if choice != .Once {
+        save_project_decision(app.dir, app.cwd, allow, choice == .Parent) catch {
+            e => return startup_notice(mut app, "Cannot save project trust. ${storage_message(e)}")
+        }
+    }
+    if app.review.managing {
+        line(mut app, "  bd  ", "Saved trust decision: ${trust_status(allow)}. Restart bd for this to take effect.")
+    } else { app.project_trusted = allow }
+}
+
+priv fn chat_key(mut app: App, pins: SkillPins, key: tui.Key)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    on_key(mut app, key)
+    let .Some(choice) = app.review.choice.take() else { return }
+    apply_trust(mut app, choice)
+    let managing = app.review.managing
+    app.review = TrustReview {}
+    if !managing {
+        load_skills(mut app, pins)
+        start_project_mcp(mut app)
+    }
+}
+
+priv fn trust_status(allowed: bool) -> str { if allowed { "trusted" } else { "untrusted" } }
+
+priv fn trust_page(mut app: App, cols: u64, rows: u64) -> str {
+    app.review.next = .None
+    if cols < 26 || rows < 5 { return "\x1b[1;1H${tui.label("Resize to review · Esc cancels", cols - 1)}" }
+    let cwd = tui.single_line(app.trust_cwd)
+    let parent = try std.path.parent(app.trust_cwd)
+    let summary: Vec<str> = [cwd]
+    if app.review.managing {
+        let saved = if app.review.saved is .Some(d) {
+            let source = if d.path == app.trust_cwd { "here" } else { "inherited from ${tui.single_line(d.path)}" }
+            "${trust_status(d.trusted)} ($source)"
+        } else { "none" }
+        summary.push("Saved decision: $saved")
+        summary.push("Current session: ${trust_status(app.project_trusted)} · Changes apply after restart.")
+    }
+    if parent is .Ok(folder) { summary.push("Parent: ${tui.single_line(folder)} (includes sibling projects)") }
+    let lines: Vec<str> = []
+    for part in summary {
+        let start: u64 = 0
+        let at: u64 = 0
+        let cells: u64 = 0
+        while at < part.len() {
+            let glyph = std.text.cluster_in(part, at, part.len())
+            if cells + glyph.width >= cols {
+                lines.push(part[start..at].clone())
+                start = at
+                cells = 0
+            }
+            cells += glyph.width
+            at = glyph.end
+        }
+        lines.push(part[start..].clone())
+    }
+    for risk in [
+        "Trust covers new and changed skills and MCP settings here and in subfolders, even in a new checkout at this path."
+        "On startup or /reload, MCP can run programs with your permissions, read environment variables and contact the network."
+    ] {
+        for line in move wrap_words(risk, cols - 1) { lines.push(move line) }
+    }
+    let end = std.num.min(app.review.offset + rows - 4, lines.len())
+    let details = lines.slice(app.review.offset, end)
+    let choices: Vec<str> = [if app.review.managing { "Cancel" } else { "Do not trust (this session only)" }]
+    if end == lines.len() {
+        if !app.review.managing { choices.push("Trust (this session only)") }
+        choices.push("Trust")
+        if parent is .Ok(folder) { choices.push("Trust parent folder (${tui.single_line(folder)})") }
+        choices.push("Do not trust")
+        app.review.next = .Some(0)
+    } else {
+        choices.push("Next page")
+        app.review.next = .Some(end)
+    }
+    app.menu.labels = move choices
+    let height = details.len() + app.menu.labels.len() + 3
+    if height + 4 > rows { return "\x1b[1;1H${app.menu.render_with_details(cols, rows, details)}" }
+    let rule = "$DIVIDER${std.text.repeat("─", cols - 1)}$RESET"
+    let menu = app.menu.render_with_details(cols, height, details)
+    "\x1b[1;1H$rule\x1b[3;1H$menu\x1b[${height + 4};1H$rule"
+}

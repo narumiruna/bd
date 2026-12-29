@@ -108,6 +108,7 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
         }
         if name == "/model" { return select_model(mut app, arg) }
         if name == "/thinking" { return thinking_command(mut app, arg) }
+        if name == "/trust" && arg == "mcp" { return line(mut app, "  ! ", "Use /trust to save folder trust, then restart bd.") }
         if !arg.is_empty() { return line(mut app, "  ! ", "Unexpected argument. Type / to browse commands.") }
         match name {
             "/exit" => request_exit(mut app)
@@ -125,7 +126,7 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
             "/tree" => branch_menu(mut app, .Tree)
             "/fork" => branch_menu(mut app, .Fork)
             "/reload" => request_reload(mut app)
-            "/trust" => trust_menu(mut app, true)
+            "/trust" => trust_menu(mut app)
             "/mcp" => mcp_menu(mut app)
             "/logout" => account_menu(mut app, .Logout)
             "/scoped-models" => scoped_models_menu(mut app)
@@ -203,7 +204,7 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
         .Drafts => edit_draft(mut app, index)
         .ConfirmShell => select_shell(mut app, index)
         .ConfirmRecovery => select_recovery(mut app, index)
-        .TrustSkills => select_trust(mut app, index)
+        .Trust => select_trust(mut app, index)
         .Resumes => resume_chat(mut app, index)
         .Tree | .Fork => select_branch(mut app, screen, index)
         .Login => account_menu(mut app, if index == 0 { .Account } else { .Key })
@@ -218,6 +219,7 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
             }
             else if index == 3 { mermaid_menu(mut app) }
             else if index == 4 { latex_menu(mut app) }
+            else if index == 6 { trust_default_menu(mut app) }
             else if index == (if app.binding.is_none() { 0 } else { 1 }) { login_menu(mut app) }
             else { model_menu(mut app) }
         }
@@ -229,6 +231,7 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
         .Mermaid => select_markdown(mut app, .Mermaid(MERMAID_MODES[index]))
         .Latex => select_markdown(mut app, .Latex(index == 1))
         .Approval => select_approval(mut app, if index == 0 { .Yolo } else { .Auto })
+        .TrustDefault => select_trust_default(mut app, TRUST_DEFAULTS[index])
         .Debug => select_debug(mut app, index == 1)
         _ => {}
     }
@@ -367,9 +370,10 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     }
     // A held Delete in the drafts picker must not discard another item or
     // continue deleting from the parked editor once the last item is gone.
+    let can_delete = editing(app) || app.chat.screen is .Models
     if key is .RepeatDelete {
-        if !app.chat.repeat_delete || !editing(app) { return }
-    } else { app.chat.repeat_delete = key is .Delete && editing(app) }
+        if !app.chat.repeat_delete || !can_delete { return }
+    } else { app.chat.repeat_delete = key is .Delete && can_delete }
     if app.chat.foreground is .Done || app.chat.foreground is .Error { app.chat.foreground = .Idle }
     app.chat.notice = ""
     if key is .Eof {
@@ -403,18 +407,18 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             let step = if wheel { 1 } else { suggestion_page_size(rows, startup_warning(app, rows).len()) }
             app.chat.suggestions.scroll(up, step)
         } else if !editing(app) {
-            // The trust picker fits all choices or all but one, even with source details.
-            let step = if wheel { 1 } else if app.chat.screen is .TrustSkills { app.menu.labels.len() }
+            let step = if wheel { 1 } else if trust_screen(app.chat.screen) { app.menu.labels.len() }
                 else if app.chat.screen is .Resumes { resume_layout(app.cols, available_rows(rows)).1 }
+                else if app.chat.screen is .Models { model_layout(app).page }
                 else { app.menu.page_size(available_rows(rows)) }
             app.menu.scroll(up, step)
         } else if wheel { app.chat.transcript.scroll(up, 3) }
         else { app.chat.transcript.page(up) }
         return
     }
-    if app.chat.screen is .TrustSkills && (key is .Escape || key is .Interrupt) {
-        app.menu.index = 0
-        select(mut app)
+    if trust_screen(app.chat.screen) && (key is .Escape || key is .Interrupt) {
+        app.chat.screen = .Chat
+        app.review.choice = .Some(.Cancel)
         return
     }
     if stops_work(app, key) {
@@ -451,6 +455,8 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     }
     if !editing(app) {
         if key is .Enter { select(mut app) }
+        else if app.chat.screen is .Models && key is .Left | .Right | .WordLeft | .WordRight | .RepeatWordLeft | .RepeatWordRight |
+            .Delete | .RepeatDelete | .DeleteWord | .KillEnd | .Undo { filter_models(mut app, key) }
         else if key is .Text(_) | .Paste(_) | .Backspace | .KillStart {
             if app.chat.screen is .Models | .ScopedModels | .ModelDefaults { filter_models(mut app, key) }
             else if app.chat.screen is .Providers | .Logout { filter_accounts(mut app, key) }

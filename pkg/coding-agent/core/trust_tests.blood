@@ -1,0 +1,157 @@
+namespace coding_agent
+
+test "project trust uses the nearest directory including root, not a string prefix" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        save_project_decision(dir, "/work", true)?
+        save_project_decision(dir, "/work/a", false)?
+        save_project_decision(dir, "/work/a/b", true)?
+        assert load_project_decision(dir, "/work/a/b/c")? == .Some(ProjectDecision { path: "/work/a/b", trusted: true })
+        assert load_project_decision(dir, "/work/a/c")? == .Some(ProjectDecision { path: "/work/a", trusted: false })
+        assert load_project_decision(dir, "/work/ab")? == .Some(ProjectDecision { path: "/work", trusted: true })
+        assert load_project_decision(dir, "/work2")?.is_none()
+        assert load_project_decision(dir, "/")?.is_none()
+        save_project_decision(dir, "/", false)?
+        assert (try save_project_decision(dir, "/", true, true)).is_err()
+        assert load_project_decision(dir, "/work2")? == .Some(ProjectDecision { path: "/", trusted: false })
+        assert load_project_decision(dir, "/work")? == .Some(ProjectDecision { path: "/work", trusted: true })
+    }
+}
+
+test "trusting the immediate parent removes only the pinned working directory exception" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let parent = home.join("work")?
+        let alias = home.join("alias")?
+        std.sys.Fs.make_dir_all("$parent/app")?
+        std.sys.Fs.symlink("$parent/app", alias)?
+        let project = std.sys.Fs.open(alias, .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let cwd = project_location(project)
+        let work = std.sys.Fs.resolve(parent)?
+        assert cwd == "$work/app"
+        for path in [work.clone(), cwd.clone(), "$work/other", "$cwd/sub"] { save_project_decision(dir, path, false)? }
+        assert (try save_project_decision(dir, cwd, false, true)).is_err()
+        save_project_decision(dir, cwd, true, true)?
+        assert load_project_decision(dir, cwd)? == .Some(ProjectDecision { path: work.clone(), trusted: true })
+        assert load_project_decision(dir, "$work/other")? == .Some(ProjectDecision { path: "$work/other", trusted: false })
+        assert load_project_decision(dir, "$cwd/sub")? == .Some(ProjectDecision { path: "$cwd/sub", trusted: false })
+        assert load_project_decision(dir, std.path.parent(work)?)?.is_none()
+    }
+}
+
+test "legacy grants never become project trust and denials migrate only on save" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let skills = r#"{"/a/.agents/skills":{"trusted":true,"device":1,"inode":2},"/b/.agents/skills":{"trusted":false,"device":3,"inode":4}}"#
+        let grant = r#"{"folder":"f","file":"i","digest":"d"}"#
+        let deny = r#"{"folder":"","file":"","digest":"","denied":true}"#
+        let mcp = "{\"/b\":$grant,\"/c\":$deny,\"/d\":$grant}"
+        write_private("$dir/trust.json", skills)?
+        write_private("$dir/mcp-trust.json", mcp)?
+        assert load_project_decision(dir, "/a")?.is_none()
+        assert load_project_decision(dir, "/d")?.is_none()
+        assert load_project_decision(dir, "/b/sub")? == .Some(ProjectDecision { path: "/b", trusted: false })
+        assert load_project_decision(dir, "/c")? == .Some(ProjectDecision { path: "/c", trusted: false })
+        assert !save_implicit_trust(dir, "/c/sub")?
+        assert read_private("$dir/project-trust.json")?.is_none()
+        save_project_decision(dir, "/a", true)?
+        let saved = std.json.decode<Map<str, bool>>(std.sys.Fs.read_text("$dir/project-trust.json")?)?
+        assert saved.len() == 3 && saved.get("/a")? && !saved.get("/b")? && !saved.get("/c")?
+        assert std.sys.Fs.read_text("$dir/trust.json")? == skills
+        assert std.sys.Fs.read_text("$dir/mcp-trust.json")? == mcp
+        write_private("$dir/trust.json", "{")?
+        write_private("$dir/mcp-trust.json", "{")?
+        save_project_decision(dir, "/b", true)?
+        assert load_project_decision(dir, "/b")? == .Some(ProjectDecision { path: "/b", trusted: true })
+    }
+}
+
+test "invalid or unsafe project and legacy trust files block reads and updates without replacement" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let entry = r#""/a/.agents/skills":{"trusted":false,"device":1,"inode":2}"#
+        let invalid: Vec<(str, Vec<str>)> = [
+            ("trust.json", ["{$entry,$entry}", r#"{"/a":{"trusted":true,"device":1,"inode":2}}"#, r#"{"/a/.agents/skills":true}"#]),
+            ("mcp-trust.json", ["{", r#"{"/a":{"folder":"","file":"","digest":"","extra":true}}"#, r#"{"/a":{"denied":true}}"#]),
+            ("project-trust.json", [
+                "[]", "{} extra", r#"{"/a":true,"/a":false}"#, r#"{"/a":1}"#,
+                r#"{"a":true}"#, r#"{"/a/..":true}"#, r#"{"/a\u0000":true}"#
+            ])
+        ]
+        for (file, cases) in invalid {
+            let path = "$dir/$file"
+            for bad in cases {
+                write_private(path, bad)?
+                assert (try load_project_decision(dir, "/a")) is .Err(.InvalidTrust)
+                assert (try save_project_decision(dir, "/a", true)) is .Err(.InvalidTrust)
+                assert (try save_implicit_trust(dir, "/a")) is .Err(.InvalidTrust)
+                assert std.sys.Fs.read_text(path)? == bad
+            }
+            change_mode(path, 0o644)?
+            assert (try load_project_decision(dir, "/a")) is .Err(.UnsafePermissions)
+            assert (try save_project_decision(dir, "/a", true)) is .Err(.UnsafePermissions)
+            std.sys.Fs.rename(path, "$path-old")?
+            std.sys.Fs.symlink("$path-old", path)?
+            assert (try save_implicit_trust(dir, "/a")) is .Err(.UnsafePermissions)
+            assert std.sys.Fs.read_link(path)? == "$path-old"
+            std.sys.Fs.remove(path)?
+            assert !std.sys.Fs.exists("$dir/project-trust.json")?
+        }
+    }
+}
+
+test "failed trust publication preserves the previous decision but a sync failure leaves the new one visible" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        provide { FailSecondRename } {
+            save_project_decision(dir, "/work/app", false)?
+            assert (try save_project_decision(dir, "/work/app", true, true)) is .Err(.StorageUnavailable)
+        }
+        assert load_project_decision(dir, "/work")?.is_none()
+        assert load_project_decision(dir, "/work/app")? == .Some(ProjectDecision { path: "/work/app", trusted: false })
+        provide { FailDirectorySync } {
+            assert (try save_project_decision(dir, "/work/app", true, true)) is .Err(.TrustNotSynced)
+        }
+        assert load_project_decision(dir, "/work/app")? == .Some(ProjectDecision { path: "/work", trusted: true })
+    }
+}
+
+test "project trust retries see the latest decisions and implicit trust never overrides them" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        for mode in [std.os.FlockMode.SharedNonBlocking, .ExclusiveNonBlocking] {
+            let lock = lock_dir(dir, mode)?
+            defer std.sys.Fs.close_quiet(move lock)
+            let root = directory_path(lock)?
+            assert read_project_decision(root, "/work")?.is_none()
+            assert (try save_project_decision(dir, "/other", true)) is .Err(.StorageBusy)
+            assert (try save_implicit_trust(dir, "/work/app")) is .Err(.StorageBusy)
+            if mode is .SharedNonBlocking {
+                assert load_project_decision(dir, "/work")?.is_none()
+            } else {
+                assert (try load_project_decision(dir, "/work")) is .Err(.StorageBusy)
+                write_private("$root/project-trust.json", r#"{"/work":false}"#)?
+            }
+        }
+        save_project_decision(dir, "/other", true)?
+        assert save_implicit_trust(dir, "/new")?
+        let before = std.sys.Fs.lstat("$dir/project-trust.json")?
+        for path in ["/work", "/work/app", "/other/app", "/new"] { assert !save_implicit_trust(dir, path)? }
+        assert std.sys.Fs.lstat("$dir/project-trust.json")? == before
+        assert load_project_decision(dir, "/work/app")? == .Some(ProjectDecision { path: "/work", trusted: false })
+        assert load_project_decision(dir, "/new")? == .Some(ProjectDecision { path: "/new", trusted: true })
+    }
+}

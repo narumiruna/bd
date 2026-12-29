@@ -320,7 +320,7 @@ priv fn command_description(app: App, command: str) -> str {
         "/session" => "Token usage and estimated cost"
         "/llama" => "Manage local llama.cpp models"
         "/reload" => "Restart bd in place and keep this conversation"
-        "/trust" => "Manage project skill trust"
+        "/trust" => "Save folder trust for future sessions"
         "/mcp" => "Manage MCP servers (Main)"
         "/resume" => "Resume chat · Tab for all"
         "/tree" => "Switch branches in this session"
@@ -487,9 +487,9 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
 }
 
 priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
-    if (app.chat.screen is .TrustSkills || confirming(app.chat.screen) || llama_confirming(app)) && (width != app.cols || height_hint != app.rows) {
+    if (trust_screen(app.chat.screen) || confirming(app.chat.screen) || llama_confirming(app)) && (width != app.cols || height_hint != app.rows) {
         app.menu.index = 0
-        if app.chat.screen is .TrustSkills && width != app.cols { app.trust_offset = 0 }
+        if trust_screen(app.chat.screen) && width != app.cols { app.review.offset = 0 }
     }
     app.cols = width
     app.rows = height_hint
@@ -505,15 +505,18 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         app.resumes = .Some(move picker)
         return out
     }
-    if app.chat.screen is .TrustSkills { out.push(trust_page(mut app, cols, rows)); return out }
+    if trust_screen(app.chat.screen) { out.push(trust_page(mut app, cols, rows)); return out }
     if app.chat.screen is .ConfirmShell { out.push(shell_page(mut app, cols, rows)); return out }
     if app.chat.screen is .ConfirmRecovery { out.push(recovery_page(mut app, cols, rows)); return out }
     if llama_confirming(app) { out.push(llama_page(mut app, cols, rows)); return out }
     let cells = cols - 1
-    let available = available_rows(rows)
+    let models = app.chat.screen is .Models
+    let layout = if models { model_layout(app) } else { ModelLayout {} }
+    let available = std.num.max(available_rows(rows), layout.height)
     let top = rows + 1 - available
     let editing = editing(app)
-    let controls = if suggesting(app) && available == 2 { 1 }
+    let controls = if models { layout.height }
+        else if suggesting(app) && available == 2 { 1 }
         else if editing { std.num.min(2, available) }
         else if app.chat.screen is .Login && app.chat.transcript.is_empty() && available >= 5 { available - 2 }
         else { std.num.min(available, app.menu.labels.len() + 3) }
@@ -546,7 +549,8 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         extra = std.num.min(lines - 1, limit)
         height -= extra
     }
-    let suggestion_top = top + height
+    let below = count > 0 && !app.file_menu && agent_name_start(app.chat.editor).is_none()
+    let suggestion_top = if below { rows + 2 - controls - count } else { top + height }
     app.progress_row = 0
     if framed && app.chat.session.busy() && !app.chat.transcript.scrolled() && height > 5 {
         height -= 1
@@ -580,6 +584,11 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     if intro > 0 { out.push(welcome(app, warning, top, intro, cells)) }
     if height > 0 { out.push("\x1b[${top + intro};1H$content") }
     let row = rows + 1 - controls - extra
+    if below { row -= count }
+    if models {
+        out.push(model_picker_view(app, layout, row, cols))
+        return out
+    }
     if !editing {
         let menu = if app.chat.screen is .Settings { app.menu.render_settings(cols, controls) }
             else { app.menu.render(cols, controls) }

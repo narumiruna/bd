@@ -99,7 +99,7 @@ class Terminal:
             mounts = ["--ro-bind", config, cwd + "/alias",
                       "--ro-bind", config / "auth.json", cwd + "/alias-file",
                       "--ro-bind", config / "trust.json", cwd + "/alias-trust"]
-            for name in ("mcp", "mcp-auth", "mcp-trust"):
+            for name in ("mcp", "mcp-auth", "mcp-trust", "project-trust"):
                 mounts.extend(["--ro-bind", config / f"{name}.json", f"{cwd}/alias-{name}"])
         if cwd == "/mock/home-alias":
             mounts = ["--ro-bind", self.root / "home", "/mock/home/view"]
@@ -942,9 +942,9 @@ def refused_login_round(t):
     t.expect("Settings")
     t.highlight("Model  ")
     t.send(ENTER)
-    t.expect("Select model")
+    t.chat_frame("❯ Type to filter", "Enter select")
     t.send("google/gemini-2.5-flash")
-    t.expect("→ google/gemini-2.5-flash")
+    t.chat_frame("❯ google/gemini-2.5-flash", "→   gemini-2.5-flash [google]")
     t.send(ENTER)
     t.chat_frame("google · gemini-2.5-flash")
     t.close()
@@ -1132,9 +1132,9 @@ def provider_round(t):
     t.send("dummy-anthropic-secret\rprivate-tail")
     t.chat_frame("anthropic · claude-opus-5-5", "Ask bd to work")
     t.send("/model\r")
-    t.expect("Select model")
+    t.chat_frame("❯ Type to filter", "Enter select")
     t.send("SONNET-4-6")
-    t.expect("→ anthropic/claude-sonnet-4-6")
+    t.chat_frame("❯ SONNET-4-6", "→   claude-sonnet-4-6 [anthropic]")
     t.send(CTRL_S)
     sonnet = "anthropic · claude-sonnet-4-6"
     t.chat_frame(sonnet)
@@ -1260,11 +1260,12 @@ def enable_debug(t):
 
 def save_model(t, model):
     t.send("/model\r")
-    t.expect("Select model")
+    t.chat_frame("❯ Type to filter", "Ctrl+S default")
+    provider, name = model.split("/", 1)
     t.send(model)
-    t.expect("→ " + model)
+    t.chat_frame(f"❯ {model}", f"{name} [{provider}]", "Model Name:", "Enter select")
     t.send(CTRL_S)
-    t.chat_frame(model.split("/", 1)[1] + "  ·  Thinking:")
+    t.chat_frame(name + "  ·  Thinking:", "Ask bd to work")
 
 
 def login_with_debug(t):
@@ -1298,10 +1299,9 @@ def model_controls_round(t):
     termios.tcsetwinsize(t.slave, (10, 38))
     t.chat_frame("Ask bd to work")
     t.send("/model gpt-5.4-mini\r")
-    t.expect("Select model")
-    t.highlight("azure/gpt-5.4-mini")
+    t.chat_frame("❯ gpt-5.4-mini", "→   gpt-5.4-mini [azure]", "openai · gpt-5.4-mini", "Esc")
     t.send(DOWN)
-    t.highlight("openai/gpt-5.4-mini")
+    t.chat_frame("→ ✓ gpt-5.4-mini [openai] · default", "openai · gpt-5.4-mini", "❯ gpt-5.4-mini")
     t.send(ESC)
     t.chat_frame("Ask bd to work")
     t.send("/login\r")
@@ -1318,9 +1318,9 @@ def model_controls_round(t):
     t.chat_frame("gpt-5.4-mini  ·  Thinking: medium")
     assert auth.read_bytes() == credentials and settings.read_bytes() == saved
     t.send(CTRL_L)
-    t.expect("Select model")
+    t.chat_frame("❯ Type to filter", "→ ✓ gpt-5.4-mini [openai] · default", "openai · gpt-5.4-mini  ·  Thinking:")
     t.send("openai/gpt-5.4-nano")
-    t.expect("→ openai/gpt-5.4-nano")
+    t.chat_frame("❯ openai/gpt-5.4-nano", "→   gpt-5.4-nano [openai]", "openai · gpt-5.4-mini  ·  Thinking:")
     t.send(ENTER)
     t.chat_frame("gpt-5.4-nano  ·  Thinking: medium")
     t.send(SHIFT_TAB)
@@ -2414,7 +2414,7 @@ def skills_round(t):
     log = login_with_debug(t)
     t.close()
     assert b"bd -r " not in t.pending
-    trust = "Trust project skills?"
+    trust = "Trust project folder?"
     assert trust.encode() not in t.transcript and b"sk-dummy-private" not in t.transcript
 
     root = project / ".agents/skills"
@@ -2423,11 +2423,11 @@ def skills_round(t):
     skill(root / "manual-only/SKILL.md", "Hidden summary", "smoke-body-hidden", manual=True)
     t.start(cwd)
     t.expect(trust)
-    t.expect(location(root))
-    t.expect("This lets bd load skills")
-    t.expect("file edits and shell commands")
-    t.expect("→ Skip for now")
-    t.expect("Trust (this run only)")
+    t.expect(cwd)
+    t.expect("new and changed skills")
+    t.expect("MCP can run programs")
+    t.expect("→ Do not trust (this session only)")
+    t.expect("Trust (this session only)")
     t.send(DOWN + ENTER)
     t.expect("Ask bd to work on this project")
     t.send("Explain the workflow\r")
@@ -2477,7 +2477,7 @@ def skills_round(t):
     guide = skill(project_file, "Latest project summary", "smoke-body-latest")
     t.start(cwd)
     t.expect(trust)
-    t.expect("→ Skip for now")
+    t.expect("→ Do not trust (this session only)")
     t.send(ENTER)
     t.expect("Ask bd to work on this project")
     t.send("/resume\r")
@@ -2573,7 +2573,7 @@ def skills_round(t):
     t.expect("Draft accepted")
     t.close()
     command = "/skill:manual-only smoke-flag-args"
-    t.start(cwd, "--trust-project-skills", "-p", command)
+    t.start(cwd, "--approve", "--no-mcp", "-p", command)
     t.expect("▌ " + command)
     _, user = skill_request(t, personal, guide)["input"]
     check_expansion(user, "smoke-body-hidden", "smoke-flag-args")
@@ -2585,17 +2585,17 @@ def skills_round(t):
     assert b"smoke-body-latest" not in t.transcript
 
     # Only an explicit persistent choice applies to a new process, including -p.
-    store = home / ".bd/trust.json"
+    store = home / ".bd/project-trust.json"
     assert not store.exists()
     t.start(cwd)
     t.expect(trust)
-    t.expect("Trust (remember)")
+    t.expect("Trust parent folder")
     t.send(DOWN * 2 + ENTER)
     t.expect("Ask bd to work on this project")
     t.close()
     assert store.stat().st_mode & 0o7777 == 0o600
     saved = json.loads(store.read_text())
-    assert list(saved) == [location(root)] and saved[location(root)]["trusted"] is True
+    assert saved == {cwd: True}
     before = len(t.transcript)
     t.start(cwd, "-p", command)
     _, user = skill_request(t, personal, guide)["input"]
@@ -2603,12 +2603,12 @@ def skills_round(t):
     t.respond(result(message("Saved project trust")))
     t.expect("Saved project trust")
     t.send("/trust\r")
-    t.expect("(trusted)")
+    t.expect("Saved decision: trusted (here)")
     t.expect("Do not trust")
     t.send(UP + ENTER)
-    t.expect("Ask bd to work on this project")
+    t.chat_frame("Restart bd", "Ask bd to work on this project")
     t.close()
-    assert json.loads(store.read_text())[location(root)]["trusted"] is False
+    assert json.loads(store.read_text()) == {cwd: False}
     t.start(cwd)
     t.expect("Ask bd to work on this project")
     t.send("List the guides\r")
@@ -2651,8 +2651,8 @@ def skills_round(t):
     before_reload = len(t.transcript)
     t.send(b"/reload\r" + DOWN + ENTER)
     t.expect(trust)
-    t.expect(location(replacement.parent.parent))
-    t.expect("→ Skip for now")
+    t.expect(location(moved / "src"))
+    t.expect("→ Do not trust (this session only)")
     assert RELOADED.encode() not in t.transcript[before_reload:]
     t.send(ENTER)
     t.chat_frame(RELOADED, reloads=1)
@@ -2767,9 +2767,9 @@ def run(t):
         t.expect("→ /model")
         fcntl.flock(lock, fcntl.LOCK_UN)
         t.send(ENTER)
-        t.expect("Select model")
+        t.chat_frame("❯ Type to filter", "Ctrl+S default")
         t.send("openai/gpt-5.4-nano")
-        t.expect("→ openai/gpt-5.4-nano")
+        t.chat_frame("❯ openai/gpt-5.4-nano", "→   gpt-5.4-nano [openai]")
         fcntl.flock(lock, fcntl.LOCK_EX)
         t.send(CTRL_S)
         t.expect("Another bd is using ~/.bd")
@@ -2785,16 +2785,15 @@ def run(t):
     t.send("/settings\r")
     t.expect("→ Model")
     t.send(ENTER)
-    t.expect("Select model")
+    t.chat_frame("❯ Type to filter", "Ctrl+S default")
     t.send("openai/gpt-5.4")
-    t.expect("→ openai/gpt-5.4 ·")
+    t.chat_frame("❯ openai/gpt-5.4", "→   gpt-5.4 [openai]")
     t.send(CTRL_S)
-    t.chat_frame("gpt-5.4  ·  Thinking:")
+    t.chat_frame("gpt-5.4  ·  Thinking:", "Ask bd to work")
     t.send("/model\r")
-    selected = t.highlight("openai/gpt-5.4")
-    assert "current" in selected and "default" in selected
+    t.chat_frame("→ ✓ gpt-5.4 [openai] · default", "❯ Type to filter", "openai · gpt-5.4  ·  Thinking:")
     t.send(DOWN + ESC)
-    t.expect("gpt-5.4  ·  Thinking:")
+    t.chat_frame("gpt-5.4  ·  Thinking:", "Ask bd to work")
     t.close()
     home = t.root / "home" / ".bd"
     assert home.stat().st_mode & 0o777 == 0o700
@@ -2841,7 +2840,7 @@ def run(t):
     range_round(t, log)
     (home / "trust.json").touch(mode=0o600)
     (home / "trust.json").write_text("{}\n")
-    for name, content in (("mcp", '{"mcpServers":{}}'), ("mcp-auth", "[]"), ("mcp-trust", "{}")):
+    for name, content in (("mcp", '{"mcpServers":{}}'), ("mcp-auth", "[]"), ("mcp-trust", "{}"), ("project-trust", "{}")):
         path = home / f"{name}.json"
         path.touch(mode=0o600)
         path.write_text(content)
@@ -2886,7 +2885,7 @@ def run(t):
     history = json.loads(t.request()[1])["input"]
     assert history[:-1] == req["input"] + tool_items([item], ["Exit status: 0\n"]), history[len(req["input"]):]
     assert user_texts(history[-1:]) == ["change"]
-    for name in ("alias/auth.json", "alias-file", "alias-trust", "alias-mcp", "alias-mcp-auth", "alias-mcp-trust"):
+    for name in ("alias/auth.json", "alias-file", "alias-trust", "alias-mcp", "alias-mcp-auth", "alias-mcp-trust", "alias-project-trust"):
         t.respond(result(call("read", name, path=name)))
         _, data = t.request()
         assert "sk-dummy-private" not in data
@@ -3753,7 +3752,7 @@ def mcp_untrusted(t):
         folder = t.root / project / ".bd"
         folder.mkdir()
         (folder / "mcp.json").write_text(json.dumps(settings))
-    t.start("/mock/project", "--trust-project-skills", "-p", "Current session")
+    t.start("/mock/project", "-p", "Current session")
     _, tools = mcp_request(t)
     assert list(tools) == MAIN_TOOLS
     t.respond(result(message("Current reply")))
@@ -3774,14 +3773,177 @@ def mcp_untrusted(t):
     assert not (t.root / "started").exists() and (t.root / "curl-count").read_bytes() == b"xxx"
 
 
+def project_trust_round(t):
+    mcp_settings(t)
+    personal = t.root / "home/.bd/mcp.json"
+    local = t.root / "project/.bd/mcp.json"
+    local.parent.mkdir()
+    local.write_bytes(personal.read_bytes())
+    personal.write_text('{"mcpServers":{}}')
+    skill = t.root / "project/.agents/skills/guide/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\ndescription: Project guide\n---\nBody\n")
+    log = t.root / "mcp.jsonl"
+    trust = personal.with_name("project-trust.json")
+    t.start()
+    t.expect("Trust project folder?")
+    t.expect("MCP can run programs")
+    assert not log.exists() and not trust.exists()
+    t.send(DOWN * 2 + ENTER)
+    t.chat_frame("/login to sign in")
+    t.send("/mcp\r")
+    t.expect("3 tools")
+    t.send(ESC)
+    t.chat_frame("/login to sign in")
+    assert log.exists() and trust.stat().st_mode & 0o7777 == 0o600
+    assert json.loads(trust.read_bytes()) == {"/mock/project": True}
+    t.send("/trust\r")
+    t.expect("Saved decision: trusted (here)")
+    t.expect("Current session: trusted")
+    t.send(UP + ENTER)
+    t.chat_frame("Restart bd")
+    local.write_bytes(local.read_bytes() + b"\n")
+    t.send("/reload\r")
+    t.chat_frame(RELOADED)
+    t.send("/mcp\r")
+    t.expect("3 tools")
+    t.send(ESC)
+    t.chat_frame(RELOADED)
+    t.close()
+    assert json.loads(trust.read_bytes()) == {"/mock/project": False}
+    log.unlink()
+    t.start()
+    t.chat_frame("/login to sign in")
+    t.send("/mcp\r")
+    t.chat_frame("No MCP servers.")
+    t.send("/trust\r")
+    t.expect("Current session: untrusted")
+    t.send(DOWN * 2 + ENTER)
+    t.chat_frame("Restart bd")
+    t.close()
+    assert not log.exists() and json.loads(trust.read_bytes()) == {"/mock": True}
+    saved = trust.read_bytes()
+    t.start("/mock/project", "--no-approve", "-p", "/reload")
+    t.chat_frame(RELOADED)
+    t.send("/mcp\r")
+    t.chat_frame("No MCP servers.")
+    t.send("/trust\r")
+    t.expect("inherited from /mock")
+    t.expect("Current session: untrusted")
+    t.send(ESC)
+    t.chat_frame(RELOADED)
+    t.close()
+    assert not log.exists() and trust.read_bytes() == saved
+    t.start("/mock/project", "--approve", "--no-mcp")
+    t.chat_frame("/login to sign in")
+    t.send("/mcp\r")
+    t.chat_frame("MCP disabled by --no-mcp.")
+    t.send("/reload\r")
+    t.chat_frame(RELOADED)
+    t.close()
+    assert not log.exists() and trust.read_bytes() == saved
+    t.start()
+    t.chat_frame("/login to sign in")
+    t.send("/mcp\r")
+    t.expect("3 tools")
+    t.send(ESC)
+    t.chat_frame("/login to sign in")
+    t.close()
+    assert log.exists() and trust.read_bytes() == saved
+
+
+def concurrent_project_trust_round(t):
+    other = Terminal(t.root)
+    trust = t.root / "home/.bd/project-trust.json"
+    try:
+        for term, cwd in [(t, "/mock/project"), (other, "/mock/parent")]:
+            term.start(cwd)
+            term.chat_frame("/login to sign in")
+            term.send("/trust\r")
+            term.expect("Saved decision: none")
+        other.send(DOWN + ENTER)
+        other.chat_frame("Restart bd")
+        other.close()
+        t.send(UP + ENTER)
+        t.chat_frame("Restart bd")
+        t.close()
+        assert json.loads(trust.read_bytes()) == {"/mock/parent": True, "/mock/project": False}
+    finally:
+        other.cleanup()
+
+
+def empty_project_trust_round(t):
+    settings = t.root / "home/.bd/settings.json"
+    settings.parent.mkdir(mode=0o700, exist_ok=True)
+    settings.touch(mode=0o600)
+    settings.write_text('{"defaultProjectTrust":"never"}')
+    trust = settings.with_name("project-trust.json")
+    local = t.root / "project/.bd/mcp.json"
+    local.parent.mkdir()
+    fixture = '{"mcpServers":{"fixture":{"command":"fake","enabled":false}}}'
+    for args, allowed in [(("-a",), True), (("-na",), False), ((), False)]:
+        if not args:
+            trust.touch(mode=0o600)
+            trust.write_text('{"/mock":false}')
+        t.start("/mock/project", *args)
+        t.chat_frame("/login to sign in")
+        local.write_text(fixture)
+        t.send("/reload\r")
+        t.chat_frame(RELOADED)
+        t.send("/mcp\r")
+        if allowed:
+            t.expect("fixture")
+            t.send(ESC)
+            t.chat_frame(RELOADED)
+        else:
+            t.chat_frame("No MCP servers.")
+        t.close()
+        local.unlink()
+        if not args:
+            assert json.loads(trust.read_bytes()) == {"/mock": False}
+            trust.unlink()
+        assert not trust.exists()
+    t.start()
+    t.chat_frame("/login to sign in")
+    t.send("/reload\r")
+    t.chat_frame(RELOADED)
+    assert not trust.exists()
+    local.write_text("{")
+    t.send("/reload\r")
+    t.chat_frame("Cannot reload MCP settings")
+    assert not trust.exists()
+    local.unlink()
+    skill = t.root / "project/.agents/skills/guide/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\ndescription: Project guide\n---\nBody\n")
+    t.send("/reload\r")
+    t.chat_frame("Saved project trust after reload.")
+    t.close()
+    assert json.loads(trust.read_bytes()) == {"/mock/project": True}
+    local.write_text(fixture)
+    t.start("/mock/project", "mcp", "list", "--json", stdin=subprocess.DEVNULL)
+    assert [entry["name"] for entry in json.loads(t.expect("\n"))["servers"]] == ["fixture"]
+    assert t.proc.wait(timeout=4) == 0
+    trust.unlink()
+    settings.write_text('{"defaultProjectTrust":"always"}')
+    t.start("/mock/project", "mcp", "list", "--json", stdin=subprocess.DEVNULL)
+    assert json.loads(t.expect("\n"))["servers"] == []
+    assert t.proc.wait(timeout=4) == 0
+    for args in [("mcp", "trust"), ("mcp", "untrust"), ("--trust-project-skills",),
+                 ("-na", "mcp", "list", "--json"), ("--approve", "mcp", "list")]:
+        t.start("/mock/project", *args, stdin=subprocess.DEVNULL)
+        t.expect("Use ")
+        assert t.proc.wait(timeout=4) == 2 and not trust.exists()
+
+
 def mcp_initial_review(t):
     mcp_settings(t)
     skill = t.root / "project/.agents/skills/guide/SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("---\nname: guide\ndescription: Project guide\n---\nBody\n")
     t.start()
-    t.expect("Trust project skills?")
-    t.expect("Skip for now")
+    t.expect("Trust project folder?")
+    t.expect("Do not trust (this session only)")
     deadline = time.monotonic() + 0.5
     while time.monotonic() < deadline:
         t.read(0.05)
@@ -4337,6 +4499,9 @@ def default_smoke():
     smoke(skills_round)
     smoke(mounted_skills_round)
     smoke(mcp_untrusted)
+    smoke(project_trust_round)
+    smoke(concurrent_project_trust_round)
+    smoke(empty_project_trust_round)
     smoke(mcp_initial_review)
     smoke(mcp_malformed_content)
     smoke(mcp_reconnect_error)

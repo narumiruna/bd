@@ -38,13 +38,21 @@ priv fn mcp_enabled(state: McpState) -> bool {
 }
 
 priv fn mcp_app_pin(app: App) -> McpPin {
-    mcp_pin(app.config_path, app.cwd, app.mcp.settings.revision)
+    let cwd = if app.trust_cwd.is_empty() || app.trust_cwd == app.cwd { app.cwd.clone() } else { "" }
+    mcp_pin(app.config_path, cwd, app.mcp.settings.revision)
 }
 
 priv fn mcp_current(app: App) -> bool needs { std.sys.Fs } {
-    if app.mcp.disabled || (try check_config(app)).is_err() { return false }
-    let revision = mcp_revision(app.dir, app.cwd) ?? return false
+    if app.mcp.disabled || (try check_config(app)).is_err() || (!app.trust_cwd.is_empty() && app.trust_cwd != app.cwd) { return false }
+    let revision = mcp_revision(app.dir, app.cwd, app.mcp.settings.revision.policy) ?? return false
     revision == app.mcp.settings.revision
+}
+
+priv fn start_project_mcp(mut app: App) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if app.mcp.disabled || app.cwd.is_empty() { return }
+    let settings = app.mcp.pending.take() ?? (mcp_load(app.dir, app.cwd, .Some(app.project_trusted && !app.save_on_reload)) ??
+        McpSettings { warning: "Cannot load MCP. Check mcp.json and file permissions." })
+    mcp_start(mut app, move settings)
 }
 
 priv fn mcp_start(mut app: App, move settings: McpSettings) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -66,8 +74,8 @@ priv fn mcp_discovery(mut app: App) -> Vec<McpLink> needs { std.sys.Clock } {
 priv fn mcp_validate_reload(mut app: App) needs { std.sys.Fs, std.sys.Env } {
     if app.mcp.disabled { return }
     refresh_project_location(mut app)
-    if app.cwd.is_empty() { return }
-    let next = mcp_load(app.dir, app.cwd) catch {
+    if app.cwd.is_empty() || (!app.trust_cwd.is_empty() && app.trust_cwd != app.cwd) { return }
+    let next = mcp_load(app.dir, app.cwd, .Some(app.project_trusted)) catch {
         e => {
             app.lifecycle = .Running
             line(mut app, "  ! ", "Cannot reload MCP settings ($e). Check mcp.json and file permissions. Settings unchanged.")

@@ -33,7 +33,7 @@ Start `bd` in the project you want to work on:
 bd
 ```
 
-1. If **Trust project skills?** appears, press **Enter** to skip. If you trust the listed [Agent Skills](docs/bd.md#agent-skills) sources, choose **Trust (this run only)** or **Trust (remember)**. Use `/trust` to change a saved decision.
+1. If **Trust project folder?** appears, review the folder or press **Esc** to skip [project skills and MCP servers](docs/bd.md#project-trust) for this run. Trust also covers future changes and subfolders. Use `bd --no-approve` to skip both even in a trusted folder. This does not restrict Bash.
 2. Enter `/login`, choose a method, then search for a provider. Use [account sign-in](docs/provider-login.md) for OpenAI Codex or OpenRouter, or enter a [key or token](docs/ai.md#provider-credentials) in the hidden field. For a local router, use [`/login llama.cpp`](docs/bd.md#local-models-with-llamacpp). Requests can incur charges.
 3. Check the selected model. The first chat login normally picks a default. To [choose another model](docs/bd.md#switch-models), press **Ctrl+L** or enter `/model`. Choose one that supports tools. **Enter** changes this conversation; **Ctrl+S** also saves the startup default.
 4. Try a task in your project:

@@ -108,35 +108,51 @@ Agent messages do not grant user authorization. Only the message and its source 
 
 Each agent has its own journal. `/new`, `/resume`, `/tree` and `/fork` affect only the selected conversation. The resume picker excludes conversations already open in another tab. Restarting restores one journal at a time, not the team or pending work. Wait for all agents to finish before changing shared settings, using the external editor or quitting. To replace or remove a login, wait for all tabs using that provider to finish. You do not have to close them.
 
+## Project trust
+
+By default, `bd` asks **Trust project folder?** once for the directory where you start it. This one choice controls both [project skills](#agent-skills) and [project MCP settings](#configuration-and-trust). Skills can influence edits and commands. MCP can start programs, use environment variables and contact the network before you send a message.
+
+**Review the folder before trusting it.** Trust covers new and changed resources, including a different checkout at the same path. Like [Pi's project trust](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/security.md#understand-project-trust), this controls what loads, [not what tools can do](#what-bd-can-access).
+
+| Startup choice | Effect |
+| --- | --- |
+| **Do not trust (this session only)** (default), Esc or Ctrl+C | Skip both project resources for this run. Save nothing. |
+| **Trust (this session only)** | Load both for this run. Save nothing. |
+| **Trust** or **Do not trust** | Use and remember that decision for this folder and its descendants. |
+| **Trust parent folder** | Trust the displayed parent, including sibling projects. Remove the current folder's exception. Keep other explicit decisions. |
+
+Use **Next page** if the folder and warnings span several screens. A bare `.bd` directory does not cause a prompt. `bd` checks for `.bd/mcp.json` here and `.agents/skills/` here or in an ancestor, excluding personal resources. It can ask about an ancestor above the Git root even though it does not index that source.
+
+When project resources exist, the first applicable rule wins:
+
+1. **Command line.** Use `--no-approve` (`-na`) to skip project resources or `--approve` (`-a`) to load them for one run. Use only one, before session or prompt arguments. These flags do not save a decision. Personal skills and servers still load. `--no-mcp` disables **all** MCP servers even with `--approve`.
+2. **Saved decision.** `bd` starts at the actual working directory and checks each parent up to the filesystem root. The closest decision wins, even across Git boundaries. For example, if you trust `/work` and deny `/work/demo`, `/work/demo/src` is denied and `/work/app` is trusted.
+3. **User default.** Choose **/settings → Default project trust** or set `defaultProjectTrust` in `~/.bd/settings.json`. Use `"ask"` (default), `"never"` (skip) or `"always"` (load). **Always trust can start programs from unfamiliar projects without asking.** With `"ask"`, `-p` and `--prompt` skip undecided resources.
+
+Use `/trust` while idle to see the saved decision, where it came from and the current session's status. You can save a different decision even when you used a command-line override. **Restart bd for the change to take effect.** Neither `/reload` nor starting a new conversation changes an existing folder decision. To stop using an active server immediately, exit `bd`.
+
+**Empty-folder exception:** When no protected resources, saved decision or CLI override exist at startup, the session starts trusted. If you later add resources, a successful interactive `/reload` can load them and save trust, even with the default set to `"never"`. It does not overwrite a saved decision. Use `bd --no-approve` to prevent this.
+
+### Migration from separate approvals
+
+`bd` saves canonical directory paths and decisions in `~/.bd/project-trust.json` (mode `0600`). Until the first save, it reads the old `trust.json` and `mcp-trust.json` in `~/.bd`. **Old approvals do not grant folder trust.** Old denials apply to both resources and descendants of the folder containing `.agents/skills` or `.bd/mcp.json`. The first save includes these denials. It leaves the old files unchanged. Older versions do not see new denials.
+
+- Replace `bd mcp trust`, `bd mcp untrust` and `/trust mcp` with `/trust`, then restart.
+- Replace `--trust-project-skills` with `--approve --no-mcp` to load project skills **without any MCP servers**, including personal ones.
+- If a trust file is invalid or unsafe, `bd` reports the problem instead of treating it as a missing decision. Fix the file before relying on saved trust. `bd` never uses Pi's trust files.
+
 ## Agent Skills
 
-`bd` reads the same directory-based `SKILL.md` files as Pi from `.agents/skills/`. No Pi installation is required. For example, start `bd` in this checkout and choose **Trust (this run only)**. After signing in:
+`bd` reads the same directory-based `SKILL.md` files as Pi from `.agents/skills/`. No Pi installation is required. For example, start `bd` in this checkout and choose **Trust (this session only)**. After signing in:
 
 1. Ask “How do I run the Blood workspace tests?” The model sees the names, descriptions and absolute paths of the available skills. It can use `read` to load a matching skill and its references. The first request does not include their bodies.
 2. To select the skill yourself, type `/skill:`, use the arrow keys and Tab to complete a name, then enter a request such as `/skill:blood-cookbook Explain how to run the workspace tests`. Enter sends the instructions without the frontmatter, followed by your request, as one user message. During a task, Enter steers and Alt+Enter queues a follow-up. `bd` verifies and expands the skill when it accepts the command, not when it later sends the message. A space, tab or line break (including CRLF) separates the name from the request. The command line and the editor preserve trailing spaces and line breaks in skill arguments. You can omit the request. The transcript and ↑ show the original command. If the skill is no longer available, Enter reports an unknown skill. Edit the recalled name to see suggestions again.
 
-**Sources and trust.** Inside a Git repository, bd looks for `.agents/skills/` in the starting directory and each parent through the nearest `.git` directory or worktree file. Outside Git, it checks only the starting directory. It asks before indexing project sources without a saved decision. Review unfamiliar instructions and supporting files first. If the paths span several screens, select **Next sources** to review each page.
-
-| Choice | Effect on the listed sources |
-| --- | --- |
-| **Skip for now** (default), Esc or Ctrl+C | Skip this scan. Ask again on `/reload` or the next launch. |
-| **Trust (this run only)** | Load until you exit `bd`. Do not save the decision. |
-| **Trust (remember)** | Load now and on future launches. |
-| **Do not trust (remember)** | Skip now and on future launches without asking. |
-
-`bd` saves persistent choices in `~/.bd/trust.json` (mode `0600`). The `read`, `write` and `edit` tools cannot access this file, even through a bind mount in the project. Each entry identifies one listed `.agents/skills` directory by its absolute path, device and inode. Starting in another subdirectory of the same checkout can reuse the same source. Trust does not extend to other sources. Changes to files inside an allowed source do not require another approval.
-
-Use `/trust` while idle to review **all** project sources from the last scan. **Trust**, **Do not trust** and **Forget decision** apply to all listed sources immediately. Forgetting skips those sources until the next scan, when `bd` asks again. Esc or Ctrl+C cancels without changes. Changing trust does not remove content already in the conversation. If the file is invalid or unsafe, `bd` warns you and does not use or overwrite it.
+**Sources and trust.** Inside a Git repository, `bd` looks for `.agents/skills/` in the starting directory and each parent through the nearest `.git` directory or worktree file. Outside Git, it checks each parent up to the filesystem root. [Project trust](#project-trust) determines whether it indexes these sources.
 
 Personal skills in `~/.agents/skills/` load without a prompt unless the same directory is also a project source. Nested sources have separate access boundaries. An enclosing skill cannot traverse the project's `.agents/` directory, including case variants. An enclosing source cannot grant access to a project source that appears during confirmation, is skipped, or is replaced on disk. A skipped directory stays excluded from enclosing sources even after a rename or reload. On Linux this check also covers a checkout accessed through a bind mount. bd does not use Pi's private directories, packages or trust settings.
 
-`-p` and `--prompt` use saved decisions and skip undecided sources without waiting for input. To allow all current project sources for one process, even those marked **Do not trust**, put the flag first. This does not change `trust.json`:
-
-```sh
-bd --trust-project-skills -p "/skill:blood-cookbook Explain the tests"
-```
-
-Within each source, bd searches recursively and sorts the relative paths of `SKILL.md` files, including the `/` separators. The nearest project wins, then its parents, then personal skills. On a name collision, bd keeps the first valid skill and reports both paths. Run `/reload` while idle to rescan and reread saved decisions. A process-only grant remains active for the same directory. If the working directory moved, bd uses its current location. If bd cannot verify that location, it disables skills. A new path or a different directory identity needs a separate decision. If settings validation fails, neither the settings nor the index changes. Resuming a conversation uses the current index and does not replay old commands.
+Within each source, `bd` searches recursively and sorts the relative paths of `SKILL.md` files, including the `/` separators. The nearest project wins, then its parents, then personal skills. On a name collision, bd keeps the first valid skill and reports both paths. Run `/reload` while idle to rescan. If the working directory moved, bd determines trust at the new path. If it cannot verify that location, it disables skills. If settings validation fails, neither the settings nor the index changes. Resuming a conversation uses the current index and does not replay old commands.
 
 **Create a skill.** For example, save this as `~/.agents/skills/check-docs/SKILL.md`:
 
@@ -167,7 +183,7 @@ Replies start at the left edge. A short line follows each heading when space per
 
 `bd` highlights fenced code as replies stream in, when they finish and when you reopen a conversation. In `diff` and `patch` blocks, added lines appear green and removed lines appear red. The `+` and `-` markers stay visible. Other supported languages include Blood, Python, JavaScript, TypeScript, Rust, Shell, JSON and SQL. If the language is missing or unknown, `bd` shows plain code. Previews over 64 KiB wait for the completed reply before highlighting. Highlighting does not change saved messages or tool output.
 
-Type `/` to see commands. The highlight covers the selected command and its description. In `/settings`, current values line up in a separate column.
+Type `/` to see commands and skills **below** the input box, above the footer. The cursor stays in the input. The highlight covers the selected command and its description. In `/settings`, current values line up in a separate column.
 
 The footer shows the actions available now. At an empty idle prompt, look for `/help` and `Ctrl+D exit`. Start typing to see the clear shortcut. While a task runs, `Esc stop` replaces the exit hint. If a menu is open, Esc closes it first. Ctrl+D at an empty prompt during a task shows `Wait or stop to exit`. It does not schedule an exit. In narrow windows, shortcuts take priority over model details.
 
@@ -186,7 +202,7 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 
 ## First session
 
-1. If **Trust project skills?** appears, press Enter to **Skip for now** or review the [skill sources and trust options](#agent-skills). Wait for the chat prompt.
+1. If the [project trust prompt](#project-trust) appears, review the folder or press Esc to skip project resources for this session. Wait for the chat prompt.
 2. Enter `/login`. Choose a method, then type to filter providers by name, ID or method. Each row shows whether a login is configured. Move with ↑/↓, confirm with Enter or go back with Esc.
    - **Sign in with an account** supports **OpenAI Codex** and **OpenRouter**. Open the URL, sign in and paste the **full localhost redirect URL** into the hidden field. Copy it even if the browser cannot load the page. There is no callback server. See [account requirements](provider-login.md).
    - **Sign in with an API key** accepts [provider keys and manual tokens](ai.md#provider-credentials), including Copilot and Google AI Ultra tokens. `openai` takes an API key; `openai-codex` is separate. For a local router, see [llama.cpp](#local-models-with-llamacpp).
@@ -206,7 +222,9 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 
 Switching models does not send a request or clear the conversation. **The next request can share earlier messages, tool results and images with the new provider.** Use `/new` first if you don't want to share that history. If the conversation contains images, choose a model with image input or start a new conversation.
 
-Use `/model`, **Ctrl+L** or **/settings → Model** to browse chat models from configured providers, even after signing out of the current one. Type words from the provider, model ID or display name. Backspace deletes a character; Ctrl+U clears the filter. The list marks the current model and the startup default. Image generation and classification are [library operations](ai.md#choose-a-model). You can save a TypeSafe key, but TypeSafe has no chat models.
+Use `/model`, **Ctrl+L** or **/settings → Model** to browse chat models from configured providers, even after signing out of the current one. The picker replaces the chat input. Type words from the provider, model ID or display name in its search field. Use ←/→, Backspace and Delete to edit, or Ctrl+U to clear. Use ↑/↓ to browse and PgUp/PgDn to move a page.
+
+**→** and the model details follow the highlighted row. **✓** marks the model in use. **default** marks the startup model. Browsing does not change either one. The status line below the picker shows the active conversation. Esc or Ctrl+C cancels and restores your draft and cursor. Image generation and classification are [library operations](ai.md#choose-a-model). You can save a TypeSafe key, but TypeSafe has no chat models.
 
 - **Enter** or a direct `/model` command changes only the current conversation. **Ctrl+S** in the picker also saves the startup model, not the thinking level. Esc cancels.
 - Use a full `provider/model` ID or a unique model ID. Full IDs take priority. An exact spelling wins over case-insensitive matches. Keep any slashes inside the ID, as in `/model openrouter/openai/gpt-oss-120b`. In `/model @cf/openai/gpt-oss-120b`, `@cf` is part of the ID, not a file search. An ambiguous or missing match opens the picker with your query. If a known full ID is unavailable, bd does not automatically select another provider with that ID as a model name.
@@ -372,6 +390,8 @@ If the request ultimately fails or you cancel it, `bd` shows which queued prompt
 
 **Bash calls from the model do not ask for your confirmation. They run without a sandbox in both modes.** The [chat shortcuts `!` and `!!`](#run-bash-from-chat) require confirmation. A command can read credentials, access the network, or change files outside the starting directory with your permissions. Project file changes also run automatically.
 
+Files and command output can contain instructions that mislead the model, even if you decline [project trust](#project-trust). For untrusted work, run the entire `bd` process in an isolated container or virtual machine. Expose only the files, credentials and network services the task requires. Review changes before using them elsewhere.
+
 At startup, `bd` shows the active mode. While idle, use **/settings → Approval** to select one:
 
 1. **YOLO (default)** runs each valid Bash call immediately. This also applies when upgrading from a version that prompted for each command.
@@ -436,9 +456,11 @@ Each of up to 32 servers needs a name of 1–128 ASCII letters, digits, undersco
 
 The optional `type` must match: `stdio`, `http` or `streamable-http`. Set `enabled: false` to prevent connection. The optional `timeout` is an idle limit in seconds (1–86400, default 60). Only `env` and `headers` values expand `${NAME}`. `bd` resolves variables for enabled servers only. Missing or empty variables and `!command` values are errors. If enabling a server in `/mcp` would make the configuration invalid, `bd` keeps the previous settings. A bad server entry does not authorize another server in its place.
 
-A project's `.bd/mcp.json` requires a **separate** approval. Review the file in the directory where you start `bd`, including executable paths, network destinations and variable references. Run `bd mcp trust` there only if you approve them. Use `bd mcp untrust` to revoke access. Neither `-p` nor `--trust-project-skills` approves MCP. The private `~/.bd/mcp-trust.json` binds approval to the project, directory, file and contents. Review and approve external changes again.
+Review `.bd/mcp.json` in the directory where you start `bd`, including executable paths, network destinations and variable references. [Folder trust](#project-trust) covers future edits. A changed file blocks calls that rely on the previous configuration. Use `/reload` to validate and connect with the new settings; you will not be asked to approve each change.
 
-A project entry with its own transport replaces the personal entry of the same name. An entry with only `enabled`, `exposure` or `toolExposure` overrides those fields. A supplied `toolExposure` replaces the whole map. The menu edits the effective source. When it edits an approved project file, it retains approval only for that exact update.
+The standalone commands `bd mcp list`, `bd mcp login` and `bd mcp logout` load project settings **only with a saved folder approval**, including an inherited one. They never prompt for trust or apply `defaultProjectTrust`. Do not put `--approve` or `--no-approve` before `mcp`.
+
+A project entry with its own transport replaces the personal entry of the same name. An entry with only `enabled`, `exposure` or `toolExposure` overrides those fields. A supplied `toolExposure` replaces the whole map. The menu edits the effective source without changing folder trust.
 
 ### Choose which tools writers can use
 
@@ -467,7 +489,7 @@ This flow requires OAuth with PKCE S256 and a public client. For an existing reg
 
 `~/.bd/mcp-auth.json` contains **plaintext tokens** bound to the server name and URL. This login is separate from the model login. Signing in again or signing out invalidates outstanding calls and hides cached tool definitions from the previous login. If access changes while a request is queued for retry, `bd` stops the retry. This does not erase earlier conversation history. A failed or interrupted refresh can require a new login. `bd mcp logout NAME` removes the local login. It does not revoke the grant at the service.
 
-The project file tools block access to `~/.bd/mcp.json`, `~/.bd/mcp-trust.json` and `~/.bd/mcp-auth.json`, even if a file is mounted separately in the project. This restriction does not apply to Bash or local servers.
+The project file tools block access to `~/.bd/mcp.json`, `~/.bd/mcp-auth.json` and all three [trust files](#migration-from-separate-approvals), even if a file is mounted separately in the project. This restriction does not apply to Bash or local servers.
 
 ### Results and interruptions
 
@@ -578,7 +600,7 @@ After a successful handoff, new requests use the fixed instructions, one summary
 }
 ```
 
-The same file stores `approval` (`"yolo"` or `"auto"`) and `debug` (`true` or `false`). Missing approval defaults to `"yolo"`. An invalid setting stops startup. You can set approval before signing in. If a save fails, check the error and retry before relying on the new default.
+The same file stores [`defaultProjectTrust`](#project-trust), `approval` (`"yolo"` or `"auto"`) and `debug` (`true` or `false`). Missing approval defaults to `"yolo"`. An invalid setting stops startup. You can set approval before signing in. If a save fails, check the error and retry before relying on the new default.
 
 The optional `markdown` object in `~/.bd/settings.json` controls [math and diagrams](#math-and-diagrams). Its defaults are `{"mermaid":"streaming","latex":true}`. `mermaid` accepts `"streaming"`, `"final"` or `"off"`. `latex` accepts `true` or `false`. Use `/reload` after editing the file.
 
@@ -621,7 +643,7 @@ legacy_home=$(mktemp -d "$HOME/bd-legacy.XXXXXXXX") &&
   uv run --no-project scripts/bd-export-legacy.py "$HOME/.bd" "$legacy_home/.bd"
 ```
 
-After a successful export, start the older binary with `HOME="$legacy_home" /path/to/older/bd`. Sign in again and check the model before resuming. The copy keeps compatible settings, branches and tool history, but omits credentials, trust decisions, keybindings, per-model defaults, model lists, unsupported thinking levels, the llama.cpp startup selection and new journal metadata, including the project path and MCP tool selections. It does not copy MCP configuration. In older versions with project filters, use **All** to find exported conversations. Treat the copy as private plaintext. The original files remain unchanged.
+After a successful export, start the older binary with `HOME="$legacy_home" /path/to/older/bd`. Sign in again and check the model before resuming. The copy keeps compatible settings, branches and tool history, but omits credentials, trust decisions, `defaultProjectTrust`, keybindings, per-model defaults, model lists, unsupported thinking levels, the llama.cpp startup selection and new journal metadata, including the project path and MCP tool selections. It does not copy MCP configuration. In older versions with project filters, use **All** to find exported conversations. Treat the copy as private plaintext. The original files remain unchanged.
 
 ## Debug logging
 

@@ -116,7 +116,7 @@ class LegacyExport(unittest.TestCase):
             self.assertIn("line 4", self.export(fails=True))
 
     def test_no_credentials_or_other_files_even_without_settings(self):
-        for name in ("auth.json", "trust.json", "mcp.json", "mcp-auth.json", "mcp-trust.json",
+        for name in ("auth.json", "trust.json", "project-trust.json", "mcp.json", "mcp-auth.json", "mcp-trust.json",
                      "debug.log", "keybindings.json", "extra.jsonl"):
             write(self.src / name, {"refresh": "fake-secret"})
         (self.src / "logs").mkdir()
@@ -134,7 +134,8 @@ class LegacyExport(unittest.TestCase):
             path = self.home / level
             self.export(destination=path)
             self.assertEqual(json.loads((path / "settings.json").read_bytes()), {"approval": "auto"})
-        for i, prefs in enumerate(({"thinking": "off"}, {"enabled_models": ["openai/test"]}, {"provider": "llama.cpp", "model": "local"})):
+        for i, prefs in enumerate(({"thinking": "off"}, {"enabled_models": ["openai/test"]}, {"defaultProjectTrust": "never"},
+                         {"provider": "llama.cpp", "model": "local"})):
             write(self.settings, prefs)
             path = self.home / str(i)
             self.export(destination=path)
@@ -142,6 +143,7 @@ class LegacyExport(unittest.TestCase):
 
     def test_reject_bad_settings_without_exposing_data(self):
         for prefs in ({}, {"debug": 1}, {"compaction_threshold": True}, {"approval": "invalid"}, {"thinking": "new"},
+                      {"defaultProjectTrust": "sometimes"}, {"defaultProjectTrust": None},
                       {"provider": "typesafe", "model": "x"}, {"debug": False, "token": "fake-secret"},
                       {"markdown": {"latex": "false"}}, b'{"approval":"auto","approval":"yolo"}', b'\xff'):
             with self.subTest(prefs=prefs):
