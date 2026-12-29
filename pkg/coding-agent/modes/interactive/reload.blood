@@ -30,7 +30,7 @@ priv fn bootstrap(dir: str, home: str, move settings: Settings, binding: Option<
 
 // Validate before leaving the worker scope. A failed reload must not cancel
 // an in-flight summary or replace the pinned skill directories.
-priv fn request_reload(mut app: App) needs { std.sys.Fs } {
+priv fn request_reload(mut app: App, explicit: bool) needs { std.sys.Fs } {
     if peers_busy(app) || app.chat.session.queued() > 0 || app.chat.session.pending_call(0).is_some() || app.chat.compact.waiting {
         app.chat.notice = BUSY_COMMAND.clone()
         return
@@ -51,15 +51,35 @@ priv fn request_reload(mut app: App) needs { std.sys.Fs } {
         invalidate_compaction(mut app)
         return line(mut app, "  ! ", storage_message(.LoginChanged))
     }
-    app.lifecycle = .Reload { settings: move next, keys }
+    app.lifecycle = .Reload { settings: move next, keys, explicit, previous: app.trust.clone() }
+}
+
+priv fn cancel_reload(mut app: App, reason: str) {
+    if std.mem.replace(mut app.lifecycle, .Running) is .Reload { previous, .. } {
+        app.trust = move previous
+    }
+    app.mcp.pending = .None
+    line(mut app, "  ! ", "$reason Settings unchanged.")
+}
+
+priv fn validate_reload(mut app: App, ask: bool) needs { std.sys.Fs, std.sys.Env } {
+    refresh_project_location(mut app)
+    if app.trust.cwd != app.cwd {
+        decide_project(mut app, ask)
+        if trust_screen(app.chat.screen) {
+            app.review.reload = .Some(std.mem.replace(mut app.lifecycle, .Running))
+            return
+        }
+    }
+    mcp_validate_reload(mut app)
 }
 
 priv fn rebuild(mut app: App, mut pins: SkillPins, move cwd: str, ask: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    let .Reload { settings, keys } = std.mem.replace(mut app.lifecycle, .Running) else { return }
+    let .Reload { settings, keys, explicit, .. } = std.mem.replace(mut app.lifecycle, .Running) else { return }
     let next = bootstrap(app.dir, app.home, move settings, app.binding)
     let old = std.mem.replace(mut app, move next)
-    app.lifecycle = .ReviewingSkills
+    app.lifecycle = .Reloading { explicit }
     app.settings.provider = move old.settings.provider
     app.settings.model = move old.settings.model
     app.settings.thinking = old.settings.thinking
@@ -77,14 +97,17 @@ priv fn rebuild(mut app: App, mut pins: SkillPins, move cwd: str, ask: bool)
     for peer in mut app.peers { invalidate_chat(mut peer) }
     app.project_anchor = move old.project_anchor
     app.session_ids = move old.session_ids
-    app.skill_sources = move old.skill_sources
+    app.trust_override = old.trust_override
+    app.trust = move old.trust
+    app.mcp.disabled = old.mcp.disabled
+    if app.trust.cwd == cwd { app.mcp.pending = move old.mcp.pending }
     app.keys = move keys
     app.reported = old.reported
     if app.settings.debug && !old.settings.debug { log_event(mut app, .Enabled) }
-    initialize_project(mut app, mut pins, move cwd, false, ask)
+    initialize_project(mut app, mut pins, move cwd, ask)
 }
 
-priv fn initialize_project(mut app: App, mut pins: SkillPins, move cwd: str, trust: bool, ask: bool)
+priv fn initialize_project(mut app: App, mut pins: SkillPins, move cwd: str, ask: bool)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     app.cwd = move cwd
     app.codemode = app.dialect == .Script || codemode.host.available()
@@ -93,5 +116,5 @@ priv fn initialize_project(mut app: App, mut pins: SkillPins, move cwd: str, tru
     if !app.codemode {
         startup_notice(mut app, "CodeMode unavailable: the compiled Blood runner requires Linux and a working installation. Restart without --codemode blood for blood-script.")
     }
-    refresh_skills(mut app, mut pins, trust, ask)
+    refresh_skills(mut app, mut pins, ask)
 }

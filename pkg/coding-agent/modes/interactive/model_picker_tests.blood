@@ -35,6 +35,245 @@ test "model references prefer full IDs, preserve slashes and reject ambiguous ba
     assert app.picker.visible.len() == 3
 }
 
+test "model search edits a prefilled query without moving the selection on cursor keys" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        on_key(mut app, .Text("/model mini"))
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Models && app.chat.editor.text.is_empty() && app.picker.visible.len() > 1
+        on_key(mut app, .Down)
+        on_key(mut app, .Left)
+        let prefilled = plain_screen(frame(mut app, 110, 24))
+        assert prefilled.contains("❯ mini") && prefilled.ends_with("\x1b[6G\x1b[?25h") && app.menu.index == 1
+        on_key(mut app, .Right)
+        assert app.menu.index == 1 && frame(mut app, 110, 24).ends_with("\x1b[7G\x1b[?25h")
+        on_key(mut app, .Left)
+        on_key(mut app, .Paste("界中"))
+        let empty = plain_screen(frame(mut app, 42, 12))
+        assert empty.contains("❯ min界中i") && empty.ends_with("\x1b[10G\x1b[?25h")
+        assert empty.contains("No matches") && !empty.contains("Model Name:") && app.picker.visible.is_empty()
+        on_key(mut app, .Enter)
+        on_key(mut app, .Shortcut("Ctrl+S"))
+        assert app.chat.screen is .Models && app.settings == key_settings() && load_settings(app.dir)? == key_settings()
+        on_key(mut app, .Backspace)
+        on_key(mut app, .Left)
+        on_key(mut app, .Delete)
+        assert !app.picker.visible.is_empty() && plain_screen(frame(mut app, 42, 12)).contains("❯ mini")
+        on_key(mut app, .KillStart)
+        assert app.picker.visible == app.picker.order && plain_screen(frame(mut app, 42, 12)).contains("❯ Type to filter")
+        on_key(mut app, .Escape)
+        assert app.chat.editor.text.is_empty() && app.chat.sent.is_empty() && app.chat.session.history.len() == 1
+        on_key(mut app, .Text("/model gpt-5.4"))
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.settings.model == "gpt-5.4" && load_settings(app.dir)? == key_settings()
+    }
+}
+
+test "model search keeps pasted terms on one bounded row and ignores oversized edits" {
+    let app = sample_app()
+    app.picker = picker_fixture()?
+    show_models(mut app, .Models)
+    filter_models(mut app, .Paste("OpenAI\r\nmini"))
+    assert app.picker.visible == ["openai/gpt-5.4-mini"]
+    let view = plain_screen(frame(mut app, 42, 12))
+    assert view.contains("❯ OpenAI mini")
+    filter_models(mut app, .KillStart)
+    filter_models(mut app, .Paste(std.text.repeat("字", 85)))
+    filter_models(mut app, .Text("a"))
+    filter_models(mut app, .Text("b"))
+    filter_models(mut app, .Paste("cd"))
+    assert app.picker.query.text.len() == 256 && app.picker.query.text.ends_with("字a")
+    assert plain_screen(frame(mut app, 42, 12)).contains("字a\x1b[")
+}
+
+test "settings opens the scoped model picker and save changes only the default model" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        app.chat.scope = ["openai/gpt-5.4-mini", "openai/gpt-5.4"]
+        app.settings.thinking = .Some(.High)
+        submit(mut app, "/settings", false)
+        on_key(mut app, .Enter)
+        let view = plain_screen(frame(mut app, 110, 24))
+        assert app.chat.screen is .Models && view.contains("Scoped models") && view.contains("❯ Type to filter")
+        on_key(mut app, .Down)
+        on_key(mut app, .Shortcut("Ctrl+S"))
+        let saved = load_settings(app.dir)?
+        assert app.chat.screen is .Chat && app.settings.model == "gpt-5.4" && saved.model == app.settings.model
+        assert app.settings.thinking == .Some(.High) && saved.thinking.is_none()
+        assert app.chat.job.is_none() && app.chat.session.history.len() == 1
+    }
+}
+
+test "model paging uses the rendered page and shrinking the terminal keeps the selection" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.picker.rows = model_rows(ai.Provider.OpenAI.models())
+        app.picker.order = scoped_ids(app.picker.rows, [])
+        show_models(mut app, .Models)
+        let sizes: Vec<(u64, u64)> = [(110, 24), (42, 12), (38, 10)]
+        for size in sizes {
+            let (cols, rows) = size
+            let before = app.menu.index
+            let resized = plain_screen(frame(mut app, cols, rows))
+            assert app.menu.index == before && resized.contains("→ ") && resized.contains("Esc")
+            on_key(mut app, .Home)
+            let page = frame(mut app, cols, rows).split("[openai]").len() - 1
+            assert page > 0 && page < app.picker.visible.len()
+            on_key(mut app, .PageDown)
+            assert app.menu.index == page
+            let next = plain_screen(frame(mut app, cols, rows))
+            assert next.contains("(${page + 1}/${app.picker.visible.len()})")
+            on_key(mut app, .PageUp)
+            assert app.menu.index == 0
+            on_key(mut app, .WheelDown)
+            on_key(mut app, .WheelDown)
+            on_key(mut app, .WheelUp)
+            assert app.menu.index == 1
+        }
+    }
+}
+
+test "model identity and details use clipped single-line data, not menu labels" {
+    let app = sample_app()
+    let id = "openai/test"
+    let model = ModelRow { provider: "openai", model: "界\x1b[5J\nid", search: "", name: "Name\n\x1b[7J", efforts: [] }
+    for cells in 0..50 {
+        let item = plain_screen(model_item(model, true, true, true, cells))
+        assert std.text.str_width(item) <= cells && !item.contains("\x1b") && !item.contains("\n")
+    }
+    app.picker.rows.insert(id.clone(), move model)
+    app.picker.order = [id.clone()]
+    show_models(mut app, .Models)
+    app.menu.labels[0] = "wrong"
+    let view = plain_screen(frame(mut app, 110, 24))
+    assert view.contains("界␛[5J↵id [openai]") && view.contains("Model Name: Name↵␛[7J")
+    assert !view.contains("wrong") && !view.contains("\x1b[5J") && !view.contains("\x1b[7J")
+}
+
+test "hidden model results cannot change the session or its startup default" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        model_menu(mut app)
+        on_key(mut app, .Down)
+        let selected = app.menu.index
+        assert app.picker.visible[selected] != settings_id(app.settings)
+        for (cols, rows) in [(110u64, 1u64), (2, 12), (8, 2), (12, 2)] {
+            let _ = frame(mut app, cols, rows)
+            on_key(mut app, .Enter)
+            on_key(mut app, .Shortcut("Ctrl+S"))
+            assert app.chat.screen is .Models && app.menu.index == selected
+            assert app.settings == key_settings() && load_settings(app.dir)? == key_settings()
+        }
+        let _ = frame(mut app, 110, 24)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.settings.model != key_settings().model
+    }
+}
+
+test "compact picker results distinguish the providers of identical model IDs" {
+    let app = sample_app()
+    app.picker = picker_fixture()?
+    show_models(mut app, .Models)
+    filter_models(mut app, .Text("gpt-5.4"))
+    let view = plain_screen(frame(mut app, 15, 12))
+    assert view.contains("openai/") && view.contains("azure/")
+}
+
+test "clipped model rows preserve regional provider suffixes for the same model" {
+    let app = sample_app()
+    let rows = model_rows([
+        ai.Provider.QwenTokenPlanIndividual.model("deepseek-v4-pro")?
+        ai.Provider.QwenTokenPlanIndividualCn.model("deepseek-v4-pro")?
+    ])
+    let order = scoped_ids(rows, [])
+    app.picker = ModelPicker { rows, order }
+    show_models(mut app, .Models)
+    for (cols, height) in [(38u64, 10u64), (42, 12), (15, 12)] {
+        app.menu.apply(.Home)
+        let view = plain_screen(frame(mut app, cols, height))
+        app.menu.apply(.End)
+        view.push(plain_screen(frame(mut app, cols, height)))
+        assert view.contains("l-cn") && (view.contains("ual]") || view.contains("ual/"))
+    }
+    for cells in 7..30 {
+        let names = Set.new<str>()
+        for provider in ai.providers() { assert names.insert(model_fragment(provider.id(), cells)) }
+    }
+}
+
+test "compact selections distinguish models that share a provider and ID prefix" {
+    let app = sample_app()
+    let rows = model_rows([
+        ai.Provider.OpenAI.model("gpt-5.4-mini")?
+        ai.Provider.OpenAI.model("gpt-5.4-nano")?
+    ])
+    app.picker = ModelPicker { rows, order: ["openai/gpt-5.4-mini", "openai/gpt-5.4-nano"], saved: "openai/gpt-5.4" }
+    app.settings.model = "gpt-5.4"
+    show_models(mut app, .Models)
+    filter_models(mut app, .Text("gpt-5.4-"))
+    let first = plain_screen(frame(mut app, 23, 4))
+    app.menu.apply(.Down)
+    let second = plain_screen(frame(mut app, 23, 4))
+    assert first.contains("mini [openai]") && second.contains("nano [openai]") && first != second
+}
+
+test "identical clipped results require filtering or resizing before selecting or saving" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        app.chat.scope = ["openai/gpt-5.4-mini", "openai/gpt-5.4-nano"]
+        model_menu(mut app)
+        on_key(mut app, .Down)
+        let selected = app.menu.index
+        assert app.picker.visible[selected] != settings_id(app.settings)
+        let narrow = plain_screen(frame(mut app, 12, 4))
+        on_key(mut app, .Enter)
+        on_key(mut app, .Shortcut("Ctrl+S"))
+        assert app.chat.screen is .Models && narrow.contains("Resize")
+        assert app.settings == key_settings() && load_settings(app.dir)? == key_settings()
+        let _ = frame(mut app, 23, 4)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.settings.model == "gpt-5.4-nano"
+    }
+}
+
+test "tiny model pickers bound the search cursor and keep one choice above cancel" {
+    let app = sample_app()
+    app.picker = picker_fixture()?
+    show_models(mut app, .Models)
+    app.menu.apply(.End)
+    let selected = app.menu.index
+    for rows in 1..11 {
+        for cols in [1u64, 2, 3, 8, 12, 38] {
+            let view = plain_screen(frame(mut app, cols, rows))
+            assert app.menu.index == selected && view.contains("\x1b[2J") && view.ends_with("\x1b[?25h")
+            assert !view.contains("\r\n") && !view.contains("\x1b[J")
+            for part in view.split("\x1b[") {
+                if (try part.find("H")) is .Ok(end) && end > 0 {
+                    let position = part[..end].clone().split(";")
+                    let row = std.num.parse_u64(position[0])?
+                    assert row > 0 && row <= rows && std.text.str_width(part[end + 1..]) < cols
+                }
+                if part.ends_with("G") {
+                    let col = std.num.parse_u64(part[..part.len() - 1])?
+                    assert col > 0 && col <= cols
+                }
+            }
+            if cols >= 12 {
+                assert view.contains("❯ ")
+                if rows >= 2 { assert view.contains("→ ") && view.contains("Esc") }
+            }
+        }
+    }
+}
+
 test "an unavailable full reference cannot select a different provider's nested model ID" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
@@ -85,7 +324,7 @@ test "bare model IDs prefer a unique exact spelling across providers" {
 }
 
 test "model picker uses structured IDs, keeps selection local and checks the original provider binding" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
         let app = picker_app(home.path())?
@@ -93,16 +332,18 @@ test "model picker uses structured IDs, keeps selection local and checks the ori
         picker_select(mut app, true)
         assert app.chat.screen is .Models && app.menu.labels.is_empty() && app.settings == key_settings()
         filter_models(mut app, .KillStart)
-        assert app.menu.labels[app.menu.index].contains("current") && app.menu.labels[app.menu.index].contains("default")
+        assert plain_screen(frame(mut app, 110, 24)).contains("→ ✓ gpt-5.4-mini [openai] · default")
         for i in 0..app.picker.visible.len() {
             if app.picker.visible[i] == "openai/gpt-5.4" { app.menu.index = i; break }
         }
         app.menu.labels[app.menu.index] = "not an ID"
-        picker_select(mut app, false)
+        assert plain_screen(frame(mut app, 110, 24)).contains("→   gpt-5.4 [openai]")
+        on_key(mut app, .Enter)
         assert app.settings.model == "gpt-5.4" && load_settings(app.dir)? == key_settings()
         assert app.chat.screen is .Chat && app.chat.job.is_none() && app.chat.session.history.len() == 1
         model_menu(mut app)
-        assert app.menu.labels[app.menu.index].contains("current") && !app.menu.labels[app.menu.index].contains("default")
+        let view = plain_screen(frame(mut app, 110, 24))
+        assert view.contains("→ ✓ gpt-5.4 [openai]") && !view.contains("gpt-5.4 [openai] · default")
         picker_select(mut app, true)
         assert load_settings(app.dir)?.model == "gpt-5.4" && load_settings(app.dir)?.thinking.is_none()
         model_menu(mut app)

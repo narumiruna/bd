@@ -42,7 +42,7 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
             if busy { let _ = tick(mut app) }
             render(mut app, terminal)?
             // Input collected before a resize referred to the previous page.
-            if (app.chat.screen is .TrustSkills | .Mcp || confirming(app.chat.screen) || llama_confirming(app)) && events.contains(.Enter) { return .None }
+            if (trust_screen(app.chat.screen) || app.chat.screen is .Mcp || confirming(app.chat.screen) || llama_confirming(app)) && events.contains(.Enter) { return .None }
         } else if busy && !events.is_empty() {
             let _ = tick(mut app)
         } else if busy && rows >= 3 && cols > 1 && app.chat.turn_start.is_some() {
@@ -82,11 +82,11 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
         let mcp_transition = if previous is .Mcp { mcp_ui(mut app, mut terminal)? } else { app.chat.screen is .Mcp }
         // Render any new trust choices before accepting another key.
         if app.lifecycle is .Reload { .. } {
-            mcp_validate_reload(mut app)
+            validate_reload(mut app, true)
             if busy && app.lifecycle is .Running { render(mut app, terminal)? }
             return .None
         }
-        if mcp_transition {
+        if mcp_transition || (previous != app.chat.screen && (trust_screen(previous) || trust_screen(app.chat.screen))) {
             if busy && app.lifecycle is .Running { render(mut app, terminal)? }
             return .None
         }
@@ -266,7 +266,7 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
     }
 }
 
-priv fn event_loop(mut app: App, prompt: str, trust: bool) needs {
+priv fn event_loop(mut app: App, prompt: str) needs {
     codemode.host.ScriptEngine,
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
@@ -282,27 +282,28 @@ priv fn event_loop(mut app: App, prompt: str, trust: bool) needs {
     log_event(mut app, .Startup)
     let pins = SkillPins.new()
     defer pins.close()
-    initialize_project(mut app, mut pins, project_location(project), trust, prompt.is_empty())
-    if !app.mcp.disabled {
-        let settings = mcp_load(app.dir, app.cwd) ?? McpSettings { warning: "Cannot load MCP. Check mcp.json and file permissions." }
-        mcp_start(mut app, move settings)
-    }
+    initialize_project(mut app, mut pins, project_location(project), prompt.is_empty())
+    if !trust_screen(app.chat.screen) { start_project_mcp(mut app) }
     if !prompt.is_empty() {
-        submit(mut app, prompt, false)
-        if app.lifecycle is .Reload { .. } { mcp_validate_reload(mut app) }
+        submit(mut app, prompt, false, false)
+        if app.lifecycle is .Reload { .. } { validate_reload(mut app, false) }
     }
     let interactive = prompt.is_empty()
     while !(app.lifecycle is .Quit) {
-        if app.lifecycle is .Reload { .. } {
+        if app.lifecycle is .Reload { explicit, .. } {
             check_config(app)?
-            let disabled = app.mcp.disabled
-            let settings = app.mcp.pending.take() ?? McpSettings {}
-            rebuild(mut app, mut pins, project_location(project), interactive)
-            app.mcp.disabled = disabled
-            mcp_start(mut app, move settings)
+            let cwd = project_location(project)
+            if app.cwd != cwd {
+                app.cwd = move cwd
+                cancel_reload(mut app, "Working directory changed during reload. Retry /reload.")
+            } else {
+                rebuild(mut app, mut pins, move cwd, interactive)
+                start_project_mcp(mut app)
+                if explicit { remember_reload(mut app) }
+            }
         }
         interactive = true
-        if app.lifecycle is .ReviewingSkills || app.chat.screen is .TrustSkills {
+        if trust_screen(app.chat.screen) {
             report_status(mut app)
             render(mut app, terminal)?
             let inactive = Vec.new_linear<Lane>()
@@ -364,7 +365,7 @@ priv fn initial_prompt(args: [str]) -> Option<str> {
 
 @derive(Eq)
 priv struct Options {
-    trust: bool = false
+    trust_override: Option<bool> = .None
     no_mcp: bool = false
     dialect: codemode.host.Dialect = .Script
     resume: Option<str> = .None
@@ -372,14 +373,22 @@ priv struct Options {
     prompt: str = ""
 }
 
+priv fn trust_flag(flag: str) -> Option<bool> {
+    match flag {
+        "-a" | "--approve" => .Some(true)
+        "-na" | "--no-approve" => .Some(false)
+        _ => .None
+    }
+}
+
 priv fn options(args: Vec<str>) -> Option<Options> {
     let start: u64 = 0
-    let trust = false
+    let trust_override: Option<bool> = .None
     let no_mcp = false
     let dialect: Option<codemode.host.Dialect> = .None
     while start < args.len() {
         if args[start] == "--no-mcp" && !no_mcp { no_mcp = true }
-        else if args[start] == "--trust-project-skills" && !trust { trust = true }
+        else if trust_override.is_none() && trust_flag(args[start]) is .Some(allow) { trust_override = .Some(allow) }
         else if args[start] == "--codemode" && dialect.is_none() {
             start += 1
             dialect = match args.get_view(start) {
@@ -400,7 +409,7 @@ priv fn options(args: Vec<str>) -> Option<Options> {
         start += 2
     }
     let prompt = initial_prompt(args[start..]) ?? return .None
-    .Some(Options { trust, no_mcp, dialect: dialect ?? .Script, resume, fork_session, prompt })
+    .Some(Options { trust_override, no_mcp, dialect: dialect ?? .Script, resume, fork_session, prompt })
 }
 
 pub fn run(args: Vec<str>) -> u8 needs {
@@ -409,9 +418,13 @@ pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
 } {
     if args.get_view(0) == .Some("mcp") { return mcp_cli(args) }
+    if args.get_view(1) == .Some("mcp") && trust_flag(args[0]).is_some() {
+        std.sys.Stdio.eprintln("bd mcp uses saved folder trust only. Use /trust in bd, then restart.")
+        return 2
+    }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        std.sys.Stdio.write_out(r#"Usage: bd [--trust-project-skills] [--no-mcp] [--codemode LANGUAGE] [-r ID | --fork ID] [-p TEXT]
-       bd mcp add|remove|list|trust|untrust|login|logout ...
+        std.sys.Stdio.write_out(r#"Usage: bd [--approve | --no-approve] [--no-mcp] [--codemode LANGUAGE] [-r ID | --fork ID] [-p TEXT]
+       bd mcp add|remove|list|login|logout ...
        bd update
 
 Start an interactive coding agent in the current directory.
@@ -420,15 +433,19 @@ Use /agent to list agents and commands. /agent new [NAME] opens a tab with Main'
 Omit NAME for a random lowercase name. Address @NAME or @all in chat.
 Use /tree to switch branches or /fork to start a separate session from a prompt.
 Use /exit or press Ctrl+D at an empty, idle prompt to quit.
-Use /trust to review project skill decisions saved in ~/.bd/trust.json.
+Use /trust to save folder trust for future runs. The nearest folder decision applies.
+Trust includes new and changed project skills and .bd/mcp.json. See /settings for the default.
+Skills can also come from parents up to the nearest Git root, or the filesystem root outside Git.
+Project trust controls what loads, not what tools can do. Bash runs without a sandbox.
 
 Options:
   --codemode LANGUAGE     Use blood-script (bundled, default) or blood (optional Linux compiler)
   --no-mcp                Skip MCP configuration and connections, including on /reload
-  --trust-project-skills  Allow all project skill sources for this process only
+  -a, --approve           Trust project skills and MCP for this run (can start programs)
+ -na, --no-approve        Skip project skills and MCP for this run, even if trusted
   -r, --resume ID         Continue the saved session by its full ID (printed on exit)
       --fork ID           Copy a saved session and its branches to a new session
-  -p, --prompt TEXT       Send an initial message, skipping undecided skill sources
+  -p, --prompt TEXT       Send an initial message, skipping undecided project resources
       --version           Show the installed bd version and exit
   -h, --help              Show this help and exit
 
@@ -437,12 +454,17 @@ Run bd update to replace this executable with the latest GitHub release.
 Examples:
   bd -p "print hello world"
   bd -r 017f22e2-79b0-7cc3-98c4-dc0c0c07398f
-  bd --trust-project-skills -p "/skill:blood-cookbook Explain the tests"
+  bd --no-approve -p "Explain the tests"
+  bd --approve --no-mcp -p "/skill:blood-cookbook Explain the tests"
 "#) ?? return 1
         return 0
     }
     let .Some(opts) = options(args) else {
-        std.sys.Stdio.eprintln("Usage: bd [--trust-project-skills] [--no-mcp] [--codemode LANGUAGE] [-r ID | --fork ID] [-p TEXT] (use the full session ID and nonempty text). See bd --help.")
+        if args.contains("--trust-project-skills") {
+            std.sys.Stdio.eprintln("--trust-project-skills was removed. Use --approve --no-mcp to allow skills and disable all MCP servers.")
+            return 2
+        }
+        std.sys.Stdio.eprintln("Usage: bd [--approve | --no-approve] [--no-mcp] [--codemode LANGUAGE] [-r ID | --fork ID] [-p TEXT] (use the full session ID and nonempty text). See bd --help.")
         return 2
     }
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
@@ -460,6 +482,7 @@ Examples:
         let settings = load_settings(dir)?
         let binding = saved_identity(dir, settings.provider)?
         let app = bootstrap(dir, home, move settings, binding)
+        app.trust_override = opts.trust_override
         app.mcp.disabled = opts.no_mcp
         app.dialect = opts.dialect
         app.keys = load_keys(dir) catch {
@@ -480,7 +503,7 @@ Examples:
                 }
             }
         } else if app.detailed_ui { app.chat.transcript.toggle_tools() }
-        event_loop(mut app, opts.prompt, opts.trust)?
+        event_loop(mut app, opts.prompt)?
         if resume_command(app) is .Some(command) {
             std.sys.Stdio.write_out("To resume this session:\n$command\n") ?? return 1
         }
@@ -496,6 +519,7 @@ Examples:
         }
         StorageError.InvalidSettings => {
             std.sys.Stdio.eprintln("Invalid ~/.bd/settings.json. Check the provider and model. If set, approval must be 'yolo' or 'auto' and debug must be true or false. compaction_threshold must be an integer from 0 to 100. Optional thinking levels: off, minimal, low, medium, high, xhigh, max.")
+            std.sys.Stdio.eprintln("If set, defaultProjectTrust must be 'ask', 'always' or 'never'.")
             std.sys.Stdio.eprintln("If set, markdown.mermaid must be 'streaming', 'final' or 'off' and markdown.latex must be true or false.")
             1
         }

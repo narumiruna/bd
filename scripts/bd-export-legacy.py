@@ -62,7 +62,9 @@ def fields(obj, required, **optional):
 def settings(data):
     obj = decode(data)
     fields(obj, {}, provider=str, model=str, approval=str, compaction_threshold=int, debug=bool,
-           thinking=str | None, markdown=dict, enabled_models=list, model_thinking=dict)
+           thinking=str | None, markdown=dict, enabled_models=list, model_thinking=dict, defaultProjectTrust=str)
+    trust = obj.pop("defaultProjectTrust", None)
+    require(trust in (None, "ask", "always", "never"), "invalid default project trust")
     require(obj.get("approval", "yolo") in ("auto", "yolo"), "invalid approval")
     require(obj.get("compaction_threshold", 60) <= 100, "invalid compaction threshold")
     markdown = obj.get("markdown", {})
@@ -85,7 +87,7 @@ def settings(data):
     preferences = obj.keys() & {"approval", "debug", "compaction_threshold", "markdown"}
     if obj.get("provider") or obj.get("thinking") or preferences:
         return encode(obj)
-    require(provider or scope or overrides or level, "empty settings")
+    require(provider or scope or overrides or level or trust, "empty settings")
     return None
 
 

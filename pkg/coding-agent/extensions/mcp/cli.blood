@@ -5,12 +5,12 @@ priv const MCP_USAGE: str = r#"Usage: bd mcp add NAME [--exposure MODE] [--env K
        bd mcp remove NAME
        bd mcp list [--json]
        bd mcp login NAME | logout NAME
-       bd mcp trust | untrust
 
 Add and remove edit ~/.bd/mcp.json. Modes: codemode (default), deferred, direct, hidden.
 Use a quoted reference such as 'Authorization=Bearer ${DOCS_TOKEN}' instead of a secret.
 List connects to enabled servers. Login requires a terminal.
-Review .bd/mcp.json before trust: it permits programs, network access and environment references.
+List, login and logout read .bd/mcp.json only when the nearest saved folder decision allows it.
+Use /trust in bd, then restart bd. Trust permits current and future project programs, network access and environment references.
 "#
 
 @derive(std.Json)
@@ -85,7 +85,7 @@ priv fn mcp_edit_user(dir: str, name: str, move entry: Option<std.json.Value>) n
 }
 
 priv fn mcp_cli_current(dir: str, path: str, cwd: str, server: McpServer) -> bool needs { std.sys.Fs } {
-    (try check_config_path(dir, path)).is_ok() && (mcp_revision(dir, cwd) ?? return false) == server.revision
+    (try check_config_path(dir, path)).is_ok() && (mcp_revision(dir, cwd, server.revision.policy) ?? return false) == server.revision
 }
 
 priv fn mcp_probe_guard(dir: str, path: str, cwd: str, server: McpServer, auth: str, deadline: u64)
@@ -165,7 +165,6 @@ priv fn mcp_cli_run(args: Vec<str>, dir: str, path: str, project: std.os.Fd) -> 
             }
             return 0
         }
-        "trust" | "untrust" => { mcp_trust(dir, cwd, args[1] == "trust", mcp_location(project, cwd)?)?; return 0 }
         _ => {}
     }
     let settings = mcp_load(dir, cwd)?
@@ -190,10 +189,13 @@ priv fn mcp_cli(args: Vec<str>) -> u8
         return 0
     }
     let valid = args.len() >= 2 && match args[1] {
+        "trust" | "untrust" => {
+            std.sys.Stdio.eprintln("bd mcp ${args[1]} was removed. Use /trust in bd to manage folder trust for Skills and MCP, then restart bd.")
+            return 2
+        }
         "add" => args.len() >= 5 && mcp_server_name(args[2])
         "remove" | "login" | "logout" => args.len() == 3 && mcp_server_name(args[2])
         "list" => args.len() == 2 || (args.len() == 3 && args[2] == "--json")
-        "trust" | "untrust" => args.len() == 2
         _ => false
     }
     if !valid { std.sys.Stdio.eprintln(MCP_USAGE); return 2 }
@@ -211,7 +213,6 @@ priv fn mcp_cli(args: Vec<str>) -> u8
         e => {
             let message = match e {
                 .InvalidSettings => "Invalid MCP settings. Check mcpServers in mcp.json."
-                .InvalidTrust => "Check .bd/mcp.json and ~/.bd/mcp-trust.json before approving this project."
                 .ConfigChanged => "MCP settings or project directory changed. Check the paths and try again."
                 .InvalidAuth => "Invalid MCP credentials. Check ~/.bd/mcp-auth.json."
                 _ => storage_message(e)
