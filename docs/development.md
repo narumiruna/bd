@@ -3,7 +3,7 @@
 [`cmd/bd`](../cmd/bd/) installs runtime services, handles `bd update` and `bd --version`, and passes other arguments to `coding_agent.run`. [`pkg/coding-agent`](../pkg/coding-agent/) is the application. Its directories share the `coding_agent` namespace:
 
 - [`core/`](../pkg/coding-agent/core/) owns project tools, the MCP catalog and dispatch policy, prompts, skills, settings, trust, session storage and replay, teammate rules and worker scheduling. Pass it the data it needs, not the interactive state or terminal widgets.
-- [`modes/interactive/`](../pkg/coding-agent/modes/interactive/) owns `App` and `Chat`, the event loop, commands, tabs, pickers and terminal output. It maps application events to [TUI components](../pkg/tui/).
+- [`modes/interactive/`](../pkg/coding-agent/modes/interactive/) owns `App` and `Chat`, the event loop, commands, tabs, pickers and terminal output. It maps application events to [TUI components](../pkg/tui/). The [picker layout](../pkg/coding-agent/modes/interactive/picker_view.blood) sets the visible page size for both rendering and keyboard navigation. `Menu.page_start` centers the selection where possible. `Menu.render_items` draws the visible choices without the title or key hints.
 - [`extensions/codemode/`](../pkg/coding-agent/extensions/codemode/) connects both CodeMode dialects to the four project tools and the shared MCP registry.
 - [`extensions/mcp/`](../pkg/coding-agent/extensions/mcp/) owns MCP configuration, project approvals, credential storage, the CLI and connections. Both integrations are built into the application.
 
@@ -77,7 +77,7 @@ Run `uv run --no-project scripts/test-bd-export-legacy.py` to check legacy expor
 
 [`agent.Session`](../pkg/agent/) returns pending tools before queued input. `peek_steer()` borrows the next eligible message without removing it. `bd` uses that message to check the request size, then calls `next_named` to record it only after the worker accepts the request. A retry reuses the original input.
 
-After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The offline terminal tests check the requests, file changes, queue and tab states for user and teammate messages. They also check which messages reach the model after `/tree`, `/fork` and `bd --fork ID`.
+After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The offline terminal tests check the requests, file changes, queue and tab states for user and teammate messages. They also check the picker search fields, project labels after resizing `/resume`, and which messages reach the model after `/tree`, `/fork` and `bd --fork ID`.
 
 ## MCP client and offline tests
 

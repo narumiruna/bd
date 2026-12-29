@@ -119,32 +119,14 @@ priv fn select_model(mut app: App, id: str, persist: bool = false) needs { std.s
     if !query.is_empty() && exact_model(app.picker, query) is .Some(full) {
         return apply_model(mut app, full, persist)
     }
-    app.picker.query.text = model_query(query)
+    app.picker.query.text = filter_text(query)
     show_models(mut app, .Models)
 }
 
 priv fn model_menu(mut app: App) needs { std.sys.Fs } { select_model(mut app, "") }
 
-priv fn model_query(text: str) -> str {
-    tui.single_line(text.replace("\r\n", " ").replace("\r", " ").replace("\n", " "))
-}
-
 priv fn filter_models(mut app: App, key: tui.Key) {
-    let before = app.picker.query.text.clone()
-    match key {
-        .Text(text) | .Paste(text) => {
-            if before.len() + text.len() > 256 { return }
-            let line = model_query(text)
-            if before.len() + line.len() > 256 { return }
-            if key is .Paste(_) {
-                let at = app.picker.query.position()
-                app.picker.query.replace_range(at, at, line)
-            } else { app.picker.query.apply(.Text(move line)) }
-        }
-        .KillStart => app.picker.query.apply(.Clear)
-        _ => app.picker.query.apply(key)
-    }
-    if before == app.picker.query.text { return }
+    if !edit_filter(mut app.picker.query, key, 256) { return }
     app.picker.target = ""
     let screen = app.chat.screen
     show_models(mut app, screen)
@@ -176,30 +158,17 @@ priv fn show_models(mut app: App, screen: Screen) {
     for i in 0..app.picker.order.len() {
         let id: view str = app.picker.order[i]
         if app.picker.rows.get_view(id) is .Some(row) {
-            if !model_matches(row.search, terms) { continue }
-        } else if !model_matches(std.text.lower(id), terms) { continue }
+            if !matches_terms(row.search, terms) { continue }
+        } else if !matches_terms(std.text.lower(id), terms) { continue }
         if id == focus { index = labels.len() }
         labels.push(if screen is .Models { id.to_owned() } else { model_label(app, screen, id, i) })
         visible.push(id.to_owned())
     }
-    let title = if labels.is_empty() { "No matches" }
-        else if screen is .ScopedModels { "Scoped models" }
+    let title = if screen is .ScopedModels { "Scoped models" }
         else if screen is .ModelDefaults { "Default thinking per model" }
-        else { "" }
-    if !(screen is .Models) {
-        if !query.is_empty() { title.push(" · ${tui.single_line(query)}") }
-        if !labels.is_empty() {
-            if screen is .ScopedModels { title.push(" · Ctrl+S save · ^A all ^X clear ^P provider Alt+↑↓ order") }
-            if query.is_empty() { title.push(" · Type to filter") }
-        }
-    }
+        else if labels.is_empty() { "No matches" } else { "" }
     app.picker.visible = move visible
     choose(mut app, screen, title, move labels, index)
-}
-
-priv fn model_matches(search: str, terms: [str]) -> bool {
-    for term in terms { if !search.contains(term) { return false } }
-    true
 }
 
 priv fn picker_select(mut app: App, persist: bool) needs { std.sys.Fs } {
@@ -209,7 +178,8 @@ priv fn picker_select(mut app: App, persist: bool) needs { std.sys.Fs } {
         return scope_action(mut app, .Toggle)
     }
     if screen is .Thinking | .ModelThinking {
-        let .Some(level) = app.picker.levels.get_cloned(app.menu.index) else { return }
+        let index = if screen is .Thinking { app.options.rows.get_cloned(app.menu.index) ?? return } else { app.menu.index }
+        let .Some(level) = app.picker.levels.get_cloned(index) else { return }
         app.chat.screen = .Chat
         if screen is .ModelThinking { return save_model_thinking(mut app, level) }
         return select_thinking(mut app, level, persist)

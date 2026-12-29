@@ -499,11 +499,11 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     app.framed = false
     app.tabs.clear()
     if app.chat.screen is .Help { out.push(help_page(app, cols, rows)); return out }
-    if app.chat.screen is .Mcp { out.push(mcp_menu_view(mut app, cols, rows)); return out }
-    if app.chat.screen is .Resumes && app.resumes.take() is .Some(picker) {
-        out.push(resume_page(app, mut picker, cols, rows))
-        app.resumes = .Some(move picker)
-        return out
+    let details: Vec<str> = []
+    if app.chat.screen is .Mcp {
+        if mcp_prompt(app, cols, rows) is .Some(prompt) { out.push(prompt); return out }
+        app.menu = mcp_picker(app, app.menu.index)
+        details = mcp_menu_details(app)
     }
     if trust_screen(app.chat.screen) { out.push(trust_page(mut app, cols, rows)); return out }
     if app.chat.screen is .TrustDefault { out.push(trust_default_page(mut app, cols, rows)); return out }
@@ -513,14 +513,14 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     let cells = cols - 1
     let models = app.chat.screen is .Models
     let layout = if models { model_layout(app) } else { ModelLayout {} }
-    let available = std.num.max(available_rows(rows), layout.height)
-    let top = rows + 1 - available
     let editing = editing(app)
-    let controls = if models { layout.height }
+    let picker = if editing || models { PickerLayout {} } else { picker_layout(app, details.len()) }
+    let panel = if models { layout.height } else { picker.height }
+    let available = std.num.max(available_rows(rows), panel)
+    let top = rows + 1 - available
+    let controls = if !editing { panel }
         else if suggesting(app) && available == 2 { 1 }
-        else if editing { std.num.min(2, available) }
-        else if app.chat.screen is .Login && app.chat.transcript.is_empty() && available >= 5 { available - 2 }
-        else { std.num.min(available, app.menu.labels.len() + 3) }
+        else { std.num.min(2, available) }
     let welcome_notices = app.chat.startup_notices && app.chat.screen is .Chat && !suggesting(app)
     let warning = startup_warning(app, rows, controls, welcome_notices)
     let count = if suggesting(app) { std.num.min(app.chat.suggestions.labels.len(), suggestion_page_size(rows, warning.len())) } else { 0 }
@@ -580,7 +580,12 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     if top > 1 { out.push(header(app, cells)) }
     if top > 2 {
         if multi { out.push(draw_tabs(mut app, cells)) }
-        else { out.push("\x1b[2;1H$DIVIDER${std.text.repeat("─", cells)}$RESET") }
+        else if picker.height > 0 && !picker.framed {
+            top -= 1
+            out.push("\x1b[${rows - controls};1H$DIVIDER${std.text.repeat("─", cells)}$RESET")
+        } else if !picker.framed || picker.height < available {
+            out.push("\x1b[2;1H$DIVIDER${std.text.repeat("─", cells)}$RESET")
+        }
     }
     if intro > 0 { out.push(welcome(app, warning, top, intro, cells)) }
     if height > 0 { out.push("\x1b[${top + intro};1H$content") }
@@ -591,9 +596,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         return out
     }
     if !editing {
-        let menu = if app.chat.screen is .Settings { app.menu.render_settings(cols, controls) }
-            else { app.menu.render(cols, controls) }
-        out.push("\x1b[${row};1H$menu")
+        out.push(picker_view(mut app, picker, row, cols, details))
         return out
     }
     if modal_job(app.chat) {
