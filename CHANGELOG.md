@@ -1,3 +1,9 @@
+## 0.0.6
+
+### Patch Changes
+
+- Run `bd update` to install the latest stable GitHub release over the running executable. The updater verifies the SHA-256 checksum, checks the new binary and prevents concurrent updates from overwriting each other. Use `bd --version` to see the installed version.
+
 ## 0.0.5
 
 ### Patch Changes
