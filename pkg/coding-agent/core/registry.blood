@@ -12,6 +12,7 @@ priv struct McpCandidate {
     name: str
     index: u64
     exposure: McpExposure
+    rejection_bytes: u64
 }
 
 priv fn mcp_component(original: str, limit: u64) -> str {
@@ -37,9 +38,16 @@ priv fn mcp_registry_name(name: str) -> bool {
     name.len() <= 1024 && !name.trim().is_empty() && mcp_plain(name)
 }
 
+priv fn mcp_rejection_name(name: str) -> str {
+    if name.len() <= MCP_REJECTION_NAME_LIMIT && mcp_server_name(name.replace(".", "_")) { name.clone() } else { "<redacted>" }
+}
+
+priv fn mcp_rejection_bytes(display_name: str) -> u64 {
+    std.mem.size_of<McpRejection>() + display_name.len() + MCP_REJECTION_REASON_LIMIT
+}
+
 priv fn mcp_reject(mut catalog: McpCatalog, name: str, reason: str) requires reason.len() <= MCP_REJECTION_REASON_LIMIT {
-    let safe = name.len() <= MCP_REJECTION_NAME_LIMIT && mcp_server_name(name.replace(".", "_"))
-    catalog.rejected.push(McpRejection { name: if safe { name.clone() } else { "<redacted>" }, reason: reason.clone() })
+    catalog.rejected.push(McpRejection { name: mcp_rejection_name(name), reason: reason.clone() })
 }
 
 priv fn mcp_schema_reason(error: mcp_client.SchemaError) -> str {
@@ -92,7 +100,8 @@ priv fn mcp_catalog(server: McpServer, tools: [mcp_client.Tool], unsupported: Ve
             continue
         }
         let component = mcp_component(tool.name, MCP_ALIAS_LIMIT - source.len() - 2)
-        candidates.push(McpCandidate { name: "${source}__$component", index: i, exposure })
+        let rejection_bytes = mcp_rejection_bytes(mcp_rejection_name(tool.name))
+        candidates.push(McpCandidate { name: "${source}__$component", index: i, exposure, rejection_bytes })
     }
     for name in unsupported {
         if mcp_exposure(server, name) != .Hidden { mcp_reject(mut catalog, name, "http_annotation") }
@@ -104,8 +113,9 @@ priv fn mcp_catalog(server: McpServer, tools: [mcp_client.Tool], unsupported: Ve
     }
     candidates.sort_by(|a, b| std.bytes.cmp(a.name, b.name))
     catalog.tools = Vec.with_capacity<McpEntry>(candidates.len())
-    let rejection = std.mem.size_of<McpRejection>() + MCP_REJECTION_NAME_LIMIT + MCP_REJECTION_REASON_LIMIT
-    let remaining = MCP_REGISTRY_LIMIT - candidates.len() * std.mem.size_of<McpEntry>() - visible * rejection
+    let remaining = MCP_REGISTRY_LIMIT - candidates.len() * std.mem.size_of<McpEntry>()
+    for item in catalog.rejected { remaining -= mcp_rejection_bytes(item.name) }
+    for item in candidates { remaining -= item.rejection_bytes }
     for i in 0..candidates.len() {
         let item = candidates[i]
         let tool = tools[item.index]
@@ -114,7 +124,7 @@ priv fn mcp_catalog(server: McpServer, tools: [mcp_client.Tool], unsupported: Ve
             continue
         }
         let size = mcp_registry_bytes(server, source, item.name, tool)
-        if size > remaining + rejection || tool.description.len() > 4096 {
+        if size > remaining + item.rejection_bytes || tool.description.len() > 4096 {
             mcp_reject(mut catalog, tool.name, "resource_limit")
             continue
         }
@@ -125,7 +135,7 @@ priv fn mcp_catalog(server: McpServer, tools: [mcp_client.Tool], unsupported: Ve
             name: item.name.clone(), source: source.clone(), summary: server.description.clone(), server: server.name.clone()
             identity, exposure: item.exposure, tool: tool.clone()
         })
-        remaining = remaining + rejection - size
+        remaining = remaining + item.rejection_bytes - size
     }
     catalog.rejected.sort_by { a, b =>
         if a.name == b.name { a.reason.cmp(b.reason) } else { a.name.cmp(b.name) }
