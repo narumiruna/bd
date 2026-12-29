@@ -1,3 +1,15 @@
+## 0.0.7
+
+### Patch Changes
+
+- In bd, `/agent new [NAME]` (formerly `/agent add`) gives the new agent the same tools as Main, including file edits, Bash, CodeMode, enabled MCP tools and team controls. For a read-only teammate, ask a writer to use `agent_spawn` instead.
+
+- In bd, use `/agent new` to pick an unused lowercase name at random, or `/agent new Bob` to choose the name yourself.
+
+- In bd, use `/agent` to list agents, `/agent new [name]` to create one and `/agent rename <name>` to rename the selected agent. Use `/agent use <name>`, `/agent stop <name>` or `/agent close [name]` with Tab completion. The previous `list`, `add` and `switch` commands still work.
+
+- Build bd and the CodeMode tools with Blood 0.0.26 and its matching packages. The updated optional Linux runtime for `bd --codemode blood` no longer accepts Blood 0.0.25. Install Blood 0.0.26 at `/opt/blood` and reinstall the runtime. The bundled interpreter needs no extra setup.
+
 ## 0.0.6
 
 ### Patch Changes
