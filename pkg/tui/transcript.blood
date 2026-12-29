@@ -296,6 +296,11 @@ priv fn Transcript.add_art(mut t: Transcript, move blocks: Vec<Illustration>, ba
     }
 }
 
+priv fn shifted_span(span: Span, base: u64) -> Span {
+    let stop = if span.start == span.end && span.style is .Fence(_) { span.end + 2 } else { span.end }
+    Span { start: base + span.start, end: base + stop, style: span.style }
+}
+
 pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str, options: MarkdownOptions = MarkdownOptions {}) {
     let anchor = t.anchor
     let replacing = !t.live.is_empty() && !t.activities.contains(t.latest)
@@ -315,11 +320,7 @@ pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str, options:
     for item in doc.math { t.math.insert(base + item.start, item.bytes) }
     doc.nodes.for_each { pos, node => t.nodes.insert(base + pos, node.clone()) }
     t.text.push(doc.text)
-    for span in doc.spans {
-        // Include the terminating CRLF so a final empty code row is styled.
-        let stop = if span.start == span.end && span.style is .Fence(_) { span.end + 2 } else { span.end }
-        t.spans.push(Span { start: base + span.start, end: base + stop, style: span.style })
-    }
+    for span in doc.spans { t.spans.push(shifted_span(span, base)) }
     for pos in doc.prose { let _ = t.prose.insert(base + pos) }
     doc.lists.for_each { pos, width => t.lists.insert(base + pos, width) }
     t.finish_entry(start)
@@ -695,10 +696,16 @@ pub fn Transcript.append_preview(mut t: Transcript, tag: str, delta: str, option
             t.live.push(doc.text)
             if !fence && doc.text == t.live_source && !std.text.ascii_lower_str(t.live_source).contains("mermaid") {
                 t.live_source = ""
+                highlight_preview(mut t.live_code, t.live, body)
+            } else {
+                for span in doc.spans {
+                    if span.style is .Fence(_) && span.start < doc.text.len() {
+                        t.live_code.spans.push(shifted_span(span, body))
+                    }
+                }
             }
             t.add_art(move doc.art, base + body, true)
             for item in doc.math { t.live_math.insert(body + item.start, item.bytes) }
-            highlight_preview(mut t.live_code, t.live, body)
         } else {
             t.live.push(t.live_source)
             t.live_source = ""
