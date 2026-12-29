@@ -25,7 +25,7 @@ priv fn page_call() -> ai.Call {
     ai.Call { call_id: "p", name: "mcp__docs__get_page", arguments: r#"{"page":42}"# }
 }
 
-test "MCP declarations and namespace summaries are Main-only; discovery is not a direct grant" {
+test "MCP declarations and namespace summaries are for writers; discovery is not a direct grant" {
     let app = sample_app()
     let model = active_provider(app)?.model(app.settings.model)?
     offer_docs(mut app)
@@ -52,6 +52,13 @@ test "MCP declarations and namespace summaries are Main-only; discovery is not a
     assert declared_mcp(available_tools(app)).is_empty()
     offer_docs(mut app)
     add_agent(mut app, "Bob")
+    let (writer, active) = model_tools(app, model)
+    assert declared_mcp(writer) == declared_mcp(tools) && active.search && active.guest
+    assert mcp_disclosure(app).is_some() && mcp_target(active, index, true, false).is_some()
+    assert agent_context(app, app.chat.session)[0] is .Message(m) && m.content.contains("mcp__docs")
+    assert communicate(mut app, spawn_call("Review", "check")).status == .Ok
+    focus_agent(mut app, 3)
+    assert mcp_disclosure(app).is_none()
     let (peer, snapshot) = model_tools(app, model)
     assert declared_mcp(peer).is_empty() && snapshot.catalog.tools.is_empty() && !snapshot.search && !snapshot.guest
     assert agent_context(app, app.chat.session)[0] is .Message(m) && !m.content.contains("mcp__docs")
@@ -231,10 +238,15 @@ test "MCP startup waits only for enabled direct servers and overrides on one ten
         assert !mcp_ready(app, start) && pool.len() == 4
         app.chat.compact.measured = 900
         add_agent(mut app, "Bob")
+        assert !mcp_ready(app, start)
+        app.chat.compact.measured = 500
+        assert communicate(mut app, spawn_call("Review", "check")).status == .Ok
+        focus_agent(mut app, 3)
         assert mcp_ready(app, start)
         app.chat.compact.measured = 400
         mcp_publish(pool[1], McpCatalog {}, "unavailable")
         assert mcp_collect(mut app, pool) && app.chat.compact.measured == 400
+        assert agent_by_id(app, 2) is .Some(peer) && peer.compact.measured == 0
         focus_agent(mut app, MAIN_ID)
         assert app.chat.compact.measured == 0 && !mcp_ready(app, start + 9_999_999_999)
         assert mcp_ready(app, start + 10_000_000_000)
@@ -296,7 +308,7 @@ priv fn check_mcp_results(input: [ai.Item]) {
     assert input[7] is .Output { call_id: "skip", is_error: true, output } && output == agent.SKIP_FAILED
 }
 
-test "MCP updates the resumed Main context meter on discovery and revocation even from a teammate tab" {
+test "MCP discovery and revocation update each writer’s context meter without changing focus" {
     provide { std.sys.Host, std.os.Libc } {
         for background in [false, true] {
             let home = std.r#test.TempDir.new()?
@@ -323,7 +335,7 @@ test "MCP updates the resumed Main context meter on discovery and revocation eve
             assert mcp_collect(mut app, links)
             assert app.chat.id == selected
             if background {
-                assert selected != MAIN_ID && app.chat.compact.percent == percent
+                assert selected != MAIN_ID && app.chat.compact.percent > percent
                 assert agent_by_id(app, MAIN_ID) is .Some(main) && main.compact.percent > before
                 focus_agent(mut app, MAIN_ID)
             }

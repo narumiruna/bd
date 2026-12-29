@@ -41,6 +41,10 @@ priv fn expand_skill(app: App, text: str) -> Result<str, str> needs { std.sys.Fs
     app.skills.expand(text[SKILL_PREFIX.len()..end], args, app.dir)
 }
 
+priv fn agent_input(app: App) -> bool {
+    agent_command(app.chat.editor.text) && !app.file_menu && app.chat.editing_follow.is_none() && !literal_input(app) && !skill_input(app)
+}
+
 priv fn local_command(text: str) -> bool {
     let start = std.text.trim_start_view(text)
     (start.starts_with("/") && !start.starts_with(SKILL_PREFIX)) || shell_input(text)
@@ -310,7 +314,7 @@ priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Random
         return
     }
     if shell_input(prompt) {
-        if app.chat.id != MAIN_ID { app.chat.notice = MAIN_SHELL_ONLY.clone(); return }
+        if !app.chat.writer { app.chat.notice = READ_ONLY_SHELL.clone(); return }
         return confirm_shell(mut app)
     }
     dismiss_completion(mut app)
@@ -415,8 +419,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     }
     if stops_work(app, key) {
         if key is .Interrupt { return cancel_provider_job(mut app) }
-        withdraw(mut app)
-        stop(mut app, "Stopped. Already completed actions are not undone.", .Cancelled)
+        stop_user_work(mut app)
         app.login = .None
         return
     }
@@ -486,6 +489,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         return
     }
     if suggesting(app) {
+        if key is .Enter && agent_input(app) { return send_chat(mut app, false) }
         if key is .Up || key is .Down {
             app.chat.suggestions.apply(key)
             return
@@ -520,7 +524,8 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     if key is .ShiftEnter { app.chat.editor.apply(.Text("\n")) }
     else if key is .CtrlD { app.chat.editor.apply(.Delete) }
     else { app.chat.editor.apply(key) }
-    if size != app.chat.editor.text.len() || key is .Undo || (before != app.chat.editor.position() && app.file_menu) {
+    let moved = before != app.chat.editor.position() && (app.file_menu || agent_command(app.chat.editor.text))
+    if size != app.chat.editor.text.len() || key is .Undo || moved {
         complete(mut app)
     }
 }

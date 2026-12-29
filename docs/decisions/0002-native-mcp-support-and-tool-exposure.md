@@ -26,7 +26,7 @@ Choose **one host-owned tool registry and dispatcher**. MCP supplies tools to `b
 
 The host contract describes operations, not a binary interface. `list_namespaces` lists sources and summaries. `list_tools` and `search_tools` return names and descriptions. `describe_tool` returns the input and optional output schemas. `call_tool` takes a registered name and structured arguments and returns a result or an error. The Wasm function signatures and encoding remain open.
 
-The host identifies the agent from the running task, not the request. Initially, only [Main](../bd.md#work-with-multiple-agents) can discover or call MCP tools. A server's `readOnlyHint` cannot grant access to a teammate.
+The host identifies the agent from the running task, not the request. Only [writers](../bd.md#work-with-multiple-agents) can discover or call MCP tools. A server's `readOnlyHint` cannot grant access to a read-only agent.
 
 Before dispatch, verify that the tool is still registered, the route is allowed, and the agent has permission. For direct calls, require a declaration in the model request that produced the call. Validate the arguments against the input schema. Reject calls after cancellation or budget exhaustion.
 
@@ -76,5 +76,5 @@ CodeMode and `tool_search` can each reach both indirect groups when active. A gu
 1. Connect a fixture server to a test host without a Wasm runtime. Verify the four example exposures, exact-name precedence, and correct routing when a second server also offers `search`.
 2. Use a fixture registry without an MCP server. Run the same lookup and call from a Blood guest and a guest built without Blood. Verify that neither needs an MCP-specific import.
 3. Connect the guest and the fixture server to `bd`. Call `get_index` directly and from the guest. Verify identical arguments at the server. Find `get_page` from the guest, then load it with `tool_search`. Only the latter should add it to the next model request.
-4. Try a hidden tool, a withdrawn tool, invalid arguments, and a teammate call through both routes. Verify that none reaches the server.
+4. Try a hidden tool, a withdrawn tool, invalid arguments, and a call from a read-only agent through both routes. Verify that none reaches the server.
 5. Cancel a running program or exhaust its budget and verify no further calls. Drop a reply after execution and verify the server receives no duplicate.

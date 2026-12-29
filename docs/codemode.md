@@ -1,12 +1,12 @@
 # CodeMode guide
 
-1. **[blood-script in bd](#blood-script-in-bd) (default):** Main runs short scripts with the bundled interpreter. No setup is required.
+1. **[blood-script in bd](#blood-script-in-bd) (default):** `bd` runs short scripts with the bundled interpreter. No setup is required.
 2. **[Compiled Blood in bd](#blood-guests-in-bd) (optional, Linux):** Start `bd --codemode blood` to compile each program to WebAssembly (Wasm) with the official Blood compiler.
 3. **[Standalone worker](#examples):** `codemode-worker` interprets a subset of Blood with Promise support. It can save a snapshot at a tool call and resume in another process. See [Connect a host](#connect-a-host), the [script reference](#script-reference) and [Run the CLI on WASI](#run-the-cli-on-wasi).
 
 ## blood-script in bd
 
-Start `bd` or `bd --codemode blood-script`. Only Main gets `codemode(language, code)`, both at startup and after `/reload`. Set `language` to `"blood-script"` and supply the script itself as `code`. This experimental Blood subset is not JavaScript or full Blood. Await **one tool at a time** and return a string. Do not start calls in parallel, leave calls pending or use the standalone worker's synchronous numeric programs.
+Start `bd` or `bd --codemode blood-script`. Main and agents you add with `/agent new` get `codemode(language, code)` at startup and after `/reload`. Set `language` to `"blood-script"` and supply the script itself as `code`. This experimental Blood subset is not JavaScript or full Blood. Await **one tool at a time** and return a string. Do not start calls in parallel, leave calls pending or use the standalone worker's synchronous numeric programs.
 
 For example, put `notes.md` in `index.txt` and a short note in `notes.md`. This script returns only `yes` or `no`, not the contents of either file:
 
@@ -37,7 +37,7 @@ In Auto, replace the Bash line with:
 await Tools.bash({command:"grep -q '^DONE$' out/report.txt",reason:"Verify report",risk:"low",approved:true})
 ```
 
-**Bash runs on the host with your permissions.** As with direct Bash, Auto requires the model's reason, risk (`low`, `medium`, `high` or `unknown`) and approval decision for each command. Neither mode asks you. See [permissions and recovery](bd.md#codemode-for-main).
+**Bash runs on the host with your permissions.** As with direct Bash, Auto requires the model's reason, risk (`low`, `medium`, `high` or `unknown`) and approval decision for each command. Neither mode asks you. See [permissions and recovery](bd.md#codemode).
 
 ### MCP tools in blood-script
 
@@ -90,7 +90,7 @@ The `bd` binary embeds Wasmi 2.0.6 (Rust) and the `wasm32-wasip1` interpreter bu
 
 ## Blood guests in bd
 
-**Optional compiled API only.** After [Linux setup](bd.md#install-the-optional-runtime), start `bd --codemode blood`. Only Main can call `codemode`. The bundled interpreter does not accept these programs. Set `language` to `"blood"` and `code` to the body of `priv fn run() -> str needs { Bridge } fails { ToolError }`. Supply a nonblank body without NUL bytes, not a package or a `main` function. These examples show the `code` argument. Each call starts a new program, called a **guest**. The worker's Promise API and snapshots are not available.
+**Optional compiled API only.** After [Linux setup](bd.md#install-the-optional-runtime), start `bd --codemode blood`. Only [writers](bd.md#work-with-multiple-agents) can call `codemode`. The bundled interpreter does not accept these programs. Set `language` to `"blood"` and `code` to the body of `priv fn run() -> str needs { Bridge } fails { ToolError }`. Supply a nonblank body without NUL bytes, not a package or a `main` function. These examples show the `code` argument. Each call starts a new program, called a **guest**. The worker's Promise API and snapshots are not available.
 
 ### Use one read to choose the next
 
@@ -123,7 +123,7 @@ In Auto, replace just the `Tools.bash` line with:
 let _ = Tools.bash(r#"grep -q '^DONE$' out/report.txt"#, "Verify report", "low", true)?
 ```
 
-In both cases, the four tools run once each, in order. The original stays unchanged. The report contains `DONE` and the model gets `verified`, not the file contents or the Bash exit status. **Bash runs on the host with your permissions, outside the Wasm sandbox.** Auto is the model's decision, not a user confirmation. See [permissions, data sharing and recovery](bd.md#codemode-for-main).
+In both cases, the four tools run once each, in order. The original stays unchanged. The report contains `DONE` and the model gets `verified`, not the file contents or the Bash exit status. **Bash runs on the host with your permissions, outside the Wasm sandbox.** Auto is the model's decision, not a user confirmation. See [permissions, data sharing and recovery](bd.md#codemode).
 
 ### Blood bindings
 
@@ -158,7 +158,7 @@ priv fn Tools.bash(command: str, reason: str, risk: str, approved: bool) -> str 
 
 ### Discover and call registered tools
 
-When Main has access to Model Context Protocol (MCP) tools and a compatible [Linux runtime](bd.md#install-the-optional-runtime), a guest can look up and call registered tools. A **namespace** groups tools by source, such as `mcp__docs`. Use the exact names from discovery. Do not construct names from server settings or split a name to select a destination.
+When a writer has access to Model Context Protocol (MCP) tools and a compatible [Linux runtime](bd.md#install-the-optional-runtime), a guest can look up and call registered tools. A **namespace** groups tools by source, such as `mcp__docs`. Use the exact names from discovery. Do not construct names from server settings or split a name to select a destination.
 
 | Blood expression | Result |
 | --- | --- |

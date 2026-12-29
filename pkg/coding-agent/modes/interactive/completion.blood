@@ -52,6 +52,34 @@ priv fn restored_skill(app: App) -> bool {
         same_skill(app.chat.sent[app.chat.sent.len() - app.chat.history_offset], app.chat.editor)
 }
 
+priv fn agent_name_start(editor: tui.Editor) -> Option<u64> {
+    if editor.position() != editor.text.len() { return .None }
+    for prefix in ["/agent use ", "/agent switch ", "/agent close ", "/agent stop "] {
+        if editor.text.starts_with(prefix) { return .Some(prefix.len()) }
+    }
+    .None
+}
+
+priv fn complete_agent_names(mut app: App) {
+    if app.chat.editing_follow.is_some() { return }
+    let start = agent_name_start(app.chat.editor) ?? return
+    let query = std.text.lower(app.chat.editor.text[start..].trim())
+    let closing = app.chat.editor.text.starts_with("/agent close ")
+    let previous = app.chat.suggestions.labels.get_view(app.chat.suggestions.index)
+    let index: u64 = 0
+    let names: Vec<str> = []
+    for id in agent_ids(app) {
+        if closing && id == MAIN_ID { continue }
+        let chat = agent_by_id(app, id) ?? continue
+        let key = std.text.lower(chat.name)
+        if !key.starts_with(query) { continue }
+        if previous == .Some(chat.name) || (previous.is_none() && key == query) { index = names.len() }
+        names.push(chat.name.clone())
+    }
+    app.chat.suggestions.index = index
+    app.chat.suggestions.labels = move names
+}
+
 priv fn complete(mut app: App) {
     // A removed skill must not be replaced by the next prefix match on Enter,
     // even after an argument edit or Undo.
@@ -69,7 +97,7 @@ priv fn complete(mut app: App) {
     dismiss_completion(mut app)
     if !app.chat.editor.text.starts_with("/") || pos == 0 || app.chat.editor.folded_at(0) { return }
     let end = command_end(app.chat.editor.text)
-    if pos > end { return }
+    if pos > end { return complete_agent_names(mut app) }
     let command = std.text.lower(app.chat.editor.text[..end])
     for name in builtin_commands() {
         if name.starts_with(command) { app.chat.suggestions.labels.push(name.clone()) }
@@ -92,6 +120,12 @@ priv fn accept_completion(mut app: App, tab: bool) {
     if !suggesting(app) { return }
     let label = app.chat.suggestions.labels[app.chat.suggestions.index].clone()
     if app.file_menu { return insert_path(mut app, label) }
+    if agent_name_start(app.chat.editor) is .Some(start) {
+        if named_agent(app, label).is_none() { return complete_agent_names(mut app) }
+        let end = app.chat.editor.text.len()
+        app.chat.editor.replace_range(start, end, label)
+        return dismiss_completion(mut app)
+    }
     let end = command_end(app.chat.editor.text)
     if tab && label.starts_with(SKILL_PREFIX) && end == app.chat.editor.text.len() { label.push(" ") }
     app.chat.editor.replace_range(0, end, label)

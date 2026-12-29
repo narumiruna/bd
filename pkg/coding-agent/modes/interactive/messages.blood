@@ -1,13 +1,12 @@
 namespace coding_agent
 
 priv fn active_dialect(app: App) -> Option<codemode.host.Dialect> {
-    if app.codemode && app.chat.id == MAIN_ID { .Some(app.dialect) } else { .None }
+    if app.codemode && app.chat.writer { .Some(app.dialect) } else { .None }
 }
 
 priv fn model_tools(app: App, model: ai.Model) -> (Vec<ai.Tool>, McpSnapshot) {
-    let writer = app.chat.id == MAIN_ID
-    let offered = agent_tools(app.settings.approval, writer, active_dialect(app))
-    if !writer || !mcp_enabled(app.mcp) { return (move offered, McpSnapshot {}) }
+    let offered = agent_tools(app.settings.approval, app.chat.writer, active_dialect(app))
+    if !app.chat.writer || !mcp_enabled(app.mcp) { return (move offered, McpSnapshot {}) }
     let guest = app.codemode && app.mcp.extended
     if guest {
         for tool in mut offered {
@@ -19,24 +18,24 @@ priv fn model_tools(app: App, model: ai.Model) -> (Vec<ai.Tool>, McpSnapshot) {
 }
 
 priv fn available_tools(app: App) -> Vec<ai.Tool> {
-    if app.chat.id == MAIN_ID && mcp_enabled(app.mcp) && (try settings_provider(app.settings)) is .Ok(provider) &&
+    if app.chat.writer && mcp_enabled(app.mcp) && (try settings_provider(app.settings)) is .Ok(provider) &&
         (try selected_model(app, provider, app.settings.model, app.binding)) is .Ok(model) {
         let (offered, _) = model_tools(app, model)
         return move offered
     }
-    agent_tools(app.settings.approval, app.chat.id == MAIN_ID, active_dialect(app))
+    agent_tools(app.settings.approval, app.chat.writer, active_dialect(app))
 }
 
 // Roster changes affect the next request, never an in-flight retry or a saved prompt.
 priv fn agent_context(app: App, session: agent.Session) -> Vec<ai.Item> {
     let input = session.context()
-    let writer = app.chat.id == MAIN_ID
+    let writer = app.chat.writer
     if writer && !app.mcp.catalog.tools.is_empty() && !input.is_empty() && input[0] is .Message(m) {
         let prompt = "${m.content}\n\n${mcp_summary(app.mcp.catalog)}"
         input[0] = .Message(ai.Message { role: .Developer, content: move prompt })
     }
     if app.peers.is_empty() { return input }
-    let role = if writer { "You are the sole writer. Only take actions authorized by the user." }
+    let role = if writer { "Other agents may edit the same files. Only take actions authorized by the user." }
         else { "You are read-only." }
     let prompt = if !writer { app.skills.teammate_prompt() }
         else if input[0] is .Message(m) { m.content.clone() } else { "" }
@@ -88,7 +87,7 @@ priv fn target_names(ids: [u64], peers: [Chat]) -> str {
 
 // Validate the whole delivery before creating a tab or steering any recipient.
 priv fn communicate(mut app: App, call: ai.Call) -> ToolResult {
-    let args = ai.validate_call(communication_tools(app.chat.id == MAIN_ID), call) ?? return message_error("Invalid agent tool arguments.")
+    let args = ai.validate_call(communication_tools(app.chat.writer), call) ?? return message_error("Invalid agent tool arguments.")
     if call.name == "agent_list" { return ToolResult { output: std.json.encode(agent_roster(app)) } }
     let message = args.get_view("message") ?? return message_error("Message required.")
     if message.len() > 8192 || message.trim().is_empty() { return message_error("Use a nonempty message up to 8192 bytes.") }
@@ -112,7 +111,7 @@ priv fn communicate(mut app: App, call: ai.Call) -> ToolResult {
     let id = app.next_message
     let output = if spawn {
         let name = args.get("name") ?? return message_error("Name required.")
-        let agent_id = match create_agent(mut app, name) {
+        let agent_id = match create_agent(mut app, name, false) {
             .Ok(created) => created
             .Err(reason) => return message_error(reason)
         }

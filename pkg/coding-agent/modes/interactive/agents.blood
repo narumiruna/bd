@@ -1,6 +1,6 @@
 namespace coding_agent
 
-priv const MAIN_SHELL_ONLY: str = "Run Bash in Main only"
+priv const READ_ONLY_SHELL: str = "Read-only · Bash unavailable"
 
 priv fn chat_busy(chat: Chat) -> bool {
     chat.session.busy() || chat.job.is_some() || !chat.working.is_empty()
@@ -75,18 +75,30 @@ priv fn free_lane(app: App) -> u64 {
     0
 }
 
-priv fn create_agent(mut app: App, name: str) -> Result<u64, str> {
-    if app.binding.is_none() { return .Err("Use /login before adding agents.") }
+priv fn agent_name_error(app: App, name: str, current: u64 = 0) -> Option<str> {
     if !valid_agent_name(name) {
-        return .Err("Use a name with letters, digits, _ or - (up to 24 columns, not all).")
+        return .Some("Use a name with letters, digits, _ or - (up to 24 columns, not all).")
     }
-    if named_agent(app, name).is_some() { return .Err("Agent $name already exists.") }
+    if named_agent(app, name) is .Some(id) && id != current { return .Some("Agent $name already exists.") }
+    .None
+}
+
+priv fn rename_agent(mut app: App, name: str) {
+    if app.chat.id == MAIN_ID { return line(mut app, "  ! ", "Cannot rename Main.") }
+    if agent_name_error(app, name, app.chat.id) is .Some(reason) { return line(mut app, "  ! ", reason) }
+    let previous = std.mem.replace(mut app.chat.name, name.clone())
+    line(mut app, "  bd  ", "Renamed $previous to $name.")
+}
+
+priv fn create_agent(mut app: App, name: str, writer: bool) -> Result<u64, str> {
+    if app.binding.is_none() { return .Err("Use /login before adding agents.") }
+    if agent_name_error(app, name) is .Some(reason) { return .Err(move reason) }
     let lane = free_lane(app)
     if lane == 0 { return .Err("Up to $AGENT_LIMIT agents. Close an idle agent first.") }
     let id = app.next_id
     app.next_id += 1
-    let chat = Chat { id, name: name.clone(), lane, parked_model: current_choice(app), parked_binding: app.binding,
-        scope: app.chat.scope.clone(), session: agent.Session.new(app.skills.prompt()) }
+    let chat = Chat { id, name: name.clone(), writer, lane, parked_model: current_choice(app), parked_binding: app.binding,
+        scope: app.chat.scope.clone(), session: agent.Session.new(app.skills.prompt(app.codemode)) }
     if app.detailed_ui { chat.transcript.toggle_tools() }
     app.peers.push(move chat)
     app.team_turn = true
@@ -94,12 +106,12 @@ priv fn create_agent(mut app: App, name: str) -> Result<u64, str> {
 }
 
 priv fn add_agent(mut app: App, name: str) {
-    let id = match create_agent(mut app, name) {
+    let id = match create_agent(mut app, name, true) {
         .Ok(id) => id
         .Err(reason) => return line(mut app, "  ! ", reason)
     }
     focus_agent(mut app, id)
-    line(mut app, "  bd  ", "$name · Read-only · Alt+1–9 switch · @Main or @all to send")
+    line(mut app, "  bd  ", "$name · Same tools as Main · Alt+1–9 switch · @Main or @all to send")
 }
 
 // Unlike the foreground indicator, agent controls also cover background summaries.
@@ -120,38 +132,58 @@ priv fn remove_peer(mut app: App, id: u64) needs { std.sys.Fs } {
     if !app.resume_hint && !peer.journal.name.is_empty() { app.resume_hint = has_saved_chat(app) }
 }
 
-priv fn close_agent(mut app: App) needs { std.sys.Fs } {
-    if app.chat.id == MAIN_ID { return line(mut app, "  ! ", "Keep Main open. Switch to a teammate to close it.") }
-    app.chat.notice = close_blocker(app.chat)
-    if !app.chat.notice.is_empty() { return }
-    let id = app.chat.id
-    focus_agent(mut app, MAIN_ID)
+priv fn close_agent(mut app: App, target: Option<u64> = .None) needs { std.sys.Fs } {
+    let id = target ?? app.chat.id
+    if id == MAIN_ID { return line(mut app, "  ! ", "Cannot close Main.") }
+    let chat = agent_by_id(app, id) ?? return
+    let reason = close_blocker(chat)
+    if !reason.is_empty() {
+        app.chat.notice = if id == app.chat.id { reason } else { "${chat.name}: $reason" }
+        return
+    }
+    if id == app.chat.id { focus_agent(mut app, MAIN_ID) }
     remove_peer(mut app, id)
+}
+
+priv fn stop_user_work(mut app: App) {
+    withdraw(mut app)
+    stop(mut app, "Stopped. Already completed actions are not undone.", .Cancelled)
 }
 
 // As with Esc, join the worker before recording interrupted calls. Only an
 // explicit user stop prevents later messages from starting another turn.
-priv fn cancel_peer(mut app: App, lane: Lane)
+priv fn cancel_agent(mut app: App, id: u64, lanes: [Lane], sender: Option<str> = .None) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { StorageError } {
-    let _ = poll_job(mut app, lane, true)?
+    let index = peer_index(app, id)
+    if index is .Some(i) { swap_chat(mut app, i) }
+    defer { if index is .Some(i) { swap_chat(mut app, i) } }
+    if app.chat.id != id || !agent_active(app.chat) { return false }
+    if app.chat.flight.is_some() {
+        let lane = app.chat.lane
+        let _ = poll_job(mut app, lanes[lane], true)?
+    }
     if app.chat.compact.active.is_some() {
         if app.chat.compact.trace.take() is .Some(trace) { log_event(mut app, .Finish { trace, outcome: .Cancelled }) }
         if app.chat.compact.wait_trace.take() is .Some(trace) { log_event(mut app, .Finish { trace, outcome: .Cancelled }) }
         invalidate_compaction(mut app)
     }
-    withdraw(mut app)
-    stop(mut app, "Cancelled by Main. Already completed actions are not undone.", .CancelledByMain)
+    if sender is .Some(name) {
+        withdraw(mut app)
+        stop(mut app, "Cancelled by $name. Already completed actions are not undone.", .CancelledByAgent)
+    } else { stop_user_work(mut app) }
     save_session(mut app)
+    true
 }
 
 priv fn control_agents(mut app: App, call: ai.Call, lanes: [Lane]) -> ToolResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { StorageError } {
-    if app.chat.id != MAIN_ID { return message_error("Only Main can cancel or close agents.") }
+    if !app.chat.writer { return message_error("Read-only agents cannot cancel or close agents.") }
     let args = ai.validate_call(communication_tools(), call) ?? return message_error("Invalid agent tool arguments.")
     let ids = match agent_targets(app, args) {
         .Ok(ids) => move ids
         .Err(reason) => return message_error(reason)
     }
+    if ids.contains(MAIN_ID) { return message_error("Cannot cancel or close Main.") }
     if call.name == "agent_close" {
         for id in ids {
             let peer = agent_by_id(app, id) ?? return message_error("Unknown agent ID $id.")
@@ -162,15 +194,10 @@ priv fn control_agents(mut app: App, call: ai.Call, lanes: [Lane]) -> ToolResult
         return ToolResult { output: "Closed agent IDs: ${std.json.encode(ids)}." }
     }
     if call.name != "agent_cancel" { return message_error("Invalid agent control.") }
+    let sender: Option<str> = .Some(app.chat.name.clone())
     let cancelled: Vec<u64> = []
     for id in ids {
-        let i = peer_index(app, id) ?? continue
-        if !agent_active(app.peers[i]) { continue }
-        swap_chat(mut app, i)
-        defer swap_chat(mut app, i)
-        let lane = app.chat.lane
-        cancel_peer(mut app, lanes[lane])?
-        cancelled.push(id)
+        if cancel_agent(mut app, id, lanes, sender)? { cancelled.push(id) }
     }
     ToolResult { output: "Cancelled agent IDs: ${std.json.encode(cancelled)}." }
 }
@@ -190,7 +217,7 @@ priv fn agent_roster(app: App) -> Vec<AgentInfo> {
         let peer = agent_by_id(app, id) ?? continue
         agents.push(AgentInfo {
             agent_id: id, name: peer.name.clone(), you: id == app.chat.id
-            role: if id == MAIN_ID { "writer" } else { "read-only" }
+            role: if peer.writer { "writer" } else { "read-only" }
             status: if agent_active(peer) { "working" } else if peer.paused { "stopped" } else { "idle" }
         })
     }
@@ -208,15 +235,44 @@ priv fn agent_list(app: App) -> str {
 
 priv fn agent_command(text: str) -> bool { text == "/agent" || text.starts_with("/agent ") }
 
-priv fn manage_agents(mut app: App, text: str) needs { std.sys.Fs } {
+priv fn random_agent_name(app: App) -> Option<str> needs { std.sys.Random } {
+    let names: Vec<str> = ["ada", "arlo", "cleo", "finn", "iris", "juno", "kai", "leo", "maya", "milo", "nova", "pip", "remy", "ruby", "sage", "zoe"]
+    names.retain { name => named_agent(app, name).is_none() }
+    let count = std.rand.Bound.check(names.len())?
+    let index = std.rand.below(count) ?? return .None
+    names.get_cloned(index)
+}
+
+priv const AGENT_USAGE: str = "/agent new [name] · /agent rename <name> · /agent use <name>\n/agent stop <name> · /agent close [name]"
+
+priv fn manage_agents(mut app: App, text: str) needs { std.sys.Fs, std.sys.Random } {
     let args = text[6..].trim()
-    if args.starts_with("add ") { return add_agent(mut app, args[4..].trim()) }
-    if args == "close" { return close_agent(mut app) }
-    if args.starts_with("switch ") {
-        let name = args[7..].trim()
-        let id = named_agent(app, name) ?? return line(mut app, "  ! ", "Unknown agent. Use /agent list.")
-        return focus_agent(mut app, id)
+    if args.is_empty() || args == "list" {
+        let list = agent_list(app)
+        line(mut app, "  bd  ", "$list\n$AGENT_USAGE\nAlt+1–9 or click a tab · @name or @all to send")
+        return
     }
-    let list = agent_list(app)
-    line(mut app, "  bd  ", "$list\n/agent add <name> · /agent switch <name> · /agent close\nAlt+1–9 or click a tab · @name or @all to send")
+    let end = command_end(args)
+    let action: view str = args[..end]
+    let name = args[end..].trim()
+    if action is "new" | "add" {
+        if !name.is_empty() { return add_agent(mut app, name) }
+        let random = random_agent_name(app) ?? return line(mut app, "  ! ", "Cannot pick a random name. Use /agent new <name>.")
+        return add_agent(mut app, random)
+    }
+    if action == "close" && name.is_empty() { return close_agent(mut app) }
+    if name.is_empty() || !(action is "rename" | "use" | "switch" | "close" | "stop") {
+        return line(mut app, "  ! ", AGENT_USAGE)
+    }
+    if action == "rename" { return rename_agent(mut app, name) }
+    let id = named_agent(app, name) ?? return line(mut app, "  ! ", "Unknown agent. Use /agent to list agents.")
+    if action == "close" { return close_agent(mut app, .Some(id)) }
+    if action == "stop" {
+        let chat = agent_by_id(app, id) ?? return
+        if !agent_active(chat) { app.chat.notice = "${chat.name} is not working."; return }
+        if id != app.chat.id { app.chat.notice = "Stopped ${chat.name}." }
+        app.pending_stop = .Some(id)
+        return
+    }
+    focus_agent(mut app, id)
 }

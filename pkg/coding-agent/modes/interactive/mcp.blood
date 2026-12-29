@@ -12,7 +12,6 @@ priv struct McpState {
     failures: Map<str, str> = Map.new()
     unsupported: Map<str, u64> = Map.new()
     wait_until: u64 = 0
-    notified_model: str = ""
 }
 
 priv fn mcp_direct(server: McpServer) -> bool {
@@ -22,7 +21,7 @@ priv fn mcp_direct(server: McpServer) -> bool {
 }
 
 priv fn mcp_ready(app: App, now: u64) -> bool {
-    if app.chat.id != MAIN_ID || app.mcp.wait_until <= now { return true }
+    if !app.chat.writer || app.mcp.wait_until <= now { return true }
     for server in app.mcp.settings.servers {
         if server.enabled && server.problem.is_empty() && mcp_direct(server) && !app.mcp.versions.contains(server.name) {
             return false
@@ -86,13 +85,22 @@ priv fn mcp_validate_reload(mut app: App) needs { std.sys.Fs, std.sys.Env } {
 }
 
 priv fn mcp_refresh_context(mut app: App) {
-    let background = peer_index(app, MAIN_ID)
-    if background is .Some(i) { swap_chat(mut app, i) }
-    if app.chat.id == MAIN_ID {
-        app.chat.compact.measured = 0
-        update_percent(mut app)
+    app.chat.compact.measured = 0
+    update_percent(mut app)
+}
+
+priv fn mcp_refresh_writers(mut app: App) {
+    if app.chat.writer {
+        app.chat.mcp_notified_model = ""
+        mcp_refresh_context(mut app)
     }
-    if background is .Some(i) { swap_chat(mut app, i) }
+    for i in 0..app.peers.len() {
+        if !app.peers[i].writer { continue }
+        swap_chat(mut app, i)
+        app.chat.mcp_notified_model = ""
+        mcp_refresh_context(mut app)
+        swap_chat(mut app, i)
+    }
 }
 
 priv fn mcp_collect(mut app: App, links: [McpLink]) -> bool {
@@ -132,13 +140,12 @@ priv fn mcp_collect(mut app: App, links: [McpLink]) -> bool {
         catalog.tools = catalog.tools.filter { entry => !collisions.contains(entry.name) }
     }
     app.mcp.catalog = move catalog
-    app.mcp.notified_model = ""
-    mcp_refresh_context(mut app)
+    mcp_refresh_writers(mut app)
     true
 }
 
 priv fn mcp_disclosure(app: App) -> Option<McpDisclosure> {
-    if app.chat.id != MAIN_ID || app.mcp.catalog.tools.is_empty() { return .None }
+    if !app.chat.writer || app.mcp.catalog.tools.is_empty() { return .None }
     .Some(McpDisclosure { pin: mcp_app_pin(app), accounts: app.mcp.accounts.clone() })
 }
 
@@ -154,14 +161,14 @@ priv fn mcp_restrict(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
         app.mcp.accounts.retain { account => !stale.contains(account.name) }
     }
     app.mcp.filtered = true
-    mcp_refresh_context(mut app)
+    mcp_refresh_writers(mut app)
 }
 
 priv fn mcp_hints(mut app: App, model: ai.Model, offered: McpSnapshot) {
-    if app.chat.id != MAIN_ID || !mcp_enabled(app.mcp) { return }
+    if !app.chat.writer || !mcp_enabled(app.mcp) { return }
     let key = "${model.provider.id()}/${model.id}:${model.context_window}"
-    if app.mcp.notified_model == key { return }
-    app.mcp.notified_model = move key
+    if app.chat.mcp_notified_model == key { return }
+    app.chat.mcp_notified_model = move key
     let unavailable = false
     let incompatible = false
     for entry in offered.catalog.tools {
@@ -176,7 +183,7 @@ priv fn mcp_hints(mut app: App, model: ai.Model, offered: McpSnapshot) {
 }
 
 priv fn mcp_search(mut app: App, call: ai.Call) -> (ToolResult, Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
-    if app.chat.id != MAIN_ID || !mcp_current(app) { return (message_error("Tool search unavailable."), []) }
+    if !app.chat.writer || !mcp_current(app) { return (message_error("Tool search unavailable."), []) }
     let provider = active_provider(app) ?? return (message_error("Sign in first."), [])
     let model = selected_model(app, provider, app.settings.model, app.binding) ?? return (message_error("Unknown model."), [])
     mcp_restrict(mut app)

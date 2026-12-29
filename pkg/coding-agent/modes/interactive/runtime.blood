@@ -32,7 +32,7 @@ priv fn refresh_project_location(mut app: App) needs { std.sys.Fs } {
     app.cwd = project_location(project)
 }
 
-priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut scan: PathScan, busy: bool) -> Option<tui.Key>
+priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut scan: PathScan, busy: bool, lanes: [Lane]) -> Option<tui.Key>
     needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Tty, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
     let keys = loop {
         if poll_paths(mut app, mut scan) { render(mut app, terminal)? }
@@ -78,6 +78,7 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
         let provider = app.settings.provider.clone()
         let binding = app.binding
         chat_key(mut app, pins, key)
+        if app.pending_stop.take() is .Some(id) { let _ = cancel_agent(mut app, id, lanes)? }
         let mcp_transition = if previous is .Mcp { mcp_ui(mut app, mut terminal)? } else { app.chat.screen is .Mcp }
         // Render any new trust choices before accepting another key.
         if app.lifecycle is .Reload { .. } {
@@ -151,7 +152,7 @@ priv fn advance(mut app: App, lanes: [Lane], project: std.os.Fd, summaries: std.
     }
     app.chat.compact.now = std.sys.Clock.now()
     let was_busy = chat_busy(app.chat)
-    if was_busy && app.chat.id == MAIN_ID { mcp_restrict(mut app) }
+    if was_busy && app.chat.writer { mcp_restrict(mut app) }
     schedule(mut app)
     if app.chat.session.busy() && app.chat.turn_start.is_none() { start_turn(mut app) }
     if app.chat.compact.waiting && app.chat.compact.wait_trace.is_none() {
@@ -235,8 +236,6 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
             }
             if mcp_collect(mut app, links) { mcp_restrict(mut app); redraw = true }
             if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
-            // A background Main can close several tabs, including the selected
-            // one. Neither the remaining work nor the focus is tied to a slot.
             let pending = [peer.id for peer in app.peers]
             for id in pending {
                 let i = peer_index(app, id) ?? continue
@@ -244,7 +243,7 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
                 swap_chat(mut app, i)
                 defer {
                     if peer_index(app, selected) is .Some(back) { swap_chat(mut app, back) }
-                    else { dismiss_completion(mut app) }
+                    else { focus_agent(mut app, MAIN_ID); dismiss_completion(mut app) }
                 }
                 if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
             }
@@ -254,7 +253,7 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
             if redraw { render(mut app, terminal)? }
             let timed = busy || app.mcp.versions.len() < links.len() || app.chat.screen is .Mcp
             redraw = !timed
-            if input(mut app, mut pins, mut terminal, mut scan, timed)? is .Some(key) {
+            if input(mut app, mut pins, mut terminal, mut scan, timed, slots)? is .Some(key) {
                 let lane = app.chat.lane
                 let provider_job = key is .Interrupt && modal_job(app.chat)
                 let _ = poll_job(mut app, slots[lane], true)?
@@ -306,7 +305,9 @@ priv fn event_loop(mut app: App, prompt: str, trust: bool) needs {
         if app.lifecycle is .ReviewingSkills || app.chat.screen is .TrustSkills {
             report_status(mut app)
             render(mut app, terminal)?
-            let _ = input(mut app, mut pins, mut terminal, mut scan, false)?
+            let inactive = Vec.new_linear<Lane>()
+            defer release_lanes(move inactive)
+            let _ = input(mut app, mut pins, mut terminal, mut scan, false, inactive.view_linear())?
             continue
         }
         let gate = login_gate()
@@ -415,7 +416,8 @@ pub fn run(args: Vec<str>) -> u8 needs {
 
 Start an interactive coding agent in the current directory.
 At the prompt, type /login to sign in, / for commands or /help for shortcuts.
-Use /agent add NAME for a read-only teammate. Address @NAME or @all in chat.
+Use /agent to list agents and commands. /agent new [NAME] opens a tab with Main's tools.
+Omit NAME for a random lowercase name. Address @NAME or @all in chat.
 Use /tree to switch branches or /fork to start a separate session from a prompt.
 Use /exit or press Ctrl+D at an empty, idle prompt to quit.
 Use /trust to review project skill decisions saved in ~/.bd/trust.json.
