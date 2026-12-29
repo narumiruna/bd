@@ -43,6 +43,42 @@ test "bd update binds SHA-256 to the archive name and accepts only one nonempty 
     assert unpack(fixture_archive(tar.Header.symlink("bd", "other"), "")?).is_none()
 }
 
+priv const NEWER_BINARY: str = "#!/bin/sh\necho 'bd 3.0.0'\n"
+
+priv layer OverlappingUpdate: std.sys.Fs needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let original = std.sys.Fs.lstat(to)?
+        let busy = try {
+            install(to, original, NEWER_BINARY, "3.0.0")?
+            false
+        } catch {
+            UpdateError { message } => message.starts_with("Another update")
+            _ => ?
+        }
+        assert busy
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+test "bd update rejects a competing install between the final check and rename and allows a retry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("bd")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700)?
+        std.sys.Fs.close(move fd)?
+        let candidate = "#!/bin/sh\necho 'bd 2.0.0'\n"
+        provide { OverlappingUpdate } {
+            install(path, std.sys.Fs.lstat(path)?, candidate, "2.0.0")?
+        }
+        assert std.sys.Fs.read_text(path)? == candidate
+        install(path, std.sys.Fs.lstat(path)?, NEWER_BINARY, "3.0.0")?
+        assert std.sys.Fs.read_text(path)? == NEWER_BINARY
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
 test "bd update preserves the old executable on a failed probe or concurrent replacement" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.new()?

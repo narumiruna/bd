@@ -34,7 +34,9 @@ bd --version
 
 `bd update` checks the latest stable [GitHub release](https://github.com/narumiruna/bd/releases/latest) for Linux x86-64 or macOS on Apple silicon. If your installed release is the same or newer, nothing changes. No login or interactive terminal is required.
 
-The command updates the executable you ran, following symbolic links. You need write access to its directory. `bd` verifies the archive's SHA-256 checksum and runs the new binary with `--version` before replacing the old file in one rename. If a check fails, the old file stays in place. Open sessions keep using the old version until you restart them.
+The command updates the executable you ran, following symbolic links. You need read and write access to its directory. `bd` verifies the archive's SHA-256 checksum and runs the new binary with `--version` before replacing the old file in one rename. If a check fails, the old file stays in place. Open sessions keep using the old version until you restart them.
+
+Only one `bd update` can replace an executable in the same directory at a time. If another update holds the lock or has changed the executable, wait for it to finish and run `bd update` again.
 
 Local builds report `bd dev`. Running `bd update` on a local build replaces it with the latest release. To keep your local changes, [rebuild from source](../README.md#build-from-source) instead. If your copy does not recognize `update`, rerun the [installer](../README.md#quick-start).
 
