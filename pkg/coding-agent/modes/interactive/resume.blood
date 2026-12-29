@@ -101,6 +101,7 @@ priv fn saved_chats(app: App, first_only: bool = false) -> Vec<SavedChat> needs 
 
 priv struct ResumePicker {
     chats: Vec<SavedChat>
+    query: tui.Editor = tui.Editor.new()
     rows: Vec<u64> = []
     projects: Map<str, str> = Map.new()
     project_cells: u64 = 0
@@ -165,8 +166,8 @@ priv fn project_labels(chats: [SavedChat], cells: u64) -> Map<str, str> {
     move labels
 }
 
-priv fn show_resumes(mut app: App, move picker: ResumePicker) needs { std.sys.Fs } {
-    refresh_project_location(mut app)
+priv fn show_resumes(mut app: App, move picker: ResumePicker) {
+    let query = std.text.lower(picker.query.text)
     let preferred = picker.rows.get_cloned(app.menu.index)
     picker.rows.clear()
     let labels: Vec<str> = []
@@ -174,6 +175,7 @@ priv fn show_resumes(mut app: App, move picker: ResumePicker) needs { std.sys.Fs
     for i in 0..picker.chats.len() {
         let chat: view SavedChat = picker.chats[i]
         if !picker.all && (chat.cwd.is_empty() || chat.cwd != app.cwd) { continue }
+        if !query.is_empty() && !std.text.lower(chat.title).contains(query) { continue }
         if preferred == .Some(i) { selected = labels.len() }
         picker.rows.push(i)
         labels.push(chat.title.clone())
@@ -184,9 +186,33 @@ priv fn show_resumes(mut app: App, move picker: ResumePicker) needs { std.sys.Fs
 
 priv fn resume_key(mut app: App, key: tui.Key) -> bool needs { std.sys.Fs } {
     if key is .Enter { return app.menu.labels.is_empty() }
-    if !(key is .Tab) { return false }
     let .Some(picker) = app.resumes.take() else { return false }
-    picker.all = !picker.all
+    match key {
+        .Tab => {
+            refresh_project_location(mut app)
+            picker.all = !picker.all
+        }
+        .Text(text) | .Paste(text) => {
+            if text.len() <= 1024 {
+                let line = tui.single_line(text)
+                if picker.query.text.len() + line.len() <= 1024 {
+                    let at = picker.query.position()
+                    if key is .Paste(_) { picker.query.replace_range(at, at, line) }
+                    else { picker.query.apply(.Text(move line)) }
+                }
+            }
+        }
+        .Left | .Right | .Home | .End | .WordLeft | .WordRight | .RepeatWordLeft | .RepeatWordRight => {
+            picker.query.apply(key)
+            app.resumes = .Some(move picker)
+            return true
+        }
+        .Backspace | .Delete | .KillStart | .KillEnd | .DeleteWord | .Undo => picker.query.apply(key)
+        _ => {
+            app.resumes = .Some(move picker)
+            return false
+        }
+    }
     show_resumes(mut app, move picker)
     true
 }
@@ -196,6 +222,7 @@ priv fn resume_menu(mut app: App) needs { std.sys.Fs } {
         e => return line(mut app, "  ! ", "Cannot list saved conversations. ${storage_message(e)}")
     }
     if chats.is_empty() { line(mut app, "  bd  ", "No previous conversations."); return }
+    refresh_project_location(mut app)
     show_resumes(mut app, ResumePicker { chats })
 }
 

@@ -340,6 +340,61 @@ test "/resume filters matching titles by project and maps visible rows to their 
     }
 }
 
+test "/resume edits a local preview filter without touching the draft or opening hidden rows" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        let here = app.cwd.clone()
+        app.cwd = "/elsewhere"
+        branch_turn(mut app, "Alpha 登入", "remote")
+        let remote = app.chat.journal.name.clone()
+        submit(mut app, "/new", false)
+        app.cwd = here
+        branch_turn(mut app, "Alpha 登入", "local")
+        let local = app.chat.journal.name.clone()
+        submit(mut app, "/new", false)
+        branch_turn(mut app, "Beta", "Alpha 登入")
+        submit(mut app, "/new", false)
+        app.chat.editor.apply(.Text("keep me"))
+        resume_menu(mut app)
+        assert app.menu.labels.len() == 2 && frame(mut app, 90, 14).contains("Type to filter")
+        on_key(mut app, .Paste("pHa 登"))
+        assert app.menu.labels == ["Alpha 登入"]
+        on_key(mut app, .Text("錯"))
+        assert frame(mut app, 42, 12).contains("No matching conversations.")
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Resumes && app.chat.journal.file.is_none()
+        on_key(mut app, .Backspace)
+        assert app.menu.labels == ["Alpha 登入"]
+        on_key(mut app, .Home)
+        on_key(mut app, .Text("Al"))
+        on_key(mut app, .Right)
+        on_key(mut app, .Left)
+        on_key(mut app, .KillStart)
+        assert app.resumes is .Some(p) && p.query.text == "pHa 登" && p.query.position() == 0
+        on_key(mut app, .Delete)
+        on_key(mut app, .Undo)
+        on_key(mut app, .End)
+        on_key(mut app, .DeleteWord)
+        assert app.resumes is .Some(p) && p.query.text == "pHa "
+        on_key(mut app, .Home)
+        on_key(mut app, .KillEnd)
+        assert app.menu.labels.len() == 2
+        on_key(mut app, .Text("Beta"))
+        on_key(mut app, .Escape)
+        assert app.chat.editor.text == "keep me" && app.resumes.is_none()
+        resume_menu(mut app)
+        on_key(mut app, .Text("lPh"))
+        on_key(mut app, .Tab)
+        assert app.menu.labels == ["Alpha 登入", "Alpha 登入"]
+        assert app.resumes is .Some(p) && p.chats[p.rows[app.menu.index]].name == local
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.chat.journal.name == remote && app.chat.transcript.contains("remote")
+    }
+}
+
 test "/resume pages through distinct safe project labels when every journal is elsewhere" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
@@ -372,18 +427,20 @@ test "/resume pages through distinct safe project labels when every journal is e
         assert seen.contains("/api") && seen.contains("/")
         assert wide.contains("one/長") && wide.contains("two/長") && wide.contains("unsafe␛[2J↵name")
         assert wide.contains("-alpha/api") && wide.contains("-beta/api")
+        on_key(mut app, .Text("am"))
         let narrow = plain_screen(frame(mut app, 42, 12))
-        assert narrow.split("same").len() == 5 && narrow.contains("1/10")
+        assert narrow.split("same").len() == 4 && narrow.contains("1/10")
         on_key(mut app, .PageDown)
-        assert app.menu.index == 4
+        assert app.menu.index == 3
         let resized = plain_screen(frame(mut app, 80, 12))
-        assert resized.split("same").len() == 9 && resized.contains("5/10") && resized.contains("→ same")
-        on_key(mut app, .Home)
+        assert resized.split("same").len() == 8 && resized.contains("4/10") && resized.contains("→ same")
+        on_key(mut app, .PageUp)
         on_key(mut app, .PageDown)
-        assert app.menu.index == 8
-        assert frame(mut app, 42, 12).contains("9/10")
+        assert app.menu.index == 7
+        assert frame(mut app, 42, 12).contains("8/10")
         on_key(mut app, .PageUp)
         assert app.menu.index == 4
+        on_key(mut app, .PageUp)
         on_key(mut app, .PageUp)
         assert app.menu.index == 0
         on_key(mut app, .Tab)
@@ -407,7 +464,7 @@ test "/resume keeps project names distinct and timestamps visible at 42 columns"
         app.cwd = "/elsewhere"
         submit(mut app, "/resume", false)
         on_key(mut app, .Tab)
-        let narrow = plain_screen(frame(mut app, 42, 12))
+        let narrow = plain_screen(frame(mut app, 42, 13))
         assert narrow.split("Z").len() == 5
         assert narrow.split("alpha/").len() == 3 && narrow.split("beta/").len() == 3
         assert narrow.split("-a ").len() == 3 && narrow.split("-b ").len() == 3
@@ -530,8 +587,7 @@ test "/resume lists UUIDv7 and legacy journals and appends to the selected legac
         assert app.chat.screen is .Resumes && app.menu.labels.len() == 1 && app.menu.labels[0].contains("Recent chat")
         on_key(mut app, .Tab)
         assert app.menu.labels.len() == 2 && app.menu.labels[app.menu.index].contains("Recent chat")
-        on_key(mut app, .Home)
-        if app.menu.labels[0].contains("Recent chat") { on_key(mut app, .Down) }
+        on_key(mut app, .Down)
         assert app.menu.labels[app.menu.index] == "Legacy chat" && frame(mut app, 80, 12).contains("Unknown project")
         assert app.menu.labels[1 - app.menu.index].contains("Recent chat")
         on_key(mut app, .Enter)
