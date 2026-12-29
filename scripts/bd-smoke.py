@@ -3936,6 +3936,34 @@ def empty_project_trust_round(t):
         assert t.proc.wait(timeout=4) == 2 and not trust.exists()
 
 
+def default_trust_input(t):
+    settings = t.root / "home/.bd/settings.json"
+    t.start()
+    t.chat_frame("Ask bd to work")
+    t.send("/settings\r")
+    t.expect("Settings")
+    t.highlight("Default project trust")
+    t.send(ENTER + DOWN + ENTER)
+    t.expect("Folders without a decision")
+    t.expect("without asking.")
+    t.expect("→ Ask")
+    assert not settings.exists() or "defaultProjectTrust" not in json.loads(settings.read_text())
+    termios.tcsetwinsize(t.slave, (4, 30))
+    t.expect("Resize to review")
+    t.send(DOWN + ENTER)
+    t.expect("Resize to review")
+    assert not settings.exists() or "defaultProjectTrust" not in json.loads(settings.read_text())
+    termios.tcsetwinsize(t.slave, (12, 42))
+    t.expect("without asking.")
+    t.expect("→ Ask")
+    t.send(DOWN)
+    t.expect("→ Always trust")
+    t.send(ENTER)
+    t.chat_frame("Default project trust saved.")
+    assert json.loads(settings.read_text())["defaultProjectTrust"] == "always"
+    t.close()
+
+
 def moved_project_reload(t):
     config = t.root / "home/.bd"
     config.mkdir(mode=0o700)
@@ -4584,6 +4612,7 @@ def default_smoke():
     smoke(project_trust_round)
     smoke(concurrent_project_trust_round)
     smoke(empty_project_trust_round)
+    smoke(default_trust_input)
     smoke(moved_project_reload)
     smoke(mcp_edit_empty_project)
     smoke(mcp_initial_review)
