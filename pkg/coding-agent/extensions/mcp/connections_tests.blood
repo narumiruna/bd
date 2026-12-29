@@ -20,6 +20,31 @@ test "MCP live generations ignore schema formatting but reject a changed bound" 
     }
 }
 
+test "MCP rejection regression: diagnostic changes refresh the menu without invalidating an unrelated call" {
+    provide { std.sys.Host } {
+        let app = sample_app()
+        let server = registry_docs()
+        let links = mcp_links(McpSettings { servers: [server.clone()] }, "/")
+        defer mcp_release(move links)
+        let pool = links.view_linear()
+        let bad = registry_tool("bad")
+        bad.input_schema = r#"{"type":"object","$schema":"http://json-schema.org/draft-07/schema#","format":"date","pattern":"abc"}"#
+        mcp_publish(pool[0], mcp_catalog(server, [registry_tool("get_page"), bad.clone()]))
+        assert mcp_collect(mut app, pool)
+        let original = app.mcp.catalog.tools[0].clone()
+        assert app.mcp.unsupported.get("docs")?.reasons == ["format: 1"]
+        bad.input_schema = r#"{"type":"object","$schema":"http://json-schema.org/draft-07/schema#","pattern":"abc","format":"date"}"#
+        mcp_publish(pool[0], mcp_catalog(server, [registry_tool("get_page"), bad]))
+        assert mcp_collect(mut app, pool)
+        assert app.mcp.unsupported.get("docs")?.reasons == ["pattern: 1"]
+        assert pool[0].report.with(|mut report| mcp_matches(report, original))
+        assert !mcp_collect(mut app, pool)
+        mcp_publish(pool[0], mcp_catalog(server, [registry_tool("get_page")]))
+        assert mcp_collect(mut app, pool) && app.mcp.unsupported.is_empty()
+        assert pool[0].report.with(|mut report| mcp_matches(report, original))
+    }
+}
+
 priv const MCP_LINK_FIXTURE: str = r#"
 use strict;
 use IO::Socket::INET;
@@ -289,11 +314,12 @@ test "MCP unsupported header declarations are reported without exposing hidden t
         for i in 0..links.len() {
             link_refresh(links[i], app.dir, app.config_path, deadline)?
             let expected = if i == 2 { 0 } else { 1 }
-            assert links[i].report.with(|mut report| report.catalog.unsupported) == expected
+            assert links[i].report.with(|mut report| report.catalog.rejected.len()) == expected
             let (total, skipped) = mcp_probe_tools(app.dir, app.config_path, app.cwd, links[i].server, deadline)?
-            assert total == 2 - i && skipped == expected
+            assert total == 2 - i && skipped.len() == expected
+            if expected == 1 { assert skipped[0] == McpRejection { name: "invalid", reason: "http_annotation" } }
         }
-        assert mcp_collect(mut app, links) && app.mcp.catalog.unsupported == 2
+        assert mcp_collect(mut app, links) && app.mcp.unsupported.len() == 2
         let model = active_provider(app)?.model(app.settings.model)?
         let (tools, offered) = model_tools(app, model)
         assert declared_mcp(tools) == ["mcp__mixed__get_index"]
@@ -303,6 +329,9 @@ test "MCP unsupported header declarations are reported without exposing hidden t
         let menu = frame(mut app, 110, 16)
         assert menu.contains("1 tool · 1 unsupported") && menu.contains("0 tools · 1 unsupported")
         assert !menu.contains("invalid") && !menu.contains("0 unsupported")
+        app.mcp_menu.page = .Actions
+        let details = frame(mut app, 110, 16)
+        assert details.contains("Skipped · HTTP annotation: 1") && !details.contains("invalid")
     }
 }
 
@@ -448,7 +477,8 @@ test "bd mcp list bounds a stalled session DELETE by the remaining discovery bud
         defer child.abort()
         let app = link_app(home.path(), link_line(mut child)?, ["slowclose"])?
         let deadline = std.sys.Clock.now() + 300_000_000
-        assert mcp_probe_tools(app.dir, app.config_path, app.cwd, app.mcp.settings.servers[0], deadline)? == (1, 0)
+        let (total, skipped) = mcp_probe_tools(app.dir, app.config_path, app.cwd, app.mcp.settings.servers[0], deadline)?
+        assert total == 1 && skipped.is_empty()
         assert std.sys.Clock.now() < deadline + 120_000_000
         assert link_line(mut child)? == "closed"
         let deletes = std.sys.Fs.read_text(log)?.lines().filter { line => line.contains("DELETE") }

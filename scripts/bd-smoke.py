@@ -3526,19 +3526,25 @@ if result.is_error || !data.encode().contains("docs index") { return "bad index"
 return "verified"'''
 
 
+def mcp_fixture(name):
+    return {
+        "command": "/uv", "args": ["run", "--no-project", "--offline", "--no-python-downloads", "--python",
+                                    "/usr/bin/python3", "/mcp.py", name, "/mock/mcp.jsonl"],
+        "env": {"MCP_FIXTURE_TOKEN": "mcp-private-token"}, "description": name + " fixture",
+    }
+
+
 def mcp_settings(t, *, revoked=False):
-    servers = {}
-    for name in ("docs", "archive"):
-        servers[name] = {
-            "command": "/uv", "args": ["run", "--no-project", "--offline", "--no-python-downloads", "--python",
-                                        "/usr/bin/python3", "/mcp.py", name, "/mock/mcp.jsonl"],
-            "env": {"MCP_FIXTURE_TOKEN": "mcp-private-token"}, "description": name + " fixture",
-        }
+    servers = {name: mcp_fixture(name) for name in ("docs", "archive")}
     exposure = {"get_*": "deferred", "get_index": "direct", "delete_*": "hidden"}
     if revoked:
         exposure["get_page"] = "hidden"
     servers["docs"].update(exposure="codemode", toolExposure=exposure)
     servers["archive"]["exposure"] = "deferred" if revoked else "direct"
+    write_mcp_settings(t, servers)
+
+
+def write_mcp_settings(t, servers):
     path = t.root / "home/.bd/mcp.json"
     path.parent.mkdir(mode=0o700, exist_ok=True)
     path.touch(mode=0o600)
@@ -4065,6 +4071,41 @@ def mcp_initial_review(t):
     t.expect("3 tools")
     t.send(ESC)
     t.chat_frame("/login to sign in")
+    t.close()
+
+
+def mcp_draft07(t):
+    write_mcp_settings(t, {"draft": mcp_fixture("draft")})
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.send("/mcp\r")
+    t.expect("2 tools · 1 unsupported")
+    t.send(ENTER)
+    t.expect("Skipped · dialect: 1")
+    t.send(ESC + ESC)
+    t.chat_frame("Ask bd to work")
+    t.send("Check the draft catalog\r")
+    request, tools = mcp_request(t)
+    assert not any(name.startswith("mcp__") for name in tools) and "mcp__draft__unknown" not in str(request)
+    code = '''
+let spaces = (await Tools.list_namespaces()).namespaces
+if spaces.length != 1 || spaces[0].name != "mcp__draft" || spaces[0].count != 2 { return "bad catalog" }
+let hits = (await Tools.search_tools({query:"lookup"})).tools
+if hits.length != 1 || hits[0].name != "mcp__draft__lookup" { return "bad search" }
+let tool = await Tools.describe_tool({name:hits[0].name})
+if tool.inputSchema.properties.id.type != "string" { return "bad schema" }
+let reply = await Tools.call_tool({name:tool.name,arguments:{id:"ok"}})
+return reply.structuredContent.text'''
+    _, outputs = mcp_exchange(t, blood_script("valid", code))
+    assert outputs == ["draft lookup: ok"], outputs
+    for i, args in enumerate(['{}', '{id:1}', '{id:"ok",extra:true}']):
+        invalid = 'return await Tools.call_tool({name:"mcp__draft__lookup",arguments:' + args + '})'
+        _, outputs = mcp_exchange(t, blood_script(f"invalid-{i}", invalid))
+        assert "an action failed" in outputs[0], outputs
+    assert mcp_calls(t) == [("draft", "lookup", {"id": "ok"})]
+    t.respond(result(message("Draft check done")))
+    t.chat_frame("Draft check done")
     t.close()
 
 
@@ -4616,6 +4657,7 @@ def default_smoke():
     smoke(moved_project_reload)
     smoke(mcp_edit_empty_project)
     smoke(mcp_initial_review)
+    smoke(mcp_draft07)
     smoke(mcp_malformed_content)
     smoke(mcp_reconnect_error)
     smoke(mcp_manage)

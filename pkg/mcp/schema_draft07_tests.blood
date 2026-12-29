@@ -1,0 +1,102 @@
+namespace mcp_client
+
+priv fn draft_slot(rule: str) -> str {
+    let prefix = r#"{"$schema":"http://json-schema.org/draft-07/schema#","#
+    let schema = schema_slot(rule)
+    "$prefix${schema[1..]}"
+}
+
+test "Draft-07 and 2020-12 use the original schema for identity and validate the same object contract" {
+    let draft = r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#
+    let modern = draft.replace("http://json-schema.org/draft-07/schema#", "https://json-schema.org/draft/2020-12/schema")
+    for schema in [draft.clone(), modern.clone(), draft.replace("schema#", "schema")] {
+        let tool = Tool { name: "lookup", input_schema: schema.clone() }
+        assert supported_schema(schema) && tool.schema_keys().is_some()
+        assert valid_arguments(schema, r#"{"id":"ok"}"#)
+        for bad in ["{}", r#"{"id":1}"#, r#"{"id":"ok","other":null}"#] { assert !valid_arguments(schema, bad) }
+    }
+    let a = Tool { name: "lookup", input_schema: draft.clone() }
+    let b = Tool { name: "lookup", input_schema: modern }
+    assert a.schema_keys() != b.schema_keys()
+    let unknown = Tool { name: "lookup", input_schema: draft.replace("draft-07", "draft-08") }
+    assert (try unknown.checked_schema_keys()) is .Err(.Dialect)
+    assert !valid_arguments(unknown.input_schema, r#"{"id":"ok"}"#)
+}
+
+test "Draft-07 rejects newer vocabularies, references and unknown rules even in inactive branches" {
+    for rule in [r#"{"prefixItems":[true]}"#,r#"{"minContains":0}"#,r#"{"maxContains":2}"#,
+        r#"{"dependentRequired":{"x":["y"]}}"#,r#"{"dependentSchemas":{}}"#,r#"{"$defs":{}}"#,
+        r#"{"$ref":"https://example.invalid"}"#,r##"{"$ref":"#/definitions/id","type":"object"}"##,
+        r#"{"items":[true]}"#,r#"{"anyOf":[true,{"unknown":true}]}"#,r#"{"then":{"format":"date"}}"#,
+        r#"{"$schema":"http://json-schema.org/draft-07/schema#"}"#,r#"{"propertyNames":42}"#] {
+        let tool = Tool { name: "bad", input_schema: draft_slot(rule) }
+        assert !supported_schema(tool.input_schema) && tool.schema_keys().is_none()
+        assert !valid_arguments(tool.input_schema, r#"{"x":{}}"#)
+    }
+    for rule in [r#"{"propertyNames":true}"#,r#"{"format":"uri"}"#,r#"{"pattern":"^abc$"}"#] {
+        assert !supported_schema(schema_slot(rule))
+        assert !supported_schema(draft_slot(rule).replace("http://json-schema.org/draft-07/schema#", "https://json-schema.org/draft/2020-12/schema"))
+    }
+}
+
+test "MCP rejection regression: tuple items are unsupported in Draft-07 and invalid in 2020-12" {
+    let rule = r#"{"type":"array","items":[{"type":"string"}]}"#
+    let tool = Tool { name: "tuple", input_schema: draft_slot(rule) }
+    assert (try tool.checked_schema_keys()) is .Err(.Keyword)
+    assert !valid_arguments(tool.input_schema, r#"{"x":["first"]}"#)
+    for invalid in [schema_slot(rule), draft_slot(r#"{"items":[]}"#)] {
+        assert (try schema_rules(invalid)) is .Err(.Invalid)
+    }
+}
+
+test "Draft-07 propertyNames checks each decoded key independently of its value and additionalProperties" {
+    let schema = draft_slot(r#"{"propertyNames":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]*$"},"additionalProperties":{"type":"integer"}}"#)
+    assert valid_arguments(schema, r#"{"x":{"a":1,"b_2-3":2}}"#)
+    assert !valid_arguments(schema, r#"{"x":{"a":1,"\u0042":2}}"#)
+    assert !valid_arguments(schema, r#"{"x":{"a":"1"}}"#)
+    assert !valid_arguments(draft_slot(r#"{"propertyNames":false}"#), r#"{"x":{"a":1}}"#)
+    assert valid_arguments(draft_slot(r#"{"propertyNames":false}"#), r#"{"x":{}}"#)
+}
+
+test "Draft-07 uri and uuid formats enforce syntax without normalization or network access" {
+    let uri = draft_slot(r#"{"type":"string","format":"uri"}"#)
+    for url in ["https://example.org/a%20b?q=x#top", "urn:example:abc", "https://[::1]/"] {
+        assert valid_arguments(uri, "{\"x\":\"$url\"}")
+    }
+    for url in ["relative", "/a", "//example.org", "https://example.org/%zz", "https://example.org/a b", "http://[abc",
+        "https://a/#x#y", "https://a/雪", "https://雪.example/", "https://雪@example.org/"] {
+        assert !valid_arguments(uri, "{\"x\":\"$url\"}")
+    }
+    let uuid = draft_slot(r#"{"type":"string","format":"uuid"}"#)
+    assert valid_arguments(uuid, r#"{"x":"00000000-0000-0000-0000-000000000000"}"#)
+    assert !valid_arguments(uuid, r#"{"x":"00000000-0000-0000-0000-00000000000z"}"#)
+    let versioned = draft_slot(r#"{"format":"uuid","pattern":"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"}"#)
+    assert valid_arguments(versioned, r#"{"x":"abcdefab-0123-4234-89ab-0123456789ab"}"#)
+    assert !valid_arguments(versioned, r#"{"x":"00000000-0000-0000-0000-000000000000"}"#)
+}
+
+test "Draft-07 bounded patterns support Firecrawl domains, alternatives, URI prefixes and nonblank text" {
+    let domains = draft_slot(r#"{"pattern":"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$"}"#)
+    assert valid_arguments(domains, r#"{"x":"a.b-c.org"}"#)
+    assert !valid_arguments(domains, r#"{"x":"-bad.org"}"#)
+    let prefix = draft_slot(r#"{"pattern":"^https?:\\/\\/"}"#)
+    assert valid_arguments(prefix, r#"{"x":"https://a"}"#) && !valid_arguments(prefix, r#"{"x":"xhttp://a"}"#)
+    let choice = draft_slot(r#"{"pattern":"^new$|^job_[0-9a-f]{16,32}$"}"#)
+    assert valid_arguments(choice, r#"{"x":"new"}"#) && valid_arguments(choice, r#"{"x":"job_0123456789abcdef"}"#)
+    assert !valid_arguments(choice, r#"{"x":"new\n"}"#) && !valid_arguments(choice, r#"{"x":"job_01"}"#)
+    let nonblank = draft_slot(r#"{"pattern":"\\S"}"#)
+    assert valid_arguments(nonblank, r#"{"x":"  雪"}"#) && valid_arguments(nonblank, r#"{"x":"\u0085"}"#)
+    assert !valid_arguments(nonblank, r#"{"x":"\t\r\n \u00a0\u2007\u2028\ufeff"}"#)
+    assert !valid_arguments(nonblank, r#"{"x":""}"#)
+}
+
+test "Draft-07 pattern and resource limits fail closed even under negation" {
+    for pattern in [".*", "^(?i:x)", "^(?=x)", "^[a--b]", "^[a&&b]", "^x++", "^x{0,500}", "^(x){2}", "^x{3,1}", r"^\p{L}", "^a|b", "^x{3"] {
+        let schema = draft_slot("{\"pattern\":${std.json.encode(pattern)}}")
+        assert !supported_schema(schema) && !valid_arguments(schema, r#"{"x":"x"}"#)
+    }
+    let limit = draft_slot(r#"{"not":{"pattern":"^[a-z]{1,128}$"}}"#)
+    assert supported_schema(limit) && !valid_arguments(limit, "{\"x\":\"${std.text.repeat("x", 16000)}\"}")
+    let deep = draft_slot("{\"default\":${std.text.repeat("[", 32)}0${std.text.repeat("]", 32)}}")
+    assert (try schema_rules(deep)) is .Err(.Limit)
+}

@@ -425,7 +425,7 @@ bd mcp list --json
 Use `--env KEY=VALUE` for a local server and `--header KEY=VALUE` for HTTP. Repeat the option for more values. Quote references to keep secrets out of shell history. Set the variables in the environment **before** starting `bd`. Use `bd mcp --help` for the syntax.
 
 - `add` and `bd mcp remove docs` edit only `~/.bd/mcp.json`. They do not start a server. Remove an existing entry before adding it again.
-- `bd mcp list` starts enabled servers and lists tools without calling them. It waits up to 10 seconds per server, 60 seconds in total, including graceful shutdown. The configured idle timeout applies separately to each request. An invalid entry or a failed connection returns status 1. `--json` reports `servers` (name, source, enabled, exposure, status, `tools`, `unsupported` and problem) and `warning`. `tools` counts non-hidden tools. `unsupported` counts how many of them `bd` cannot register.
+- `bd mcp list` starts enabled servers and lists tools without calling them. It waits up to 10 seconds per server, 60 seconds in total, including graceful shutdown. The configured idle timeout applies separately to each request. An invalid entry or a failed connection returns status 1. `--json` reports `servers` (name, source, enabled, exposure, status, `tools`, `unsupported` and problem) and `warning`. `tools` counts non-hidden tools. `unsupported` counts how many of them `bd` cannot register. When this count is positive, `rejected` lists one `name` and `reason` per skipped tool. [Check skipped tools](#check-skipped-tools) before changing the exposure.
 - In an idle Main chat, use `/mcp` to see connection status, registered tools and the number of unsupported tools. In a narrow terminal, a long name shows the server's list number and the end of its name. Widen the terminal to see the full name. Select a server to change its default exposure, enable or disable it, reconnect, or manage HTTP sign-in. Press **Esc** to go back. Changes reload the configuration. Use `/reload` after external edits. An invalid reload keeps the previous settings, but changed files block calls under the old configuration.
 
 ### Configuration and trust
@@ -461,6 +461,21 @@ Review `.bd/mcp.json` in the directory where you start `bd`, including executabl
 The standalone commands `bd mcp list`, `bd mcp login` and `bd mcp logout` load project settings **only with a saved folder approval**, including an inherited one. They never prompt for trust or apply `defaultProjectTrust`. Do not put `--approve` or `--no-approve` before `mcp`.
 
 A project entry with its own transport replaces the personal entry of the same name. An entry with only `enabled`, `exposure` or `toolExposure` overrides those fields. A supplied `toolExposure` replaces the whole map. The menu edits the effective source without changing folder trust.
+
+### Check skipped tools
+
+A server can be `connected` even if none of its tools can register. Select the server in `/mcp` to see counts by reason. If the counts do not fit, increase the terminal height or run `bd mcp list --json` to identify the tools. For example, `"tools":3,"unsupported":1,"rejected":[{"name":"lookup","reason":"unsupported_dialect"}]` means two tools registered. Hidden tools are not counted. Names longer than 128 characters or outside ASCII letters, digits, `_`, `-` and `.` appear as `<redacted>` in the list of rejections.
+
+| Reason | What to check on the server |
+|---|---|
+| `unsupported_dialect`, `unsupported_keyword` | Check the schema version and rules. Use only supported rules, even in optional fields. |
+| `unsupported_pattern`, `unsupported_format` | Check the [supported string constraints](development.md#mcp-client-and-offline-tests). |
+| `invalid_schema` | Check the schema structure, types and bounds. |
+| `resource_limit` | Check description length, [numeric limits](development.md#mcp-client-and-offline-tests), schema size and validation cost. |
+| `http_annotation` | Check the placement, type and name of each `x-mcp-header` annotation. |
+| `invalid_name`, `name_collision` | Use distinct, nonempty tool names without control characters. |
+
+`bd` validates arguments before sending a call. It accepts a subset of JSON Schema 2020-12 (the default) and a subset of Draft-07 declared with `http://json-schema.org/draft-07/schema#` or the same URI without `#`. Draft-07 supports object inputs, including `propertyNames`, selected patterns and the `uri` and `uuid` formats. It does not support references or tuple-form `items`. Changing exposure does not make an unsupported tool available.
 
 ### Choose which tools writers can use
 

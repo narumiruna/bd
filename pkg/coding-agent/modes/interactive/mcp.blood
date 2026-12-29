@@ -1,5 +1,10 @@
 namespace coding_agent
 
+priv struct McpSkipped {
+    count: u64
+    reasons: Vec<str>
+}
+
 priv struct McpState {
     disabled: bool = false
     extended: bool = false
@@ -10,7 +15,7 @@ priv struct McpState {
     filtered: bool = false
     versions: Map<str, u64> = Map.new()
     failures: Map<str, str> = Map.new()
-    unsupported: Map<str, u64> = Map.new()
+    unsupported: Map<str, McpSkipped> = Map.new()
     wait_until: u64 = 0
 }
 
@@ -110,10 +115,10 @@ priv fn mcp_refresh_writers(mut app: App) {
 priv fn mcp_collect(mut app: App, links: [McpLink]) -> bool {
     let changed = for i in 0..links.len() {
         let name = links[i].server.name
-        let (serial, refreshed) = links[i].report.with { mut report =>
-            (report.serial, std.mem.replace(mut report.refreshed, false))
+        let (version, refreshed) = links[i].report.with { mut report =>
+            (report.menu_version, std.mem.replace(mut report.refreshed, false))
         }
-        if (refreshed && app.mcp.filtered) || serial != (app.mcp.versions.lookup(name) ?? 0) { break true }
+        if (refreshed && app.mcp.filtered) || version != (app.mcp.versions.lookup(name) ?? 0) { break true }
     } else { false }
     if !changed { return false }
     app.mcp.filtered = false
@@ -127,13 +132,14 @@ priv fn mcp_collect(mut app: App, links: [McpLink]) -> bool {
         let report = links[i].report.with { mut item => item.refreshed = false; item.clone() }
         if report.serial == 0 { continue }
         let name = links[i].server.name
-        app.mcp.versions.insert(name.clone(), report.serial)
+        app.mcp.versions.insert(name.clone(), report.menu_version)
         if !report.problem.is_empty() { app.mcp.failures.insert(name.clone(), move report.problem) }
         if !report.catalog.tools.is_empty() && mcp_oauth_server(links[i].server) {
             app.mcp.accounts.push(mcp_account(links[i].server, report.login_id))
         }
-        if report.catalog.unsupported > 0 { app.mcp.unsupported.insert(name.clone(), report.catalog.unsupported) }
-        catalog.unsupported += report.catalog.unsupported
+        if !report.catalog.rejected.is_empty() {
+            app.mcp.unsupported.insert(name.clone(), mcp_rejection_summary(report.catalog.rejected))
+        }
         for entry in move report.catalog.tools {
             entry.generation = report.serial
             if !names.insert(entry.name.clone()) { let _ = collisions.insert(entry.name.clone()) }
@@ -182,7 +188,7 @@ priv fn mcp_hints(mut app: App, model: ai.Model, offered: McpSnapshot) {
     if offered.limited { line(mut app, "  ! ", "Some MCP tools exceed this model's declaration budget. Use CodeMode or reduce direct tools.") }
     if unavailable { line(mut app, "  ! ", "Some MCP tools need updated CodeMode bindings or a deferred tool to enable tool_search. See /mcp.") }
     if incompatible { line(mut app, "  ! ", "Some MCP schemas cannot be declared for this model. Switch /model or use CodeMode.") }
-    if offered.catalog.unsupported > 0 { line(mut app, "  ! ", "Skipped unsupported MCP tools. Check schemas, HTTP header annotations and size limits.") }
+    if !app.mcp.unsupported.is_empty() { line(mut app, "  ! ", "Skipped unsupported MCP tools. See /mcp or bd mcp list --json for reasons.") }
     if !app.mcp.failures.is_empty() { line(mut app, "  ! ", "Some MCP servers are unavailable. Check /mcp.") }
 }
 

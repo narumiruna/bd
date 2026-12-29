@@ -25,6 +25,42 @@ test "MCP schema keys normalize exact decimals without rounding integers, fracti
     assert extreme.is_some() && extreme != keys
 }
 
+test "MCP rejection regression: numeric size limits are separate from invalid bounds" {
+    for step in ["1000000000000000001", std.text.repeat("9", 257), "1e4097", "1e-4097", "1e999999999999999999999"] {
+        let tool = Tool { name: "step", input_schema: schema_slot("{\"multipleOf\":$step}") }
+        assert (try tool.checked_schema_keys()) is .Err(.Limit)
+        assert !valid_arguments(tool.input_schema, r#"{"x":0}"#)
+    }
+    for step in ["0", "-1", "-1000000000000000001", "null", "1e"] {
+        let schema = schema_slot("{\"multipleOf\":$step}")
+        assert (try schema_rules(schema)) is .Err(.Invalid)
+    }
+    assert supported_schema(schema_slot(r#"{"multipleOf":999999999999999999}"#))
+}
+
+test "MCP rejection regression: unsupported local reference forms differ from missing or malformed targets" {
+    for schema in [r##"{"type":"object","$defs":{"a/b":true},"$ref":"#/$defs/a~1b"}"##,
+        r##"{"type":"object","$defs":{"a~b":true},"$ref":"#/$defs/a~0b"}"##,
+        r#"{"type":"object","properties":{"a":{"$defs":{"x":true}}}}"#] {
+        let tool = Tool { name: "local", input_schema: schema.clone() }
+        assert (try tool.checked_schema_keys()) is .Err(.Keyword)
+        assert !valid_arguments(schema, "{}")
+    }
+    for schema in [r##"{"type":"object","$defs":{},"$ref":"#/$defs/missing"}"##,
+        r#"{"type":"object","$ref":false}"#, r#"{"type":"object","$defs":[]}"#] {
+        assert (try schema_rules(schema)) is .Err(.Invalid)
+    }
+}
+
+test "MCP rejection regression: external references are unsupported with or without local definitions" {
+    for schema in [r#"{"type":"object","$ref":"https://example.invalid/schema"}"#,
+        r#"{"type":"object","$ref":"https://example.invalid/schema","$defs":{}}"#] {
+        let tool = Tool { name: "external", input_schema: schema.clone() }
+        assert (try tool.checked_schema_keys()) is .Err(.Keyword)
+        assert !valid_arguments(schema, "{}")
+    }
+}
+
 test "MCP schema keys require supported inputs and bounded unambiguous output objects" {
     let tool = Tool { name: "search", input_schema: r#"{"type":"object","pattern":".*"}"# }
     assert tool.schema_keys().is_none()
