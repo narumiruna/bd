@@ -1,3 +1,31 @@
+## 0.0.4
+
+### Patch Changes
+
+- On supported Linux systems, install the optional CodeMode runner to let Main chain read, write, edit and Bash in a Blood program and return only the selected text.
+
+- Keep joined emoji and the text that follows them visible in bd_debug terminal snapshots.
+
+- Connect a local llama.cpp router with `/login llama.cpp` and manage its models with `/llama`. Blood consumers with exhaustive `ai.Provider` matches must add `.LlamaCpp` or a fallback.
+
+- Set `/thinking [level]`, per-model defaults and an ordered `/scoped-models` list. Enter changes the active tab. Use Ctrl+S to keep the default. Update exhaustive `ai.Effort` matches for `Off`, `Minimal` and `Max`. TUI consumers should handle the new shortcut events for Ctrl+A and Alt+Up.
+
+- Sign in to OpenRouter with a browser or API key. Codex refresh now rejects account changes. Use `/login` again if a refresh fails.
+
+- Manage saved logins with `/login [provider]` and `/logout`. Switch providers in the current tab with `/model [provider/model]` without resetting the conversation. Enter no longer saves a startup model. Use Ctrl+S in the picker to save it.
+
+- Restore the model and thinking level on the selected conversation branch. Older bd versions cannot read all new records. Stop bd and export a separate copy with `scripts/bd-export-legacy.py` before downgrading.
+
+- Use `/session` to see completed requests, token counts, cache usage and estimated cost by provider and model on the current branch.
+
+- Build bd and the CodeMode tools with Blood 0.0.25. The workspace now uses the matching image and yaml packages.
+
+- The previous Blood dependency grant for `coding_agent` no longer covers the interactive application. Add `.Env`, `.Scheduler`, `.Stdio` and `.Tty` to the caller’s `caps` and `Dep.caps`, and set `allow_ffi: true` on the dependency. No changes are needed to run `bd`.
+
+- Choose a chat provider with `/login` and filter model IDs in `/model`. The `ai` library now covers the built-in pi-ai 1.12.0 catalog for chat, image generation and classification. Blood applications that match only the two OpenAI variants of `ai.Provider` must handle the new variants or add a fallback. Use `model.api` for providers with multiple APIs.
+
+- Use /resume to list conversations in the current folder and press Tab to see all projects. The picker shows titles first and moves project names and timestamps below them in narrow terminals.
+
 ## 0.0.3
 
 ### Patch Changes
