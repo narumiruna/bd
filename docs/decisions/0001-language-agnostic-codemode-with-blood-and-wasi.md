@@ -1,6 +1,6 @@
 # Make bd CodeMode language-agnostic with Blood as the first WASI guest
 
-**Status: Accepted.** This decision describes the architecture for `bd`. It does not change the [existing CodeMode worker](../codemode.md) or add a tool to `bd` yet.
+**Status: Partly superseded by [ADR 0003](0003-bundle-the-blood-script-interpreter.md).** Compile each model program only for explicitly selected `blood`. Keep the Wasm isolation and host function requirements for the bundled interpreter.
 
 ## Context and problem statement
 

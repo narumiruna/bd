@@ -1,9 +1,10 @@
-This Blood workspace (`workspace.blood`) keeps libraries in `pkg/` and executable entry points in `cmd/bd/` and `cmd/codemode/`. The CodeMode example host and integration tests are in `examples/host/`.
+This Blood workspace (`workspace.blood`) keeps libraries in `pkg/` and executable entry points in `cmd/bd/`, `cmd/blood-script/` and `cmd/codemode/`. The CodeMode example host and integration tests are in `examples/host/`.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood pkg fetch` from the workspace root on a fresh checkout or after `package.lock` changes.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
-Build executables under `bin/` with `-o`, for example `blood build bd.main -o bin/bd`.
+Build executables under `bin/` with `-o`.
 
+- Run `bash scripts/build-bd.sh` to build `bd` and before workspace tests so the linked engine contains the current Wasm guest.
 - Before `blood test`, run `blood build cli.main -o bin/codemode-worker` and `blood build host.main -o bin/host` from the workspace root because integration tests launch both binaries.
 
 ## Code style

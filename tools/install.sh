@@ -39,6 +39,10 @@ main() {
     tar -xOzf "$archive" bd > bd.new
     test -s bd.new
     chmod 755 bd.new
+    if ! ./bd.new --help >/dev/null; then
+        echo "Cannot run the downloaded bd. Kept the previous installation." >&2
+        exit 1
+    fi
     mv -f bd.new ../bd
     cd ..
     echo "Installed bd to $PWD/bd"

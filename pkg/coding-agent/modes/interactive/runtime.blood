@@ -268,6 +268,7 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
 }
 
 priv fn event_loop(mut app: App, prompt: str, trust: bool) needs {
+    codemode.host.ScriptEngine,
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
 } fails { std.sys.IoError, StorageError } {
@@ -364,6 +365,7 @@ priv fn initial_prompt(args: [str]) -> Option<str> {
 priv struct Options {
     trust: bool = false
     no_mcp: bool = false
+    dialect: codemode.host.Dialect = .Script
     resume: Option<str> = .None
     fork_session: bool = false
     prompt: str = ""
@@ -373,9 +375,18 @@ priv fn options(args: Vec<str>) -> Option<Options> {
     let start: u64 = 0
     let trust = false
     let no_mcp = false
+    let dialect: Option<codemode.host.Dialect> = .None
     while start < args.len() {
         if args[start] == "--no-mcp" && !no_mcp { no_mcp = true }
         else if args[start] == "--trust-project-skills" && !trust { trust = true }
+        else if args[start] == "--codemode" && dialect.is_none() {
+            start += 1
+            dialect = match args.get_view(start) {
+                .Some("blood") => .Some(.Blood)
+                .Some("blood-script") => .Some(.Script)
+                _ => return .None
+            }
+        }
         else { break }
         start += 1
     }
@@ -388,16 +399,17 @@ priv fn options(args: Vec<str>) -> Option<Options> {
         start += 2
     }
     let prompt = initial_prompt(args[start..]) ?? return .None
-    .Some(Options { trust, no_mcp, resume, fork_session, prompt })
+    .Some(Options { trust, no_mcp, dialect: dialect ?? .Script, resume, fork_session, prompt })
 }
 
 pub fn run(args: Vec<str>) -> u8 needs {
+    codemode.host.ScriptEngine,
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
 } {
     if args.get_view(0) == .Some("mcp") { return mcp_cli(args) }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        std.sys.Stdio.write_out(r#"Usage: bd [--trust-project-skills] [--no-mcp] [-r ID | --fork ID] [-p TEXT]
+        std.sys.Stdio.write_out(r#"Usage: bd [--trust-project-skills] [--no-mcp] [--codemode LANGUAGE] [-r ID | --fork ID] [-p TEXT]
        bd mcp add|remove|list|trust|untrust|login|logout ...
 
 Start an interactive coding agent in the current directory.
@@ -408,6 +420,7 @@ Use /exit or press Ctrl+D at an empty, idle prompt to quit.
 Use /trust to review project skill decisions saved in ~/.bd/trust.json.
 
 Options:
+  --codemode LANGUAGE     Use blood-script (bundled, default) or blood (optional Linux compiler)
   --no-mcp                Skip MCP configuration and connections, including on /reload
   --trust-project-skills  Allow all project skill sources for this process only
   -r, --resume ID         Continue the saved session by its full ID (printed on exit)
@@ -423,7 +436,7 @@ Examples:
         return 0
     }
     let .Some(opts) = options(args) else {
-        std.sys.Stdio.eprintln("Usage: bd [--trust-project-skills] [--no-mcp] [-r ID | --fork ID] [-p TEXT] (use the full session ID and nonempty text). See bd --help.")
+        std.sys.Stdio.eprintln("Usage: bd [--trust-project-skills] [--no-mcp] [--codemode LANGUAGE] [-r ID | --fork ID] [-p TEXT] (use the full session ID and nonempty text). See bd --help.")
         return 2
     }
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
@@ -442,6 +455,7 @@ Examples:
         let binding = saved_identity(dir, settings.provider)?
         let app = bootstrap(dir, home, move settings, binding)
         app.mcp.disabled = opts.no_mcp
+        app.dialect = opts.dialect
         app.keys = load_keys(dir) catch {
             StorageError.InvalidSettings => {
                 std.sys.Stdio.eprintln("Invalid ~/.bd/keybindings.json. Fix or remove the file to use the default bindings.")

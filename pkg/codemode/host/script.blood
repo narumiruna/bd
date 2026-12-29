@@ -1,0 +1,50 @@
+namespace codemode.host
+
+pub const SCRIPT_BYTES: u64 = 4096
+
+@repr(transparent)
+@derive(Copy)
+priv struct Instance { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+priv struct Step { kind: i32, len: u32 }
+
+pub shareable extern service ScriptEngine {
+    priv fn open(code: [u8]) -> Option<Instance> = "bd_script_open"
+    priv fn step(instance: Instance, reply: [u8], mut out: [u8]) -> Step = "bd_script_step"
+    priv fn close(instance: Instance) = "bd_script_close"
+}
+
+pub fn run_script(source: Source, dispatch: (Call, u64) -> Result<Reply, str>) -> Outcome
+    needs { ScriptEngine, std.sys.Clock } {
+    if source.code.is_empty() || source.code.len() > SCRIPT_BYTES { return .Aborted("invalid source length") }
+    let run = GuestRun { deadline: std.sys.Clock.now() + TIMEOUT_NS }
+    let .Some(instance) = ScriptEngine.open(source.code) else { return .Unavailable }
+    defer ScriptEngine.close(instance)
+    script_exchange(mut run, instance, dispatch) catch {
+        GuestFailure { reason } => .Aborted(move reason)
+    }
+}
+
+priv fn script_exchange(mut run: GuestRun, instance: Instance, dispatch: (Call, u64) -> Result<Reply, str>) -> Outcome
+    needs { ScriptEngine, std.sys.Clock } fails { GuestFailure } {
+    let buffer = Vec.filled<u8>(32768, 0)
+    let reply = ""
+    loop {
+        let _ = guest_budget(run)?
+        let step = ScriptEngine.step(instance, reply, mut buffer.items.slice_mut(0, buffer.len()))
+        reply = ""
+        let _ = guest_budget(run)?
+        if step.kind == 0 { continue }
+        if step.kind == -2 { return .Aborted("instruction limit") }
+        if step.kind < 0 || step.len.to_u64() > buffer.len() { return .Aborted("interpreter trap") }
+        let text = std.text.from_utf8_slice(buffer.view_of()[..step.len.to_u64()]) ?? return .Aborted("invalid interpreter text")
+        if step.kind == 2 { return .Done(move text) }
+        if step.kind == 3 { return .Error("blood-script: $text") }
+        if step.kind == 4 && run.last == .Skipped && text.is_empty() { return .Skipped }
+        let .Some(.Call(call)) = guest_message(text, run) else { return .Aborted("invalid tool request") }
+        if step.kind != 1 { return .Aborted("invalid interpreter result") }
+        reply = dispatch_reply(mut run, call, dispatch)?
+    }
+}

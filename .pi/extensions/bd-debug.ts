@@ -17,7 +17,7 @@ const keys = {
 };
 
 function launch() {
-	if (!existsSync(`${root}bin/bd`)) throw new Error("Build bd first: blood build bd.main -o bin/bd");
+	if (!existsSync(`${root}bin/bd`)) throw new Error("Build bd first: bash scripts/build-bd.sh");
 	const child = spawn("uv", ["run", "--no-project", "scripts/bd-debug.py"], { cwd: root, detached: true });
 	const lines = createInterface({ input: child.stdout });
 	const exited = new AbortController();

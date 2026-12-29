@@ -131,7 +131,7 @@ The developer can inspect a focused diff, see the new test and its result, and v
 
 The [`ai` library](../ai.md) provides provider credentials, [model catalogs](../ai-models.md) and chat adapters. Catalog membership does not guarantee account access or tool support. The agent uses the [shared chat interface](../../pkg/ai/responses.blood) to exchange tool calls and results. The text-only API remains available.
 
-Package responsibilities: `cmd/bd` starts the application. `pkg/coding-agent` owns the coding tools, settings, persistence, worker scheduling, team rules and interactive mode. It combines the provider API in `pkg/ai`, the session state machine and queues in `pkg/agent`, the terminal components in `pkg/tui` and the optional runner bridge in `pkg/codemode/host`.
+Package responsibilities: `cmd/bd` starts the application. `pkg/coding-agent` owns the coding tools, settings, persistence, worker scheduling, team rules and interactive mode. It combines the provider API in `pkg/ai`, the session state machine and queues in `pkg/agent`, the terminal components in `pkg/tui` and the bundled interpreter and optional compiler bridges in `pkg/codemode/host`.
 
 First-version choices:
 
