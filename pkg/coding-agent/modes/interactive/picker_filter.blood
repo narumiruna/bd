@@ -1,0 +1,66 @@
+namespace coding_agent
+
+priv fn searchable(screen: Screen) -> bool {
+    screen is .Resumes | .Tree | .Fork | .Models | .ScopedModels | .ModelDefaults | .Settings | .Thinking | .Providers | .Logout
+}
+
+priv fn filter_key(key: tui.Key) -> bool {
+    key is .Text(_) | .Paste(_) | .Backspace | .KillStart | .Left | .Right | .WordLeft | .WordRight |
+        .RepeatWordLeft | .RepeatWordRight | .Delete | .RepeatDelete | .DeleteWord | .KillEnd | .Undo
+}
+
+priv fn matches_terms(search: str, terms: [str]) -> bool {
+    for term in terms { if !search.contains(term) { return false } }
+    true
+}
+
+priv fn filter_text(text: str) -> str {
+    tui.single_line(text.replace("\r\n", " ").replace("\r", " ").replace("\n", " "))
+}
+
+priv fn edit_filter(mut query: tui.Editor, key: tui.Key, limit: u64) -> bool {
+    let before = query.text.clone()
+    match key {
+        .Text(text) | .Paste(text) => {
+            if before.len() + text.len() > limit { return false }
+            let line = filter_text(text)
+            if before.len() + line.len() > limit { return false }
+            if key is .Paste(_) {
+                let at = query.position()
+                query.replace_range(at, at, line)
+            } else { query.apply(.Text(move line)) }
+        }
+        .KillStart => query.apply(.Clear)
+        _ => query.apply(key)
+    }
+    before != query.text
+}
+
+priv struct FilteredOptions {
+    query: tui.Editor = tui.Editor.new()
+    labels: Vec<str> = []
+    rows: Vec<u64> = []
+}
+
+priv fn choose_options(mut app: App, screen: Screen, title: str, move labels: Vec<str>, index: u64) {
+    let rows: Vec<u64> = []
+    for i in 0..labels.len() { rows.push(i) }
+    app.options = FilteredOptions { labels: labels.clone(), rows }
+    choose(mut app, screen, title, move labels, index)
+}
+
+priv fn filter_options(mut app: App, key: tui.Key) {
+    if !edit_filter(mut app.options.query, key, 256) { return }
+    let preferred = app.options.rows.get_cloned(app.menu.index)
+    let terms = std.text.split_whitespace(std.text.lower(app.options.query.text))
+    app.options.rows.clear()
+    app.menu.labels.clear()
+    app.menu.index = 0
+    for i in 0..app.options.labels.len() {
+        let label: view str = app.options.labels[i]
+        if !matches_terms(std.text.lower(label), terms) { continue }
+        if preferred == .Some(i) { app.menu.index = app.options.rows.len() }
+        app.options.rows.push(i)
+        app.menu.labels.push(label.to_owned())
+    }
+}

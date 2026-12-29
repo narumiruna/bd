@@ -1,0 +1,132 @@
+namespace coding_agent
+
+test "session pickers replace the input, keep the conversation and shrink around filtered matches" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        for i in 1..13 {
+            branch_turn(mut app, "saved prompt $i", "saved response")
+            submit(mut app, "/new", false)
+        }
+        branch_turn(mut app, "current prompt", "current reply")
+        line(mut app, ASSISTANT, "current reply")
+        let original = app.chat.journal.name.clone()
+        submit(mut app, "/resume", false)
+        let full = plain_screen(frame(mut app, 110, 24))
+        assert full.contains("current reply") && full.contains("1/12") && full.split("saved prompt").len() == 11
+        on_key(mut app, .PageDown)
+        assert app.menu.index == 10
+        on_key(mut app, .Text("prompt 12"))
+        let filtered = plain_screen(frame(mut app, 110, 24))
+        assert filtered.contains("current reply") && filtered.contains("\x1b[16;1H──") && filtered.contains("1/1")
+        assert filtered.contains("\x1b[17;1HResume") && filtered.contains("\x1b[18;1H\x1b[K❯ prompt 12")
+        assert filtered.contains("\x1b[23;1H──") && filtered.contains("\x1b[24;1Hopenai · gpt-5.4")
+        on_key(mut app, .Tab)
+        let small = plain_screen(frame(mut app, 42, 12))
+        assert small.contains("current reply") && small.contains("❯ prompt 12") && small.contains("→ saved prompt 12")
+        on_key(mut app, .Escape)
+        assert app.chat.journal.name == original && app.chat.screen is .Chat && app.chat.editor.text.is_empty()
+    }
+}
+
+test "tree and fork use visible pages and edit only their single-line search field" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        for i in 1..15 { branch_turn(mut app, "問題 $i", "reply $i") }
+        line(mut app, ASSISTANT, "last response")
+        for command in ["/tree", "/fork"] {
+            let tree = command == "/tree"
+            submit(mut app, command, false)
+            let full = plain_screen(frame(mut app, 110, 24))
+            let page: u64 = if tree { 12 } else { 10 }
+            let last: u64 = if tree { 27 } else { 13 }
+            assert full.contains("❯ Type to filter") && full.contains("PgUp/PgDn") && full.contains("last response")
+            assert full.contains(if tree { "→ ● bd: reply 14" } else { "→ You: 問題 14" })
+            assert full.split("You: 問題").len() == (if tree { 7 } else { 11 })
+            on_key(mut app, .PageUp)
+            assert app.menu.index == last - page
+            on_key(mut app, .PageDown)
+            assert app.menu.index == last
+            if tree {
+                on_key(mut app, .Left)
+                assert app.menu.index == last - page
+                on_key(mut app, .Right)
+                assert app.menu.index == last
+            }
+            let narrow = plain_screen(frame(mut app, 42, 12))
+            assert narrow.contains("❯ Type to filter") && app.menu.index == last
+            on_key(mut app, .PageUp)
+            assert app.menu.index == last - (if tree { 6 } else { 7 })
+            on_key(mut app, .Paste("問題\r\nX13"))
+            on_key(mut app, .Enter)
+            assert app.menu.labels.is_empty() && frame(mut app, 42, 12).contains("No matches")
+            for i in 0..3 { on_key(mut app, .Left) }
+            on_key(mut app, .Delete)
+            let result = plain_screen(frame(mut app, 42, 12))
+            assert result.contains("❯ 問題 13") && result.ends_with("\x1b[8G\x1b[?25h")
+            assert result.contains("You: 問題 13") && result.contains("Esc clear") && app.menu.labels.len() == 1
+            on_key(mut app, .Escape)
+            assert app.menu.labels.len() == last + 1 && app.chat.screen != .Chat
+            on_key(mut app, .Escape)
+            assert app.chat.screen is .Chat && app.chat.sent.len() == 14 && app.chat.editor.text.is_empty()
+        }
+    }
+}
+
+test "filtered settings and thinking choices act on the original value, not its new position" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        for (name, target) in [("debug", Screen.Debug), ("mermaid", .Mermaid), ("thinking per", .ModelDefaults)] {
+            submit(mut app, "/settings", false)
+            on_key(mut app, .Text("nothing matches"))
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Settings && app.menu.labels.is_empty()
+            on_key(mut app, .KillStart)
+            on_key(mut app, .Text(name.clone()))
+            assert app.menu.index == 0 && app.menu.labels.len() == 1
+            assert plain_screen(frame(mut app, 80, 24)).contains("❯ $name")
+            on_key(mut app, .Enter)
+            assert app.chat.screen == target
+            on_key(mut app, .Escape)
+        }
+        submit(mut app, "/scoped-models", false)
+        let scoped = plain_screen(frame(mut app, 80, 24))
+        assert scoped.contains("Alt+↑↓ order") && scoped.contains("Ctrl+S save") && scoped.contains("❯ Type to filter")
+        on_key(mut app, .Escape)
+        submit(mut app, "/thinking", false)
+        let before = load_settings(app.dir)?
+        on_key(mut app, .Text("none"))
+        on_key(mut app, .Shortcut("Ctrl+S"))
+        assert app.chat.screen is .Thinking && load_settings(app.dir)? == before
+        on_key(mut app, .KillStart)
+        on_key(mut app, .Paste("xhigh"))
+        assert app.menu.labels.len() == 1 && app.menu.labels[0].starts_with("xhigh")
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.settings.thinking == .Some(.Xhigh)
+        assert load_settings(app.dir)? == before && app.chat.job.is_none()
+    }
+}
+
+test "MCP server lists page within the picker and leave the previous reply visible" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.chat.transcript.push("", "last reply")
+        for i in 0..16 { app.mcp.settings.servers.push(McpServer { name: "server-$i", identity: "id-$i" }) }
+        submit(mut app, "/mcp", false)
+        let wide = plain_screen(frame(mut app, 80, 24))
+        assert wide.contains("last reply") && wide.contains("MCP servers") && wide.split("server-").len() == 11
+        assert wide.contains("\x1b[23;1H──") && wide.contains("\x1b[24;1Hopenai") && !wide.contains("\x1b[?25h")
+        on_key(mut app, .PageDown)
+        assert app.menu.index == 10
+        let small = plain_screen(frame(mut app, 42, 10))
+        let count = small.split("server-").len() - 1
+        assert count > 0 && count < 10 && small.contains("→ server-10")
+        on_key(mut app, .PageUp)
+        assert app.menu.index == 10 - count
+    }
+}

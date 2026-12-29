@@ -1327,7 +1327,9 @@ def model_controls_round(t):
     t.chat_frame("gpt-5.4-nano  ·  Thinking: high")
     assert settings.read_bytes() == saved
     t.send("/thinking\r")
-    t.expect("→ high")
+    t.chat_frame("Thinking level", "→ high", "❯ Type to filter", "Ctrl+S default")
+    t.send("high")
+    t.chat_frame("→ high", "❯ high", "1/2")
     t.send(CTRL_S)
     t.chat_frame("Thinking: high")
     saved = settings.read_bytes()
@@ -1335,7 +1337,8 @@ def model_controls_round(t):
     t.send("/scoped-models\r")
     t.expect("Scoped models")
     t.send(b"\x18openai/gpt-5.4-")
-    t.expect("Scoped models · openai/gpt-5.4-")
+    t.chat_frame("Scoped models", "❯ openai/gpt-5.4-", "Ctrl+S save")
+    t.send(b"\x1b[H")
     mini, nano = "openai/gpt-5.4-mini", "openai/gpt-5.4-nano"
     for name in (mini, nano):
         t.highlight("[ ] " + name)
@@ -1621,7 +1624,7 @@ def branches_round(t):
     sessions = t.root / "home/.bd/sessions"
     source, = sessions.glob("*.jsonl")
     t.send("/tree\r")
-    t.expect("→ ● bd: answer alpha")
+    t.chat_frame("Session tree", "❯ Type to filter", "4/4", "→ ● bd: answer alpha", "Enter switch")
     t.send(UP + ENTER + ENTER)
     assert "answer alpha" not in t.chat_frame("shared answer", "❯ choice A", "openai · gpt-5.4-mini")
     t.send(b"\x7fB\r")
@@ -1636,7 +1639,7 @@ def branches_round(t):
     assert "answer beta" not in t.chat_frame("answer alpha", "Switched branch")
     original = source.read_bytes()
     t.send("/fork\r")
-    t.expect("→ You: choice B")
+    t.chat_frame("Fork session", "❯ Type to filter", "3/3", "→ You: choice B", "Enter fork")
     t.send(ENTER + ENTER)
     t.chat_frame("Forked", "❯ choice B", "openai · gpt-5.4-mini")
     t.send(b"\x7fC\r")
@@ -2726,7 +2729,7 @@ def run(t):
     t.send("/settings\r")
     t.expect("No account connected")
     t.send(ESC)
-    t.expect("/login to sign in")
+    t.chat_frame("/login to sign in", "Ask bd to work")
     log = login_with_debug(t)
     assert t.statuses() == ["idle", AUTH, "idle"]
     for choice, query, prompt in [(DOWN, "anthropic", "API key (hidden)"), (b"", "codex", "Paste redirect URL")]:
@@ -2746,14 +2749,14 @@ def run(t):
         t.send(ESC)
         t.expect("Select authentication method")
         t.send(ESC)
-        t.expect("gpt-5.4-mini  ·  Thinking:")
+        t.chat_frame("gpt-5.4-mini  ·  Thinking:", "Ask bd to work")
         t.send("[200~sk-late-paste\x1b[201~\r")
         t.send("/settings\r")
         t.expect("→ Model")
         assert b"sk-late-paste" not in t.transcript
         assert not (t.root / "request").exists()
         t.send(ESC)
-        t.expect("gpt-5.4-mini  ·  Thinking:")
+        t.chat_frame("gpt-5.4-mini  ·  Thinking:", "Ask bd to work")
 
     assert t.statuses() == ["idle", AUTH, "idle", AUTH, "idle", AUTH, "idle"]
     # Simulate a refresh in another process. The editor must remain responsive.
@@ -3151,7 +3154,7 @@ def run(t):
     t.send(ENTER)
     t.expect("Select authentication method:")
     t.send(ESC)
-    t.expect("/login to sign in")
+    t.chat_frame("/login to sign in", "Ask bd to work")
     t.close()
     assert (home / "settings.json").read_bytes() == selection
     assert not (t.root / "request").exists()

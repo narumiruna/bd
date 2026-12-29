@@ -1,0 +1,173 @@
+namespace coding_agent
+
+@derive(Copy)
+priv struct PickerLayout {
+    height: u64 = 0
+    page: u64 = 0
+    body: u64 = 0
+    details: u64 = 0
+    stacked: bool = false
+    title: bool = false
+    field: bool = false
+    hints: bool = false
+    framed: bool = false
+    status: bool = false
+    roomy: bool = false
+}
+
+priv fn picker_layout(app: App, detail_count: u64 = 0) -> PickerLayout {
+    let rows = frame_rows(app.rows)
+    let screen = app.chat.screen
+    let details = std.num.min(detail_count, rows.saturating_sub(2))
+    let available = if rows <= 4 { rows } else { std.num.max(available_rows(rows), details + 2) }
+    let room = available - details
+    let field = searchable(screen) && room >= 2
+    let minimum: u64 = if field { 2 } else { 1 }
+    let title = room > minimum
+    let hints = room > minimum + 1
+    let fixed = minimum - 1 + details
+    if title { fixed += 1 }
+    if hints { fixed += 1 }
+    let space = available - fixed
+    let stacked = screen is .Resumes && app.cols > 0 && app.cols < 72 && space >= 2
+    let stride: u64 = if stacked { 2 } else { 1 }
+    let limit = if screen is .Tree { std.num.max(5, rows / 2) } else if screen is .ScopedModels { 8 } else { 10 }
+    let wanted = std.num.min(limit, app.menu.labels.len())
+    let spare = space - std.num.max(1, std.num.min(wanted, space / stride) * stride)
+    let status = room >= 12 || (room >= 6 && spare >= 1)
+    let framed = room >= 12 || (room >= 8 && spare >= 3)
+    let roomy = room >= 14 && (app.cols == 0 || app.cols >= 60)
+    if status { fixed += 1 }
+    if framed { fixed += 2 }
+    if roomy { fixed += 2 }
+    space = available - fixed
+    let page = std.num.min(wanted, space / stride)
+    let body = if page > 0 { page * stride }
+        else if screen is .Resumes && app.resumes is .Some(p) && p.query.text.is_empty() { std.num.min(space, 2) }
+        else { 1 }
+    PickerLayout { height: fixed + body, page, body, details, stacked, title, field, hints, framed, status, roomy }
+}
+
+priv fn picker_rule(app: App, cells: u64) -> str {
+    let border = if app.accent == ACCENT { tui.FRAME } else { app.accent }
+    "$border${std.text.repeat("─", cells)}$RESET"
+}
+
+priv fn picker_status(app: App, cells: u64) -> str {
+    let info = status(app)
+    if app.binding.is_none() || std.text.str_width(info) <= cells { return tui.label(info, cells) }
+    let model = destination(app)
+    let short = "$model · ${thinking_name(effective_thinking(app.settings))}"
+    if std.text.str_width(short) <= cells { return tui.single_line(short) }
+    tui.label(model, cells)
+}
+
+priv fn picker_heading(app: App, cells: u64, page: u64) -> str {
+    let screen = app.chat.screen
+    if screen is .Resumes && app.resumes is .Some(picker) {
+        return resume_heading(app.menu, picker.all, cells)
+    }
+    let total = app.menu.labels.len()
+    let position = if total == 0 { "0/0" } else { "${app.menu.index + 1}/$total" }
+    let title = tui.label(app.menu.title, cells)
+    if screen is .ScopedModels && title == "Scoped models" {
+        for extra in [" · Ctrl+A all · Ctrl+X clear · Ctrl+P provider · Alt+↑↓ order",
+            " · ^A all ^X clear ^P provider Alt+↑↓ order"] {
+            if std.text.str_width(title) + std.text.str_width(extra) + position.len() + 2 <= cells {
+                title.push(extra)
+                break
+            }
+        }
+    }
+    if (screen is .Fork | .Tree) && std.text.str_width(title) + position.len() + 2 > cells {
+        title = tui.label(if screen is .Fork { "Fork session" } else { "Session tree" }, cells)
+    }
+    let width = std.text.str_width(title)
+    let text = "\x1b[1m${tui.PRIMARY}$title$RESET"
+    if (searchable(screen) || total > page) && width + position.len() + 2 <= cells {
+        text.push("$DIM${std.text.repeat(" ", cells - width - position.len())}$position$RESET")
+    }
+    text
+}
+
+priv fn picker_hints(app: App, cells: u64, page: u64) -> str {
+    let screen = app.chat.screen
+    if screen is .Resumes {
+        if app.menu.labels.is_empty() { return tui.label("Tab scope · Esc cancel", cells) }
+        return resume_hints(cells)
+    }
+    let clear = (screen is .Tree | .Fork) && app.branches is .Some(p) && !p.query.text.is_empty()
+    let esc = if clear { "Esc clear" } else { "Esc cancel" }
+    if app.menu.labels.is_empty() {
+        return tui.label(if searchable(screen) { "Backspace edit · $esc" } else { "Esc back" }, cells)
+    }
+    if screen is .Llama && app.llama.page is .Search { return tui.label("Enter search · Esc back", cells) }
+    if screen is .Mcp && app.mcp_menu.page is .Tools {
+        let keys = if app.menu.labels.len() > page && cells >= 35 { "↑↓ move   PgUp/PgDn page   Esc back" } else { "↑↓ move   Esc back" }
+        return tui.label(keys, cells)
+    }
+    let action = if screen is .Fork { "Enter fork" } else if screen is .Tree { "Enter switch" }
+        else if screen is .ScopedModels { "Enter toggle · Ctrl+S save" }
+        else if screen is .Thinking { "Enter select · Ctrl+S default" }
+        else if screen is .Logout { "Enter sign out" } else { "Enter select" }
+    let keys = if screen is .Tree && !clear { "←→ or PgUp/PgDn" } else { "PgUp/PgDn" }
+    let paging = "↑↓ move   $keys page   $action   $esc"
+    if app.menu.labels.len() > page && std.text.str_width(paging) <= cells { return paging }
+    let short = if screen is .Thinking { "Enter select · Ctrl+S default · Esc" } else { "↑↓ Enter $esc" }
+    for hint in ["↑↓ move   $action   $esc", "$action · $esc", short, "↑↓ Enter Esc"] {
+        if std.text.str_width(hint) <= cells { return hint.clone() }
+    }
+    tui.label("Esc", cells)
+}
+
+priv fn picker_field(app: App, cols: u64) -> str {
+    if app.chat.screen is .Resumes && app.resumes is .Some(p) { return p.query.search_field(cols) }
+    if (app.chat.screen is .Fork | .Tree) && app.branches is .Some(p) { return p.query.search_field(cols) }
+    if app.chat.screen is .Providers | .Logout { return app.accounts.query.search_field(cols) }
+    if app.chat.screen is .Settings | .Thinking { return app.options.query.search_field(cols) }
+    app.picker.query.search_field(cols)
+}
+
+priv fn picker_view(mut app: App, layout: PickerLayout, top: u64, cols: u64, details: [str]) -> str {
+    let cells = cols - 1
+    let row = top
+    let out = ""
+    let rule = if layout.framed { picker_rule(app, cells) } else { "" }
+    if layout.framed {
+        out.push("\x1b[$row;1H$rule")
+        row += 1
+    }
+    if layout.title {
+        out.push("\x1b[$row;1H${picker_heading(app, cells, layout.page)}")
+        row += 1
+    }
+    for i in 0..layout.details {
+        out.push("\x1b[$row;1H$DIM${tui.label(details[i], cells)}$RESET")
+        row += 1
+    }
+    let field = row
+    if layout.field { row += 1 }
+    if layout.roomy { row += 1 }
+    out.push("\x1b[$row;1H")
+    if app.chat.screen is .Resumes && app.resumes.take() is .Some(picker) {
+        out.push(resume_items(app.menu, mut picker, cells, layout))
+        app.resumes = .Some(move picker)
+    } else if app.menu.labels.is_empty() {
+        out.push("$DIM${tui.label("  No matches", cells)}$RESET")
+    } else {
+        out.push(app.menu.render_items(cols, layout.page, app.chat.screen is .Settings))
+    }
+    row += layout.body
+    if layout.roomy { out.push("\r\n"); row += 1 }
+    if layout.hints {
+        out.push("\r\n$DIM${styled_keys(picker_hints(app, cells, layout.page))}$RESET")
+        row += 1
+    }
+    if layout.framed {
+        out.push("\x1b[$row;1H$rule")
+        row += 1
+    }
+    if layout.status { out.push("\x1b[$row;1H$DIM${picker_status(app, cells)}$RESET") }
+    if layout.field { out.push("\x1b[$field;1H${picker_field(app, cols)}") }
+    out
+}

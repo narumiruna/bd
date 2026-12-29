@@ -26,41 +26,40 @@ priv fn tree_rows(nodes: [TreeNode], tip: u64, mut items: Vec<(u64, str)>) {
     }
 }
 
-priv fn matches_branch(label: str, terms: [str]) -> bool {
-    if terms.is_empty() { return true }
-    let text = std.text.lower(label)
-    for term in terms { if !text.contains(term) { return false } }
-    true
-}
-
 priv fn show_branches(mut app: App, screen: Screen, move picker: BranchPicker, preferred: u64) {
     let labels: Vec<str> = []
     let selected: u64 = 0
     let terms = std.text.split_whitespace(std.text.lower(picker.query.text))
     picker.rows.clear()
     for (row, label) in picker.items {
-        if !matches_branch(label, terms) { continue }
+        if !terms.is_empty() && !matches_terms(std.text.lower(label), terms) { continue }
         if row == preferred || (preferred == 0 && screen is .Fork) { selected = labels.len() }
         picker.rows.push(row)
         labels.push(tui.label(label, 200))
     }
-    let title = if labels.is_empty() { "No matches · Esc clear · ${picker.query.text}" }
-        else if !picker.query.text.is_empty() { "Search · ${picker.query.text} · Esc clear" }
-        else if screen is .Fork { "Fork session · Type to search prompts" }
-        else if picker.current == 0 { "Session tree · At start · Type to search" }
-        else { "Session tree · ● current · Type to search" }
+    let title = if screen is .Fork { "Fork session · Choose a prompt" }
+        else if picker.current == 0 { "Session tree · At start" }
+        else { "Session tree · ● current" }
     app.branches = .Some(move picker)
     choose(mut app, screen, title, move labels, selected)
 }
 
 priv fn branch_filter(mut app: App, key: tui.Key) -> bool {
     if key is .Enter { return app.menu.labels.is_empty() }
-    if !(key is .Text(_) | .Paste(_) | .Backspace | .KillStart | .Escape) { return false }
+    if !(key is .Escape) && !filter_key(key) { return false }
+    if app.chat.screen is .Tree && (key is .Left | .Right) && app.branches is .Some(p) && p.query.text.is_empty() {
+        let page = picker_layout(app).page
+        app.menu.scroll(key is .Left, page)
+        return true
+    }
     let .Some(picker) = app.branches.take() else { return false }
     if key is .Escape && picker.query.text.is_empty() { return false }
     let preferred = picker.rows.get_cloned(app.menu.index) ?? picker.current
     if key is .Escape { picker.query = tui.Editor.new() }
-    else { picker.query.apply(key) }
+    else if !edit_filter(mut picker.query, key, std.u64.MAX) {
+        app.branches = .Some(move picker)
+        return true
+    }
     let screen = app.chat.screen
     show_branches(mut app, screen, move picker, preferred)
     true
