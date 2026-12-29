@@ -29,6 +29,189 @@ test "agent tabs preserve drafts, caret, recall, scroll and jobs; background wor
     }
 }
 
+test "/agent new picks an unused lowercase name without a model request and respects the team limit" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "/agent new", false)
+        let first = app.chat.name.clone()
+        assert app.chat.id == 2 && valid_agent_name(first) && first == std.text.lower(first)
+        submit(mut app, "/agent close", false)
+        let explicit = std.text.upper(first)
+        submit(mut app, "/agent new $explicit", false)
+        assert app.chat.name == explicit
+        let names = Set.new<str>()
+        assert names.insert(first.clone())
+        for i in 2..AGENT_LIMIT {
+            submit(mut app, "/agent new   ", false)
+            assert app.peers.len() == i && app.chat.writer && !chat_busy(app.chat)
+            assert app.chat.name == std.text.lower(app.chat.name)
+            assert valid_agent_name(app.chat.name) && names.insert(app.chat.name.clone())
+            assert app.chat.transcript.contains("${app.chat.name} · Same tools as Main")
+        }
+        let last = app.chat.name.clone()
+        submit(mut app, "/agent new", false)
+        assert app.chat.name == last && app.chat.transcript.contains("Up to $AGENT_LIMIT agents")
+        submit(mut app, "/agent use $first", false)
+        assert app.chat.name == explicit
+        submit(mut app, "/agent use $last", false)
+        assert app.chat.name == last && app.requests == 0 && !peers_busy(app)
+    }
+}
+
+test "/agent new still accepts explicit names when randomness is unavailable" {
+    provide { UnavailableRandom, std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "/agent new", false)
+        assert app.peers.is_empty() && app.chat.transcript.contains("Use /agent new <name>")
+        submit(mut app, "/agent new Bob", false)
+        assert app.chat.id == 2 && app.chat.name == "Bob"
+    }
+}
+
+test "/agent rename keeps the tab and changes addressing without renaming Main or taking an existing name" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "/agent rename owner", false)
+        assert app.chat.name == "Main" && app.chat.transcript.contains("Cannot rename Main")
+        submit(mut app, "/agent add Bob", false)
+        submit(mut app, "/agent new Amy", false)
+        let id = app.chat.id
+        submit(mut app, "private request", false)
+        for invalid in ["", "main", "bOB", "all", "two words", "a/b"] {
+            submit(mut app, "/agent rename $invalid", false)
+            assert app.chat.name == "Amy"
+        }
+        submit(mut app, "/agent rename amy", false)
+        assert app.chat.name == "amy"
+        submit(mut app, "/agent rename 審查", false)
+        assert app.chat.id == id && app.chat.name == "審查" && named_agent(app, "Amy").is_none()
+        assert app.chat.session.busy() && app.chat.sent == ["private request"]
+        assert agent_context(app, app.chat.session)[0] is .Message(m) && m.content.contains("You are 審查.")
+        submit(mut app, "/agent switch MAIN", false)
+        submit(mut app, "/agent list", false)
+        assert app.chat.id == MAIN_ID && app.chat.transcript.contains("#$id 審查 · writer · working")
+        submit(mut app, "@審查 check it", false)
+        submit(mut app, "/agent use 審查", false)
+        assert app.chat.id == id && app.chat.session.queued_input(0) is .Some(item) && item.text == "check it"
+    }
+}
+
+test "/agent Tab completes names but Enter never acts on a partial or missing target" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        add_agent(mut app, "Bob")
+        add_agent(mut app, "Bo")
+        focus_agent(mut app, MAIN_ID)
+        on_key(mut app, .Text("/agent use b"))
+        assert app.chat.suggestions.labels == ["Bob", "Bo"]
+        on_key(mut app, .Down)
+        on_key(mut app, .Tab)
+        assert app.chat.editor.text == "/agent use Bo" && !suggesting(app) && app.chat.id == MAIN_ID
+        on_key(mut app, .Enter)
+        assert app.chat.name == "Bo"
+        on_key(mut app, .Text("/agent use bo"))
+        on_key(mut app, .Tab)
+        assert app.chat.editor.text == "/agent use Bo"
+        on_key(mut app, .Interrupt)
+        submit(mut app, "@Bob work", false)
+        for command in ["/agent stop ", "/agent stop b", "/agent use b", "/agent close b"] {
+            on_key(mut app, .Text(command.clone()))
+            assert suggesting(app)
+            on_key(mut app, .Enter)
+            assert app.pending_stop.is_none() && app.peers.len() == 2 && app.chat.name == "Bo"
+        }
+        on_key(mut app, .Text("/agent stop bob"))
+        on_key(mut app, .Tab)
+        assert app.chat.editor.text == "/agent stop Bob" && app.pending_stop.is_none()
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Text("/agent close "))
+        assert app.chat.suggestions.labels == ["Bob", "Bo"]
+        on_key(mut app, .Tab)
+        assert app.chat.editor.text == "/agent close Bob"
+        on_key(mut app, .Enter)
+        assert app.chat.notice.contains(BUSY_COMMAND) && app.chat.name == "Bo" && app.peers.len() == 2
+        submit(mut app, "/agent close Main", false)
+        assert app.chat.transcript.contains("Cannot close Main") && app.peers.len() == 2
+        on_key(mut app, .Text("/agent close "))
+        on_key(mut app, .Enter)
+        assert app.chat.id == MAIN_ID && named_agent(app, "Bo").is_none() && peers_busy(app)
+    }
+}
+
+test "/agent completion follows roster changes and keeps a surviving selection" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        add_agent(mut app, "Bob")
+        add_agent(mut app, "Bea")
+        focus_agent(mut app, MAIN_ID)
+        submit(mut app, "manage the team", false)
+        on_key(mut app, .Text("/agent use b"))
+        on_key(mut app, .Down)
+        assert communicate(mut app, spawn_call("Ben", "read")).status == .Ok
+        let _ = frame(mut app, 80, 24)
+        assert app.chat.suggestions.labels == ["Bob", "Bea", "Ben"] && app.chat.suggestions.index == 1
+        assert control_agents(mut app, agent_control("agent_close", [2]), slots)?.status == .Ok
+        let _ = frame(mut app, 80, 24)
+        assert app.chat.suggestions.labels == ["Bea", "Ben"] && app.chat.suggestions.index == 0
+        assert control_agents(mut app, agent_control("agent_close", [3]), slots)?.status == .Ok
+        on_key(mut app, .Tab)
+        assert app.chat.editor.text == "/agent use b" && app.chat.suggestions.labels == ["Ben"]
+        on_key(mut app, .Tab)
+        assert app.chat.editor.text == "/agent use Ben"
+    }
+}
+
+test "/agent stop preserves drafts, pauses wake-ups and only stops the named agent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        submit(mut app, "/agent new Bob", false)
+        let bob = app.chat.id
+        submit(mut app, "working", false)
+        submit(mut app, "queued", true)
+        on_key(mut app, .Text("unsent"))
+        focus_agent(mut app, MAIN_ID)
+        submit(mut app, "keep working", false)
+        on_key(mut app, .Text("/agent stop b"))
+        assert footer(app, 80).contains("Enter runs as typed")
+        on_key(mut app, .Tab)
+        let ready = plain_screen(frame(mut app, 80, 20))
+        assert ready.contains("Enter run") && !ready.contains("Enter steer") && !ready.contains("Alt+Enter queue")
+        on_key(mut app, .Enter)
+        let .Some(target) = app.pending_stop.take() else { assert false; return }
+        assert target == bob
+        assert cancel_agent(mut app, target, slots)?
+        assert app.chat.id == MAIN_ID && chat_busy(app.chat) && !app.chat.paused
+        assert communicate(mut app, direct(bob, "wake up")).status == .Error
+        submit(mut app, "/agent close Bob", false)
+        assert app.chat.notice.contains("draft") && app.peers.len() == 1
+        submit(mut app, "/agent stop Bob", false)
+        assert app.pending_stop.is_none()
+        focus_agent(mut app, bob)
+        assert app.chat.paused && !chat_busy(app.chat) && app.chat.editor.text == "unsent"
+        assert app.chat.drafts.len() == 1 && app.chat.drafts[0].text == "queued"
+        assert app.chat.journal.saved == app.chat.session.history.len()
+        submit(mut app, "continue", false)
+        assert !app.chat.paused && chat_busy(app.chat)
+        submit(mut app, "/agent stop Bob", false)
+        let .Some(current) = app.pending_stop.take() else { assert false; return }
+        assert cancel_agent(mut app, current, slots)? && app.chat.id == bob && app.chat.paused
+        submit(mut app, "/agent new Amy", false)
+        submit(mut app, "/agent use Main", false)
+        on_key(mut app, .Text("main draft"))
+        submit(mut app, "/agent close aMY", false)
+        assert named_agent(app, "Amy").is_none() && app.chat.id == MAIN_ID
+        assert app.chat.editor.text == "main draft" && chat_busy(app.chat)
+    }
+}
+
 test "agent names are unique and bounded; closing cannot remove Main or running agents or lose drafts" {
     provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
@@ -37,7 +220,7 @@ test "agent names are unique and bounded; closing cannot remove Main or running 
             add_agent(mut app, invalid)
         }
         assert app.peers.is_empty() && app.chat.name == "Main"
-        for i in 1..AGENT_LIMIT { submit(mut app, "/agent add reviewer-$i", false) }
+        for i in 1..AGENT_LIMIT { submit(mut app, "/agent new reviewer-$i", false) }
         add_agent(mut app, "overflow")
         let id = app.chat.id
         let lane = app.chat.lane
@@ -85,7 +268,7 @@ test "a tab model change does not invalidate an unrelated peer summary" {
         let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
         assert app.chat.foreground is .Compacting && snapshot.ticket.owner == bob
         focus_agent(mut app, MAIN_ID)
-        assert program_status(app) == .Working && agent_list(app).contains("Bob · read-only · working")
+        assert program_status(app) == .Working && agent_list(app).contains("Bob · writer · working")
         select_model(mut app, "gpt-5.4-mini")
         assert app.settings.model == "gpt-5.4-mini" && program_status(app) == .Working
         route_summary(mut app, handoff_result(snapshot.ticket))
@@ -97,23 +280,46 @@ test "a tab model change does not invalidate an unrelated peer summary" {
     }
 }
 
+test "/agent new gives Main's tools even when opened from a read-only agent" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.codemode = true
+        let main = [tool.name.clone() for tool in available_tools(app)]
+        assert communicate(mut app, spawn_call("Review", "check")).status == .Ok
+        focus_agent(mut app, 2)
+        on_key(mut app, .Escape)
+        submit(mut app, "/new", false)
+        let sizes: Vec<(u64, u64)> = [(100, 24), (42, 12)]
+        for (cols, rows) in sizes {
+            let page = frame(mut app, cols, rows)
+            assert page.contains("Read-only · No file edits or Bash")
+            assert !page.contains("Auto-edit: on") && !page.contains("changed automatically")
+        }
+        on_key(mut app, .Text("!touch not-run"))
+        assert frame(mut app, 100, 24).contains(READ_ONLY_SHELL)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.local_shell.is_empty() && app.chat.notice == READ_ONLY_SHELL
+        on_key(mut app, .Interrupt)
+        submit(mut app, "/agent new Bob", false)
+        assert agent_list(app).contains("Bob · writer · idle · you")
+        assert !app.chat.session.busy() && app.chat.session.history.len() == 1
+        let input = agent_context(app, app.chat.session)
+        assert input[0] is .Message(m) && m.content.contains("You are Bob.") && m.content.contains("- codemode:") &&
+            m.content.contains("- bash:") && !m.content.contains("sole writer")
+        assert [tool.name.clone() for tool in available_tools(app)] == main
+        submit(mut app, "/new", false)
+        assert frame(mut app, 100, 24).contains("bd can edit files and run commands")
+        on_key(mut app, .Text("!pwd"))
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .ConfirmShell && app.local_shell.is_empty()
+    }
+}
+
 test "addressed user prompts keep focus and drafts and cannot run commands or transfer attached shell data" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         add_agent(mut app, "Bob")
         let bob = app.chat.id
-        submit(mut app, "/new", false)
-        let sizes: Vec<(u64, u64)> = [(100, 24), (42, 12)]
-        for (cols, rows) in sizes {
-            let page = frame(mut app, cols, rows)
-            assert page.contains("Read-only · Only Main edits or runs Bash")
-            assert !page.contains("Auto-edit: on") && !page.contains("changed automatically")
-        }
-        on_key(mut app, .Text("!touch not-run"))
-        assert frame(mut app, 100, 24).contains(MAIN_SHELL_ONLY)
-        on_key(mut app, .Enter)
-        assert app.chat.screen is .Chat && app.local_shell.is_empty() && app.chat.notice.contains("Main")
-        on_key(mut app, .Interrupt)
         on_key(mut app, .Text("unfinished"))
         on_key(mut app, .AltDigit(1))
         app.chat.attachment = "private shell output"
@@ -183,7 +389,7 @@ test "closing a teammate exposes its saved journal on the empty Main welcome scr
     }
 }
 
-test "only Main can cancel or close; invalid ID sets and busy tabs leave the entire team intact" {
+test "only writers can cancel or close teammates; invalid ID sets and busy tabs leave the team intact" {
     provide { std.sys.Host, std.os.Libc } {
         let lanes = new_lanes()
         defer release_lanes(move lanes)
@@ -191,8 +397,16 @@ test "only Main can cancel or close; invalid ID sets and busy tabs leave the ent
         let app = sample_app()
         add_agent(mut app, "Bob")
         let bob = app.chat.id
-        add_agent(mut app, "Amy")
-        let amy = app.chat.id
+        let amy = std.json.decode<SpawnReceipt>(communicate(mut app, spawn_call("Amy", "review")).output)?.agent_id
+        for op in ["agent_cancel", "agent_close"] {
+            assert control_agents(mut app, agent_control(op, [amy, MAIN_ID]), slots)?.status == .Error
+            assert agent_by_id(app, amy) is .Some(peer) && chat_busy(peer)
+        }
+        assert control_agents(mut app, agent_control("agent_cancel", [amy]), slots)?.status == .Ok
+        assert control_agents(mut app, agent_control("agent_close", [amy, MAIN_ID]), slots)?.status == .Error
+        assert app.peers.len() == 2
+        focus_agent(mut app, amy)
+        assert app.chat.transcript.contains("Cancelled by Bob")
         for op in ["agent_cancel", "agent_close"] {
             let call = agent_control(op, [bob])
             assert (try ai.validate_call(available_tools(app), call)).is_err()
@@ -218,7 +432,10 @@ test "only Main can cancel or close; invalid ID sets and busy tabs leave the ent
         focus_agent(mut app, MAIN_ID)
         assert control_agents(mut app, agent_control("agent_cancel", [bob]), slots)?.status == .Ok
         assert communicate(mut app, direct(bob, "still stopped")).status == .Error
-        assert control_agents(mut app, close, slots)?.status == .Ok && app.peers.is_empty()
+        focus_agent(mut app, bob)
+        assert control_agents(mut app, agent_control("agent_close", [amy]), slots)?.status == .Ok
+        focus_agent(mut app, MAIN_ID)
+        assert control_agents(mut app, agent_control("agent_close", [bob]), slots)?.status == .Ok && app.peers.is_empty()
         let receipt = std.json.decode<SpawnReceipt>(communicate(mut app, spawn_call("Bob", "new Bob")).output)?
         assert receipt.agent_id > amy
         assert communicate(mut app, direct(bob, "stale")).status == .Error
@@ -299,7 +516,7 @@ test "agent_cancel withdraws queued input and journals interrupted tools; agent_
     }
 }
 
-test "a teammate cannot execute Bash or mutate files even with valid forged tool calls" {
+test "a read-only agent cannot execute Bash or mutate files even with valid forged tool calls" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-peer") { root =>
             let project = std.sys.Fs.open(root, .Read)?

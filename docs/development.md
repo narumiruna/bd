@@ -11,7 +11,7 @@
 
 [CodeMode](../pkg/codemode/) has three parts:
 
-- [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It links [Wasmi](../pkg/codemode/host/engine/) and the [guest](../cmd/blood-script/) into `bd`. It starts a fresh Wasm instance per program or, only with `--codemode blood`, probes and starts the optional runner. It validates both protocols and enforces a shared deadline. For each call it passes the ID, name, raw JSON arguments and shared deadline to the application handler. The handler validates [guest requests](codemode.md#guest-abi-v1) and checks the configuration directory before each action. Only Main can use the tool.
+- [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It links [Wasmi](../pkg/codemode/host/engine/) and the [guest](../cmd/blood-script/) into `bd`. It starts a fresh Wasm instance per program or, only with `--codemode blood`, probes and starts the optional runner. It validates both protocols and enforces a shared deadline. For each call it passes the ID, name, raw JSON arguments and shared deadline to the application handler. The handler validates [guest requests](codemode.md#guest-abi-v1) and checks the configuration directory before each action. Only Main and agents added with `/agent new` can use the tool.
 - [`runtime/`](../pkg/codemode/runtime/) contains the optional Linux installer, compiler adapter, guest bindings and Wasmtime runner.
 - The [`codemode` package](../pkg/codemode/package.blood) at the directory root is the interpreter used by both the guest and standalone worker. It requires no capabilities. [`cmd/codemode`](../cmd/codemode/) implements the worker's JSON Lines protocol without depending on `codemode.host` or the optional runtime.
 

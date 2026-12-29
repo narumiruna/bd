@@ -54,18 +54,18 @@ priv fn mcp_registered(catalog: McpCatalog, name: str) -> Option<view McpEntry> 
     .None
 }
 
-priv fn mcp_target(snapshot: McpSnapshot, call: ai.Call, main: bool, guest: bool)
+priv fn mcp_target(snapshot: McpSnapshot, call: ai.Call, writer: bool, guest: bool)
     -> Option<view McpEntry> from { snapshot } {
-    if !main || (guest && !snapshot.guest) || call.arguments.len() > 131072 { return .None }
+    if !writer || (guest && !snapshot.guest) || call.arguments.len() > 131072 { return .None }
     let entry = mcp_registered(snapshot.catalog, call.name) ?? return .None
     if !guest && snapshot.direct.get_view(call.name) != .Some(entry.identity) { return .None }
     if !mcp_client.valid_arguments(entry.tool.input_schema, call.arguments) { return .None }
     .Some(entry)
 }
 
-priv fn mcp_selected(snapshot: McpSnapshot, catalog: McpCatalog, call: ai.Call, model: ai.Model, main: bool, loaded: Vec<str> = [])
+priv fn mcp_selected(snapshot: McpSnapshot, catalog: McpCatalog, call: ai.Call, model: ai.Model, writer: bool, loaded: Vec<str> = [])
     -> (ToolResult, Vec<str>) {
-    if !main || !snapshot.search { return (message_error("Tool search unavailable."), []) }
+    if !writer || !snapshot.search { return (message_error("Tool search unavailable."), []) }
     let args = ai.validate_call([mcp_search_tool()], call) ?? return (failed(INVALID.clone()), [])
     let query = args.get_view("query") ?? return (failed(INVALID.clone()), [])
     if query.trim().is_empty() || query.len() > 512 { return (failed(INVALID.clone()), []) }
@@ -106,11 +106,11 @@ priv fn mcp_output(result: mcp_client.CallResult, guest: bool) -> ToolResult {
     ToolResult { output, status }
 }
 
-priv fn mcp_perform(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, main: bool, guest: bool,
+priv fn mcp_perform(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, writer: bool, guest: bool,
     dir: str, path: str, deadline: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     if std.tasks.scope_cancelled() { fail .Cancelled }
     if std.sys.Clock.now() >= deadline { fail .Timeout }
-    let entry = mcp_target(snapshot, call, main, guest) ?? return failed(INVALID.clone())
+    let entry = mcp_target(snapshot, call, writer, guest) ?? return failed(INVALID.clone())
     for i in 0..links.len() {
         if links[i].server.name != entry.server { continue }
         let result = mcp_invoke(links[i], entry, call.arguments, dir, path, deadline) catch {
@@ -122,9 +122,9 @@ priv fn mcp_perform(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, main
     fail .Unavailable
 }
 
-priv fn mcp_dispatch(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, main: bool, guest: bool,
+priv fn mcp_dispatch(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, writer: bool, guest: bool,
     dir: str, path: str, deadline: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    mcp_perform(snapshot, links, call, main, guest, dir, path, deadline) catch {
+    mcp_perform(snapshot, links, call, writer, guest, dir, path, deadline) catch {
         mcp_client.Error.Cancelled => interrupted()
         e => message_error(mcp_problem(e))
     }

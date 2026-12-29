@@ -38,6 +38,7 @@ priv struct App {
     file_menu: bool = false
     paths: PathSearch = PathSearch {}
     local_shell: str = ""
+    pending_stop: Option<u64> = .None
     resume_hint: bool = false
     resumes: Option<ResumePicker> = .None
     branches: Option<BranchPicker> = .None
@@ -68,8 +69,9 @@ priv struct App {
 
 // The UI owns all conversations. Workers only get immutable jobs, never a Chat.
 priv struct Chat {
-    id: u64 = 1
+    id: u64 = MAIN_ID
     name: str = "Main"
+    writer: bool = true
     lane: u64 = 0
     scope: Vec<str> = []
     parked_model: ModelChoice = ModelChoice {}
@@ -82,6 +84,7 @@ priv struct Chat {
     compact: Compaction = Compaction {}
     journal: Journal = Journal {}
     offered: McpSnapshot = McpSnapshot {}
+    mcp_notified_model: str = ""
     screen: Screen = .Chat
     foreground: Foreground = .Idle
     tab_turn: TabTurn = TabTurn {}
@@ -155,15 +158,15 @@ priv fn choose(mut app: App, screen: Screen, title: str, move labels: Vec<str>, 
 }
 
 @derive(Copy)
-priv enum StopCause { Failed, Cancelled, CancelledByMain }
+priv enum StopCause { Failed, Cancelled, CancelledByAgent }
 
 priv fn stop(mut app: App, reason: str, cause: StopCause = .Failed) {
     app.chat.notice = ""
-    let by_main = cause is .CancelledByMain
+    let by_agent = cause is .CancelledByAgent
     app.chat.foreground = if cause is .Failed { .Error } else { .Idle }
     app.chat.tab_turn = TabTurn { outcome: if cause is .Failed { .Failed } else { .None } }
     app.chat.compact.waiting = false
-    if !by_main { app.chat.paused = true }
+    if !by_agent { app.chat.paused = true }
     app.chat.turn_start = .None
     app.chat.elapsed = 0
     app.chat.action_failed = false
@@ -177,7 +180,7 @@ priv fn stop(mut app: App, reason: str, cause: StopCause = .Failed) {
         app.chat.transcript.push("  ! ", "Interrupted response · not saved")
     }
     let before = app.chat.session.history.len()
-    let record_stop = !by_main && has_session_input(app.chat)
+    let record_stop = !by_agent && has_session_input(app.chat)
     let dropped = app.chat.session.stop_inputs(record_stop)
     show_undispatched(mut app, before)
     line(mut app, "  ! ", reason)
@@ -187,6 +190,6 @@ priv fn stop(mut app: App, reason: str, cause: StopCause = .Failed) {
         } else { line(mut app, "  not sent  ", item.text) }
     }
     app.chat.job = .None
-    if !by_main && app.chat.screen != .Help { app.chat.screen = .Chat }
+    if !by_agent && app.chat.screen != .Help { app.chat.screen = .Chat }
     app.chat.working = ""
 }

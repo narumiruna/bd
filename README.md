@@ -42,7 +42,7 @@ bd
 
 **Optional MCP servers:** [Connect tools](docs/bd.md#mcp-servers) over stdio or Streamable HTTP. Use `bd mcp --help` for setup, `/mcp` to manage servers in Main, or `bd --no-mcp` to skip connections. Direct and searchable tools do not need CodeMode.
 
-**[CodeMode](docs/bd.md#codemode-for-main) is built in.** Main can chain tool calls in one short `blood-script` program and return just the answer. For example, it can read a filename from one file and check the next file for `TODO`. No extra installation is needed. **Bash still runs on the host with your permissions.**
+**[CodeMode](docs/bd.md#codemode) is built in.** Main and agents you add with `/agent new` can chain tool calls in one short `blood-script` program and return just the answer. For example, a script can read a filename from one file and check the next file for `TODO`. No extra installation is needed. **Bash still runs on the host with your permissions.**
 
 ## Working with bd
 
@@ -54,7 +54,7 @@ bd
 | Check usage | Enter [`/session`](docs/bd.md#session-usage) for tokens and estimated costs by model on the active branch. |
 | Change direction while `bd` works | Press **Enter** to send a correction after all tool calls in the current response finish. This does not cancel pending writes. Use **Esc** to stop. |
 | Queue a follow-up while `bd` works | Type the task and press **Alt+Enter** or **Ctrl+Q**. |
-| Work with [multiple agents](docs/bd.md#work-with-multiple-agents) | Ask Main to start teammates, or enter `/agent add Bob` and address `@Bob` or `@all`. Click a tab or press **Alt+1–9** to switch. Only Main can edit or run Bash. |
+| Work with [multiple agents](docs/bd.md#work-with-multiple-agents) | Type `/agent` to list agents and commands. Use `/agent new` for a random lowercase name or `/agent new Bob` to choose one. Both give the agent Main's tools, including file edits and Bash. Ask Main to start a read-only teammate. Use `@Bob` or `@all` to send a message. |
 | Use an [Agent Skill](docs/bd.md#agent-skills) | Type `/skill:` and press **Tab** to complete a name. |
 | Inspect tool calls and results | Press **Ctrl+O** to expand or collapse details. |
 | Edit your pending messages | Press **Alt+↑** or **Alt+Q**. Select one with Enter, or press Delete to discard it. |

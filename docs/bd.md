@@ -1,6 +1,6 @@
 # bd terminal coding agent
 
-`bd` works in the directory where you start it. See [Quick start](../README.md#quick-start) for the runtime requirements and the installer for Linux x86-64 and Apple silicon Macs. [CodeMode for Main](#codemode-for-main) is built in.
+`bd` works in the directory where you start it. See [Quick start](../README.md#quick-start) for the runtime requirements and the installer for Linux x86-64 and Apple silicon Macs. [CodeMode](#codemode) is built in.
 
 **Before you start:** `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Read [What bd can access](#what-bd-can-access) before you sign in.
 
@@ -42,16 +42,28 @@ Local builds report `bd dev`. Running `bd update` on a local build replaces it w
 
 ## Work with multiple agents
 
-You can run up to nine agents in one `bd` terminal. They share the project, saved logins, startup defaults and skill catalog. A new teammate starts with the creating tab's model, thinking level and model list. Each tab can then change these independently. **Only Main can edit files or run Bash.** Teammates can read files and exchange messages. They can see changes to the same files, but they do not inherit each other's conversations.
+You can run up to nine agents in one `bd` terminal. They share the project, saved logins, startup defaults and skill catalog. A new teammate starts with the creating tab's model, thinking level and model list. Each tab can then change these independently. Agents see changes to the same files, but they do not inherit each other's conversations.
+
+- **Writers:** Main and agents you add with `/agent new` have the same tools. They can edit files, run Bash, use CodeMode and call enabled MCP tools. Give writers separate files to avoid conflicting edits.
+- **Read-only agents:** Agents created by the `agent_spawn` tool can only read files, list agents and send messages.
 
 After signing in, you can ask Main directly: `Start three agents named agent1, agent2 and agent3. Ask each to send you a greeting and show me their replies.` Main can start all three without switching your tab.
 
-To open a teammate manually:
+| Command | Result |
+| --- | --- |
+| `/agent` | List agents, IDs, permissions, status and commands. |
+| `/agent new` | Open a tab with an unused, random lowercase name. |
+| `/agent new Bob` | Open a tab named Bob. The new agent has Main's tools, even if you run the command from a read-only tab. |
+| `/agent rename Bob` | Rename the selected agent without changing its ID or conversation. You cannot rename Main. |
+| `/agent use Bob` | Switch to Bob. You can also click a tab or press **Alt+1–9**. |
+| `/agent stop Bob` | Stop Bob's work without switching tabs. Keep the conversation and retrieve queued user input as drafts. |
+| `/agent close Bob` | Close Bob's tab. Omit the name to close the selected tab and return to Main. Finish or stop work and resolve drafts first. Main stays open. |
 
-1. Enter `/agent add Bob`. This opens Bob's tab. It does not send a model request.
-2. Enter `@Main Read the parser and ask Bob to check edge cases. Compare his reply with your findings.` You can keep typing in Bob's tab while Main works. Main can ask Bob directly, and Bob can reply without you forwarding either message.
-3. Click a tab, press **Alt+1** for Main or **Alt+2** for Bob, or enter `/agent switch Main`. The purple underline marks the selected tab. The top right shows its status. Switching preserves each draft, cursor, input history and scroll position. Background replies do not change the selection.
-4. Enter `/agent list` to check IDs, names, permissions and status. To remove Bob, switch to Bob, finish or stop his work, resolve drafts and enter `/agent close`. Main stays open. The tab row disappears when only Main remains.
+After `use`, `stop` or `close`, type a space and part of a name. Use **↑/↓** to select a match and **Tab** to complete it. **Enter** runs the command as typed. The older `/agent list`, `/agent add [name]` and `/agent switch <name>` forms still work.
+
+For example, enter `/agent new Bob`, then `@Main Read the parser and ask Bob to check edge cases. Compare his reply with your findings.` Opening the tab does not send a model request. You can keep typing in Bob's tab while Main works. Main and Bob can exchange messages directly.
+
+The purple underline marks the selected tab. The top right shows its status. Switching preserves each draft, cursor, input history and scroll position. Background replies do not change the selection. The tab row disappears when only Main remains. Use `/new` to start a fresh conversation in the selected tab, not to add an agent.
 
 **Tab symbols.** Each tab shows the state of its current or most recent turn.
 
@@ -70,19 +82,19 @@ Use unique names of up to 24 display columns and 64 UTF-8 bytes. Letters, digits
 
 **Addressing.** Plain text goes to the selected agent. At the start of a prompt, `@Bob message` goes only to Bob and `@all message` goes to every agent, including the selected one. For example, `@all Review README.md for outdated commands` starts independent requests. Addressed text does not run slash commands, expand skills or attach shell output. In the recipient’s tab, retrieved drafts and ↑ history recall keep addressed messages as **Text only**, even after you resume a saved conversation. A leading `@all` in that text does not send to other agents. Press ↓ to return to your draft after recall. Only a matching name or `@all` selects a recipient. Other `@` references keep the usual file completion and go to the current tab if sent. Use a path such as `./Bob` to refer to a file instead.
 
-**Tools for agents.** Main has all five tools from the first request. Teammates can list agents and send messages. Each agent’s prompt lists only its available tools in `<tools>`, followed by `<rules>` and, when applicable, `<skills>`.
+**Tools for agents.** Writers have all five team tools from the first request. Each agent’s prompt lists only its available tools in `<tools>`, followed by `<rules>` and, when applicable, `<skills>`.
 
 | Tool | Available to | Behavior |
 | --- | --- | --- |
 | `agent_list()` | All agents | Return a JSON array with `agent_id`, `name`, `role`, `status` and `you` for each agent. The caller has `you: true`. An agent with a background summary in progress counts as `working`. |
-| `agent_spawn(name, message)` | Main | Open a read-only teammate in the background and send its first message. Example result: `{"agent_id":2,"name":"Bob","message_id":1,"status":"queued"}`. |
+| `agent_spawn(name, message)` | Writers | Open a read-only teammate in the background and send its first message. Example result: `{"agent_id":2,"name":"Bob","message_id":1,"status":"queued"}`. |
 | `agent_send(to, message)` | All agents | Send the same message to one or more agents. To reply, use the incoming `sender_id`, not the message `id`. |
-| `agent_cancel(to)` | Main | Stop current work but keep the tabs, conversations and drafts. Idle agents are unchanged. A new message can start work again. |
-| `agent_close(to)` | Main | Close teammates with no active work, open menus or drafts. Cancel active work first. If the selected tab closes, focus returns to Main. |
+| `agent_cancel(to)` | Writers | Stop current work but keep the tabs, conversations and drafts. Idle agents are unchanged. A new message can start work again. |
+| `agent_close(to)` | Writers | Close teammates with no active work, open menus or drafts. Cancel active work first. If the selected tab closes, focus returns to Main. |
 
 Tools use numeric agent IDs, not names. Set `to` to an array of one to eight distinct IDs, such as `[2]` or `[2, 4]`. If any ID is unknown, repeated or belongs to the caller, the entire call fails. Sending to a stopped agent or closing a busy agent also fails for the whole group.
 
-Main is always `1`. IDs belong to the current `bd` run, not to a saved session or a tab position. They survive `/new` and `/reload`. Reopening a name after closing it gives the new agent a new ID. After restarting `bd`, call `agent_list()` again.
+`agent_cancel` and `agent_close` cannot target Main (ID `1`). IDs belong to the current `bd` run, not to a saved session or a tab position. They survive `/new` and `/reload`. Reopening a name after closing it gives the new agent a new ID. After restarting `bd`, call `agent_list()` again.
 
 Each message must contain non-whitespace text and fit in 8,192 UTF-8 bytes. A queue confirmation means bd added the message to the recipient’s steering queue. It does not mean the recipient has read the message or finished the work. Look for `↗ Bob` when sending and `↙ Main` when receiving. A normal final answer stays in its own tab. Agents use `agent_send` for both requests and replies.
 
@@ -92,7 +104,7 @@ Changing providers or login identities in a tab with history stops automatic wak
 
 Agent messages do not grant user authorization. Only the message and its source are forwarded, not the sender's full history. Messages can still contain file contents and are sent to the recipient's provider and saved in plaintext journals. These tabs are not a sandbox.
 
-**Stopping and cost.** After closing menus, **Esc** stops only the selected agent. Unlike `agent_cancel`, it prevents peers from waking that agent until you send it another prompt. `/new`, `/resume`, `/tree` and `/fork` do not lift this stop. Ctrl+C clears the input. Agents do not poll the model for messages. Concurrent requests and automatic replies can incur separate charges. Between explicit user prompts, the team can send up to 32 message deliveries (one per recipient, including the first message for a new agent) and start up to 64 foreground model requests, including retries. The request that starts the first teammate counts. Closing the last teammate does not reset the limits. A new user prompt resets them. A turn that stays solo has no team request limit.
+**Stopping and cost.** After closing menus, **Esc** stops only the selected agent. Use `/agent stop Bob` to stop Bob from any tab. Unlike `agent_cancel`, both actions prevent peers from waking the stopped agent until you send it another prompt. `/new`, `/resume`, `/tree` and `/fork` do not lift this stop. Ctrl+C clears the input. Agents do not poll the model for messages. Concurrent requests and automatic replies can incur separate charges. Between explicit user prompts, the team can send up to 32 message deliveries (one per recipient, including the first message for a new agent) and start up to 64 foreground model requests, including retries. The request that starts the first teammate counts. Closing the last teammate does not reset the limits. A new user prompt resets them. A turn that stays solo has no team request limit.
 
 Each agent has its own journal. `/new`, `/resume`, `/tree` and `/fork` affect only the selected conversation. The resume picker excludes conversations already open in another tab. Restarting restores one journal at a time, not the team or pending work. Wait for all agents to finish before changing shared settings, using the external editor or quitting. To replace or remove a login, wait for all tabs using that provider to finish. You do not have to close them.
 
@@ -164,7 +176,7 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 - Type `/` to browse commands and skills, even while `bd` works. The list shows up to eight matches at a time, fewer in short windows. For longer lists, `9/34` means you selected the ninth of 34 matches. Type more to filter, use ↑/↓ to move or PgUp/PgDn to change pages, and press Tab to complete. Esc hides suggestions without clearing your input.
 - Commands come first. To find a skill, type its name after `/` or `/skill:`. Exact names come before prefixes, then letters in order. Tab adds a space after a skill name if needed and keeps existing arguments. It never sends the prompt.
 - With suggestions open, `Enter runs` selects and runs a command when idle. During a task, `Enter fills` only fills in a **local command** such as `/reload`. A fixed `Run when idle` hint replaces repeated warnings. You must press Enter again when idle. A **skill** works like a message, even while busy.
-- Use `/reload` while idle to reread settings, chat keybindings, skills and [MCP servers](#mcp-servers), check [CodeMode availability](#codemode-for-main), cancel unfinished background summaries and start fresh workers. It keeps the conversation, completed summaries, session ID, input history and each tab's model, thinking level and model list, even if the startup defaults changed. It does not replay startup commands or load a new executable. Invalid settings, MCP configuration or keybindings cancel the reload. If the active login changed, use `/model` to confirm the destination before continuing.
+- Use `/reload` while idle to reread settings, chat keybindings, skills and [MCP servers](#mcp-servers), check [CodeMode availability](#codemode), cancel unfinished background summaries and start fresh workers. It keeps the conversation, completed summaries, session ID, input history and each tab's model, thinking level and model list, even if the startup defaults changed. It does not replay startup commands or load a new executable. Invalid settings, MCP configuration or keybindings cancel the reload. If the active login changed, use `/model` to confirm the destination before continuing.
 - Use `/resume` while idle. **Current** lists conversations from this working directory, most recently modified first. Type part of a title or first-prompt preview to filter locally, ignoring case. Search uses the loaded previews, not full transcripts. Press Tab to switch to **All** or back without clearing the search, even when Current is empty. All shows a project label for each conversation. Look for **Unknown project** to find older conversations without a recorded directory. Move through matches with ↑/↓ or PgUp/PgDn. Edit the search with ←/→ (Ctrl+B/F), Home/End (Ctrl+A/E), Backspace, Delete or Ctrl+W/U/K as in the prompt. Press Enter to resume a match. Esc or Ctrl+C cancels without changing the active conversation or draft. [Resuming](#settings-and-saved-conversations) never changes your working directory.
 - Use `/tree` to [switch branches](#branch-a-conversation) in this conversation or `/fork` to start a separate one from a previous prompt.
 - Use `/compact` at an idle prompt, even with Auto compact off. Normally it requests a background summary, which can incur charges. If the request exceeds the 8 MiB budget, it offers [local recovery](#recover-an-oversized-conversation) instead. Neither path deletes the transcript or input history.
@@ -367,7 +379,7 @@ At startup, `bd` shows the active mode. While idle, use **/settings → Approval
 
 A saved change applies to the next request without clearing the conversation. Esc cancels the selection. An invalid call returns an error without running the command. Model requests include conversation history and tool results. The agent does not install or restart itself. Review the diff before rebuilding.
 
-bd runs up to four consecutive calls from one model response concurrently: reads together, writes and edits to different paths together, or Bash commands together. It waits between groups and returns results in call order. Changes to the same file run in order, including through bind mounts. For new paths, bd compares the first differing names below the same directory. It serializes changes when the names could share a case-insensitive 8.3 short name or when punctuation or Unicode makes that comparison uncertain. If you stop a group, bd keeps completed results in call order and marks unfinished calls as interrupted. **Bash commands can affect the same files.** bd does not infer shell dependencies. Use separate rounds for dependent commands or run them in one [CodeMode](#codemode-for-main) program. Each command has its own approval decision. If a write, edit or Bash command fails, bd skips undispatched actions in that response except reads. Already dispatched calls may still change files. Stopping does not roll those changes back.
+bd runs up to four consecutive calls from one model response concurrently: reads together, writes and edits to different paths together, or Bash commands together. It waits between groups and returns results in call order. Within one response, changes to the same file run in order, including through bind mounts. Different agents can write concurrently. For new paths, bd compares the first differing names below the same directory. It serializes changes when the names could share a case-insensitive 8.3 short name or when punctuation or Unicode makes that comparison uncertain. If you stop a group, bd keeps completed results in call order and marks unfinished calls as interrupted. **Bash commands can affect the same files.** bd does not infer shell dependencies. Use separate rounds for dependent commands or run them in one [CodeMode](#codemode) program. Each command has its own approval decision. If a write, edit or Bash command fails, bd skips undispatched actions in that response except reads. Already dispatched calls may still change files. Stopping does not roll those changes back.
 
 - `read` can open files inside the starting directory and [indexed skill directories](#agent-skills) without asking. It streams UTF-8 files, including files larger than 8 MiB. `offset` is the first line (1-based) and `limit` is the maximum number of lines. Both accept positive integers or `null` (default: start of file, through EOF). Ranged reads report the actual range and total line count. If a successful result would start with `Error:`, bd adds `File contents:` before sending it to the model. The plain-text tool APIs apply the same label. `Approval.run` returns the typed result without this label. Each page holds up to 2,000 lines or 50 KiB, whichever comes first. A truncated page gives the next `offset`. If a single line cannot fit, bd shows both ends and points to the next line if requested.
 - If the active model accepts only text, an image read returns a tool error instead of attaching the image. If earlier messages contain images, use `/model` to select a model that accepts them. Image reads ignore line ranges. bd accepts PNG, JPEG, WebP and static GIF files up to 8 MiB and 16 million pixels. Images that fit within 2,000 × 2,000 pixels and 4.5 MiB after base64 encoding keep their original bytes. bd resizes or recompresses larger images without upscaling or changing the source file. It reports an error if the image cannot be converted safely.
@@ -376,7 +388,7 @@ bd runs up to four consecutive calls from one model response concurrently: reads
 
 ## MCP servers
 
-Use the Model Context Protocol (MCP) to give **Main** tools from other programs or HTTP services. Teammates cannot use them. No servers are configured by default. Start `bd --no-mcp` to skip all MCP settings and connections, including on `/reload`. This does not disable the built-in tools.
+Use the Model Context Protocol (MCP) to give [writers](#work-with-multiple-agents) tools from other programs or HTTP services. Manage the servers from Main. No servers are configured by default. Start `bd --no-mcp` to skip all MCP settings and connections, including on `/reload`. This does not disable the built-in tools.
 
 **Only add servers you trust.** A local server runs with your permissions, not in the CodeMode sandbox. A remote server receives the requests sent to it. Enabled servers can start before the first prompt, even if all tools are hidden. MCP actions do not ask for confirmation. The Bash approval setting is not an MCP policy.
 
@@ -428,9 +440,9 @@ A project's `.bd/mcp.json` requires a **separate** approval. Review the file in 
 
 A project entry with its own transport replaces the personal entry of the same name. An entry with only `enabled`, `exposure` or `toolExposure` overrides those fields. A supplied `toolExposure` replaces the whole map. The menu edits the effective source. When it edits an approved project file, it retains approval only for that exact update.
 
-### Choose which tools Main can use
+### Choose which tools writers can use
 
-| Exposure | How Main gets the tool | Example above |
+| Exposure | How a writer gets the tool | Example above |
 |---|---|---|
 | `codemode` (default) | Discover it in a [CodeMode script](codemode.md#mcp-tools-in-blood-script). No initial declaration. | `search` |
 | `deferred` | Use `tool_search` to load matching declarations for the **next** model request. | `get_page` |
@@ -441,7 +453,7 @@ For each original tool name, an exact match wins, then the first matching `*` pa
 
 The first request waits up to **10 seconds total** for servers with direct tools or direct overrides. The timer starts when discovery begins, after any project skill review. Other servers load in the background. A registered deferred tool enables `tool_search`. Both search and CodeMode can find non-hidden tools, including those in the other indirect mode. Model search selects up to eight matches. CodeMode search never loads declarations. If you select an older compiled runner without MCP support, use `direct` or `deferred`. `bd` never promotes a tool automatically.
 
-To leave room for conversation, `bd` adds MCP declarations only while the estimated total for all tools fits within half the model's context window or 262,144 tokens, whichever is smaller. `bd` also limits each request to 128 declarations, including built-in tools and `tool_search`. Direct tools have priority, followed by saved selections in loading order. `tool_search` reports when matches do not fit. Switching models or resuming a branch applies the budget again. This limit does not restrict guest discovery. Main's context meter accounts for tools added or removed by discovery, search and access checks.
+To leave room for conversation, `bd` adds MCP declarations only while the estimated total for all tools fits within half the model's context window or 262,144 tokens, whichever is smaller. `bd` also limits each request to 128 declarations, including built-in tools and `tool_search`. Direct tools have priority, followed by saved selections in loading order. `tool_search` reports when matches do not fit. Switching models or resuming a branch applies the budget again. This limit does not restrict guest discovery. Each writer's context meter accounts for tools added or removed by discovery, search and access checks.
 
 Search selections follow the conversation branch. They are not permissions. A different project, changed definition or revoked server can make a saved selection unusable. The host validates each call against the current registration and the original [input schema](development.md#mcp-client-and-offline-tests). Unsupported schemas are skipped. A model can also have [stricter limits](ai.md#function-calls).
 
@@ -465,11 +477,11 @@ For direct calls, `bd` uses the server's `isError` flag, not a text prefix, to r
 
 A server can change data outside the project. Treat its descriptions and results as untrusted data. Direct arguments and results can reach the model provider and the plaintext journal. Do not use a server that returns secrets in these fields. A guest can return intermediate data in its final text. Press **Ctrl+O** for activity and **Esc** to stop.
 
-Calls run one at a time, apart from project tool groups. A tool error stops later actions in that reply. A timeout, cancellation, lost reply or malformed tool result does not undo an action. If `bd` cannot confirm the outcome, the server may already have acted. **Check the server before trying again.** Reconnecting, retrying a model request and resuming a session do not resend the call.
+Each agent runs calls one at a time, apart from project tool groups. A tool error stops later actions in that reply. A timeout, cancellation, lost reply or malformed tool result does not undo an action. If `bd` cannot confirm the outcome, the server may already have acted. **Check the server before trying again.** Reconnecting, retrying a model request and resuming a session do not resend the call.
 
-## CodeMode for Main
+## CodeMode
 
-Main can call `codemode(language, code)` at startup and after `/reload`. Teammates cannot. This is a model tool, not a slash command. For example, ask Main:
+Main and agents you add with `/agent new` can call `codemode(language, code)` at startup and after `/reload`. This is a model tool, not a slash command. For example, ask Main:
 
 > Use CodeMode to read a filename from index.txt. Read that file and return only yes or no depending on whether it contains TODO.
 
@@ -477,8 +489,8 @@ The second read uses the first result without another model request. Keep both f
 
 **Choose the language when you start `bd`:**
 
-1. **`bd` or `bd --codemode blood-script` (default).** Main can use only `language: "blood-script"`, an experimental subset of Blood. The single binary includes the interpreter and WebAssembly engine. No compiler, separate runner or first-use download is needed.
-2. **`bd --codemode blood` (Linux only).** Use this to keep running [compiled Blood programs](codemode.md#blood-guests-in-bd) with `language: "blood"`. Only this option checks for the [optional runtime](#install-the-optional-runtime). If the check fails, Main keeps the direct tools but has no CodeMode.
+1. **`bd` or `bd --codemode blood-script` (default).** Writers can use only `language: "blood-script"`, an experimental subset of Blood. The single binary includes the interpreter and WebAssembly engine. No compiler, separate runner or first-use download is needed.
+2. **`bd --codemode blood` (Linux only).** Use this to keep running [compiled Blood programs](codemode.md#blood-guests-in-bd) with `language: "blood"`. Only this option checks for the [optional runtime](#install-the-optional-runtime). If the check fails, writers keep the direct tools but have no CodeMode.
 
 `/reload` keeps the selected language. To switch, restart `bd`. Existing compiled programs do not run unchanged in the interpreter. Rewrite calls with `await` and object arguments or select `blood`. `bd` never switches runtimes on failure or runs a script natively.
 
