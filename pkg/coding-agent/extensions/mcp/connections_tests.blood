@@ -20,6 +20,31 @@ test "MCP live generations ignore schema formatting but reject a changed bound" 
     }
 }
 
+test "MCP rejection regression: diagnostic changes refresh the menu without invalidating an unrelated call" {
+    provide { std.sys.Host } {
+        let app = sample_app()
+        let server = registry_docs()
+        let links = mcp_links(McpSettings { servers: [server.clone()] }, "/")
+        defer mcp_release(move links)
+        let pool = links.view_linear()
+        let bad = registry_tool("bad")
+        bad.input_schema = r#"{"type":"object","$schema":"http://json-schema.org/draft-07/schema#","format":"date","pattern":"abc"}"#
+        mcp_publish(pool[0], mcp_catalog(server, [registry_tool("get_page"), bad.clone()]))
+        assert mcp_collect(mut app, pool)
+        let original = app.mcp.catalog.tools[0].clone()
+        assert app.mcp.unsupported.get("docs")?.summary == "format: 1"
+        bad.input_schema = r#"{"type":"object","$schema":"http://json-schema.org/draft-07/schema#","pattern":"abc","format":"date"}"#
+        mcp_publish(pool[0], mcp_catalog(server, [registry_tool("get_page"), bad]))
+        assert mcp_collect(mut app, pool)
+        assert app.mcp.unsupported.get("docs")?.summary == "pattern: 1"
+        assert pool[0].report.with(|mut report| mcp_matches(report, original))
+        assert !mcp_collect(mut app, pool)
+        mcp_publish(pool[0], mcp_catalog(server, [registry_tool("get_page")]))
+        assert mcp_collect(mut app, pool) && app.mcp.unsupported.is_empty()
+        assert pool[0].report.with(|mut report| mcp_matches(report, original))
+    }
+}
+
 priv const MCP_LINK_FIXTURE: str = r#"
 use strict;
 use IO::Socket::INET;
