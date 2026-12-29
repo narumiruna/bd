@@ -71,7 +71,8 @@ Each line is a separate `bd_debug` call, not a shell command.
 {"action":"log"}
 {"action":"send","text":"/new","keys":["Enter"]}
 {"action":"resize","cols":80,"rows":12}
-{"action":"send","text":"/resume","keys":["Enter","Tab"],"waitFor":"→ 你好 👩‍💻 test"}
+{"action":"send","text":"/resume","keys":["Enter"],"waitFor":"Type to filter"}
+{"action":"send","keys":["Tab"],"waitFor":"→ 你好 👩‍💻 test"}
 {"action":"stop"}
 ```
 
