@@ -4,20 +4,20 @@
 
 - [`core/`](../pkg/coding-agent/core/) owns project tools, the MCP catalog and dispatch policy, prompts, skills, settings, trust, session storage and replay, teammate rules and worker scheduling. Pass it the data it needs, not the interactive state or terminal widgets.
 - [`modes/interactive/`](../pkg/coding-agent/modes/interactive/) owns `App` and `Chat`, the event loop, commands, tabs, pickers and terminal output. It maps application events to [TUI components](../pkg/tui/).
-- [`extensions/codemode/`](../pkg/coding-agent/extensions/codemode/) connects the optional CodeMode runner to the four project tools and the shared MCP registry.
+- [`extensions/codemode/`](../pkg/coding-agent/extensions/codemode/) connects both CodeMode dialects to the four project tools and the shared MCP registry.
 - [`extensions/mcp/`](../pkg/coding-agent/extensions/mcp/) owns MCP configuration, project approvals, credential storage, the CLI and connections. Both integrations are built into the application.
 
 [`pkg/agent`](../pkg/agent/) owns the session state machine, context and input queues. It depends only on [`pkg/ai`](../pkg/ai/) for model and message types. Provider requests and responses belong in `ai`; team permissions and tool selection belong in `coding_agent`.
 
 [CodeMode](../pkg/codemode/) has three parts:
 
-- [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It probes and starts the runner, validates the private protocol and enforces the deadline. For each call it passes the ID, name, raw JSON arguments and shared deadline to the application handler. The handler validates [guest requests](codemode.md#guest-abi-v1) and checks the configuration directory before each action. Only Main can use the tool.
-- [`runtime/`](../pkg/codemode/runtime/) contains the installer, compiler adapter, guest bindings and Wasmtime runner.
-- The [`codemode` package](../pkg/codemode/package.blood) at the directory root is the standalone interpreter. It requires no capabilities. [`cmd/codemode`](../cmd/codemode/) implements the worker's JSON Lines protocol without depending on `codemode.host` or the optional runtime.
+- [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It links [Wasmi](../pkg/codemode/host/engine/) and the [guest](../cmd/blood-script/) into `bd`. It starts a fresh Wasm instance per program or, only with `--codemode blood`, probes and starts the optional runner. It validates both protocols and enforces a shared deadline. For each call it passes the ID, name, raw JSON arguments and shared deadline to the application handler. The handler validates [guest requests](codemode.md#guest-abi-v1) and checks the configuration directory before each action. Only Main can use the tool.
+- [`runtime/`](../pkg/codemode/runtime/) contains the optional Linux installer, compiler adapter, guest bindings and Wasmtime runner.
+- The [`codemode` package](../pkg/codemode/package.blood) at the directory root is the interpreter used by both the guest and standalone worker. It requires no capabilities. [`cmd/codemode`](../cmd/codemode/) implements the worker's JSON Lines protocol without depending on `codemode.host` or the optional runtime.
 
 ## Update a Blood dependency on `coding_agent`
 
-The old dependency grant for project tools alone no longer covers the application. If your Blood workspace depends on `coding_agent`, add `.Env`, `.Scheduler`, `.Stdio` and `.Tty` to the existing `.Clock`, `.Fs`, `.Process` and `.Random` capabilities in both the caller's `caps` and its `Dep.caps`. Set `allow_ffi: true` on the dependency for the external editor's `bd_editor_interrupt` signal handler. See [the CLI manifest](../cmd/bd/package.blood) for the complete grant.
+The old dependency grant for project tools alone no longer covers the application. If your Blood workspace depends on `coding_agent`, add `.Env`, `.Scheduler`, `.Stdio` and `.Tty` to the existing `.Clock`, `.Fs`, `.Process` and `.Random` capabilities in both the caller's `caps` and its `Dep.caps`. Set `allow_ffi: true` on the dependency for the external editor's `bd_editor_interrupt` signal handler and the linked engine. Callers of `coding_agent.run` must also depend on `codemode.host` with `allow_ffi: true` and provide `codemode.host.ScriptEngine`. See [the CLI manifest](../cmd/bd/package.blood) for the complete grant.
 
 These are package grants. They do not change the services required by individual tool functions or the permissions that `bd` gives to model tools. If you only run `bd`, no migration is needed.
 
@@ -30,10 +30,12 @@ blood pkg fetch
 blood check
 blood build cli.main -o bin/codemode-worker
 blood build host.main -o bin/host
-blood build bd.main -o bin/bd
+bash scripts/build-bd.sh
 BLOOD_NO_VERDICT_CACHE=1 blood test
 blood lint
 ```
+
+Run `bash scripts/build-bd.sh` before native host tests, including after changing the interpreter. It builds `bin/blood-script.wasm` without SIMD, embeds it in the locked Rust static library and links that library into `bin/bd`. On macOS, use Homebrew LLVM and LLD, or set `BLOOD_CC` and `BLOOD_WASM_LD` to the WebAssembly tools.
 
 The integration tests launch `./bin/codemode-worker` and `./bin/host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
 
@@ -119,13 +121,31 @@ Expect `connected` with four tools and no `tools/call`. The [fixture](../scripts
 
 ## Verify bd CodeMode
 
-Build `bin/bd` as above and [install the optional Linux runtime](bd.md#install-the-optional-runtime). The installation under `/usr/local/lib/bd-codemode/` contains:
+### Bundled release package
+
+Build `bin/bd` as above on a clean Linux x86-64 or Apple silicon host **without** the optional runner. Use uv with Python 3.11 or later for the test driver. From the repository root, run:
+
+```sh
+(cd pkg/codemode/host/engine && cargo test --locked --release --target-dir target)
+bash scripts/package-bd.sh
+uv run --no-project --python 3.12 scripts/bd-smoke.py --packaged bin/bd-linux-x86_64.tar.gz
+```
+
+On macOS, pass `bin/bd-macos-arm64.tar.gz` instead. The package contains `bd` and the [engine notices](../pkg/codemode/host/engine/NOTICE). The installer needs only the executable. The guest and engine always change together.
+
+The test serves local release files to the installer and uses a loopback mock provider. It checks the installed bytes, failed and successful upgrades, and runs outside the checkout with a new home and only `sleep` on the runtime path. It checks [dependent reads](codemode.md#blood-script-in-bd) at startup and after `/reload`, private intermediate data, cancellation during host Bash, journal order, no replay, and direct tools without the optional compiler. [ADR 0003](decisions/0003-bundle-the-blood-script-interpreter.md) describes the isolation boundary and budgets.
+
+[CI](../.github/workflows/ci.yml) saves each archive, checksum and `packaged-smoke.log`. Require both platforms before release. The [release workflow](../.github/workflows/release.yml) uploads the tested archives only for the matching revision. For a missing asset, policy regression or duplicate action, stop rollout. Restore the previous verified binary, check direct tools and any installed compiled runner, and inspect completed actions before retrying. Do not rerun interrupted scripts automatically.
+
+### Optional compiled Blood on Linux
+
+To test `bd --codemode blood`, [install the optional Linux runtime](bd.md#install-the-optional-runtime). The installation under `/usr/local/lib/bd-codemode/` contains:
 
 - `venv/bin/python` with the `wasmtime` Python package at `51.0.0`.
 - `toolchain`, a symlink to the unpacked Blood 0.0.25 release at `/opt/blood`.
 - Copies of `compiler.py`, `runner.py`, `guest.blood.txt`, `auto.blood.txt` and `yolo.blood.txt` from `pkg/codemode/runtime/`. Reinstall after changing these files. `bd` does not load scripts from the current project.
 
-At startup and on `/reload`, `bd` runs the installed `runner.py --probe` with `venv/bin/python -I -B`, an empty environment and `/` as the working directory. It requires exit status zero and no output on either stream within three seconds. The probe checks Wasmtime, both sets of bindings, the isolated compiler version and a Wasm link. It does not run a model program. When MCP is configured and enabled, `--probe-v2` also checks [the five new guest operations](codemode.md#discover-and-call-registered-tools). An old runner that passes only `--probe` can still use the four project tools.
+At startup and on `/reload`, only `bd --codemode blood` runs the installed `runner.py --probe` with `venv/bin/python -I -B`, an empty environment and `/` as the working directory. It requires exit status zero and no output on either stream within three seconds. The probe checks Wasmtime, both sets of bindings, the isolated compiler version and a Wasm link. It does not run a model program. When MCP is configured and enabled, `--probe-v2` also checks [the five new guest operations](codemode.md#discover-and-call-registered-tools). An old runner that passes only `--probe` can still use the four project tools.
 
 Run these checks from the repository root as a non-root user:
 
@@ -138,7 +158,7 @@ uv run --no-project scripts/bd-smoke.py --codemode
 
 CI checks that `/usr/bin/bwrap` can create namespaces before starting the PTY tests. If the check fails and Ubuntu restricts unprivileged user namespaces, CI loads an AppArmor profile for the system Bubblewrap executable on the disposable runner and repeats the check. The installer does not change host policy.
 
-The first two commands test the runner and compiler in the checkout. The offline terminal tests use a disposable project and scripted provider responses. The default run hides the optional runtime. `--codemode` requires the installation and runs Bubblewrap inside the test's own Bubblewrap environment. It fails if `bd` does not offer the tool.
+The first two commands test the runner and compiler in the checkout. The offline terminal tests use a disposable project and scripted provider responses. The default run hides the optional runtime and exercises `blood-script`. `--codemode` requires the installation and runs Bubblewrap inside the test's own Bubblewrap environment. It fails if `bd` does not offer the tool.
 
 The compiler tests run both a Blood program and a WAT fixture against scripted registry replies without a server. The `--codemode` PTY tests then require the installed files to match this checkout. Both guest paths must return `verified`, use the same nested arguments as the direct `get_index` call and leave the model's declarations unchanged after guest search. The WAT tests also check withdrawal, cancellation, the 32-request limit and lost replies. The application uses `codemode.host.reply_fits` to count the encoded envelope and escaped output. A reply that exceeds 320 KiB after escaping must reach the guest as a truncated error, and the next action must not reach the server. These fixtures use the same ABI v1 host functions.
 
@@ -192,7 +212,7 @@ Cold check and first call each start a fresh worker and include compilation. Res
 
 ## Why does CodeMode use its own interpreter?
 
-Only the standalone worker uses this interpreter. The `bd` tool compiles each program with Blood 0.0.25 and does not support snapshots.
+The standalone worker and `bd` both use the interpreter. Only the worker exposes snapshots. `bd` runs the interpreter inside Wasm and discards its state after each program. Only `bd --codemode blood` compiles each program with Blood 0.0.25.
 
 Blood 0.0.23 does not expose a way to save a running script and resume it in another process. Its [compiler test path](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/check/try_catch_join_e2e_tests.blood#L212) checks and links source into Blood's intermediate representation. [`eval_run`](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/eval/interp.blood#L2314) returns an answer or a failure, while the [private execution loop](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/eval/interp.blood#L2772) owns the instruction position and stack. CodeMode keeps that state in its own `Run` so it can save it at a tool call.
 
@@ -219,4 +239,4 @@ changenote status
 
 Commit the note instead of editing versions by hand. On pushes to `main`, the [release workflow](../.github/workflows/release.yml) manages a release PR. The [configuration](../.changenote/config.json) keeps the library and CLI at the same version and excludes the test host.
 
-The binary job writes the release tag without its `v` prefix to `cmd/bd/version.blood` in the build checkout. It checks `bin/bd --version` before packaging the executable as `bd` at the archive root. Keep `dev` in the source tree. The updater expects the archive and its `.sha256` file under the same release tag.
+The [packaging action](../.github/actions/package-bd/action.yml) copies the version from `pkg/codemode/package.blood` to `cmd/bd/version.blood` in the CI checkout. Keep `dev` in the source tree. CI checks `bin/bd --version` and saves the corresponding tag in `bd-tag` with the tested archive. The release job checks that tag against the Changenote release before upload. The updater verifies the archive against its `.sha256` file and installs only `bd`, not `CODEMODE-NOTICE`.

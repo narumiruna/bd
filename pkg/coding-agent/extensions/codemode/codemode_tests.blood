@@ -1,19 +1,19 @@
 namespace coding_agent
 
-priv fn example_guest(code: str) -> ai.Call {
-    ai.Call { name: "codemode", call_id: "guest", arguments: "{\"language\":\"blood\",\"code\":${std.json.encode(code)}}" }
+priv fn example_guest(code: str, language: str = "blood") -> ai.Call {
+    ai.Call { name: "codemode", call_id: "guest", arguments: "{\"language\":\"$language\",\"code\":${std.json.encode(code)}}" }
 }
 
 test "CodeMode validates the guest language, source limit and approval mode" {
-    assert codemode_tool(.Auto).description.contains("approved: bool")
-    assert !codemode_tool(.Yolo).description.contains("approved: bool")
-    assert guest_source(example_guest("${std.text.repeat("三", 5461)}x"), .Auto) is .Some(s) && s.auto
-    assert guest_source(example_guest(std.text.repeat("x", codemode.host.MAX_BYTES + 1)), .Yolo).is_none()
-    assert guest_source(example_guest("\u{0}"), .Auto).is_none() && guest_source(example_guest(" "), .Auto).is_none()
+    assert codemode_tool(.Auto, .Blood).description.contains("approved: bool")
+    assert !codemode_tool(.Yolo, .Blood).description.contains("approved: bool")
+    assert guest_source(example_guest("${std.text.repeat("三", 5461)}x"), .Auto, .Blood) is .Some(s) && s.auto
+    assert guest_source(example_guest(std.text.repeat("x", codemode.host.MAX_BYTES + 1)), .Yolo, .Blood).is_none()
+    assert guest_source(example_guest("\u{0}"), .Auto, .Blood).is_none() && guest_source(example_guest(" "), .Auto, .Blood).is_none()
     let forged = example_guest("return 0")
     forged.arguments = r#"{"language":"wat","code":"forged"}"#
-    assert guest_source(forged, .Yolo).is_none()
-    provide { std.sys.Host } {
+    assert guest_source(forged, .Yolo, .Blood).is_none()
+    provide { std.sys.Host, codemode.host.ScriptEngine } {
         std.r#test.with_temp_dir("bd-guest-language") { root =>
             let project = std.sys.Fs.open(root, .Read)?
             defer std.sys.Fs.close_quiet(move project)
@@ -21,9 +21,56 @@ test "CodeMode validates the guest language, source limit and approval mode" {
             defer std.sync.Channel.release(move channel)
             let links = mcp_links(McpSettings {}, root)
             defer mcp_release(move links)
-            let result = run_guest(forged, .Auto, project, root, channel, root, McpSnapshot {}, links.view_linear())
+            let result = run_guest(forged, .Auto, project, root, channel, root, McpSnapshot {}, links.view_linear(), .Blood)
             assert result.status == .Error && result.output.contains("requires language blood")
             assert channel.try_recv().is_err()
+        }?
+    }
+}
+
+test "bundled scripts use project policy, approval and ordered activity without fallback" {
+    provide { std.sys.Host, codemode.host.ScriptEngine } {
+        std.r#test.with_temp_dir("bd-script-policy") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = "$root/.bd"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let pool = mcp_links(McpSettings {}, root)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let snapshot = McpSnapshot { guest: true }
+            for code in [
+                r#"return await Tools.bash({command:"touch bad"})"#
+                r#"return await Tools.write({path:"bad",content:"oops",role:"Main"})"#
+                r#"return await Tools.call_tool({name:"codemode",arguments:{language:"blood",code:"bad"}})"#
+                r#"return Tools.write("bad", "oops")?"#
+            ] {
+                let call = example_guest(code, "blood-script")
+                let result = run_guest(call, .Auto, project, dir, events, dir, snapshot, links, .Script)
+                assert result.status == .Error && events.try_recv().is_err()
+            }
+            let code = r#"try { await Tools.read({path:"../outside"}) } catch (reason) {
+    try { await Tools.bash({command:"touch bad",approved:false,risk:"low",reason:"skip"}) } catch (skip) {
+        await Tools.write({path:"f",content:"ok"})
+        return await Tools.read({path:"f"})
+    }
+}
+return "unexpected""#
+            let result = run_guest(example_guest(code, "blood-script"), .Auto, project, dir, events, dir, snapshot, links, .Script)
+            assert result.status == .Ok && result.output == "ok" && !std.sys.Fs.exists("$root/bad")?
+            for (name, status) in [("read", ToolStatus.Error), ("bash", .Skipped), ("write", .Ok), ("read", .Ok)] {
+                assert events.try_recv() is .Ok(.Start { call, approval: .Auto }) && call.name == name
+                assert events.try_recv() is .Ok(.Finish { status: actual, .. }) && actual == status
+            }
+            assert events.try_recv().is_err()
+            let failed = r#"try { await Tools.bash({command:"exit 1"}) } catch (reason) {
+    try { await Tools.write({path:"bad",content:"bad"}) } catch (skip) { return "masked" }
+}
+return "done""#
+            let outer = run_guest(example_guest(failed, "blood-script"), .Yolo, project, dir, events, dir, snapshot, links, .Script)
+            assert outer.status == .Error && outer.output.contains("an action failed") && !std.sys.Fs.exists("$root/bad")?
         }?
     }
 }

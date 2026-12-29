@@ -1,4 +1,4 @@
-"""Linux PTY smoke test: run a built bd with no network, private HOME and scripted curl."""
+"""Offline PTY smoke tests for built Linux and packaged Linux/macOS bd binaries."""
 
 import base64
 import fcntl
@@ -11,9 +11,11 @@ import select
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import termios
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
@@ -67,7 +69,7 @@ runner.serve(test_runner.guest(json.loads(Path('/mock/wat-requests').read_text()
 """
 BD = "./bin/bd"
 RUNTIME = Path("/usr/local/lib/bd-codemode")
-MAIN_TOOLS = ["read", "write", "edit", "bash", "agent_list", "agent_send", "agent_spawn", "agent_cancel", "agent_close"]
+MAIN_TOOLS = ["read", "write", "edit", "bash", "codemode", "agent_list", "agent_send", "agent_spawn", "agent_cancel", "agent_close"]
 UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 FOLLOW, TAKE, DELETE = b"\x1b\r", b"\x1b[1;3A", b"\x1b[3~"
 CLEAR, CTRL_D, CTRL_Q, ALT_Q = b"\x03", b"\x04", b"\x11", b"\x1bq"
@@ -88,7 +90,7 @@ class Terminal:
         self.transcript = b""
         self.pending = b""
 
-    def start(self, cwd="/mock/project", *args, stdin=None, wsl=False, private=False, codemode=False, disabled=None):
+    def start(self, cwd="/mock/project", *args, stdin=None, wsl=False, private=False, legacy=False, disabled=None):
         self.pending = b""
         self.start_offset = len(self.transcript)
         mounts = []
@@ -117,7 +119,9 @@ class Terminal:
         if (self.root / "home/.bd/mcp.json").is_file():
             fixture = Path(__file__).resolve().with_name("bd-mcp-fixture.py")
             mounts.extend(["--ro-bind", shutil.which("uv"), "/uv", "--ro-bind", fixture, "/mcp.py"])
-        if codemode:
+        if legacy:
+            args = ("--codemode", "blood", *args)
+        if legacy and disabled != "runner":
             mounts.extend(["--ro-bind", RUNTIME, RUNTIME, "--ro-bind", "/opt/blood", "/opt/blood"])
             if disabled:
                 mounts.extend(["--ro-bind", "/usr/bin/false", f"/usr/bin/{disabled}"])
@@ -406,7 +410,11 @@ def status_round(t):
     literal = t.root / "project/literal"
     literal.write_text(diagnostic)
     t.start("/mock/project", "-p", "inspect controls")
-    denied_codemode(t)
+    codemode_request(t, False, "blood-script")
+    script = 'return await Tools.write({path:"not-permitted", content:"unexpected"})'
+    for language, code in [("blood", script), ("blood-script", 'let pad = "' + "β" * 2048 + '"; ' + script)]:
+        output = agent_call(t, "codemode", "denied-" + language, language=language, code=code)
+        assert output.startswith("Error:") and not (t.root / "project/not-permitted").exists(), output
     t.respond(result(call("read", "controls", path="controls"), call("read", "literal", path="literal"),
                      call("read", "missing", path="missing")))
     history = json.loads(t.request()[1])["input"]
@@ -2915,7 +2923,11 @@ def run(t):
     auto = json.loads(t.request()[1])
     assert auto["model"] == yolo["model"]
     assert auto["input"][:len(yolo["input"])] == yolo["input"]
-    assert [f for f in auto["tools"] if f["name"] != "bash"] == [f for f in yolo["tools"] if f["name"] != "bash"]
+    for before, after in zip(yolo["tools"], auto["tools"], strict=True):
+        if before["name"] == "codemode":
+            assert before["parameters"] == after["parameters"] and "approved" in after["description"]
+        elif before["name"] != "bash":
+            assert before == after
     bash = auto["tools"][MAIN_TOOLS.index("bash")]
     assert bash["name"] == "bash" and bash["strict"]
     params = bash["parameters"]
@@ -3183,18 +3195,25 @@ def blood(uid, code):
     return call("codemode", uid, language="blood", code=code.strip())
 
 
-def codemode_request(t, auto):
+def blood_script(uid, code):
+    return call("codemode", uid, language="blood-script", code=code.strip())
+
+
+def codemode_schema(tool, language):
+    assert tool["parameters"] == {
+        "type": "object", "additionalProperties": False, "required": ["language", "code"],
+        "properties": {"language": {"type": "string", "enum": [language]}, "code": {"type": "string"}},
+    }
+
+
+def codemode_request(t, auto, language="blood"):
     request = json.loads(t.request()[1])
     check_agent_prompt(request)
     tools = {item["name"]: item for item in request["tools"]}
-    assert "codemode" in tools, "bd did not enable CodeMode; check the installed runner and nested bwrap"
-    tool = tools.pop("codemode")
-    assert list(tools) == MAIN_TOOLS and tool["strict"]
-    assert tool["parameters"] == {
-        "type": "object", "additionalProperties": False, "required": ["language", "code"],
-        "properties": {"language": {"type": "string", "enum": ["blood"]}, "code": {"type": "string"}},
-    }
-    assert ("approved" in tool["description"]) == auto
+    assert list(tools) == MAIN_TOOLS, tools.keys()
+    tool = tools["codemode"]
+    assert tool["strict"] and ("approved" in tool["description"]) == auto
+    codemode_schema(tool, language)
     return request
 
 
@@ -3217,7 +3236,7 @@ def codemode_workflow(t, auto, wat):
                      ("edit", {"path": "out/report.txt", "edits": [{"old_text": "TODO", "new_text": "DONE"}]}),
                      ("bash", args))
     termios.tcsetwinsize(t.slave, (40, 120))
-    t.start(codemode=True)
+    t.start(legacy=True)
     t.expect("/login to sign in")
     log = login_with_debug(t)
     if auto:
@@ -3294,7 +3313,7 @@ def codemode_policy(t):
     kept = project / "kept"
     denied = project / "denied"
     branch = mock_branch(t)
-    t.start(codemode=True)
+    t.start(legacy=True)
     t.expect("/login to sign in")
     log = login_with_debug(t)
     enable_auto(t)
@@ -3377,7 +3396,7 @@ return decision''')
     ]
     assert not any(s in log.read_text() for s in ("Tools.", "cm-private", "denied", "kept", "Redirect", "sleep"))
     for disabled in ("clang", "bwrap"):
-        t.start("/mock/project", "-p", "Check optional tools", codemode=True, disabled=disabled)
+        t.start("/mock/project", "-p", "Check optional tools", legacy=True, disabled=disabled)
         denied_codemode(t)
         t.respond(result(message(f"Unavailable without {disabled}")))
         t.chat_frame(f"Unavailable without {disabled}", "Ask bd to work")
@@ -3389,7 +3408,7 @@ def codemode_config_change(t):
     (t.root / "wat-runner.py").write_text(WAT_RUNNER)
     swap = "mv /mock/home/.bd /mock/home/retired && mkdir -m 700 /mock/home/.bd"
     wat_requests(t, ("bash", {"command": swap}), ("write", {"path": "not-run", "content": "unexpected"}))
-    t.start(codemode=True)
+    t.start(legacy=True)
     t.expect("/login to sign in")
     login_with_debug(t)
     t.send("Check configuration\r")
@@ -3434,7 +3453,7 @@ return Tools.write("denied", "late")?''')
     t.close()
     journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
     for enabled in (True, False):
-        t.start(codemode=enabled)
+        t.start(legacy=True, disabled=None if enabled else "runner")
         t.chat_frame("Ask bd to work")
         t.send("/resume\r")
         t.expect("Resume   Current   All")
@@ -3462,6 +3481,18 @@ MCP_HIDDEN = "mcp__docs__delete_page"
 MCP_SEARCH = "mcp__docs__search"
 MCP_ARCHIVE = "mcp__archive__search"
 MCP_FILTERS = {"filters": {"tags": ["intro", "β"]}}
+MCP_SCRIPT = '''
+let spaces = await Tools.list_namespaces()
+let listed = await Tools.list_tools({namespace:"mcp__docs"})
+if spaces.namespaces.length != 2 || listed.tools.length != 3 { return "bad list" }
+let pages = await Tools.search_tools({query:"page"})
+if pages.tools.length != 1 || pages.tools[0].name != "mcp__docs__get_page" { return "bad search" }
+let index = await Tools.describe_tool({name:"mcp__docs__get_index"})
+let found = await Tools.call_tool({name:"mcp__docs__search", arguments:{query:"guest"}})
+if !found.content[0].text.contains("guest") { return "bad hit" }
+let hit = await Tools.call_tool({name:index.name, arguments:{filters:{tags:["intro","β"]}}})
+if hit.structuredContent.text != "Error: docs index" { return "bad index" }
+return "verified"'''
 MCP_GUEST = '''
 let docs = false
 for ns in Tools.list_namespaces()? {
@@ -3542,13 +3573,15 @@ def mcp_wait(t, case):
         t.read(0.02)
 
 
-def mcp_guest(t, wat):
+def mcp_guest(t, mode):
+    wat = mode == "WAT"
     if wat:
         wat_requests(t, ("list_namespaces", {}), ("list_tools", {"namespace": "mcp__docs"}),
                      ("search_tools", {"query": "get_page"}), ("describe_tool", {"name": MCP_INDEX}),
                      ("call_tool", {"name": MCP_SEARCH, "arguments": {"query": "guest"}}),
                      ("call_tool", {"name": MCP_INDEX, "arguments": MCP_FILTERS}))
-    tools, outputs = mcp_exchange(t, blood("lookup", MCP_GUEST), timeout=60)
+    lookup = blood_script("lookup", MCP_SCRIPT) if mode == "bundled" else blood("lookup", MCP_GUEST)
+    tools, outputs = mcp_exchange(t, lookup, timeout=60)
     assert outputs == ["verified"] and MCP_PAGE not in tools and MCP_SEARCH not in tools, outputs
     assert mcp_calls(t) == [("docs", "search", {"query": "guest"}), ("docs", "get_index", MCP_FILTERS)]
     if wat:
@@ -3824,29 +3857,25 @@ def mcp_manage(t):
     t.close()
 
 
-def mcp_round(t, mode="direct"):
-    guest, wat = mode != "direct", mode == "WAT"
+def mcp_round(t, mode="bundled"):
+    bundled, wat = mode == "bundled", mode == "WAT"
     if wat:
         (t.root / "wat-runner.py").write_text(WAT_RUNNER)
         (t.root / "wat-replies").touch()
     mcp_settings(t)
     termios.tcsetwinsize(t.slave, (40, 120))
-    t.start(codemode=guest)
+    t.start(legacy=not bundled)
     t.expect("/login to sign in", timeout=15)
     log = login_with_debug(t)
     t.send(b"\x0fCheck docs\r")
     request, tools = mcp_request(t)
     initial = {*MAIN_TOOLS, MCP_INDEX, MCP_ARCHIVE, "tool_search"}
-    if guest:
-        initial.add("codemode")
     assert set(tools) == initial, tools.keys()
     assert MCP_HIDDEN not in str(request) and "tags" in str(tools[MCP_INDEX]["parameters"])
     assert {row["server"] for row in mcp_events(t) if row["event"] == "tools/list"} == {"docs", "archive"}
-    if guest:
-        assert "call_tool" in tools["codemode"]["description"]
-        mcp_guest(t, wat)
+    assert "call_tool" in tools["codemode"]["description"]
+    mcp_guest(t, mode)
     expected = mcp_calls(t)
-    assert guest or not expected
     tools, (found, denied) = mcp_exchange(t, call("tool_search", "load", query="get_page"),
                                          call(MCP_PAGE, "too-early", page="intro"))
     assert MCP_PAGE in found and denied.startswith("Error:") and MCP_PAGE in tools, (found, denied)
@@ -3859,8 +3888,7 @@ def mcp_round(t, mode="direct"):
     frame = t.chat_frame("Page checked", "✓ MCP", MCP_PAGE)
     sessions = t.root / "home/.bd/sessions"
     journal, = sessions.glob("*.jsonl")
-    if guest:
-        assert "✓ CodeMode" in frame and MCP_INDEX in frame and MCP_SEARCH in frame
+    assert "✓ CodeMode" in frame and MCP_INDEX in frame and MCP_SEARCH in frame
     if mode != "Blood":
         mcp_peer(t, wat)
         mcp_settings(t, revoked=True)
@@ -3869,6 +3897,12 @@ def mcp_round(t, mode="direct"):
         t.send("Check withdrawal\r")
         _, tools = mcp_request(t)
         assert MCP_PAGE not in tools and MCP_INDEX in tools
+        if bundled:
+            hidden = blood_script("hidden-guest", '''
+await Tools.call_tool({name:"mcp__docs__delete_page", arguments:{page:"intro"}})
+return "unexpected"''')
+            _, outputs = mcp_exchange(t, hidden)
+            assert outputs[0].startswith("Error:") and mcp_calls(t) == expected, outputs
         mcp_failures(t, wat, expected)
         t.respond(result(message("MCP checks complete")))
         t.chat_frame("MCP checks complete")
@@ -3878,7 +3912,7 @@ def mcp_round(t, mode="direct"):
         t.send(ESC)
         t.chat_frame("MCP checks complete")
     t.close()
-    if not guest:
+    if bundled:
         t.start("/mock/project", "-r", journal.stem, "-p", "Check saved tools")
         _, tools = mcp_request(t)
         assert MCP_PAGE not in tools and MCP_SEARCH in tools and mcp_calls(t) == expected
@@ -3905,9 +3939,8 @@ def mcp_round(t, mode="direct"):
     assert calls == [row["call_id"] for row in outputs] and len(set(calls)) == len(calls)
     by_id = {row["call_id"]: row for row in outputs}
     assert by_id["load"]["loaded"] and by_id["too-early"]["status"] == "error"
-    if guest:
-        assert by_id["lookup"]["output"] == "verified" and not by_id["lookup"].get("loaded")
-        assert calls[:5] == ["lookup", "direct", "load", "too-early", "page"]
+    assert by_id["lookup"]["output"] == "verified" and not by_id["lookup"].get("loaded")
+    assert calls[:5] == ["lookup", "direct", "load", "too-early", "page"]
     if mode != "Blood":
         assert by_id["error"]["status"] == "error" and by_id["wait"]["status"] == "interrupted"
     for path in sessions.glob("*.jsonl"):
@@ -3921,6 +3954,267 @@ def mcp_round(t, mode="direct"):
             assert row["token"] and not (Path("/proc") / str(row["pid"])).exists(), row
     assert mcp_calls(t) == expected
     print("bd MCP:", mode, "offline calls", expected)
+
+
+INSTALL_CURL = """#!/bin/sh
+set -eu
+while [ "$1" != "-o" ]; do shift; done
+file=$2
+test "$3" = "https://github.com/narumiruna/bd/releases/latest/download/$file"
+case "$file" in
+    "$ARCHIVE")
+        if [ "$MODE" = interrupted ]; then
+            printf partial > "$file"
+            exit 18
+        fi ;;
+    "$ARCHIVE.sha256")
+        if [ "$MODE" = corrupt ]; then
+            printf '%064d  %s\\n' 0 "$ARCHIVE" > "$file"
+            exit 0
+        fi ;;
+    *) exit 1 ;;
+esac
+cp "$RELEASE/$file" "$file"
+"""
+
+
+def install_package(root, archive):
+    installer = Path(__file__).resolve().parents[1] / "tools/install.sh"
+    stub = root / "curl"
+    stub.write_text(INSTALL_CURL)
+    stub.chmod(0o700)
+    home = root / "home"
+    binary = home / ".local/bin/bd"
+
+    def install(mode):
+        env = {"HOME": str(home), "PATH": f"{root}:/usr/bin:/bin", "RELEASE": str(root if mode == "unusable" else archive.parent),
+               "ARCHIVE": archive.name, "MODE": mode}
+        result = subprocess.run(["/bin/sh", installer], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+        assert (result.returncode == 0) == (mode == "ok"), (mode, result)
+        assert list(binary.parent.iterdir()) == [binary] and os.access(binary, os.X_OK)
+        if mode == "corrupt":
+            assert "SHA-256" in result.stderr, result
+        if mode == "unusable":
+            assert "Cannot run" in result.stderr, result
+
+    unusable = root / archive.name
+    bad = root / "bad"
+    bad.write_text("#!/bin/sh\nexit 1\n")
+    with tarfile.open(unusable, "w:gz") as tar:
+        tar.add(bad, arcname="bd")
+    unusable.with_suffix(".gz.sha256").write_text(f"{hashlib.sha256(unusable.read_bytes()).hexdigest()}  {archive.name}\n")
+    install("ok")
+    with binary.open("rb") as previous:
+        digest = hashlib.file_digest(previous, "sha256").hexdigest()
+        print(f"Installed {archive.name} ({archive.stat().st_size} bytes): bd {binary.stat().st_size} bytes, SHA-256 {digest}")
+        with tarfile.open(archive) as tar:
+            assert hashlib.sha256(tar.extractfile("bd").read()).hexdigest() == digest
+            assert tar.getmember("CODEMODE-NOTICE").size > 0
+        for mode in ("corrupt", "interrupted", "unusable", "ok"):
+            install(mode)
+            assert os.path.samestat(os.fstat(previous.fileno()), binary.stat()) == (mode != "ok")
+            with binary.open("rb") as current:
+                assert hashlib.file_digest(current, "sha256").hexdigest() == digest
+    print("Upgrade: bad checksum, interrupted download and unusable executable preserved bd; valid replacement passed")
+
+
+class LocalRouter(BaseHTTPRequestHandler):
+    timeout = 10
+
+    def do_GET(self):
+        self.server.received = self.path, self.headers, self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.send_response_only(200)
+        self.send_header("Content-Type", self.server.mime)
+        self.end_headers()
+        self.wfile.write(self.server.reply)
+
+    do_POST = do_GET
+
+
+class PackagedTerminal(Terminal):
+    def start(self, router, legacy=False):
+        self.router = router
+        self.legacy = legacy
+        self.pending = b""
+        self.start_offset = len(self.transcript)
+        termios.tcsetwinsize(self.slave, (48, 130))
+        home = self.root / "home"
+        args = ["--codemode", "blood"] if legacy else []
+        self.proc = subprocess.Popen(
+            [home / ".local/bin/bd", *args], cwd=self.root / "project",
+            env={"HOME": str(home), "PATH": str(self.root / "path")},
+            stdin=self.slave, stdout=self.slave, stderr=self.slave,
+        )
+
+    def exchange(self, path, response):
+        router = self.router
+        router.received = None
+        if isinstance(response, dict):
+            router.mime = "application/json"
+            response = json.dumps(response)
+        else:
+            router.mime = "text/event-stream"
+        router.reply = response.encode()
+        deadline = time.monotonic() + 20
+        while router.received is None:
+            assert time.monotonic() < deadline and self.proc.poll() is None, f"missing local {path} request"
+            if router in select.select([router, self.master], [], [], 0.1)[0]:
+                router.handle_request()
+            else:
+                self.read(0)
+        url, headers, body = router.received
+        assert url == path and "Authorization" not in headers, url
+        assert b"cm-private-" not in body, "intermediate file data reached the provider"
+        return body
+
+    def connect(self):
+        frame = self.chat_frame("Ask bd to work")
+        assert ("CodeMode unavailable:" in frame) == self.legacy, frame
+        assert "bd can edit files and run commands without asking." in frame, frame
+        assert "runs as you, without a sandbox." in frame and "Commands can change files outside this project." in frame, frame
+        self.send("/login llama.cpp\r")
+        self.expect("Local router (hidden)")
+        self.send(f"http://127.0.0.1:{self.router.server_port}\r")
+        self.exchange("/models", {"data": [{"id": "smoke", "status": {"value": "loaded"}}]})
+        self.exchange("/props", {})
+        self.chat_frame("Saved local llama.cpp router.")
+        self.send("/model llama.cpp/smoke\r")
+        self.chat_frame("smoke · llama.cpp")
+
+    def chat(self, *items, answer=None):
+        if items:
+            calls = [{"index": i, "type": "function", "id": item["call_id"],
+                      "function": {"name": item["name"], "arguments": item["arguments"]}}
+                     for i, item in enumerate(items)]
+            choice = {"delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}
+        else:
+            choice = {"delta": {"content": answer}, "finish_reason": "stop"}
+        response = "data: " + json.dumps({"choices": [choice]}) + "\n\ndata: [DONE]\n\n"
+        request = json.loads(self.exchange("/v1/chat/completions", response))
+        assert request["model"] == "smoke" and request["stream"]
+        tools = {row["function"]["name"]: row["function"] for row in request["tools"]}
+        assert list(tools) == [name for name in MAIN_TOOLS if not self.legacy or name != "codemode"], tools.keys()
+        if not self.legacy:
+            codemode_schema(tools["codemode"], "blood-script")
+        return request["messages"]
+
+
+def packaged_reads(t):
+    project = t.root / "project"
+    script = '''
+let path = (await Tools.read({path:"index.txt"})).trim()
+let body = await Tools.read({path:path})
+if body.contains("TODO") { return "yes" }
+return "no"'''
+    steps = []
+    t.send(b"\x0f")
+    for uid, text, expected in [("first", "TODO", "yes"), ("reload", "DONE", "no")]:
+        if uid == "reload":
+            t.send("/reload\r")
+            t.chat_frame(RELOADED)
+        target = f"cm-private-{uid}.txt"
+        (project / "index.txt").write_text(target + "\n")
+        (project / target).write_text(text + " cm-private-body\n")
+        start = time.monotonic()
+        t.send("Check the index\r")
+        before = t.chat(blood_script(uid, script))
+        after = t.chat(answer=f"Checked {uid}")
+        assert after[:-2] == before, after[-3:]
+        call_row, output = after[-2:]
+        item, = call_row["tool_calls"]
+        assert item["id"] == uid and item["function"]["name"] == "codemode"
+        assert output == {"role": "tool", "tool_call_id": uid, "content": expected}, output
+        frame = t.chat_frame(f"Checked {uid}", "✓ CodeMode   blood-script", target)
+        steps.extend(["index.txt", target])
+        assert re.findall(r"✓ Read +([^\r\n]+)", frame) == steps, frame
+        journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
+        assert "cm-private-" not in journal.read_text()
+        elapsed = (time.monotonic() - start) * 1000
+        print(f"{uid}: one blood-script call, index.txt → {target} → {expected}, private intermediates ({elapsed:.0f} ms)")
+
+
+def packaged_stop(t):
+    project = t.root / "project"
+    wait = blood_script("wait", '''
+await Tools.write({path:"saved", content:"once"})
+await Tools.bash({command:"echo $$ >> pid; exec sleep 60"})
+return await Tools.write({path:"late", content:"unexpected"})''')
+    t.send("Stop while waiting\r")
+    t.chat(wait, call("write", "later", path="later", content="unexpected"))
+    t.chat_frame("✓ Write", "saved", "CodeMode · Bash", "Esc stop")
+    marker = project / "pid"
+    deadline = time.monotonic() + 6
+    while not marker.exists() or not marker.stat().st_size:
+        assert time.monotonic() < deadline, "pending Bash did not start"
+        t.read(0.02)
+    pid = int(marker.read_text())
+    os.kill(pid, 0)
+    saved = project / "saved"
+    assert saved.read_text() == "once"
+    stamp = saved.stat().st_mtime_ns
+    t.send(ESC)
+    frame = t.chat_frame("! Interrupted Bash", "! Interrupted CodeMode", "Stopped. Already completed actions are not undone.")
+    assert frame.count("✓ Write") == 1, frame
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError(f"Bash {pid} survived cancellation")
+    packaged_direct(t)
+    assert saved.read_text() == "once" and saved.stat().st_mtime_ns == stamp
+    assert marker.read_text() == f"{pid}\n" and not any((project / name).exists() for name in ("late", "later"))
+    journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
+    raw = journal.read_text()
+    assert "cm-private-" not in raw
+    rows = [json.loads(line) for line in raw.splitlines()]
+    calls = [(r["name"], r["call_id"]) for r in rows if r["type"] == "call"]
+    assert calls == [("codemode", "first"), ("codemode", "reload"), ("codemode", "wait"),
+                     ("write", "later"), ("read", "direct")], calls
+    outputs = [r for r in rows if r["type"] == "output"]
+    assert [r["call_id"] for r in outputs] == [uid for _, uid in calls]
+    assert [r["output"] for r in outputs[:2]] == ["yes", "no"]
+    interrupted = "Interrupted. Side effects may have occurred. Do not retry."
+    assert outputs[2]["status"] == "interrupted" and [r["output"] for r in outputs[2:4]] == [interrupted] * 2
+    print("Esc: one completed write, pending Bash reaped, no later actions or replay; direct read and journal passed")
+
+
+def packaged_direct(t):
+    (t.root / "project/public.txt").write_text("direct works")
+    t.send("Check direct tools\r")
+    history = t.chat(call("read", "direct", path="public.txt", offset=None, limit=None))
+    assert history[-1] == {"role": "user", "content": "Check direct tools"}, history[-1]
+    history = t.chat(answer="Direct check complete")
+    assert history[-1] == {"role": "tool", "tool_call_id": "direct", "content": "direct works"}, history[-1]
+    t.chat_frame("Direct check complete")
+    t.close()
+
+
+def packaged_smoke(archive):
+    if (RUNTIME / "runner.py").exists():
+        sys.exit(f"Packaged smoke requires a clean host without {RUNTIME}/runner.py")
+    with tempfile.TemporaryDirectory(dir="/tmp") as temp, HTTPServer(("127.0.0.1", 0), LocalRouter) as router:
+        root = Path(temp).resolve()
+        (root / "project").mkdir()
+        (root / "path").mkdir()
+        (root / "path/sleep").symlink_to(shutil.which("sleep", path="/bin:/usr/bin"))
+        install_package(root, archive.resolve(strict=True))
+        t = PackagedTerminal(root)
+        try:
+            t.start(router)
+            t.connect()
+            print("Offline llama.cpp on 127.0.0.1, isolated HOME and project, PATH contains only sleep")
+            packaged_reads(t)
+            packaged_stop(t)
+            t.start(router, legacy=True)
+            t.connect()
+            packaged_direct(t)
+            print("--codemode blood without legacy runtime: CodeMode absent, direct read passed")
+        except Exception:
+            print(ANSI.sub(b"", t.transcript).decode(errors="replace")[-3000:], file=sys.stderr)
+            raise
+        finally:
+            t.cleanup()
 
 
 def smoke(scenario):
@@ -3953,7 +4247,8 @@ def update_round(t):
     candidate = t.root / "bd"
     candidate.write_text('#!/bin/sh\n[ "$1" = --version ] && echo bd 99.0.0\n')
     archive = t.root / "bd-linux-x86_64.tar.gz"
-    subprocess.run(["tar", "-czf", archive, "-C", t.root, "bd"], check=True)
+    (t.root / "CODEMODE-NOTICE").write_text("Test notice\n")
+    subprocess.run(["tar", "-czf", archive, "-C", t.root, "bd", "CODEMODE-NOTICE"], check=True)
     (t.root / "curl").write_text("""#!/bin/bash
 set -eu
 base=https://github.com/narumiruna/bd/releases
@@ -4024,11 +4319,13 @@ def default_smoke():
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        sys.exit("bd smoke requires Python assertions")
     if len(sys.argv) == 1:
         default_smoke()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--packaged":
+        packaged_smoke(Path(sys.argv[2]))
     elif sys.argv[1:] == ["--codemode"]:
-        if not __debug__:
-            sys.exit("CodeMode smoke requires Python assertions")
         for name in ("venv/bin/python", "runner.py", "compiler.py", "guest.blood.txt", "auto.blood.txt",
                      "yolo.blood.txt", "toolchain/blood"):
             if not (RUNTIME / name).is_file():
@@ -4041,4 +4338,4 @@ if __name__ == "__main__":
         smoke(lambda t: mcp_round(t, "Blood"))
         smoke(lambda t: mcp_round(t, "WAT"))
     else:
-        sys.exit("usage: bd-smoke.py [--codemode]")
+        sys.exit("usage: bd-smoke.py [--codemode | --packaged ARCHIVE]")

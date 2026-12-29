@@ -14,8 +14,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  verify:
     if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: verify
     runs-on: ubuntu-24.04
     outputs:
       commit: ${{ steps.changenote.outputs.release-commit }}
@@ -40,12 +46,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: linux-x86_64
-          - runner: macos-15
-            target: macos-arm64
-    runs-on: ${{ matrix.runner }}
+        target: [linux-x86_64, macos-arm64]
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
@@ -61,28 +63,20 @@ jobs:
           if ! grep -Fxq "$ARCHIVE" <<< "$assets" || ! grep -Fxq "$ARCHIVE.sha256" <<< "$assets"; then
             echo 'missing=true' >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require the tested revision
+        if: steps.assets.outputs.missing == 'true'
+        env:
+          RELEASE_COMMIT: ${{ needs.release.outputs.commit }}
+        run: test "$RELEASE_COMMIT" = "$GITHUB_SHA"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         if: steps.assets.outputs.missing == 'true'
         with:
-          ref: ${{ needs.release.outputs.commit }}
-          persist-credentials: false
-      - uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
-        if: steps.assets.outputs.missing == 'true'
-      - name: Build and package bd for ${{ matrix.target }}
-        if: steps.assets.outputs.missing == 'true'
-        run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          printf 'namespace bd\n\npriv const VERSION: str = "%s"\n' "${TAG#v}" > cmd/bd/version.blood
-          blood pkg fetch
-          blood build bd.main --release -o bin/bd
-          test "$(bin/bd --version)" = "bd ${TAG#v}"
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            lipo bin/bd -verify_arch arm64
-          fi
-          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C bin bd
-          shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          name: bd-${{ matrix.target }}
       - name: Upload binary and checksum
         if: steps.assets.outputs.missing == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+        run: |
+          test "$(<bd-tag)" = "$TAG"
+          shasum -a 256 -c "$ARCHIVE.sha256"
+          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --repo "$GITHUB_REPOSITORY" --clobber
