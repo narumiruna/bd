@@ -111,6 +111,32 @@ test "MCP model switches re-filter loaded schemas and account for exactly the of
     }
 }
 
+test "MCP declarations and search respect the context advertised by the selected llama.cpp router" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = saved_docs(home.path())?
+        app.settings.provider = "llama.cpp"
+        app.settings.model = "owner/one"
+        app.local_binding = app.binding
+        let tools = [registry_tool("get_index"), registry_tool("get_page")]
+        for tool in mut tools {
+            tool.input_schema = "{\"type\":\"object\",\"description\":\"${std.text.repeat("x", 110000)}\"}"
+        }
+        app.mcp.catalog = mcp_catalog(app.mcp.settings.servers[0], tools)
+        for large in [false, true] {
+            let model = ai.llama_model(app.settings.model, if large { 262144 } else { 65536 }, true)?
+            app.local_models = [model.clone()]
+            let (offered, snapshot) = model_tools(app, model)
+            assert declared_mcp(offered).contains("mcp__docs__get_index") == large
+            assert declared_mcp(available_tools(app)) == declared_mcp(offered)
+            app.chat.offered = move snapshot
+            let (result, ids) = mcp_search(mut app, page_query())
+            assert result.output.contains("budget") != large && !ids.is_empty() == large
+        }
+    }
+}
+
 test "MCP search, resume and model switches budget the combined size of tool schemas" {
     let app = sample_app()
     let server = McpServer { name: "docs", identity: "large", exposure: .Deferred }
@@ -437,6 +463,8 @@ test "MCP /new, /resume, /tree, /fork and --fork restore branch selections but n
         assert !restored_page(app) && app.chat.journal.loaded.is_empty()
         resume_by_id(mut app, id)?
         assert restored_page(app) && app.chat.journal.loaded == loaded
+        assert app.settings.provider == model.provider.id() && app.settings.model == model.id
+        assert app.chat.journal.usage.total.tokens == 2005
         let before = BranchPicker { source: branch_source(app)?, current: 6, rows: [1] }
         switch_branch(mut app, before, 0, false)?
         assert !restored_page(app) && app.chat.journal.loaded.is_empty()

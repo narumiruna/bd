@@ -1,0 +1,88 @@
+namespace coding_agent
+
+priv fn pick_effort(mut app: App, level: Option<ai.Effort>, persist: bool) needs { std.sys.Fs } {
+    for i in 0..app.picker.levels.len() {
+        if app.picker.levels[i] == level {
+            app.menu.index = i
+            return picker_select(mut app, persist)
+        }
+    }
+    assert false
+}
+
+test "thinking precedence and capability adjustment distinguish unspecified from off" {
+    let saved = key_settings()
+    let id = settings_id(saved)
+    assert effective_thinking(saved).is_none()
+    assert switch_thinking([], saved, id, .None).is_none()
+    assert switch_thinking([.Off], saved, id, .None).is_none()
+    assert switch_thinking([.Off], saved, id, .Some(.Off)) == .Some(.Off)
+    let levels: Vec<ai.Effort> = [.Off, .Low, .Medium, .Xhigh]
+    assert switch_thinking(levels, saved, id, .None) == .Some(.Medium)
+    assert switch_thinking(levels, saved, id, .Some(.High)) == .Some(.Xhigh)
+    assert clamp_thinking(levels, .Max) == .Some(.Xhigh)
+    assert clamp_thinking(levels, .Minimal) == .Some(.Low)
+    saved.thinking = .Some(.Low)
+    assert switch_thinking(levels, saved, id, .Some(.High)) == .Some(.Low)
+    saved.model_thinking.insert(id.clone(), .Off)
+    assert switch_thinking(levels, saved, id, .Some(.High)) == .Some(.Off)
+    assert switch_thinking(levels, saved, "azure/gpt-5.4-mini", .Some(.High)) == .Some(.Low)
+    assert default_thinking(saved) == .Some(.Off)
+}
+
+test "thinking arguments, cycling and Enter stay local, Ctrl+S saves only the global level" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        thinking_command(mut app, " HIGH ")
+        assert app.settings.thinking == .Some(.High)
+        let epoch = app.chat.compact.epoch
+        thinking_command(mut app, "max")
+        assert app.settings.thinking == .Some(.High) && app.chat.compact.epoch == epoch
+        assert app.chat.transcript.contains("Available levels:") && app.chat.transcript.contains("medium")
+        cycle_thinking(mut app)
+        assert app.settings.thinking == .Some(.Xhigh)
+        thinking_command(mut app, "")
+        assert !app.picker.levels.contains(.Some(.Max)) && !app.picker.levels.contains(.None)
+        pick_effort(mut app, .Some(.Off), false)
+        assert app.settings.thinking == .Some(.Off) && load_settings(app.dir)?.thinking.is_none()
+        thinking_command(mut app, "")
+        let lock = lock_dir(app.dir, .ExclusiveNonBlocking)?
+        pick_effort(mut app, .Some(.Low), true)
+        std.sys.Fs.close_quiet(move lock)
+        assert app.settings.thinking == .Some(.Off) && load_settings(app.dir)?.thinking.is_none()
+        thinking_command(mut app, "")
+        pick_effort(mut app, .Some(.Low), true)
+        assert app.settings.thinking == .Some(.Low) && load_settings(app.dir)?.thinking == .Some(.Low)
+        assert app.chat.job.is_none() && app.chat.session.history.len() == 1
+    }
+}
+
+test "per-model thinking overrides save and remove independently of the global level and model" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        let id = settings_id(app.settings)
+        save_preference(app.dir, .Thinking(.Some(.Low)))?
+        model_defaults_menu(mut app)
+        assert app.chat.screen is .ModelDefaults && app.picker.visible[app.menu.index] == id
+        picker_select(mut app, false)
+        assert app.chat.screen is .ModelThinking
+        pick_effort(mut app, .Some(.High), false)
+        let saved = load_settings(app.dir)?
+        assert saved.thinking == .Some(.Low) && saved.model_thinking.lookup(id) == .Some(.High)
+        assert default_thinking(saved) == .Some(.High) && app.settings.thinking == .Some(.High)
+        select_model(mut app, "openai/gpt-5.4", true)
+        assert app.settings.thinking == .Some(.Low) && load_settings(app.dir)?.thinking == .Some(.Low)
+        select_model(mut app, id)
+        assert app.settings.thinking == .Some(.High)
+        model_defaults_menu(mut app)
+        picker_select(mut app, false)
+        pick_effort(mut app, .None, false)
+        let removed = load_settings(app.dir)?
+        assert removed.model == "gpt-5.4" && removed.thinking == .Some(.Low) && removed.model_thinking.is_empty()
+        assert app.settings.model == "gpt-5.4-mini" && app.settings.thinking == .Some(.Low)
+    }
+}

@@ -23,6 +23,10 @@ priv struct Settings {
     thinking: Option<ai.Effort> = .None
     @std.Json(omit_empty)
     markdown: Option<MarkdownSettings> = .None
+    @std.Json(omit_empty)
+    enabled_models: Vec<str> = []
+    @std.Json(omit_empty)
+    model_thinking: Map<str, ai.Effort> = Map.new()
 }
 
 priv fn markdown_settings(s: Settings) -> MarkdownSettings { s.markdown ?? MarkdownSettings {} }
@@ -38,12 +42,16 @@ priv fn settings_provider(settings: Settings) -> ai.Provider fails { StorageErro
 priv fn read_settings(root: str) -> Settings needs { std.sys.Fs } fails { StorageError } {
     let .Some(json) = read_private("$root/settings.json")? else { return Settings {} }
     let settings = std.json.decode<Settings>(json) ?? fail .InvalidSettings
+    let seen = Set.new<str>()
+    for id in move std.mem.take(mut settings.enabled_models) {
+        if seen.insert(id.clone()) { settings.enabled_models.push(move id) }
+    }
     // Preferences are available before sign-in, but an empty object is invalid.
     if settings.compaction_threshold > 100 { fail .InvalidSettings }
     let fields = std.json.Cursor.new(json)
     if settings.markdown.is_none() && (try fields.field("markdown")).is_ok() { fail .InvalidSettings }
     if settings.provider.is_empty() && settings.model.is_empty() {
-        if settings.thinking.is_none() && settings.markdown.is_none() &&
+        if settings.thinking.is_none() && settings.markdown.is_none() && settings.enabled_models.is_empty() && settings.model_thinking.is_empty() &&
             (try fields.field("approval")).is_err() && (try fields.field("debug")).is_err() &&
             (try fields.field("compaction_threshold")).is_err() { fail .InvalidSettings }
     } else {
@@ -61,26 +69,35 @@ priv fn load_settings(dir: str) -> Settings needs { std.sys.Fs } fails { Storage
 // Change only the selection. Another session may have updated any preference.
 priv fn merge_selection(old: Settings, selection: Settings) -> Settings fails { StorageError } {
     if old.approval != selection.approval { fail .ApprovalChanged }
-    Settings { provider: selection.provider.clone(), model: selection.model.clone(), ..old }
+    Settings { provider: selection.provider.clone(), model: selection.model.clone(), ..old.clone() }
 }
 
-priv fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails { StorageError } {
+priv fn save_settings(dir: str, settings: Settings, target: Option<[u8; 32]> = .None) needs { std.sys.Fs } fails { StorageError } {
     let _ = settings_provider(settings)?
     let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     let root = directory_path(lock)?
     let old = read_settings(root)?
-    if !old.provider.is_empty() && old.provider != settings.provider { fail .InvalidSettings }
+    if target is .Some(expected) {
+        let auth = read_auth(root)?
+        let record = auth.get_view(settings.provider) ?? fail .LoginRequired
+        if identity(record) != expected { fail .LoginChanged }
+    } else if !old.provider.is_empty() && old.provider != settings.provider { fail .InvalidSettings }
     let next = merge_selection(old, settings)?
-    write_private("$root/settings.json", std.json.encode(next), .SettingsNotSynced)?
+    let path = "$root/settings.json"
+    if (try write_private(path, std.json.encode(next), .SettingsNotSynced)) is .Err(e) {
+        if e is .SettingsNotSynced { restore_settings(path, old)? }
+        fail e
+    }
 }
 
-@derive(Copy)
 priv enum Preference {
     Threshold(u64)
     Approval(Approval)
     Debug(bool)
     Thinking(Option<ai.Effort>)
+    ModelThinking { id: str, level: Option<ai.Effort> }
+    Scope(Vec<str>)
     Mermaid(MermaidSetting)
     Latex(bool)
 }
@@ -99,6 +116,11 @@ priv fn save_preference(dir: str, preference: Preference) -> Settings needs { st
         .Approval(value) => next.approval = value
         .Debug(value) => next.debug = value
         .Thinking(value) => next.thinking = value
+        .ModelThinking { id, level } => {
+            if level is .Some(value) { next.model_thinking.insert(id.clone(), value) }
+            else { let _ = next.model_thinking.remove(id) }
+        }
+        .Scope(ids) => next.enabled_models = ids.clone()
         .Mermaid(value) => next.markdown = .Some(MarkdownSettings { mermaid: value, ..markdown_settings(old) })
         .Latex(value) => next.markdown = .Some(MarkdownSettings { latex: value, ..markdown_settings(old) })
     }
@@ -152,15 +174,51 @@ priv fn saved_identity(dir: str, provider: str) -> Option<[u8; 32]> needs { std.
     .Some(identity(saved))
 }
 
-priv fn save_login(dir: str, settings: Settings, credential: ai.Credential) needs { std.sys.Fs } fails { StorageError } {
-    check_credential(settings_provider(settings)?, credential)?
+priv fn login_providers() -> Vec<ai.Provider> {
+    let list = ai.providers()
+    list.push(.LlamaCpp)
+    list
+}
+
+priv fn provider_bindings(dir: str) -> Map<str, [u8; 32]> needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let auth = read_auth(directory_path(lock)?)?
+    let bindings = Map.new<str, [u8; 32]>()
+    for provider in login_providers() {
+        if auth.get_view(provider.id()) is .Some(credential) { bindings.insert(provider.id(), identity(credential)) }
+    }
+    move bindings
+}
+
+priv fn remove_login(dir: str, provider: ai.Provider, expected: [u8; 32]) needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let root = directory_path(lock)?
+    let auth = read_auth(root)?
+    let previous = auth.remove(provider.id()) ?? fail .LoginRequired
+    if identity(previous) != expected { fail .LoginChanged }
+    write_private("$root/auth.json", std.json.encode(auth), .LoginUncertain)?
+}
+
+priv fn save_login(dir: str, settings: Settings, credential: ai.Credential,
+    observed: Option<Option<[u8; 32]>> = .None, initialize: bool = true) needs { std.sys.Fs } fails { StorageError } {
+    let provider = ai.provider(settings.provider) ?? fail .InvalidSettings
+    if initialize { let _ = settings_provider(settings)? }
+    check_credential(provider, credential)?
     let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     let root = directory_path(lock)?
     let old = read_settings(root)?
-    let next = merge_selection(old, settings)?
+    let next = if initialize && (observed.is_none() || old.provider.is_empty()) {
+        merge_selection(old, settings)?
+    } else { old.clone() }
     let auth = read_auth(root)?
     let previous = auth.remove(settings.provider)
+    if observed is .Some(expected) {
+        let actual: Option<[u8; 32]> = if previous is .Some(record) { .Some(identity(record)) } else { .None }
+        if expected != actual { fail .LoginChanged }
+    }
     auth.insert(settings.provider.clone(), credential.clone())
     // Stage both before publishing credentials. If the final rename fails, restore
     // the selection; a directory sync failure is already past that rename.
@@ -216,5 +274,5 @@ priv fn current_credential_with(dir: str, provider: ai.Provider, binding: Option
 
 priv fn current_credential(dir: str, provider: ai.Provider, binding: Option<[u8; 32]>) -> ai.Credential
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StorageError } {
-    current_credential_with(dir, provider, binding) { old => try ai.refresh(old) }?
+    current_credential_with(dir, provider, binding) { old => try provider.refresh(old) }?
 }

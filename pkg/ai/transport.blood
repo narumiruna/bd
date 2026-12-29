@@ -6,6 +6,8 @@ priv struct Request {
     body: str
     timeout_s: u64 = 120
     api: str = ""
+    local: bool = false
+    get: bool = false
 }
 
 priv service Transport {
@@ -21,14 +23,24 @@ priv const LIMIT: u64 = 8 * 1024 * 1024
 
 priv layer Curl: Transport needs { std.sys.Process } {
     fn post_bytes(request: Request) -> std.bytes.Bytes fails { Error } {
-        read_curl(curl_command(request.timeout_s), checked_config(request)?, LIMIT) { _ => }?
+        read_curl(request_command(request)?, checked_config(request)?, LIMIT) { _ => }?
     }
 }
 
-priv fn curl_command(timeout_s: u64) -> std.sys.Command {
+priv fn request_command(request: Request) -> std.sys.Command fails { Error } {
+    if !request.local { return curl_command(request.timeout_s) }
+    let http = request.url.starts_with("http://")
+    if !http && !request.url.starts_with("https://") { fail .InvalidCredential }
+    let path = request.url.find_from("/", if http { 7 } else { 8 }) ?? fail .InvalidCredential
+    let origin = request.url[..path].clone()
+    if origin != llama_origin(origin)? { fail .InvalidCredential }
+    curl_command(request.timeout_s, http)
+}
+
+priv fn curl_command(timeout_s: u64, http: bool = false) -> std.sys.Command {
     // -q must be first. Do not inherit proxy, CA bundle or TLS key log settings.
     let cmd = std.sys.argv_command([
-        "/usr/bin/curl", "-q", "--silent", "--no-buffer", "--proto", "=https", "--globoff",
+        "/usr/bin/curl", "-q", "--silent", "--no-buffer", "--proto", if http { "=http" } else { "=https" }, "--globoff",
         "--connect-timeout", "120", "--max-time", "$timeout_s", "--max-filesize", "$LIMIT",
         "--write-out", "%{http_code}", "--config", "-"
     ])
@@ -46,7 +58,7 @@ priv fn curl_config(request: Request) -> str {
     for header in request.headers {
         input.push("header = \"${quote(header)}\"\n")
     }
-    input.push("data-raw = \"${quote(request.body)}\"\n")
+    if !request.get { input.push("data-raw = \"${quote(request.body)}\"\n") }
     input
 }
 

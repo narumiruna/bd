@@ -64,9 +64,30 @@ test "completions applies provider thinking fields and tool mode" {
     assert document(budget)?.get_field("reasoning_effort")?.is_none()
 }
 
+test "completions uses explicit switches, budgets and mapped effort fields" {
+    let qwen = provider("qwen-token-plan")?.model("qwen3.6-plus")?
+    let off = completions_body(qwen, [], [], .Some(.Off), .Single)?
+    assert !document(off)?.field("enable_thinking")?.as_bool()?
+    assert document(off)?.opt_field("thinking_budget")?.is_none()
+    let minimal = completions_body(qwen, [], [], .Some(.Minimal), .Single)?
+    assert document(minimal)?.field("thinking_budget")?.as_u64()? == 1024
+    let deepseek = provider("deepseek")?.model("deepseek-flash")?
+    let disabled = completions_body(deepseek, [], [], .Some(.Off), .Single)?
+    assert document(disabled)?.field("thinking")?.field("type")?.as_str()? == "disabled"
+    assert document(disabled)?.opt_field("reasoning_effort")?.is_none()
+    let max = completions_body(deepseek, [], [], .Some(.Max), .Single)?
+    assert document(max)?.field("reasoning_effort")?.as_str()? == "max"
+    let router = provider("openrouter")?.model("particle-ai/particle-1")?
+    let none = completions_body(router, [], [], .Some(.Off), .Single)?
+    assert document(none)?.field("reasoning")?.field("effort")?.as_str()? == "none"
+    let flat = provider("cerebras")?.model("inkling-2-small")?
+    let low = completions_body(flat, [], [], .Some(.Minimal), .Single)?
+    assert document(low)?.field("reasoning_effort")?.as_str()? == "minimal"
+}
+
 test "completions waits for DONE after a tool finish and reads trailing usage" {
     let s = Stream { previewing: true }
-    completions_event(mut s, "", r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"private","content":null},"finish_reason":null}]}"#)?
+    completions_event(mut s, "", r#"{"model":"actual/model","choices":[{"delta":{"role":"assistant","reasoning_content":"private","content":null},"finish_reason":null}]}"#)?
     completions_event(mut s, "", r#"{"choices":[{"delta":{"content":"Hi","tool_calls":[{"index":1,"id":"b","function":{"name":"second","arguments":"{"}},{"index":0,"id":"a","function":{"name":"first","arguments":"{"}}]}}]}"#)?
     completions_event(mut s, "", r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"k\":1}"}},{"index":1,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#)?
     assert s.preview == "Hi" && s.result.is_none()
@@ -74,19 +95,56 @@ test "completions waits for DONE after a tool finish and reads trailing usage" {
     completions_event(mut s, "", r#"{"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11,"prompt_cache_hit_tokens":4}}"#)?
     completions_event(mut s, "", " [DONE]\n")?
     let reply = s.result.take() ?? fail Error.InvalidResponse
+    assert reply.response_model == .Reported("actual/model")
     assert reply.text == "Hi" && reply.calls.len() == 2
     assert reply.calls[0] == Call { call_id: "a", name: "first", arguments: r#"{"k":1}"# }
     assert reply.calls[1] == Call { call_id: "b", name: "second", arguments: "{}" }
     assert reply.usage == .Some(Usage { input_tokens: 8, output_tokens: 3, total_tokens: .Some(11), input_tokens_details: .Some(InputDetails { cached_tokens: .Some(4) }) })
 }
 
+test "completions preserves an explicitly reported zero write count without cache reads" {
+    let usage = completions_usage(document(r#"{"prompt_tokens":1,"completion_tokens":1,"prompt_tokens_details":{"cache_write_tokens":0}}"#)?)?
+    assert usage.input_tokens_details == .Some(InputDetails { cached_tokens: .None, cache_write_tokens: .Some(0) })
+    let omitted = completions_usage(document(r#"{"prompt_tokens":1,"completion_tokens":1,"prompt_tokens_details":{}}"#)?)?
+    assert omitted.input_tokens_details.is_none()
+    let high = document(r#"{"cache_write_tokens":4294967295}"#)?
+    assert cache_writes(high, "cache_write_tokens")? == .Some(std.u32.MAX)
+    let over = document(r#"{"cache_write_tokens":4294967296}"#)?
+    assert (try cache_writes(over, "cache_write_tokens")).is_err()
+}
+
+test "completions keeps usage through empty stop deltas but not subsequent reasoning" {
+    for tail in [r#"{"content":""}"#, r#"{"content":null}"#, r#"{"role":"assistant","tool_calls":[]}"#, r#"{"reasoning_content":"more"}"#] {
+        let s = Stream {}
+        completions_event(mut s, "", r#"{"choices":[{"delta":{"content":"answer"}}],"usage":{"prompt_tokens":10,"completion_tokens":1}}"#)?
+        completions_event(mut s, "", "{\"choices\":[{\"delta\":$tail,\"finish_reason\":\"stop\"}]}")?
+        completions_event(mut s, "", "[DONE]")?
+        let result = s.result ?? fail Error.InvalidResponse
+        assert result.text == "answer" && result.usage.is_some() == !tail.contains("more")
+    }
+}
+
+test "completions invalidates earlier counts on new output and accepts trailing usage" {
+    for trailing in [false, true] {
+        let s = Stream {}
+        completions_event(mut s, "", r#"{"model":"alias","choices":[{"delta":{"role":"assistant"}}],"usage":{"prompt_tokens":10,"completion_tokens":0}}"#)?
+        assert s.usage.is_some()
+        completions_event(mut s, "", r#"{"model":"actual","choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}"#)?
+        if trailing { completions_event(mut s, "", r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#)? }
+        completions_event(mut s, "", "[DONE]")?
+        let result = s.result ?? fail Error.InvalidResponse
+        assert result.text == "answer" && result.usage.is_some() == trailing && result.response_model == .Reported("actual")
+        if result.usage is .Some(u) { assert u.output_tokens == 2 }
+    }
+}
+
 test "completions reads choice usage and rejects late deltas and duplicate DONE" {
     let s = Stream {}
-    let chunk = r#"{"choices":[{"delta":{"content":"Yes"},"usage":{"prompt_tokens":7,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":5}},"finish_reason":"stop"}]}"#
+    let chunk = r#"{"choices":[{"delta":{"content":"Yes"},"usage":{"prompt_tokens":7,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":5,"cache_write_tokens":2}},"finish_reason":"stop"}]}"#
     completions_event(mut s, "message", chunk)?
     completions_event(mut s, "", "[DONE]")?
     assert s.result is .Some(reply) && reply.text == "Yes"
-    assert s.usage is .Some(usage) && usage.input_tokens_details == .Some(InputDetails { cached_tokens: .Some(5) })
+    assert s.usage is .Some(usage) && usage.input_tokens_details == .Some(InputDetails { cached_tokens: .Some(5), cache_write_tokens: .Some(2) })
     assert (try completions_parse(mut s, chunk)) is .Err(.InvalidResponse)
     assert (try completions_parse(mut s, "[DONE]")) is .Err(.InvalidResponse)
 }

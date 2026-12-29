@@ -1,0 +1,129 @@
+namespace coding_agent
+
+@derive(Copy)
+priv enum ScopeAction { Toggle, EnableAll, ClearAll, Provider, Up, Down }
+
+priv fn scoped_ids(rows: Map<str, ModelRow>, scope: Vec<str>) -> Vec<str> {
+    let ids: Vec<str> = []
+    let seen = Set.new<str>()
+    for id in scope {
+        if rows.contains(id) && seen.insert(id.clone()) { ids.push(id.clone()) }
+    }
+    if !ids.is_empty() && ids.len() < rows.len() { return ids }
+    ids.clear()
+    for id in rows.keys_view() { ids.push(id.clone()) }
+    ids
+}
+
+priv fn cycle_model(mut app: App, reverse: bool) needs { std.sys.Fs } {
+    if !prepare_picker(mut app, .Models) { return }
+    let current = settings_id(app.settings)
+    let count = app.picker.order.len()
+    let next: u64 = if reverse { count - 1 } else { 0 }
+    if app.binding.is_some() {
+        for i in 0..count {
+            if app.picker.order[i] != current { continue }
+            if count == 1 {
+                app.picker = ModelPicker {}
+                app.chat.notice = "Only one model available"
+                return
+            }
+            next = if reverse { (i + count - 1) % count } else { (i + 1) % count }
+            break
+        }
+    }
+    let id = app.picker.order[next].clone()
+    apply_model(mut app, id, false)
+}
+
+priv fn order_scope(mut picker: ModelPicker, scope: Vec<str>) {
+    let selected = Set.new<str>()
+    picker.order.clear()
+    for id in scope {
+        if selected.insert(id.clone()) { picker.order.push(id.clone()) }
+    }
+    for id in picker.rows.keys_view() {
+        if !selected.contains(id) { picker.order.push(id.clone()) }
+    }
+}
+
+priv fn scoped_models_menu(mut app: App) needs { std.sys.Fs } {
+    if prepare_picker(mut app, .ScopedModels) { show_models(mut app, .ScopedModels) }
+}
+
+priv fn move_in_scope(mut scope: Vec<str>, id: str, up: bool) {
+    for i in 0..scope.len() {
+        if scope[i] != id { continue }
+        if (up && i == 0) || (!up && i + 1 == scope.len()) { return }
+        let j = if up { i - 1 } else { i + 1 }
+        let neighbor = scope[j].clone()
+        scope[j] = id.clone()
+        scope[i] = move neighbor
+        return
+    }
+}
+
+priv fn scope_targets(picker: ModelPicker, id: str, action: ScopeAction) -> Vec<str> {
+    if action is .Toggle { return [id.clone()] }
+    if action is .ClearAll { return picker.visible.clone() }
+    let targets: Vec<str> = []
+    if action is .Provider {
+        let .Some(selected) = picker.rows.get_view(id) else { return targets }
+        for key in picker.rows.keys_view() {
+            if picker.rows.get_view(key) is .Some(row) && row.provider == selected.provider { targets.push(key.clone()) }
+        }
+    } else {
+        for key in picker.visible { if picker.rows.contains(key) { targets.push(key.clone()) } }
+    }
+    targets
+}
+
+priv fn change_scope(mut app: App, id: str, action: ScopeAction) {
+    let targets = scope_targets(app.picker, id, action)
+    if targets.is_empty() { return }
+    let selected = Set.new<str>()
+    let enabled = if app.chat.scope.is_empty() && !app.picker.cleared { app.picker.order.clone() } else { app.chat.scope.clone() }
+    for key in enabled { let _ = selected.insert(key.clone()) }
+    let all = true
+    let affected = Set.new<str>()
+    for key in targets {
+        if !selected.contains(key) { all = false }
+        let _ = affected.insert(key.clone())
+    }
+    if action is .ClearAll || (all && !(action is .EnableAll)) {
+        app.chat.scope.clear()
+        for key in move enabled { if !affected.contains(key) { app.chat.scope.push(move key) } }
+    } else {
+        for key in move targets { if selected.insert(key.clone()) { enabled.push(move key) } }
+        app.chat.scope = move enabled
+    }
+    app.picker.cleared = app.chat.scope.is_empty()
+    if app.chat.scope.len() == app.picker.rows.len() {
+        for key in app.chat.scope { if !app.picker.rows.contains(key) { return } }
+        app.chat.scope.clear()
+    }
+}
+
+priv fn scope_action(mut app: App, action: ScopeAction) {
+    let index = app.menu.index
+    let .Some(id) = app.picker.visible.get_cloned(index) else { return }
+    let reorder = action is .Up | .Down
+    if reorder {
+        move_in_scope(mut app.chat.scope, id, action is .Up)
+        app.picker.target = id.clone()
+    } else {
+        change_scope(mut app, id, action)
+        app.picker.target = ""
+    }
+    order_scope(mut app.picker, app.chat.scope)
+    show_models(mut app, .ScopedModels)
+    if !reorder && !app.menu.labels.is_empty() { app.menu.index = std.num.min(index, app.menu.labels.len() - 1) }
+}
+
+priv fn save_scope(mut app: App) needs { std.sys.Fs } {
+    let saved = save_preference(app.dir, .Scope(app.chat.scope.clone())) catch {
+        e => { app.menu.title = "Cannot save scope. ${storage_message(e)}"; return }
+    }
+    app.settings.enabled_models = move saved.enabled_models
+    app.menu.title = "Scoped models saved · Esc close"
+}

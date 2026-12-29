@@ -45,6 +45,12 @@ while (my $c = $server->accept) {
     while (length($body) < $len) { read($c, $body, $len - length($body), length($body)) or die }
     if ($verb eq 'DELETE') {
         print $log "$path DELETE\n";
+        if ($path eq '/slowclose') {
+            my $n = read($c, my $rest, 1);
+            print "closed\n" if (defined($n) && !$n) || $!{ECONNRESET};
+            close $c;
+            next;
+        }
         print $c "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
         close $c;
         next;
@@ -62,7 +68,7 @@ while (my $c = $server->accept) {
     my $expected = $signed ? 'Bearer FAKE-access' : '';
     if ($path eq '/account') { $expected = $lists{$path} ? 'Bearer FAKE-second' : 'Bearer FAKE-access' }
     die unless $auth eq $expected;
-    if ($path =~ m{^/(legacy|retire|probe|setup|discover|init)$}) {
+    if ($path =~ m{^/(legacy|retire|probe|setup|discover|init|slowclose)$}) {
         if ($method eq 'server/discover') {
             print $c "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             close $c;
@@ -386,6 +392,23 @@ test "MCP changing accounts on the same server invalidates outstanding calls eve
         let (_, fresh) = model_tools(app, active_provider(app)?.model(app.settings.model)?)
         assert fresh.catalog.tools[0].generation != offered.catalog.tools[0].generation
         assert mcp_dispatch(fresh, links, call, true, false, app.dir, app.config_path, deadline).status == .Ok
+    }
+}
+
+test "bd mcp list bounds a stalled session DELETE by the remaining discovery budget" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["slowclose"])?
+        let deadline = std.sys.Clock.now() + 300_000_000
+        assert mcp_probe_tools(app.dir, app.config_path, app.cwd, app.mcp.settings.servers[0], deadline)? == 1
+        assert std.sys.Clock.now() < deadline + 120_000_000
+        assert link_line(mut child)? == "closed"
+        let deletes = std.sys.Fs.read_text(log)?.lines().filter { line => line.contains("DELETE") }
+        assert deletes == ["/slowclose DELETE"]
     }
 }
 

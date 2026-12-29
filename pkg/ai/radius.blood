@@ -55,7 +55,7 @@ priv fn radius_image(image: Image) -> RadiusPart {
 
 priv fn radius_body(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode) -> str fails { Error } {
     let options = RadiusOptions {}
-    if model.reasoning { options.reasoning = effort }
+    if model.reasoning && effort != .Some(.Off) { options.reasoning = effort }
     if mode == .Disabled { options.tool_choice = "none" }
     else if !tools.is_empty() { options.tool_choice = "auto" }
     let definitions: Vec<RadiusTool> = []
@@ -120,15 +120,17 @@ priv fn radius_body(model: Model, input: [Item], tools: [Tool], effort: Option<E
 priv fn radius_usage(value: std.json.Cursor) -> Usage fails { Error, std.json.Bad } {
     let input = value.field("input")?.as_u64()?
     let read = value.opt_u64("cacheRead")?
-    let write = value.opt_u64("cacheWrite")?
-    for amount in [read ?? 0, write ?? 0] {
+    let write = cache_writes(value, "cacheWrite")?
+    for amount in [read ?? 0, (write ?? 0).to_u64()] {
         if amount > std.u64.MAX - input { fail .InvalidResponse }
         input += amount
     }
     let usage = Usage {
         input_tokens: input, output_tokens: value.field("output")?.as_u64()?, total_tokens: value.opt_u64("totalTokens")?
     }
-    if read.is_some() { usage.input_tokens_details = .Some(InputDetails { cached_tokens: read }) }
+    if read.is_some() || write.is_some() {
+        usage.input_tokens_details = .Some(InputDetails { cached_tokens: read, cache_write_tokens: write })
+    }
     usage
 }
 
@@ -185,6 +187,7 @@ priv fn radius_event(mut s: Stream, name: str, data: str) fails { Error, std.jso
         }
         if !s.pending_items.is_empty() { fail .Incomplete }
         s.stage = .Usage
+        capture_model(mut s, doc, "responseModel")
         s.usage = .Some(radius_usage(doc.field("usage")?)?)
         s.text = streamed_text(s)?
         finish_chat(mut s)?

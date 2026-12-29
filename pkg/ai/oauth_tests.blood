@@ -55,17 +55,17 @@ test "bad callback fails before sending any authorization code" {
     }
 }
 
-test "refresh rotates both tokens and account and uses Unix milliseconds" {
-    let old = Credential.OAuth { access: "OLD", refresh: "R+&=", expires: 1234, account_id: "BEFORE" }
-    provide { std.sys.Clock.Test, Endpoint(.Ok(fake_token("AFTER", "NEW"))) } {
+test "Codex refresh rotates both tokens for the same account and uses Unix milliseconds" {
+    let old = Credential.OAuth { access: "OLD", refresh: "R+&=", expires: 1234, account_id: "ACCOUNT" }
+    provide { std.sys.Clock.Test, Endpoint(.Ok(fake_token("ACCOUNT", "NEW"))) } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_233_000_000 })
         assert !old.expired()
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
         assert old.expired()
-        let updated = refresh_with(old)?
+        let updated = refresh_with(.OpenAICodex, old)?
         assert !updated.expired()
         let .OAuth { refresh, access, expires, account_id } = updated else { assert false; return }
-        assert expires == 61234 && refresh == "NEW" && access != "OLD" && account_id == "AFTER"
+        assert expires == 61234 && refresh == "NEW" && access != "OLD" && account_id == "ACCOUNT"
         let calls = Probe.requests()
         assert calls.len() == 1 && calls[0].url == "https://auth.openai.com/oauth/token"
         assert calls[0].body == "grant_type=refresh_token&refresh_token=R%2B%26%3D&client_id=$CLIENT_ID"
@@ -75,22 +75,22 @@ test "refresh rotates both tokens and account and uses Unix milliseconds" {
 test "refresh rejects malformed token responses without mutating the old record" {
     let old = Credential.OAuth { access: "SECRET", refresh: "BEFORE", expires: 42, account_id: "ACCOUNT" }
     let before = encode_credential(old)?
-    let good = fake_token("NEW", "ROTATED")
+    let good = fake_token("ACCOUNT", "ROTATED")
     for bad in [
-        "SECRET", fake_token("SECRET\n", "ROTATED"), fake_token("NEW", ""),
+        "SECRET", fake_token("SECRET\n", "ROTATED"), fake_token("ACCOUNT", ""), fake_token("OTHER", "ROTATED"),
         good.replace("60}", "18446744073709551615}"), good.replace("60}", "0}"),
         good.replace("refresh_token", "missing"), good.replace("HEADER.", "HEADER.invalid."),
         r#"{"access_token":"x.e30.y","refresh_token":"SECRET","expires_in":1}"#
     ] {
         provide { std.sys.Clock.Fixed, Endpoint(.Ok(bad.clone())) } {
-            assert (try refresh_with(old)) is .Err(.InvalidToken)
+            assert (try refresh_with(.OpenAICodex, old)) is .Err(.InvalidToken)
             assert encode_credential(old)? == before
         }
     }
     provide { std.sys.Clock.Fixed, Endpoint(.Err(.Http { status: 401 })) } {
-        assert (try refresh_with(.ApiKey { key: "KEY" })) is .Err(.WrongCredential)
+        assert (try refresh_with(.OpenAICodex, .ApiKey { key: "KEY" })) is .Err(.WrongCredential)
         assert Probe.requests().is_empty()
-        assert (try refresh_with(old)) is .Err(.Http { status: 401 })
+        assert (try refresh_with(.OpenAICodex, old)) is .Err(.Http { status: 401 })
         assert Probe.requests().len() == 1
         assert encode_credential(old)? == before
     }

@@ -113,15 +113,15 @@ test "footer paints values and mapped shortcuts after measuring, leaving notices
     let app = sample_app()
     app.keys = parse_keys(r#"{"clear":"Ctrl+R"}"#, false)?
     let wide = frame(mut app, 88, 24)
-    assert wide.contains("${tui.PRIMARY}gpt-5.4$DIM  ·  Thinking: ${tui.PRIMARY}default$DIM")
+    assert wide.contains("${tui.PRIMARY}openai · gpt-5.4$DIM  ·  Thinking: ${tui.PRIMARY}default$DIM")
     assert wide.contains("${tui.PRIMARY}/help$DIM · ${tui.PRIMARY}Ctrl+D$DIM exit")
     let small = frame(mut app, 46, 18)
-    assert small.contains("${tui.PRIMARY}gpt-5.4$DIM") && !small.contains("Thinking:")
+    assert small.contains("${tui.PRIMARY}openai · gpt-5.4$DIM") && !small.contains("Thinking:")
     app.chat.editor.apply(.Text("draft"))
     assert frame(mut app, 88, 24).contains("${tui.PRIMARY}Ctrl+R$DIM clear")
     app.settings.model = "Enter Ctrl+Q\x1b[9J\t界"
     let model = frame(mut app, 88, 24)
-    assert model.contains("${tui.PRIMARY}Enter Ctrl+Q␛[9J    界$DIM") && !model.contains("\x1b[9J")
+    assert model.contains("${tui.PRIMARY}openai · Enter Ctrl+Q␛[9J    界$DIM") && !model.contains("\x1b[9J")
     for cells in 0..90 {
         let text = plain_screen(footer(app, cells, true, false, true))
         assert text == footer(app, cells) && std.text.str_width(text) <= cells
@@ -184,10 +184,14 @@ test "pulse cycles every twelve beats, compacts before clipping and stops with m
 }
 
 test "slash suggestions filter immediately, Tab completes and Enter opens a local picker" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
+        app.dir = open_dir(home.path())?
+        save_login(app.dir, app.settings, fake_key())?
         on_key(mut app, .Text("/"))
-        assert app.chat.suggestions.labels == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust", "/mcp", "/help", "/agent", "/tree", "/fork", "/exit"]
+        assert app.chat.suggestions.labels == ["/model", "/settings", "/thinking", "/login", "/reload", "/resume", "/compact", "/new", "/trust", "/mcp", "/help", "/agent", "/tree", "/fork", "/logout", "/scoped-models", "/session", "/llama", "/exit"]
         on_key(mut app, .Up)
         assert frame(mut app, 50, 4).contains("→ /exit")
         on_key(mut app, .Down)
@@ -509,7 +513,7 @@ test "startup keeps the Bash warning readable on narrow and short terminals" {
 
 priv fn shell_preview(command: str) -> App needs { std.os.Libc } {
     let app = sample_app()
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } { submit(mut app, "task", false) }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { submit_content(mut app, "task", "task", false, .Chat) }
     schedule(mut app)
     let _ = app.chat.job.take()
     let call = ai.Call { name: "bash", call_id: "test", arguments: "{\"command\":\"$command\"}" }
@@ -719,16 +723,16 @@ test "/thinking saves the selected level and shows the effective effort while wo
         defer std.r#test.TempDir.close_quiet(move home)
         let app = sample_app()
         app.dir = open_dir(home.path())?
-        save_settings(app.dir, app.settings)?
+        save_login(app.dir, app.settings, fake_key())?
         assert plain_screen(frame(mut app, 80, 24)).contains("Thinking: default")
         on_key(mut app, .Text("/thi"))
         on_key(mut app, .Enter)
-        assert app.chat.screen is .Thinking && app.menu.index == 0
-        on_key(mut app, .Down)
-        on_key(mut app, .Enter)
+        assert app.chat.screen is .Thinking
+        for i in 0..app.picker.levels.len() { if app.picker.levels[i] == .Some(.Low) { app.menu.index = i } }
+        on_key(mut app, .Shortcut("Ctrl+S"))
         assert load_settings(app.dir)?.thinking == .Some(.Low)
         submit(mut app, "/thinking", false)
-        assert app.menu.index == 1
+        assert app.picker.levels[app.menu.index] == .Some(.Low)
         on_key(mut app, .Escape)
         select_model(mut app, "gpt-4o")
         assert plain_screen(frame(mut app, 80, 24)).contains("Thinking: default")
@@ -784,7 +788,7 @@ priv fn replay_theme(light: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Cl
 }
 
 test "steering keeps the clock while a queued follow-up starts a new turn" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.os.Libc } {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Clock.Test, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "review", false)
         submit(mut app, "focus on tests", false)
@@ -829,7 +833,7 @@ test "comfortable chrome, compact fallback, history updates and opt-in native fi
 }
 
 test "new tasks sit on the right while pending inputs are separate from the transcript" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "你好", false)
         submit(mut app, "now", false)

@@ -78,9 +78,9 @@ priv fn interactions_result(output: GeminiOutput) -> str {
 priv fn interactions_body(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, mode: ToolMode) -> str fails { Error } {
     let history = gemini_history(input)
     let config = InteractionsConfig { max_output_tokens: model.max_tokens }
-    if model.reasoning {
+    if model.reasoning && effort is .Some(level) && level != .Off {
         let compat = std.json.decode<GeminiCompat>(model.compat) ?? fail .InvalidResponse
-        if effort.is_some() { config.thinking_level = gemini_level(compat, effort) }
+        config.thinking_level = gemini_level(compat, level)
         config.thinking_summaries = "auto"
     }
     if !tools.is_empty() { config.tool_choice = if mode == .Disabled { "none" } else { "auto" } }
@@ -173,6 +173,9 @@ priv fn interactions_event(mut s: Stream, name: str, data: str) fails { Error, s
     if kind == "error" || kind == "interaction.failed" { fail .ResponseFailed }
     if s.result.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
     match kind {
+        "interaction.created" | "interaction.start" => {
+            if doc.opt_field("interaction")? is .Some(interaction) { capture_model(mut s, interaction) }
+        }
         "step.start" | "step.delta" | "step.stop" => interactions_step(mut s, kind, doc)?
         "interaction.completed" => {
             let interaction = doc.field("interaction")?
@@ -185,10 +188,11 @@ priv fn interactions_event(mut s: Stream, name: str, data: str) fails { Error, s
                 _ => fail .ResponseFailed
             }
             if !s.pending_items.is_empty() { fail .Incomplete }
+            capture_model(mut s, interaction)
             if interaction.opt_field("usage")? is .Some(usage) {
                 s.stage = .Usage
-                s.usage = .Some(gemini_usage(usage.u64_or("total_input_tokens", 0)?, usage.u64_or("total_output_tokens", 0)?,
-                    usage.u64_or("total_thought_tokens", 0)?, usage.opt_u64("total_cached_tokens")?, usage.opt_u64("total_tokens")?)?)
+                s.usage = gemini_usage(usage.opt_u64("total_input_tokens")?, usage.opt_u64("total_output_tokens")?,
+                    usage.u64_or("total_thought_tokens", 0)?, usage.opt_u64("total_cached_tokens")?, usage.opt_u64("total_tokens")?)?
             }
             s.calls.for_each_mut { _, mut call => call.complete = true }
             finish_chat(mut s)?

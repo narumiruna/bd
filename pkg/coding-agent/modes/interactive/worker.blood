@@ -32,13 +32,16 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0, loaded: Vec<s
             stop(mut app, reason)
             .Provider(failure.error)
         }
-        .Login(.Ok(credential)) => signed_in(mut app, credential)
-        .Login(.Err(e)) => {
+        .Router(result) => llama_receive(mut app, move result)
+        .Login { target, result: .Ok(credential) } => publish_login(mut app, target, credential)
+        .Login { target, result: .Err(e) } => {
             let reason = match e {
-                .Http { status } => "OpenAI sign-in failed (HTTP $status). Check your account and try /login again."
+                .Http { status } => if target.provider is .OpenRouter { "OpenRouter sign-in failed (HTTP $status). Try /login again." }
+                    else { "OpenAI sign-in failed (HTTP $status). Check your account and try /login again." }
                 _ => explain(e)
             }
-            stop(mut app, reason)
+            app.chat.foreground = .Error
+            line(mut app, "  ! ", reason)
             .Provider(e)
         }
         .Model(response) => {
@@ -52,6 +55,7 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0, loaded: Vec<s
             if response.calls.is_empty() && !response.text.is_empty() && app.chat.tab_turn.outcome is .None {
                 app.chat.tab_turn.outcome = .Answered
             }
+            record_usage(mut app, response, false)
             app.chat.session.reply(move response)
             app.chat.action_failed = false
             update_percent(mut app)
@@ -60,7 +64,7 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0, loaded: Vec<s
         .Tool(result) => {
             let display = active ?? Activity { tool: "Tool", literal: "Tool" }
             if result.image.is_some() && (try active_provider(app)) is .Ok(provider) &&
-                (try provider.model(app.settings.model)) is .Ok(model) && !model.images {
+                (try selected_model(app, provider, app.settings.model, app.binding)) is .Ok(model) && !model.images {
                 result = ToolResult { status: .Error, output: "Error: The current model cannot accept images." }
             }
             if result.status == .Error && display.tool != "Read" { app.chat.action_failed = true }
@@ -127,7 +131,7 @@ priv fn schedule(mut app: App) {
                 stop(mut app, "Use /login to sign in.")
                 return
             }
-            let model = provider.model(app.settings.model) ?? {
+            let model = selected_model(app, provider, app.settings.model, app.binding) ?? {
                 stop(mut app, "Unknown model. Use /model to select another.")
                 return
             }

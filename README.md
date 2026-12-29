@@ -32,8 +32,8 @@ bd
 ```
 
 1. If **Trust project skills?** appears, press **Enter** to skip. If you trust the listed [Agent Skills](docs/bd.md#agent-skills) sources, choose **Trust (this run only)** or **Trust (remember)**. Use `/trust` to change a saved decision.
-2. Enter `/login` and choose a [chat provider](docs/ai-models.md). Sign in with OpenAI Codex or enter the provider's [key or token](docs/ai.md#provider-credentials). Requests can incur charges.
-3. Enter `/model`, type part of a model ID to filter the list, and select a model that supports tool calls.
+2. Enter `/login`, choose a method, then search for a provider. Use [account sign-in](docs/provider-login.md) for OpenAI Codex or OpenRouter, or enter a [key or token](docs/ai.md#provider-credentials) in the hidden field. For a local router, use [`/login llama.cpp`](docs/bd.md#local-models-with-llamacpp). Requests can incur charges.
+3. Check the selected model. The first chat login normally picks a default. To [choose another model](docs/bd.md#switch-models), press **Ctrl+L** or enter `/model`. Choose one that supports tools. **Enter** changes this conversation; **Ctrl+S** also saves the startup default.
 4. Try a task in your project:
 
    > How do I run this project's tests? Show me the relevant files without changing them.
@@ -46,6 +46,10 @@ bd
 
 | Task | Action |
 | --- | --- |
+| Add a provider without switching | Enter `/login anthropic`, for example. `/logout` removes one local login. |
+| Switch providers in a conversation | Use `/model openai/gpt-5.4-mini` after `/login openai`. The next request can share earlier messages and tool results with OpenAI. |
+| Cycle models or reasoning levels | Use **Ctrl+P** for the next model, **Alt+P** for the previous one and **Shift+Tab** for thinking. See [`/scoped-models` and `/thinking`](docs/bd.md#thinking-and-model-shortcuts). |
+| Check usage | Enter [`/session`](docs/bd.md#session-usage) for tokens and estimated costs by model on the active branch. |
 | Change direction while `bd` works | Press **Enter** to send a correction after all tool calls in the current response finish. This does not cancel pending writes. Use **Esc** to stop. |
 | Queue a follow-up while `bd` works | Type the task and press **Alt+Enter** or **Ctrl+Q**. |
 | Work with [multiple agents](docs/bd.md#work-with-multiple-agents) | Ask Main to start teammates, or enter `/agent add Bob` and address `@Bob` or `@all`. Click a tab or press **Alt+1–9** to switch. Only Main can edit or run Bash. |

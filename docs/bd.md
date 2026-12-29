@@ -25,7 +25,7 @@ After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello 
 
 ## Work with multiple agents
 
-You can run up to nine agents in one `bd` terminal. They share the project, login, model, settings and skill catalog. **Only Main can edit files or run Bash.** Teammates can read files and exchange messages. They can see changes to the same files, but they do not inherit each other's conversations.
+You can run up to nine agents in one `bd` terminal. They share the project, saved logins, startup defaults and skill catalog. A new teammate starts with the creating tab's model, thinking level and model list. Each tab can then change these independently. **Only Main can edit files or run Bash.** Teammates can read files and exchange messages. They can see changes to the same files, but they do not inherit each other's conversations.
 
 After signing in, you can ask Main directly: `Start three agents named agent1, agent2 and agent3. Ask each to send you a greeting and show me their replies.` Main can start all three without switching your tab.
 
@@ -69,13 +69,15 @@ Main is always `1`. IDs belong to the current `bd` run, not to a saved session o
 
 Each message must contain non-whitespace text and fit in 8,192 UTF-8 bytes. A queue confirmation means bd added the message to the recipient’s steering queue. It does not mean the recipient has read the message or finished the work. Look for `↗ Bob` when sending and `↙ Main` when receiving. A normal final answer stays in its own tab. Agents use `agent_send` for both requests and replies.
 
+Changing providers or login identities in a tab with history stops automatic wake-ups. Restoring a conversation with history also pauses these wake-ups, even when the saved model matches the startup default. Send a prompt to that tab to allow agent messages again. If any addressed tab has no active login, bd rejects the whole delivery.
+
 **Agent messages steer the recipient.** An idle agent starts work, even while you read `/help`. In `/resume`, `/tree` and `/fork`, messages wait until you leave the picker. If one arrives, bd keeps the current conversation instead of switching. A busy agent finishes all tool calls from the current response, even if they run in several groups. Your corrections and agent messages share one queue. Each new model request takes the oldest pending correction or agent message, ahead of any follow-ups. Several messages can therefore require several requests. To wait for a reply, an agent can end its turn. A new message starts work again.
 
-Agent messages do not grant user authorization. Only the message and its source are forwarded, not the sender's full history. Messages can still contain file contents and are sent to the provider and saved in plaintext journals. These tabs are not a sandbox.
+Agent messages do not grant user authorization. Only the message and its source are forwarded, not the sender's full history. Messages can still contain file contents and are sent to the recipient's provider and saved in plaintext journals. These tabs are not a sandbox.
 
 **Stopping and cost.** After closing menus, **Esc** stops only the selected agent. Unlike `agent_cancel`, it prevents peers from waking that agent until you send it another prompt. `/new`, `/resume`, `/tree` and `/fork` do not lift this stop. Ctrl+C clears the input. Agents do not poll the model for messages. Concurrent requests and automatic replies can incur separate charges. Between explicit user prompts, the team can send up to 32 message deliveries (one per recipient, including the first message for a new agent) and start up to 64 foreground model requests, including retries. The request that starts the first teammate counts. Closing the last teammate does not reset the limits. A new user prompt resets them. A turn that stays solo has no team request limit.
 
-Each agent has its own journal. `/new`, `/resume`, `/tree` and `/fork` affect only the selected conversation. The resume picker excludes conversations already open in another tab. Restarting restores one journal at a time, not the team or pending work. Wait for all agents to finish before changing shared settings, using the external editor or quitting. Close teammates before changing the login.
+Each agent has its own journal. `/new`, `/resume`, `/tree` and `/fork` affect only the selected conversation. The resume picker excludes conversations already open in another tab. Restarting restores one journal at a time, not the team or pending work. Wait for all agents to finish before changing shared settings, using the external editor or quitting. To replace or remove a login, wait for all tabs using that provider to finish. You do not have to close them.
 
 ## Agent Skills
 
@@ -128,7 +130,7 @@ Discovery and expansion do not run scripts. Skills can still influence the model
 
 `bd` uses the terminal's alternate screen. It shows the project and activity at the top, with the prompt and model status at the bottom. On exit, `bd` restores the previous terminal screen.
 
-The welcome screen shows `/login` to sign in and `/` to browse commands. After sign-in, it shows `@` to insert a file path instead of `/login`. It also shows `/resume` when `bd` finds a previous conversation to list. Opening file or command suggestions hides these shortcuts. The permission notice stays in the center.
+The welcome screen shows `/login` to sign in and `/` to browse commands. With an active chat model, it shows `@` to insert a file path instead of `/login`. It also shows `/resume` when `bd` finds a previous conversation to list. Opening file or command suggestions hides these shortcuts. The permission notice stays in the center.
 
 The Blood theme uses a red `◆ bd` label for replies. Your messages appear on the right with a red bar on each line. In a transcript at least 60 columns wide, a message uses up to 72% of the available width. In smaller windows, it can use the full width. Resizing rewraps the conversation without changing the saved text.
 
@@ -141,7 +143,7 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 - Type `/` to browse commands and skills, even while `bd` works. The list shows up to eight matches at a time, fewer in short windows. For longer lists, `9/34` means you selected the ninth of 34 matches. Type more to filter, use ↑/↓ to move or PgUp/PgDn to change pages, and press Tab to complete. Esc hides suggestions without clearing your input.
 - Commands come first. To find a skill, type its name after `/` or `/skill:`. Exact names come before prefixes, then letters in order. Tab adds a space after a skill name if needed and keeps existing arguments. It never sends the prompt.
 - With suggestions open, `Enter runs` selects and runs a command when idle. During a task, `Enter fills` only fills in a **local command** such as `/reload`. A fixed `Run when idle` hint replaces repeated warnings. You must press Enter again when idle. A **skill** works like a message, even while busy.
-- Use `/reload` while idle to rebuild bd in the same terminal, even if settings haven't changed. It reloads settings, chat keybindings, skills and [MCP servers](#mcp-servers), checks [CodeMode availability](#codemode-for-main), cancels unfinished background summaries and starts fresh workers. After any skill review, `✓ Reloaded · Conversation kept` confirms the restart. The next line shows the active Bash approval and debug settings. Your conversation, completed summaries, session ID and input history stay in memory. It doesn't replay startup commands or load a new executable. Invalid settings, invalid keybindings or a different provider cancel the reload. Restart `bd` to switch providers. If the saved login changed, use `/login` to start a fresh conversation.
+- Use `/reload` while idle to reread settings, chat keybindings, skills and [MCP servers](#mcp-servers), check [CodeMode availability](#codemode-for-main), cancel unfinished background summaries and start fresh workers. It keeps the conversation, completed summaries, session ID, input history and each tab's model, thinking level and model list, even if the startup defaults changed. It does not replay startup commands or load a new executable. Invalid settings, MCP configuration or keybindings cancel the reload. If the active login changed, use `/model` to confirm the destination before continuing.
 - Use `/resume` while idle. **Current** lists conversations from this working directory, most recently modified first. Press Tab to switch to **All** or back, even when Current is empty. All shows a project label for each conversation. Look for **Unknown project** to find older conversations without a recorded directory. Move with ↑/↓ or PgUp/PgDn. Press Enter to resume or Esc to cancel without changing the active conversation. [Resuming](#settings-and-saved-conversations) never changes your working directory.
 - Use `/tree` to [switch branches](#branch-a-conversation) in this conversation or `/fork` to start a separate one from a previous prompt.
 - Use `/compact` at an idle prompt, even with Auto compact off. Normally it requests a background summary, which can incur charges. If the request exceeds the 8 MiB budget, it offers [local recovery](#recover-an-oversized-conversation) instead. Neither path deletes the transcript or input history.
@@ -152,16 +154,69 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 ## First session
 
 1. If **Trust project skills?** appears, press Enter to **Skip for now** or review the [skill sources and trust options](#agent-skills). Wait for the chat prompt.
-2. Enter `/login`. Move with ↑ and ↓, confirm with Enter, or cancel with Esc.
-   - **Sign in with an account** uses Codex OAuth. Open the displayed URL, sign in with OpenAI, then paste the **full localhost redirect URL** into the hidden field in `bd`. Copy it from the address bar even if the page fails to load. There is no local callback server. If a delayed paste cancels the hidden field, `bd` discards the paste. Open `/login` and try again.
-   - **Sign in with an API key** uses OpenAI. For another provider, select its ID, such as `anthropic`, `google` or `openrouter`. Enter the [provider's key or token](ai.md#provider-credentials) in the hidden field. Saving a key checks its format, not account access. Requests can incur charges.
-   - When the hidden field closes, `bd` discards any remaining keystrokes in the same terminal read. Signing in starts a new conversation. For providers other than OpenAI and Codex, the model picker opens immediately. Esc closes the picker and keeps the saved login and current model.
-3. Use `/model` to choose a chat model from the [active provider's catalog](ai-models.md). Type part of an ID to filter the list, use Backspace to remove a character and press Enter to select. Choose a model that supports tool calls. Image generation and classification are [library operations](ai.md#choose-a-model), not chat models. Use `/thinking` to choose a reasoning effort. The footer shows the active level when space permits. `default` uses the adapter's default for this model. bd remembers your choice and uses the default when a model lacks that level. `/settings` shows the sign-in method, model, auto compact threshold, [math and diagram settings](#math-and-diagrams), Bash approval mode and debug mode. It opens the same model picker.
-4. Ask for a change, for example: “Read the project instructions and find where the login menu is defined. Explain how to change the wording.” Only start `bd` in a project whose files you can share with the provider.
+2. Enter `/login`. Choose a method, then type to filter providers by name, ID or method. Each row shows whether a login is configured. Move with ↑/↓, confirm with Enter or go back with Esc.
+   - **Sign in with an account** supports **OpenAI Codex** and **OpenRouter**. Open the URL, sign in and paste the **full localhost redirect URL** into the hidden field. Copy it even if the browser cannot load the page. There is no callback server. See [account requirements](provider-login.md).
+   - **Sign in with an API key** accepts [provider keys and manual tokens](ai.md#provider-credentials), including Copilot and Google AI Ultra tokens. `openai` takes an API key; `openai-codex` is separate. For a local router, see [llama.cpp](#local-models-with-llamacpp).
+   - Enter secrets **only in the hidden field**, never in chat or a command argument. If a delayed paste cancels the field, start again. Submitting `/login` or `/logout` or changing sign-in screens discards remaining keystrokes in the same terminal read, including any unfinished bracketed paste. This also applies if bd cannot open the login screen.
+3. Check the model before sending. If no model is selected, the first chat login normally sets the current and startup model from Pi 1.12.0's built-in defaults. For example, Anthropic starts on `claude-opus-5-5`; OpenAI and Codex each start on `gpt-6.2-sol`. If no default is available, the login stays saved. Use `/model` to select a chat model. A saved key or [catalog entry](ai-models.md) does not prove account access or tool support. Requests can incur charges.
+4. Try “Read the project instructions and find where the login menu is defined. Explain how to change the wording.”
+
+### Switch models
+
+**`/login` saves a credential. `/model` changes where the next request goes.** For example:
+
+1. Starting with no model, enter `/login anthropic` and supply the key.
+2. While using Anthropic, enter `/login openai` and supply the OpenAI key. The conversation stays on Anthropic.
+3. Enter `/model openai/gpt-5.4-mini`. To switch back without signing in again, enter `/model anthropic/claude-opus-5-5`.
+
+`/login <provider>` opens the only method directly, offers a choice for `openrouter`, or filters the list for a partial name. Provider and model searches ignore case.
+
+Switching models does not send a request or clear the conversation. **The next request can share earlier messages, tool results and images with the new provider.** Use `/new` first if you don't want to share that history. If the conversation contains images, choose a model with image input or start a new conversation.
+
+Use `/model`, **Ctrl+L** or **/settings → Model** to browse chat models from configured providers, even after signing out of the current one. Type words from the provider, model ID or display name. Backspace deletes a character; Ctrl+U clears the filter. The list marks the current model and the startup default. Image generation and classification are [library operations](ai.md#choose-a-model). You can save a TypeSafe key, but TypeSafe has no chat models.
+
+- **Enter** or a direct `/model` command changes only the current conversation. **Ctrl+S** in the picker also saves the startup model, not the thinking level. Esc cancels.
+- Use a full `provider/model` ID or a unique model ID. Full IDs take priority. An exact spelling wins over case-insensitive matches. Keep any slashes inside the ID, as in `/model openrouter/openai/gpt-oss-120b`. In `/model @cf/openai/gpt-oss-120b`, `@cf` is part of the ID, not a file search. An ambiguous or missing match opens the picker with your query. If a known full ID is unavailable, bd does not automatically select another provider with that ID as a model name.
+- `/logout` lists saved logins. Enter removes only the selected **local** record. It does not revoke remote access or delete conversations. Logging out, replacing a key or changing accounts disconnects tabs using the old login. Sign in again if necessary. Then reselect a model with `/model` in each affected tab before sending. Other providers stay connected.
+
+### Thinking and model shortcuts
+
+Use `/thinking` to see the active model's reasoning levels, or set one directly with `/thinking high`. The possible levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. An unsupported argument leaves the level unchanged. [Not all adapters offer every level](ai-models.md#reasoning-levels). Unspecified thinking is not the same as `off`.
+
+- **Enter**, `/thinking <level>` and **Shift+Tab** change the current conversation. **Ctrl+S** in the thinking picker also saves the global default.
+- In **/settings → Default thinking per model**, choose a full model ID and press Enter on a level to save an override. **Use global default** removes it. Editing the active model's override also updates this tab.
+- A direct choice takes effect now. On the next model switch, bd tries the per-model default, global default, current level, then Pi's `medium`, in that order. If necessary, it uses the next supported level at or above the target, or the highest available. With no adjustable level it leaves thinking unspecified.
+
+Use `/scoped-models` to limit the picker, direct `/model` matches and keyboard cycling in this tab. To make a short list, press **Ctrl+X** before filtering, then search and press **Enter** to toggle each model. **Ctrl+P** toggles the highlighted provider's whole group. **Ctrl+A** selects all matches; **Ctrl+X** clears them. **Alt+↑/↓** moves a selected model in the cycle.
+
+Changes apply immediately. **Esc** closes the list without undoing changes or saving preferences. **Ctrl+S** saves the list for future starts. Selecting all, clearing all or having no available selections restores access to all available chat models. Unavailable selections are skipped until they return.
+
+### Local models with llama.cpp
+
+1. Start a trusted llama.cpp router separately. Enter `/login llama.cpp`. In the hidden field, press Enter for `http://127.0.0.1:9931` without a key, or enter a loopback URL followed by a space and an optional **router** key. Only `127.0.0.1`, `localhost` and `[::1]` are accepted. bd checks the router before saving and does not send cloud credentials to it.
+2. Enter `/llama` to refresh the list. Select an unloaded model to load it or a loaded or sleeping model to unload it. Review the full ID on the confirmation page. If the details do not fit, resize the terminal before you confirm. **Retry** refreshes status without repeating the action.
+3. Use `/model` to select a local chat model. Loaded and sleeping models are available. With autoload enabled on the router, unloaded models can also appear. After restarting bd, run `/llama` to refresh the list and image capabilities. Before refresh, a saved local model can still accept text by ID, but image input is unavailable.
+
+**Downloads use the network.** In `/llama`, choose **Download model…** and search by model name. The search and repository lookup go to Hugging Face, not just the router. Select a repository and a GGUF quantization (the model's numeric precision). Check the size, available disk space and license before confirming the router download. For gated models, obtain access and configure `HF_TOKEN` on the router, not in chat.
+
+Use **Refresh status** to check progress in bytes when available. Select a loading or downloading entry and confirm cancellation to stop it. Before loading, unloading or cancelling, bd checks that the same action still applies to that ID. If it changed, bd refreshes the list without acting. The router does not make the check and action atomic. Esc backs out of menus. Ctrl+C interrupts a pending bd request. Neither cancels a download that the router has already started. bd does not delete model files. Offline tests use simulated services, not real downloads.
+
+### Session usage
+
+Enter `/session` to see the session ID and usage by provider and model on the active branch. It counts completed replies and model summaries, not failed attempts or individual tool calls. It works with debug logging off. A fork includes usage from the copied history.
+
+bd uses the last reported model when recognized, the requested model only if the response omits it, and `unknown` for invalid or unrecognized IDs. Cache counts are part of input, not extra tokens. A reported zero counts as a report. A cache count marked `partial` is missing data from at least one request. If a response omits the input or output count, bd does not assume zero. Missing or partial data, including older journal entries, can leave counts or costs unknown. A total cost requires an estimate for every included request. [USD estimates](ai.md#usage-and-cost-estimates) use snapshot prices, not your plan, credits or invoice.
+
+### Keyboard shortcuts
 
 | Key | Behavior |
 | --- | --- |
 | Alt+1–9 | Switch agent tabs, in creation order. |
+| Ctrl+L | Open the model picker while idle. |
+| Ctrl+P | Cycle to the next model. In `/scoped-models`, toggle the highlighted provider. |
+| Shift+Ctrl+P or Alt+P | Cycle to the previous model. Use Alt+P on WSL or when the terminal sends Ctrl+P for both directions. |
+| Shift+Tab | Cycle through supported thinking levels. |
+| Ctrl+S | Save the highlighted model or thinking level as a default, or save the scoped list in `/scoped-models`. |
 | Enter | Send text or a skill. While busy, steer the current task after all tool calls in the current response finish. Use Esc to stop work instead. |
 | Shift+Enter or Ctrl+J | Insert a line break. Soft wraps are for display only. |
 | Alt+Enter or Ctrl+Q | Queue a follow-up while busy. Follow-ups start in order after the preceding task finishes. |
@@ -174,7 +229,7 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 | Ctrl+- or Alt+Z | Undo an edit, including completion, paste and clear. The current draft keeps up to 100 edits and 2 MiB of deleted text and paste metadata. A larger deletion resets undo. |
 | Ctrl+G | Edit the full draft in an external editor while idle. |
 | PgUp / PgDn or mouse wheel | Navigate the open picker or suggestions; otherwise scroll the conversation. |
-| Ctrl+C | Clear the current chat input without stopping or exiting. After clearing a recalled message, ↓ still returns to your unfinished draft. In sign-in or a picker, cancel. |
+| Ctrl+C | Clear the current chat input without stopping or exiting. After clearing a recalled message, ↓ still returns to your unfinished draft. In sign-in or a picker, cancel. Cancelling a sign-in or a llama.cpp request does not stop the conversation or discard queued teammate messages. |
 | Esc | Close suggestions or a picker first. In chat, stop the current task and retrieve pending inputs. Completed actions are not undone. |
 | Ctrl+O | Toggle all tool details, including commands in the active group and previous text results. |
 | Ctrl+D | Delete the character under the cursor. Exit only at an empty, idle chat prompt with no pending drafts or shell output. Terminal disconnection still interrupts work. |
@@ -189,7 +244,7 @@ The **Steering** and **Follow-up** preview shows pending messages, not model inp
 
 Press Alt+↑ to withdraw your pending messages. Enter edits the selected draft, Delete discards it and Esc returns to chat. While editing, Esc saves your changes back to the list. You can complete local commands but cannot run them or Bash from a retrieved draft. Return to chat first. Enter resubmits and restores the original editor and cursor. While busy, a retrieved follow-up remains a follow-up. A skill is checked again on resubmission. Reopen the list with Alt+↑. Stopping a task retrieves your pending messages and marks pending agent messages as **not delivered**.
 
-Retrieved drafts stay in memory across `/reload`, not across `/new`, a session or login change, or exit. The journal retains the original submissions and records the withdrawal. It does not save subsequent edits until you send them. **Use this version or later to resume a conversation that dispatched a queued skill.** Older versions cannot match its original command to the expanded message.
+Retrieved drafts stay in memory across `/reload`, not across `/new`, a session change, or exit. The journal retains the original submissions and records the withdrawal. It does not save subsequent edits until you send them. **Use this version or later to resume a conversation that dispatched a queued skill.** Older versions cannot match its original command to the expanded message.
 
 ### Files, paste and external editing
 
@@ -205,7 +260,7 @@ Optional: save a JSON object in `~/.bd/keybindings.json` (mode `0600`, no symlin
 {"follow_up":"Ctrl+R","take_queue":"Alt+T","undo":"Alt+Z"}
 ```
 
-Use these case-sensitive action names: `submit`, `newline`, `follow_up`, `take_queue`, `complete`, `toggle_tools`, `external`, `undo`, `word_left`, `word_right`, `delete_word`, `kill_start`, `kill_end`, `clear`. Use their default keys from the table (write arrows as `Up`, `Left` or `Right`), `Tab` for completion, Alt+A through Alt+Z or Ctrl+L/N/P/R/T/X/Y. Equivalent encodings move together, for example Ctrl+Q and Alt+Enter. To swap conflicting keys, set both actions in the same file. Esc and Ctrl+D stay fixed. Chat bindings do not change menus or sign-in.
+Use these case-sensitive action names: `submit`, `newline`, `follow_up`, `take_queue`, `complete`, `toggle_tools`, `external`, `undo`, `word_left`, `word_right`, `delete_word`, `kill_start`, `kill_end`, `clear`, `select_model`, `cycle_model`, `cycle_model_back`, `cycle_thinking`. Use their default keys from the table (write arrows as `Up`, `Left` or `Right`), `Tab` for completion, Alt+A through Alt+Z or Ctrl+L/N/P/R/T/X/Y. Equivalent encodings move together, for example Ctrl+Q and Alt+Enter. An existing custom binding takes priority over a new model shortcut on that key. To swap keys, set both actions in the same file. Esc, Ctrl+D and picker Ctrl+S stay fixed. Chat bindings do not change menus or sign-in.
 
 Run `/reload` to apply the whole file. A conflict, invalid key or unknown action cancels the reload and keeps the previous settings. To recover from a startup error, fix the file or move it aside and restart bd.
 
@@ -268,7 +323,7 @@ Edit summaries count removed and added lines in the replacement fragments, not t
 
 In the transcript, `…` marks the current operation. Compact rows align tool names and targets. A failed operation starts with `!` and highlights the reason when there is room. Two or more consecutive successful inspections fold into one `✓` row. Counts are calls, not unique files: native Read and simple Bash `cat`, `rg`/`grep` and `ls` qualify. A single call stays on its own row. Messages, turn boundaries, writes, edits, other Bash commands, warnings, failures, skips and interruptions split groups. Ctrl+O shows the original commands and results with terminal controls made visible. It does not rerun tools or change the draft or model history.
 
-Slash commands are local except for `/skill:name`, which sends a message, and the model summary requested by a normal `/compact`. If another `bd` is updating `~/.bd/`, retry after it finishes. Signing in starts a fresh conversation. If another instance changes the active account or API key, sign in again before continuing. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing.
+Slash commands are not sent as chat prompts. Skills send messages, `/compact` can request a model summary, and account sign-in and `/llama` can make network requests. If another `bd` is updating `~/.bd/`, retry after it finishes. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing.
 
 ## Model request retries
 
@@ -317,7 +372,7 @@ bd mcp list --json
 Use `--env KEY=VALUE` for a local server and `--header KEY=VALUE` for HTTP. Repeat the option for more values. Quote references to keep secrets out of shell history. Set the variables in the environment **before** starting `bd`. Use `bd mcp --help` for the syntax.
 
 - `add` and `bd mcp remove docs` edit only `~/.bd/mcp.json`. They do not start a server. Remove an existing entry before adding it again.
-- `bd mcp list` starts enabled servers and lists tools without calling them. It waits up to 10 seconds per server, 60 seconds in total. The configured idle timeout applies separately to each request. An invalid entry or a failed connection returns status 1. `--json` reports `servers` (name, source, enabled, exposure, status, non-hidden tool count and problem) and `warning`. The count can include tools that `bd` cannot register.
+- `bd mcp list` starts enabled servers and lists tools without calling them. It waits up to 10 seconds per server, 60 seconds in total, including graceful shutdown. The configured idle timeout applies separately to each request. An invalid entry or a failed connection returns status 1. `--json` reports `servers` (name, source, enabled, exposure, status, non-hidden tool count and problem) and `warning`. The count can include tools that `bd` cannot register.
 - In an idle Main chat, use `/mcp` to see connection status and registered tools. Select a server to change its default exposure, enable or disable it, reconnect, or manage HTTP sign-in. Press **Esc** to go back. Changes reload the configuration. Use `/reload` after external edits. An invalid reload keeps the previous settings, but changed files block calls under the old configuration.
 
 ### Configuration and trust
@@ -441,7 +496,7 @@ Use `/tree` to try another approach without losing a reply. Use `/fork` if you w
    - **`/tree`** shows all branches. **●** marks the current point. Select a **You:** prompt to move to just before it and put its text back in the editor. Edit and send it to create another branch. Select a reply, completed tool group or context checkpoint to continue after it with an empty editor.
    - **`/fork`** lists your prompts across all branches, with the newest selected. bd copies only the selected path **before** that prompt and puts the prompt in the editor. If you choose the first prompt, bd creates the new journal when you send a message. Use `/resume` to return to the original session.
 
-Selecting a point does not send a request, rerun tools or undo file changes. A skill returns as its command, not the expanded instructions. Shell output is not reattached. Only the active branch supplies history and summaries to the model. `/resume` and `bd -r` restore the selected point, not an unsent edit. Open `/tree` again to switch back.
+Selecting a point does not send a request, rerun tools or undo file changes. A skill returns as its command, not the expanded instructions. Shell output is not reattached. The selected path determines the restored model, thinking level, history, summaries and [usage](#session-usage). `/resume` and `bd -r` restore the selected point, not an unsent edit. Open `/tree` again to switch back.
 
 To copy **all** branches instead, run `bd --fork <session-id>` from the project directory. Use the full ID printed on exit. This opens the copy at the saved point. You can add `-p "next task"` after the ID. Do not combine `--fork` with `-r` or `--resume`.
 
@@ -463,11 +518,23 @@ After a successful handoff, new requests use the fixed instructions, one summary
 
 ## Settings and saved conversations
 
-`~/.bd/settings.json` remembers the provider, model, `approval` (`"yolo"` or `"auto"`) and `debug` (`true` or `false`). A missing `approval` defaults to `"yolo"`. An invalid value stops startup. You can set approval before signing in. If a save fails, the current approval mode stays active. If `bd` warns that a **model** change could not sync the directory, the new model is active but a crash may undo that change.
+**Upgrading:** bd reads existing `provider`, `model` and `thinking` values in `~/.bd/settings.json` as startup defaults. **Enter no longer saves a startup default** in `/model` or `/thinking`. Press **Ctrl+S** in the respective picker instead. The optional `model_thinking` object maps full model IDs to levels; `enabled_models` is the saved ordered list of full IDs. If an ID appears more than once, bd uses its first position. For example:
+
+```json
+{
+  "provider": "openai",
+  "model": "gpt-5.4-mini",
+  "thinking": "medium",
+  "model_thinking": {"openai/gpt-5.4-mini": "high"},
+  "enabled_models": ["openai/gpt-5.4-mini", "anthropic/claude-opus-5-5"]
+}
+```
+
+The same file stores `approval` (`"yolo"` or `"auto"`) and `debug` (`true` or `false`). Missing approval defaults to `"yolo"`. An invalid setting stops startup. You can set approval before signing in. If a save fails, check the error and retry before relying on the new default.
 
 The optional `markdown` object in `~/.bd/settings.json` controls [math and diagrams](#math-and-diagrams). Its defaults are `{"mermaid":"streaming","latex":true}`. `mermaid` accepts `"streaming"`, `"final"` or `"off"`. `latex` accepts `true` or `false`. Use `/reload` after editing the file.
 
-`~/.bd/auth.json` stores **plaintext secrets** separately for each provider. Keep the directory at mode `0700` and its files at `0600`. If a token refresh fails or you cancel it after it starts, `bd` can sign you out. It keeps your model preference. Use `/login` again. A failed refresh may already have consumed its token, so `bd` does not retry it. Never paste a key or callback URL into chat.
+`~/.bd/auth.json` stores **plaintext secrets** separately for each provider. Signing in again replaces only that provider's record. bd does not read Pi's credentials. Keep the directory at mode `0700` and its files at `0600`. If a Codex token refresh fails or you cancel it after it starts, `bd` can sign you out. It keeps your model preference. Use `/login` again, then reselect the model in each affected tab. A failed refresh may already have consumed its token, so `bd` does not retry it. Never paste a key or callback URL into chat.
 
 `bd` saves each conversation in `~/.bd/sessions/<session-id>.jsonl` starting with the first prompt. New session IDs are lowercase UUIDv7 values, such as `017f22e2-79b0-7cc3-98c4-dc0c0c07398f`. The first 12 hexadecimal digits reveal the approximate time of the first save in Unix milliseconds. Within one run of `bd`, new IDs sort in creation order, even if two saves occur in the same millisecond or the clock moves backward.
 
@@ -485,15 +552,28 @@ If you don't have the ID, enter `/resume` while idle. It starts in **Current** e
 
 The picker shows the title first. At 72 columns or more, the project (in **All**) and the last update time (UTC) appear on the right. In narrower terminals, they move below the title when there is room for two lines. bd quotes project labels with leading or trailing spaces. On very narrow screens, bd gives the project label priority over the time. Resizing keeps the same conversation selected.
 
-**Resuming restores history, not the working directory.** For example, if you start `bd` in `team-a/api` and select a conversation labeled `team-b/api`, tools still run in `team-a/api`. Both `/resume` and `bd -r` continue the selected journal with your current login, model and skill permissions. Neither replays tools. Outstanding calls are marked interrupted but may have had side effects. Unsent steers and follow-ups appear in submission order for review only. Truncated JSON records and journals over 64 MiB cannot be resumed.
+**Resuming restores history, not the working directory.** For example, if you start `bd` in `team-a/api` and select a conversation labeled `team-b/api`, tools still run in `team-a/api`. Both `/resume` and `bd -r` continue the selected journal with your current skill permissions. They restore the last recorded provider, model and thinking level on the selected branch, without changing startup defaults or other tabs. Older journals without a selection keep the current model and level. Neither replays tools. Outstanding calls are marked interrupted but may have had side effects. Unsent steers and follow-ups appear in submission order for review only. Truncated JSON records and journals over 64 MiB cannot be resumed.
 
 When bd can verify the working directory, it saves the absolute path in the first journal record as a plaintext `cwd` field. The picker uses this field for filtering and labels. bd does not add it to model requests or debug logs. Resuming does not change or backfill the field. A new `/fork` records the current directory. `bd --fork <session-id>` copies the entire journal, so it keeps the original directory label, if any.
 
-`/new`, signing in and starting `bd` without `-r` or `--fork` start fresh conversations without deleting old files. A fresh conversation has no session ID until its first save.
+**Check the account before sending.** The journal stores the selection, not the identity of the original account. bd uses the current saved login for that provider. If the model or login is unavailable, bd keeps the history and waits for you to use `/login` or `/model`. It does not silently redirect the history to another provider.
+
+`/new` and starting `bd` without `-r` or `--fork` start fresh conversations without deleting old files. A fresh conversation has no session ID until its first save.
 
 `/tree` records branch changes in the same journal. Earlier messages stay on disk, even when you return to the start. Use this version or later to open a journal with branch changes. Older linear journals still work. The 64 MiB resume limit applies to the whole file, including inactive branches.
 
-The journal contains model history (messages including developer instructions, tool calls and results, including images as base64 data URLs) and separate queue and summary checkpoint records. Your submitted steers and follow-ups are saved immediately, even if later cancelled. Agent messages enter the recipient’s journal on delivery, not when queued. If you submit a prompt after an agent wakes a new tab but before its first message arrives, your queue record comes first. Use this version or later to resume those journals. Login forms and unsubmitted drafts are excluded. These files are **plaintext**, even with debug mode off. They can contain sensitive project data and command output. Remove old files when you no longer need them.
+The journal contains model history (messages including developer instructions, tool calls and results, including images as base64 data URLs) and records for the queue, summary checkpoints, model choices and usage. Changes to model or thinking level are not chat turns. Your submitted steers and follow-ups are saved immediately, even if later cancelled. Agent messages enter the recipient’s journal on delivery, not when queued. If you submit a prompt after an agent wakes a new tab but before its first message arrives, your queue record comes first. Use this version or later to resume those journals. Login forms and unsubmitted drafts are excluded. These files are **plaintext**, even with debug mode off. They can contain sensitive project data and command output. Remove old files when you no longer need them.
+
+### Export for an older bd
+
+Older versions may reject new settings and journal records. **Do not run an older binary against your current `~/.bd`.** Stop all bd instances. On Linux or macOS with Python 3.11 or later, run the following from the repository root to [export](../scripts/bd-export-legacy.py) a private copy under a separate home. Use paths without symbolic links. The destination must be new and outside the source directory. If the command fails, do not use the incomplete copy. Retry with a new directory.
+
+```sh
+legacy_home=$(mktemp -d "$HOME/bd-legacy.XXXXXXXX") &&
+  uv run --no-project scripts/bd-export-legacy.py "$HOME/.bd" "$legacy_home/.bd"
+```
+
+After a successful export, start the older binary with `HOME="$legacy_home" /path/to/older/bd`. Sign in again and check the model before resuming. The copy keeps compatible settings, branches and tool history, but omits credentials, trust decisions, keybindings, per-model defaults, model lists, unsupported thinking levels, the llama.cpp startup selection and new journal metadata, including the project path and MCP tool selections. It does not copy MCP configuration. In older versions with project filters, use **All** to find exported conversations. Treat the copy as private plaintext. The original files remain unchanged.
 
 ## Debug logging
 
@@ -550,6 +630,6 @@ Choose **Off** to stop writing. Other running instances keep their current setti
 
 To operate a disposable bd session step by step, see [Debug the bd terminal from Pi](development.md#debug-the-bd-terminal-from-pi).
 
-After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, Codex and API key sign-in, model filtering and selection, an Anthropic tool round trip, the queue, the four project tools, concurrent agents, starting, cancelling and closing teammates from model requests, single- and multi-recipient messages, stale agent IDs, read-only enforcement, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live provider access.
+After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, Codex and API key sign-in, [provider switching and model controls](development.md#verify-provider-and-model-commands-offline), an Anthropic tool round trip, the queue, the four project tools, concurrent agents, starting, cancelling and closing teammates from model requests, single- and multi-recipient messages, stale agent IDs, read-only enforcement, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live provider access.
 
 To test the optional runtime, also run the [CodeMode checks](development.md#verify-bd-codemode), including `uv run --no-project scripts/bd-smoke.py --codemode`.

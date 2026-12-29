@@ -6,14 +6,16 @@ priv const DIVIDER: str = "\x1b[38;2;82;82;82m"
 priv const CAUTION: str = "\x1b[38;2;235;203;139m"
 priv const RESET: str = "\x1b[0m"
 
+priv fn destination(app: App) -> str {
+    "${app.settings.provider} · ${tui.single_line(app.settings.model)}"
+}
+
 priv fn status(app: App) -> str {
+    if app.chat.screen is .ApiKey && app.key_provider is .LlamaCpp { return "Local router (hidden) · Enter save · Esc cancel" }
     if app.chat.screen is .ApiKey { return "${app.key_provider.id()} API key (hidden)  ·  Enter save  ·  Esc cancel" }
     if app.chat.screen is .Callback { return "Paste redirect URL (hidden)  ·  Enter sign in  ·  Esc cancel" }
     if app.binding.is_none() { return "/login to sign in  ·  /settings" }
-    let model = tui.single_line(app.settings.model)
-    let label = if app.settings.provider == "openai" || app.settings.provider == "openai-codex" { model }
-        else { "${app.settings.provider} · $model" }
-    "$label  ·  Thinking: ${thinking_name(effective_thinking(app.settings))}"
+    "${destination(app)}  ·  Thinking: ${thinking_name(effective_thinking(app.settings))}"
 }
 
 priv fn bar(left: str, right: str, cells: u64, paint_keys: bool = false) -> str {
@@ -111,8 +113,8 @@ priv fn footer(app: App, cells: u64, progress_visible: bool = true, queue_visibl
     let line = chat_footer(app, cells, progress_visible, info, queue, cancel)
     if !paint { return move line }
     // The model value is a single sanitized span, even if it contains key names.
-    let model = tui.single_line(app.settings.model)
-    if app.binding.is_some() && !model.is_empty() && line.starts_with("$model  ") {
+    let model = destination(app)
+    if app.binding.is_some() && line.starts_with("$model  ") {
         if line.starts_with(info) {
             let thinking = thinking_name(effective_thinking(app.settings))
             return "${tui.PRIMARY}$model$DIM  ·  Thinking: ${tui.PRIMARY}$thinking$DIM${styled_keys(line[info.len()..].clone())}"
@@ -169,7 +171,12 @@ priv fn idle_footer(app: App, cells: u64, info: str, toggle: str, latest: str) -
     let empty = app.chat.editor.text.is_empty()
     if empty {
         let blocked = exit_blocker(app)
-        if !blocked.is_empty() { return tui.label(blocked, cells) }
+        if !blocked.is_empty() {
+            if app.binding.is_some() && cells >= std.text.str_width(destination(app)) + std.text.str_width(blocked) + 2 {
+                return bar(destination(app), blocked, cells)
+            }
+            return tui.label(blocked, cells)
+        }
     }
     let action = if empty { EXIT_HINT.clone() } else { "${key_label(app, .Interrupt)} clear" }
     if cells < std.text.str_width(action) {
@@ -180,9 +187,10 @@ priv fn idle_footer(app: App, cells: u64, info: str, toggle: str, latest: str) -
         else { "/help · $action" }
     if cells < std.text.str_width(keys) { keys = action.clone() }
     let scrolled = app.chat.transcript.scrolled()
+    let compact = if app.binding.is_some() { destination(app) } else { "/login to sign in" }
     if !app.chat.transcript.is_empty() && app.binding.is_some() {
         let extra = if scrolled { latest.clone() } else { toggle.clone() }
-        if cells >= std.text.str_width(extra) + 3 + std.text.str_width(keys) {
+        if cells >= std.text.str_width(compact) + std.text.str_width(extra) + 5 + std.text.str_width(keys) {
             keys = "$extra · $keys"
         }
         let more = if scrolled { "$toggle · $keys" } else { "PgUp/PgDn scroll · $keys" }
@@ -190,7 +198,9 @@ priv fn idle_footer(app: App, cells: u64, info: str, toggle: str, latest: str) -
     }
     let width = std.text.str_width(keys) + 2
     if cells <= width { return move keys }
-    let compact = if app.binding.is_some() { tui.single_line(app.settings.model) } else { "/login to sign in" }
+    if app.binding.is_some() && cells < std.text.str_width(compact) + width && cells >= std.text.str_width(app.settings.provider) + width {
+        return bar(tui.label(compact, cells - width), keys, cells)
+    }
     let left = if cells >= std.text.str_width(info) + width { info.clone() }
         else if cells >= std.text.str_width(compact) + width { compact.clone() }
         else if app.binding.is_none() && cells >= width + std.text.str_width("/login") { "/login" }
@@ -301,7 +311,11 @@ priv fn command_description(app: App, command: str) -> str {
         "/model" => "Choose model"
         "/thinking" => "Choose thinking level"
         "/settings" => "View settings"
-        "/login" => "Sign in"
+        "/login" => "Sign in [provider]"
+        "/logout" => "Remove a saved login"
+        "/scoped-models" => "Set model rotation"
+        "/session" => "Token usage and estimated cost"
+        "/llama" => "Manage local llama.cpp models"
         "/reload" => "Restart bd in place and keep this conversation"
         "/trust" => "Manage project skill trust"
         "/mcp" => "Manage MCP servers (Main)"
@@ -469,7 +483,7 @@ priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
 }
 
 priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
-    if (app.chat.screen is .TrustSkills || confirming(app.chat.screen)) && (width != app.cols || height_hint != app.rows) {
+    if (app.chat.screen is .TrustSkills || confirming(app.chat.screen) || llama_confirming(app)) && (width != app.cols || height_hint != app.rows) {
         app.menu.index = 0
         if app.chat.screen is .TrustSkills && width != app.cols { app.trust_offset = 0 }
     }
@@ -490,6 +504,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     if app.chat.screen is .TrustSkills { out.push(trust_page(mut app, cols, rows)); return out }
     if app.chat.screen is .ConfirmShell { out.push(shell_page(mut app, cols, rows)); return out }
     if app.chat.screen is .ConfirmRecovery { out.push(recovery_page(mut app, cols, rows)); return out }
+    if llama_confirming(app) { out.push(llama_page(mut app, cols, rows)); return out }
     let cells = cols - 1
     let available = available_rows(rows)
     let top = rows + 1 - available
@@ -567,7 +582,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         out.push("\x1b[${row};1H$menu")
         return out
     }
-    if !app.chat.working.is_empty() && !app.chat.session.busy() {
+    if modal_job(app.chat) {
         let cancel = if app.chat.working == "Running Bash" { "${key_label(app, .Escape)} stop" } else { "Ctrl+C cancel" }
         let prefix = tui.single_line("${app.chat.working}…  ·  ")
         let waiting = if std.text.str_width("$prefix$cancel") <= cells { "$prefix${styled_keys(cancel)}" }

@@ -111,8 +111,21 @@ test "bedrock uses the model family's reasoning fields" {
     assert document(oss)?.field("additionalModelRequestFields")?.field("reasoning_effort")?.as_str()? == "high"
     let gpt = bedrock_body(p.model("us.openai.gpt-5.4")?, [], [], .Some(.Medium), .Single)?
     assert document(gpt)?.field("additionalModelRequestFields")?.field("reasoning")?.field("effort")?.as_str()? == "medium"
-    let kimi = bedrock_body(p.model("us.moonshotai.kimi-k3.1")?, [], [], .None, .Single)?
-    assert document(kimi)?.field("additionalModelRequestFields")?.field("reasoning_effort")?.as_str()? == "none"
+    let kimi = p.model("us.moonshotai.kimi-k3.1")?
+    let plain = bedrock_body(kimi, [], [], .None, .Single)?
+    assert document(plain)?.opt_field("additionalModelRequestFields")?.is_none()
+    let off = bedrock_body(kimi, [], [], .Some(.Off), .Single)?
+    assert document(off)?.field("additionalModelRequestFields")?.field("reasoning_effort")?.as_str()? == "none"
+    let max = bedrock_body(kimi, [], [], .Some(.Max), .Single)?
+    assert document(max)?.field("additionalModelRequestFields")?.field("reasoning_effort")?.as_str()? == "max"
+    let opus = p.model("anthropic.claude-opus-4-6-v1")?
+    let adaptive = bedrock_body(opus, [], [], .Some(.Max), .Single)?
+    let config = document(adaptive)?.field("additionalModelRequestFields")?.field("output_config")?
+    assert config.field("effort")?.as_str()? == "max"
+    let haiku = p.model("au.anthropic.claude-haiku-4-5-20251001-v1:0")?
+    let minimal = bedrock_body(haiku, [], [], .Some(.Minimal), .Single)?
+    let thinking = document(minimal)?.field("additionalModelRequestFields")?.field("thinking")?
+    assert thinking.field("budget_tokens")?.as_u64()? == 1024
 }
 
 priv fn bedrock_frame(mut wire: std.bytes.Bytes, name: str, data: str, kind: str = "event") {
@@ -145,14 +158,17 @@ test "bedrock reads fragmented binary messages, tool arguments and trailing usag
     bedrock_frame(mut wire, "contentBlockDelta", r#"{"contentBlockIndex":1,"delta":{"toolUse":{"input":"}"}}}"#)
     bedrock_frame(mut wire, "contentBlockStop", r#"{"contentBlockIndex":1}"#)
     bedrock_frame(mut wire, "messageStop", r#"{"stopReason":"tool_use"}"#)
-    bedrock_frame(mut wire, "metadata", r#"{"usage":{"inputTokens":3,"cacheReadInputTokens":2,"outputTokens":1,"totalTokens":6}}"#)
+    bedrock_frame(mut wire, "metadata", r#"{"trace":{"promptRouter":{"invokedModelId":"arn:aws:bedrock:us-east-1::foundation-model/actual-v1:0"}},"usage":{"inputTokens":3,"cacheReadInputTokens":2,"cacheWriteInputTokens":4,"outputTokens":1,"totalTokens":10}}"#)
     let events = Events { stream: Stream { api: "bedrock-converse-stream", previewing: true } }
     for end in 0..=wire.len() { feed_events(mut events, wire.view_of()[..end])? }
     assert events.start == wire.len() && events.stream.preview == "hi🌏" && events.stream.result.is_none()
     let s = move events.stream
     bedrock_finish(mut s)?
     assert s.result is .Some(reply) && reply.text == "hi🌏" && reply.calls == [Call { call_id: "abc", name: "find", arguments: "{}" }]
-    assert s.usage is .Some(usage) && usage.input_tokens == 5 && usage.total_tokens == .Some(6)
+    assert s.result is .Some(reply) && reply.response_model == .Reported("actual-v1:0")
+    let usage = s.usage ?? fail Error.InvalidResponse
+    assert usage.input_tokens == 9 && usage.total_tokens == .Some(10)
+    assert usage.input_tokens_details == .Some(InputDetails { cached_tokens: .Some(2), cache_write_tokens: .Some(4) })
     let late: Option<()> = try bedrock_event(mut s, "messageStop", r#"{"stopReason":"end_turn"}"#)
     assert late.is_none()
 }

@@ -1,0 +1,149 @@
+namespace ai
+
+@derive(std.Json)
+pub struct LlamaRepo {
+    pub id: str
+    pub downloads: u64 = 0
+}
+
+pub struct LlamaQuant {
+    pub name: str
+    pub size: u64 = 0
+}
+
+pub struct LlamaDetails {
+    pub id: str
+    pub gated: bool = false
+    pub quants: Vec<LlamaQuant> = []
+}
+
+priv fn llama_repo_id(id: str) -> bool {
+    let parts = id.splitn("/", 3)
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 96 || part.starts_with(".") || part.ends_with(".") ||
+            part.starts_with("-") || part.ends_with("-") || part.contains("..") || part.contains("--") { return false }
+        for c in part.chars() {
+            if c == '-' || c == '_' || c == '.' { continue }
+            if c > 127 || !std.text.is_ascii_alnum(c.to_u8()) { return false }
+        }
+    }
+    true
+}
+
+priv fn llama_quant_tag(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 64 { return false }
+    let base = if tag.starts_with("UD-") { tag[3..].clone() } else { tag.clone() }
+    if base.is_empty() { return false }
+    if base == "BF16" || base == "F16" || base == "F32" { return true }
+    let parts = base.split("_")
+    let first = parts[0]
+    if first.starts_with("MXFP") {
+        if first.len() != 5 { return false }
+    } else {
+        if parts.len() < 2 || !((first.starts_with("IQ") && first.len() == 3) || (first.starts_with("Q") && first.len() == 2)) { return false }
+    }
+    if !std.text.is_ascii_digit(first.byte(first.len() - 1)) { return false }
+    for i in 1..parts.len() {
+        if parts[i].is_empty() { return false }
+        for j in 0..parts[i].len() {
+            if !std.text.is_ascii_alnum(parts[i].byte(j)) { return false }
+        }
+    }
+    true
+}
+
+priv fn llama_download_id(id: str) -> bool {
+    let parts = id.splitn(":", 2)
+    llama_repo_id(parts[0]) && (parts.len() == 1 || llama_quant_tag(std.text.ascii_upper_str(parts[1])))
+}
+
+priv fn llama_shard_number(value: str) -> bool {
+    if value.len() != 5 { return false }
+    for i in 0..5 { if !std.text.is_ascii_digit(value.byte(i)) { return false } }
+    true
+}
+
+priv fn llama_quantization(path: str) -> Option<str> {
+    let parts = path.split("/")
+    let file = std.text.ascii_upper_str(parts.pop() ?? return .None)
+    if !file.ends_with(".GGUF") || file.contains("MMPROJ") { return .None }
+    let end = file.len() - 5
+    if end >= 15 && file.byte(end - 15) == 45 {
+        let shard = file[end - 15..end].clone().split("-")
+        if shard.len() == 4 && shard[2] == "OF" && llama_shard_number(shard[1]) && llama_shard_number(shard[3]) { end -= 15 }
+    }
+    for i in 0..end {
+        if end - i > 64 { continue }
+        if i > 0 && file.byte(i - 1) != 45 && file.byte(i - 1) != 46 && file.byte(i - 1) != 95 { continue }
+        if llama_quant_tag(file[i..end]) { return .Some(file[i..end].clone()) }
+    }
+    .None
+}
+
+priv fn llama_hf(path: str) -> str needs { Transport } fails { Error } {
+    post_text(Request { url: "https://huggingface.co/api/models$path", headers: [], body: "", get: true, timeout_s: 15 })?
+}
+
+priv fn llama_search_with(query: str) -> Vec<LlamaRepo> needs { Transport } fails { Error } {
+    let term = query.trim()
+    if term.is_empty() || term.len() > 512 { fail .UnknownModel }
+    let raw = llama_hf("?search=${form(term)}&filter=gguf&sort=downloads&direction=-1&limit=20")?
+    let found = std.json.decode<Vec<LlamaRepo>>(raw) ?? fail .InvalidResponse
+    let repos: Vec<LlamaRepo> = []
+    for repo in found {
+        if llama_repo_id(repo.id) { repos.push(repo.clone()) }
+        if repos.len() == 20 { break }
+    }
+    repos
+}
+
+pub fn llama_search(query: str) -> Vec<LlamaRepo> needs { std.sys.Process } fails { Error } {
+    provide { Curl } { llama_search_with(query)? }
+}
+
+priv fn llama_quant_rank(quant: LlamaQuant) -> u64 {
+    if quant.name == "Q4_K_M" { return 0 }
+    if quant.size == 0 { std.u64.MAX } else { quant.size }
+}
+
+priv fn llama_parse_details(id: str, raw: str) -> LlamaDetails fails { Error, std.json.Bad } {
+    let doc = document(raw)?
+    let repo = doc.str_or("id", id)?
+    if std.text.ascii_lower_str(repo) != std.text.ascii_lower_str(id) { fail .InvalidResponse }
+    let details = LlamaDetails { id: repo }
+    if doc.opt_field("gated")? is .Some(gate) { details.gated = gate.as_bool() ?? true }
+    let files = doc.opt_field("siblings")? ?? {
+        if details.gated { return details }
+        fail .InvalidResponse
+    }
+    let sizes = Map.new<str, u64>()
+    while files.next_elem()? is .Some(file) {
+        let name = llama_quantization(file.field("rfilename")?.as_str()?) ?? continue
+        let size = file.u64_or("size", 0)?
+        if sizes.lookup(name) is .Some(previous) {
+            if previous == 0 || size == 0 || size > std.u64.MAX - previous { size = 0 }
+            else { size += previous }
+        }
+        sizes.insert(move name, size)
+    }
+    for name in sizes.keys_view() {
+        details.quants.push(LlamaQuant { name: name.clone(), size: sizes.get(name) ?? fail .InvalidResponse })
+    }
+    details.quants.sort_by { a, b =>
+        let left = llama_quant_rank(a)
+        let right = llama_quant_rank(b)
+        if left == right { a.name.cmp(b.name) } else { left.cmp(right) }
+    }
+    details
+}
+
+priv fn llama_details_with(id: str) -> LlamaDetails needs { Transport } fails { Error } {
+    if !llama_repo_id(id) { fail .UnknownModel }
+    let raw = llama_hf("/$id?blobs=true")?
+    llama_parse_details(id, raw) ?? fail .InvalidResponse
+}
+
+pub fn llama_details(id: str) -> LlamaDetails needs { std.sys.Process } fails { Error } {
+    provide { Curl } { llama_details_with(id)? }
+}

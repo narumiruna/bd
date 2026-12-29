@@ -106,9 +106,7 @@ def edit(t, mode, *expected):
 
 def editor_round(t):
     start(t, VISUAL="/mock/editor  --wait\t$HOME ;", EDITOR="/mock/missing")
-    t.send("/login\r")
-    t.expect("→ Sign in with an account")
-    t.send(smoke["DOWN"] + smoke["ENTER"])
+    t.send("/login openai\r")
     t.expect("API key (hidden)")
     t.send(b"sk-partial\x11\x1b[113;5u\x1b[27;5;113~private-field")
     t.chat_frame("••••••")

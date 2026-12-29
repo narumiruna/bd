@@ -22,6 +22,8 @@ priv struct ReviewInput {
 priv struct Recovery {
     loaded: Vec<str> = []
     mcp_calls: Map<str, str> = Map.new()
+    choice: Option<ModelChoice> = .None
+    usage: SessionUsage = SessionUsage {}
     received: Set<u64> = Set.new()
     attachments: Map<u64, u64> = Map.new()
     skill_commands: Map<u64, str> = Map.new()
@@ -65,6 +67,7 @@ priv fn session_path(move entries: Vec<SessionEntry>) -> Vec<SessionEntry> {
         if entry is .Branch { parent } { entries.truncate(parent + 1) }
         path.push(move entry)
     }
+    if entries[0] is .Message { choice: .Some(choice), .. } { path.push(.Selection { choice: choice.clone() }) }
     path.reverse()
     move path
 }
@@ -102,9 +105,12 @@ priv fn valid_attachment(content: str, at: u64) -> bool {
 priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>, mut recovery: Recovery, move entry: SessionEntry) fails { StorageError } {
     if entry is .Branch { .. } && !pending.is_empty() { fail .StorageUnavailable }
     match move entry {
-        .Checkpoint { version, generation, boundary, summary, usage } => {
-            if version == 1 {
-                let _ = session.restore_checkpoint(agent.Checkpoint { generation, boundary, summary, usage })
+        .Selection { choice } => recovery.choice = .Some(move choice)
+        .Usage { meter } => add_usage(mut recovery.usage, meter, true)
+        .Checkpoint { version, generation, boundary, summary, usage, meter } => {
+            if version == 1 && session.restore_checkpoint(agent.Checkpoint { generation, boundary, summary, usage }) {
+                if meter is .Some(charge) { add_usage(mut recovery.usage, charge, true) }
+                else if usage.is_some() { add_usage(mut recovery.usage, Meter { usage }, true) }
             }
         }
         .Queued { content, follow, skill } => {
@@ -122,7 +128,11 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             while recovery.steers.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
             while recovery.followups.pop_front() is .Some(i) { recovery.inputs[i].resolved = true }
         }
-        .Message { role, content, images, skill_command, attachment_at, peer, literal, .. } => {
+        .Message { role, content, images, skill_command, attachment_at, peer, literal, choice, meter, .. } => {
+            if choice.is_some() { fail .StorageUnavailable }
+            if role == .Assistant && peer != .Some(true) {
+                add_usage(mut recovery.usage, meter ?? Meter {}, false)
+            } else if meter.is_some() { fail .StorageUnavailable }
             if literal == .Some(true) {
                 if role != .User || skill_command.is_some() || attachment_at.is_some() || !images.is_empty() { fail .StorageUnavailable }
                 let _ = session.literal_inputs.insert(session.history.len())
@@ -165,7 +175,12 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
             for url in images { msg.images.push(decode_image(url)?) }
             session.history.push(.Message(move msg))
         }
-        .Call { call_id, name, arguments } => {
+        .Call { call_id, name, arguments, meter } => {
+            if meter is .Some(charge) { add_usage(mut recovery.usage, charge, false) }
+            else if pending.is_empty() && (recovery.received.contains(session.history.len() - 1) ||
+                !(session.history[session.history.len() - 1] is .Message(m) && m.role == .Assistant)) {
+                add_usage(mut recovery.usage, Meter {}, false)
+            }
             if mcp_action(name) { recovery.mcp_calls.insert(call_id.clone(), name.clone()) }
             pending.push_back(call_id.clone())
             session.history.push(.Call(ai.Call { call_id, name, arguments }))

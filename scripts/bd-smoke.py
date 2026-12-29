@@ -71,6 +71,7 @@ UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 FOLLOW, TAKE, DELETE = b"\x1b\r", b"\x1b[1;3A", b"\x1b[3~"
 CLEAR, CTRL_D, CTRL_Q, ALT_Q = b"\x03", b"\x04", b"\x11", b"\x1bq"
 SHIFT_ENTER, LEFT = b"\x1b[13;2u", b"\x1b[D"
+CTRL_L, CTRL_P, CTRL_S, SHIFT_TAB = b"\x0c", b"\x10", b"\x13", b"\x1b[Z"
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
 STATUS = re.compile(rb"\x1b\]7501;state=(idle|working|blocked:kind=auth|done|error):app=bd\x1b\\")
 AUTH = "blocked:kind=auth"
@@ -168,6 +169,17 @@ class Terminal:
         before, self.pending = output().split(text.encode(), 1)
         return before
 
+    def highlight(self, label):
+        seen = set()
+        while True:
+            self.expect("→ ")
+            row = self.expect("\r\n").decode().strip()
+            if label.casefold() in row.casefold():
+                return row
+            assert row not in seen, f"missing menu item: {label}"
+            seen.add(row)
+            self.send(DOWN)
+
     def chat_frame(self, *expected, reloads=None, timeout=6):
         # Each redraw clears the screen and ends by showing the editor cursor.
         # Match a single complete frame, never text left over from earlier redraws.
@@ -202,13 +214,16 @@ class Terminal:
         os.close(self.master)
         os.close(self.slave)
 
-    def request(self, prefix="", *, timeout=6):
+    def request(self, prefix="", *, timeout=6, get=False):
         path = self.root / (prefix + "request")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if path.exists():
                 raw = path.read_text()
                 path.unlink()
+                if get:
+                    assert "data-raw = " not in raw
+                    return raw, None
                 data = next(s for s in raw.splitlines() if s.startswith("data-raw = "))
                 body = json.loads(data.split(" = ", 1)[1])
                 if prefix != "summary-" and "/responses" in raw.splitlines()[0]:
@@ -740,7 +755,8 @@ def recovery_round(t, images):
     def appended(prefix):
         data = journal.read_bytes()
         assert data.startswith(prefix)
-        return data, [json.loads(line) for line in data[len(prefix):].splitlines()]
+        rows = (json.loads(line) for line in data[len(prefix):].splitlines())
+        return data, [row for row in rows if row["type"] != "selection"]
 
     seed = journal.read_bytes()
     t.start("/mock/project", "-r", journal.stem, "-p", "recovery-blocked")
@@ -770,7 +786,9 @@ def recovery_round(t, images):
     t.chat_frame("Context reduced locally", "Ask bd to work", timeout=30)
     saved, (cp,) = appended(blocked)
     assert cp["type"] == "checkpoint" and cp["version"] == cp["generation"] == 1 and cp.get("usage") is None
-    assert cp["boundary"] == blocked.count(b"\n") - 4 and len(cp["summary"].encode()) <= 32768
+    history = sum(json.loads(line)["type"] in ("message", "call", "output", "image_output")
+                  for line in blocked.splitlines())
+    assert cp["boundary"] == history - 4 and len(cp["summary"].encode()) <= 32768
     assert cp["summary"].index("recovery-first") < cp["summary"].index("recovery-second")
     assert not any(s in cp["summary"] for s in ("recovery-count", "recovery-read", "recovery-output", "data:image"))
     assert requests.stat().st_size == 2 and counter.read_bytes() == b"x"
@@ -824,6 +842,250 @@ def capacity_round(t):
     assert not (t.root / "request").exists()
 
 
+def cancelled_provider_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    auth = log.parent / "auth.json"
+    original = auth.read_bytes()
+    t.send("/agent add Bob\r")
+    t.chat_frame("Bob · Read-only")
+    t.send("smoke-private-Bob\r")
+    t.request("bob-")
+    t.send(ESC + b"1")
+    t.chat_frame("● Bob", "openai · gpt-5.4-mini")
+    t.send("/login openrouter\r")
+    t.highlight("Account")
+    t.send(ENTER)
+    t.expect("Paste redirect URL")
+    url = re.findall(rb"https://openrouter.ai/auth\?[^\r\n]+", t.transcript)[-1].decode()
+    query = parse_qs(urlsplit(url).query)
+    t.send(f"{query['callback_url'][0]}?code=dummy-cancel&state={query['state'][0]}\r")
+    assert "openrouter.ai/api/v1/auth/keys" in t.request()[0]
+    t.send(CLEAR)
+    t.chat_frame("Cancelled.", "● Bob")
+    for i, text in enumerate(["after cancellation", "during router lookup"], 1):
+        if i == 2:
+            t.send("/login llama.cpp\r")
+            t.expect("Local router (hidden)")
+            t.send(ENTER)
+            assert "127.0.0.1:9931/models" in t.request(get=True)[0]
+        receipt = agent_call(t, "agent_send", f"send-{i}", prefix="bob-", to=[1], message=text)
+        assert receipt == f"Queued #{i} for Main."
+        if i == 2:
+            t.send(CLEAR)
+        raw, body = t.request()
+        assert "api.openai.com" in raw and "dummy-cancel" not in raw
+        assert letters(json.loads(body)["input"])[-1]["message"] == text
+        t.respond(result(message(f"received {i}")))
+        t.chat_frame(f"received {i}", "✓ Main", "● Bob")
+    t.respond(result(message("done")), prefix="bob-")
+    t.chat_frame("✓ Main  ↙ Bob")
+    t.close()
+    assert auth.read_bytes() == original
+    assert b"dummy-cancel" not in log.read_bytes() and b"dummy-cancel" not in t.transcript
+
+
+def refused_login_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    lock = os.open(log.parent, os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        t.send("/login google\rdummy-locked-tail\r")
+        t.chat_frame("Another bd is using ~/.bd", "Ask bd to work")
+    finally:
+        os.close(lock)
+    t.send("/login google\r")
+    t.expect("google API key (hidden)")
+    t.send("dummy-google-key\r")
+    t.chat_frame("Key saved for google")
+    t.send("/agent add Bob\r")
+    t.chat_frame("Bob · Read-only")
+    t.send("/model google/gemini-2.5-flash\r")
+    t.chat_frame("google · gemini-2.5-flash")
+    t.send("smoke-private-Bob\r")
+    raw, _ = t.request("bob-")
+    assert "generativelanguage.googleapis.com" in raw
+    t.send(ESC + b"1")
+    t.chat_frame("● Bob", "openai · gpt-5.4-mini")
+    t.send("/login google\rdummy-busy-tail\r")
+    t.chat_frame("Run when idle", "Ask bd to work")
+    t.send(b"/login google\r\x1b[200~dummy-paste")
+    t.chat_frame("Run when idle", "Ask bd to work")
+    t.send(b"-tail\x1b[201~")
+    t.respond('data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}\n\n', prefix="bob-")
+    t.chat_frame("✓ Bob")
+    assert (t.root / "curl-count").read_bytes() == b"x"
+    t.send("send only this\r")
+    raw, body = t.request()
+    assert user_texts(json.loads(body)["input"]) == ["send only this"]
+    t.respond(result(message("Confirmed")))
+    t.chat_frame("Confirmed")
+    t.send("/logout\r")
+    t.highlight("openai")
+    t.send(ENTER)
+    t.chat_frame("/login to sign in")
+    t.send("/settings\r")
+    t.expect("Settings")
+    t.highlight("Model  ")
+    t.send(ENTER)
+    t.expect("Select model")
+    t.send("google/gemini-2.5-flash")
+    t.expect("→ google/gemini-2.5-flash")
+    t.send(ENTER)
+    t.chat_frame("google · gemini-2.5-flash")
+    t.close()
+    files = [log.read_bytes(), *(p.read_bytes() for p in (log.parent / "sessions").glob("*.jsonl"))]
+    for tail in (b"dummy-locked-tail", b"dummy-busy-tail", b"dummy-paste-tail"):
+        assert all(tail not in data for data in (t.transcript, raw.encode(), *files))
+
+
+def model_argument_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    t.send("/login cloudflare-workers-ai\r")
+    t.expect("cloudflare-workers-ai API key (hidden)")
+    t.send("demo/dummy-cloudflare-key\r")
+    t.chat_frame("Key saved for cloudflare-workers-ai")
+    (t.root / "project/cf/openai").mkdir(parents=True)
+    (t.root / "project/cf/openai/gpt-oss-120b-file").touch()
+    t.send("  /MoDeL   @cf/openai/gpt-oss-120b\r")
+    t.chat_frame("@cf/openai/gpt-oss-120b · cloudflare-workers-ai", "cloudflare-workers-ai · @cf/openai/gpt-oss-120b")
+    assert not (t.root / "curl-count").exists() and b"dummy-cloudflare-key" not in t.transcript
+    t.close()
+
+
+def llama_router_round(t):
+    server = "http://127.0.0.1:9931"
+    model = "owner/repo:Q4_K_M"
+
+    def refresh(state):
+        for path, payload in (("/models", {"data": [{"id": model, "status": {"value": state}}]}), ("/props", {})):
+            raw, _ = t.request(get=True)
+            assert f'url = "{server}{path}"' in raw and "Authorization:" not in raw
+            t.respond(json.dumps(payload))
+
+    t.start()
+    t.expect("/login to sign in")
+    t.send("/login llama.cpp\r")
+    t.expect("Local router (hidden)")
+    t.send(ENTER)
+    refresh("downloading")
+    t.chat_frame("Saved local llama.cpp router.")
+    t.send("/llama\r")
+    refresh("downloading")
+    for current, observed, action in (("downloading", "loading", "Cancel download"),
+                                      ("loading", "downloading", "Cancel load"),
+                                      ("downloading", "downloading", "Cancel download")):
+        t.expect(f"{current} · {model}")
+        t.send(DOWN + DOWN + ENTER + DOWN + ENTER)
+        t.expect("Confirm llama.cpp action")
+        t.expect(model)
+        t.expect("→ Back")
+        t.expect(action)
+        t.send(DOWN + ENTER)
+        refresh(observed)
+    raw, body = t.request()
+    assert f'url = "{server}/models/unload"' in raw and json.loads(body) == {"model": model}
+    t.respond('{"success":true}')
+    refresh("unloaded")
+    t.expect(f"unloaded · {model}")
+    t.send(ESC)
+    t.chat_frame("/login to sign in")
+    t.close()
+
+
+def openrouter_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    log = enable_debug(t)
+    auth = log.parent / "auth.json"
+    t.send("/login openrouter\r")
+    t.highlight("Account")
+    t.send(ENTER)
+    t.expect("Paste redirect URL")
+    url = re.findall(rb"https://openrouter.ai/auth\?[^\r\n]+", t.transcript)[-1].decode()
+    query = parse_qs(urlsplit(url).query)
+    assert query["code_challenge_method"] == ["S256"]
+    state, = query["state"]
+    redirect, = query["callback_url"]
+    t.send(f"{redirect}?code=dummy-router-code&state={state}\r")
+    raw, data = t.request()
+    assert 'url = "https://openrouter.ai/api/v1/auth/keys"' in raw and "Authorization:" not in raw
+    grant = json.loads(data)
+    assert grant["code"] == "dummy-router-code" and grant["code_challenge_method"] == "S256"
+    t.respond(json.dumps({"key": "dummy-router-account"}))
+    t.expect("Key saved for openrouter")
+    assert set(json.loads(auth.read_text())) == {"openrouter"}
+    t.send("/model openrouter/openai/gpt-oss-120b\r")
+    t.chat_frame("openrouter · openai/gpt-oss-120b")
+    t.send("account request\r")
+    raw, data = t.request()
+    assert 'url = "https://openrouter.ai/api/v1/chat/completions"' in raw
+    assert "Authorization: Bearer dummy-router-account" in raw and json.loads(data)["model"] == "openai/gpt-oss-120b"
+    chunk = {"model": "other+variant", "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+             "choices": [{"index": 0, "delta": {"content": "router response"}, "finish_reason": "stop"}]}
+    t.respond(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+    t.chat_frame("router response", "Ctrl+D exit")
+    t.send("/session\r")
+    t.chat_frame("openrouter/unknown", "12 tokens", "cost unknown")
+    for reported, cost in (("anthropic/claude-opus-5.5:batch", "estimated USD 0.002600"),
+                           ("openai/gpt-5.4-mini", "cost unknown")):
+        t.send("Check cache accounting\r")
+        assert json.loads(t.request()[1])["model"] == "openai/gpt-oss-120b"
+        chunk["model"] = reported
+        chunk["choices"][0]["delta"]["content"] = "Usage recorded for " + reported
+        chunk["usage"] = {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100,
+                          "prompt_tokens_details": {"cached_tokens": 250, "cache_write_tokens": 150}}
+        t.respond(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+        t.chat_frame("Usage recorded for " + reported, "Ctrl+D exit")
+        t.send("/session\r")
+        frame = t.chat_frame("openrouter/" + reported, "150 cache writes")
+        row = frame.replace("┃\r\n", "").split("openrouter/" + reported, 1)[1]
+        assert row.startswith(f" · 1 request · 1000 input · 100 output · 250 cached · 150 cache writes · 1100 tokens · {cost}")
+    t.send("/logout\r\rprivate-tail")
+    t.expect("Sign out · remove local login")
+    t.expect("→ OpenRouter")
+    t.send(ESC)
+    t.chat_frame("openrouter · openai/gpt-oss-120b")
+    assert set(json.loads(auth.read_text())) == {"openrouter"}
+    t.send("/login\r\rprivate-tail")
+    t.expect("→ Sign in with an account")
+    t.send(DOWN + ENTER + b"\x1b[200~dummy-method")
+    t.expect("Select provider")
+    t.send(b"-tail\x1b[201~anthropic")
+    t.expect("→ Anthropic")
+    t.send(ENTER)
+    t.expect("anthropic API key (hidden)")
+    t.send(ESC + b"\x1b[200~dummy-hidden")
+    t.expect("Select provider")
+    t.send(b"-tail\x1b[201~\x15openai")
+    t.expect("→ OpenAI")
+    t.send(ESC)
+    t.expect("Select authentication method")
+    t.send(ESC)
+    t.chat_frame("openrouter · openai/gpt-oss-120b")
+    for tail in (b"private-tail", b"dummy-method", b"dummy-hidden"):
+        assert tail not in t.transcript
+    t.send("/login openrouter\r")
+    t.highlight("API key")
+    t.send(ENTER)
+    t.expect("openrouter API key (hidden)")
+    t.send("dummy-router-replacement\r")
+    t.chat_frame("Select a chat model", "/login to sign in")
+    t.send("/logout\r")
+    t.highlight("openrouter")
+    t.send(ENTER)
+    t.expect("Signed out of openrouter locally.")
+    t.close()
+    assert json.loads(auth.read_text()) == {}
+    journal, = (log.parent / "sessions").glob("*.jsonl")
+    for secret in (b"dummy-router-code", b"dummy-router-account", b"dummy-router-replacement", b"other+variant", grant["code_verifier"].encode()):
+        assert all(secret not in data for data in (t.transcript, journal.read_bytes(), log.read_bytes()))
+
+
 def provider_round(t):
     def reply(block, reason):
         events = [
@@ -835,68 +1097,261 @@ def provider_round(t):
         ]
         t.respond("".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events))
 
+    def anthropic_request():
+        raw, data = t.request()
+        assert 'url = "https://api.anthropic.com/v1/messages"' in raw
+        assert "x-api-key: dummy-anthropic-secret" in raw and "Authorization:" not in raw
+        assert "sk-dummy-private" not in raw and "dummy-anthropic-secret" not in data
+        return json.loads(data)
+
+    def openai_request():
+        raw, data = t.request()
+        assert 'url = "https://api.openai.com/v1/responses"' in raw
+        assert "Authorization: Bearer sk-dummy-private" in raw and "dummy-anthropic-secret" not in raw
+        body = json.loads(data)
+        assert body["model"] == "gpt-5.4-mini" and body["reasoning"]["effort"] == "high"
+        return body["input"]
+
     (t.root / "project/sample").write_text("sample-value")
     t.start()
     t.expect("/login to sign in")
-    t.send("/login\r")
-    t.expect("Select authentication method:")
-    t.send(DOWN * 4)
-    t.expect("→ anthropic")
-    t.send(ENTER)
+    log = enable_debug(t)
+    t.send("/login anthropic\r")
     t.expect("anthropic API key (hidden)")
     t.send("dummy-anthropic-secret\rprivate-tail")
-    t.expect("Select model · anthropic")
-    assert b"private-tail" not in t.transcript
+    t.chat_frame("anthropic · claude-opus-5-5", "Ask bd to work")
+    t.send("/model\r")
+    t.expect("Select model")
     t.send("SONNET-4-6")
-    t.expect("→ claude-sonnet-4-6")
-    t.send(ENTER)
-    t.chat_frame("anthropic · claude-sonnet-4-6")
+    t.expect("→ anthropic/claude-sonnet-4-6")
+    t.send(CTRL_S)
+    sonnet = "anthropic · claude-sonnet-4-6"
+    t.chat_frame(sonnet)
+    settings = log.with_name("settings.json")
+    auth = log.with_name("auth.json")
+    saved = settings.read_bytes()
+    original = json.loads(auth.read_text())
     t.send("Read sample\r")
-    raw, data = t.request()
-    assert 'url = "https://api.anthropic.com/v1/messages"' in raw
-    assert "x-api-key: dummy-anthropic-secret" in raw and "Authorization:" not in raw
-    body = json.loads(data)
+    body = anthropic_request()
     assert body["stream"] and body["model"] == "claude-sonnet-4-6"
     assert [tool["name"] for tool in body["tools"]] == MAIN_TOOLS
     reply({"type": "tool_use", "id": "read-file", "name": "read", "input": {"path": "sample"}}, "tool_use")
-    tool_result = json.loads(t.request()[1])["messages"][-1]["content"][0]
+    tool_result = anthropic_request()["messages"][-1]["content"][0]
     assert tool_result["type"] == "tool_result" and tool_result["tool_use_id"] == "read-file"
     assert "sample-value" in tool_result["content"]
     reply({"type": "text", "text": "Finished reading"}, "end_turn")
     t.chat_frame("Finished reading", "Enter send")
+    t.send("/login openai\r")
+    t.expect("openai API key (hidden)")
+    t.send("sk-dummy-private\r")
+    t.chat_frame(sonnet, "Finished reading", "Key saved")
+    assert settings.read_bytes() == saved and set(json.loads(auth.read_text())) == {"anthropic", "openai"}
+    assert (t.root / "curl-count").read_bytes() == b"xx"
+    t.send("Stay on Anthropic\r")
+    follow = anthropic_request()
+    assert follow["model"] == body["model"]
+    assert follow["messages"][-2]["content"][0]["text"] == "Finished reading"
+    reply({"type": "text", "text": "Still Anthropic"}, "end_turn")
+    t.chat_frame("Still Anthropic")
+    t.send("/model openai/gpt-5.4-mini\r")
+    t.chat_frame("gpt-5.4-mini  ·  Thinking:")
+    t.send("/thinking high\r")
+    t.chat_frame("gpt-5.4-mini  ·  Thinking: high")
+    assert settings.read_bytes() == saved and (t.root / "curl-count").read_bytes() == b"xxx"
+    t.send("Continue on OpenAI\r")
+    history = openai_request()
+    assert user_texts(history) == ["Read sample", "Stay on Anthropic", "Continue on OpenAI"]
+    assert history[-2]["content"][0]["text"] == "Still Anthropic"
+    assert any(item.get("call_id") == "read-file" and "sample-value" in item.get("output", "") for item in history)
+    t.respond(result(message("OpenAI reply")))
+    t.chat_frame("OpenAI reply")
     t.close()
     t.start()
-    t.chat_frame("anthropic · claude-sonnet-4-6")
+    t.chat_frame(sonnet)
+    t.send("/resume\r")
+    t.expect("Resume   Current   All")
+    t.send(ENTER)
+    t.chat_frame("OpenAI reply", "gpt-5.4-mini  ·  Thinking: high")
+    assert settings.read_bytes() == saved
+    t.send("After resume\r")
+    resumed = openai_request()
+    assert resumed[1:-2] == history[1:] and user_texts(resumed)[-1] == "After resume"
+    t.respond(result(message("OpenAI resumed")))
+    t.chat_frame("OpenAI resumed")
+    t.send("/model anthropic/claude-sonnet-4-6\r")
+    t.chat_frame(sonnet)
+    t.send("Back to Anthropic\r")
+    back = anthropic_request()
+    assert back["model"] == body["model"] and back["messages"][-2]["content"][0]["text"] == "OpenAI resumed"
+    reply({"type": "text", "text": "Back on Anthropic"}, "end_turn")
+    t.chat_frame("Back on Anthropic")
+    both = auth.read_bytes()
+    t.send("/logout\r")
+    t.highlight("openai")
+    t.send(ESC)
+    t.chat_frame(sonnet)
+    assert auth.read_bytes() == both
+    t.send("/logout\r")
+    t.highlight("openai")
+    t.send(ENTER)
+    t.chat_frame(sonnet)
+    assert json.loads(auth.read_text()) == original
+    t.send("After logout\r")
+    assert anthropic_request()["messages"][-2]["content"][0]["text"] == "Back on Anthropic"
+    reply({"type": "text", "text": "Active login kept"}, "end_turn")
+    t.chat_frame("Active login kept")
+    t.send("/login openai\r")
+    t.expect("openai API key (hidden)")
+    t.send("sk-dummy-private\r")
+    t.chat_frame(sonnet, "Active login kept")
+    t.send("/logout\r")
+    t.highlight("anthropic")
+    t.send(ENTER)
+    t.chat_frame("/login to sign in", "Active login kept")
+    t.send("Do not send\r")
+    t.chat_frame("Use /login")
     t.close()
-    assert b"dummy-anthropic-secret" not in t.transcript
+    assert set(json.loads(auth.read_text())) == {"openai"}
+    assert (t.root / "curl-count").read_bytes() == b"x" * 7
+    journal, = (log.parent / "sessions").glob("*.jsonl")
+    check_debug_log(log)
+    legacy = t.root / "legacy"
+    subprocess.run([sys.executable, "scripts/bd-export-legacy.py", log.parent, legacy], check=True)
+    assert not (legacy / "auth.json").exists()
+    copy = (legacy / "sessions" / journal.name).read_bytes().splitlines()
+    assert len(copy) == len(journal.read_bytes().splitlines())
+    records = [json.loads(line) for line in copy]
+    assert json.loads(journal.read_bytes().splitlines()[0])["cwd"] == "/mock/project"
+    assert all("choice" not in row and "meter" not in row and "cwd" not in row for row in records)
+    assert any(row["type"] == "output" and "sample-value" in row["output"] for row in records)
+    for secret in (b"dummy-anthropic-secret", b"sk-dummy-private", b"private-tail"):
+        assert all(secret not in data for data in (t.transcript, journal.read_bytes(), log.read_bytes(), saved))
 
 
-def login_with_debug(t):
+def enable_debug(t):
     t.send("/settings\r")
-    t.expect("Debug mode      ·  Off")
+    t.expect("Settings")
+    assert "Off" in t.highlight("Debug mode")
     log = t.root / "home/.bd/debug.log"
     assert not log.exists()
-    t.send(UP + ENTER)
+    t.send(ENTER)
     t.expect("Debug mode · ~/.bd/debug.log")
     t.expect("→ Off")
     t.send(DOWN + ENTER)
     t.expect("debug  On")
     assert len(check_debug_log(log)) == 1
     t.expect("/login to sign in")
-    t.send("/login\r")
-    t.expect("→ Sign in with an account")
-    t.send(DOWN)
-    t.expect("→ Sign in with an API key")
-    t.send(ENTER)
-    t.expect("API key (hidden)")
+    return log
+
+
+def save_model(t, model):
+    t.send("/model\r")
+    t.expect("Select model")
+    t.send(model)
+    t.expect("→ " + model)
+    t.send(CTRL_S)
+    t.chat_frame(model.split("/", 1)[1] + "  ·  Thinking:")
+
+
+def login_with_debug(t):
+    log = enable_debug(t)
+    t.send("/login openai\r")
+    t.expect("openai API key (hidden)")
     t.send("sk-dummy-private")
     t.expect("••••••")
     t.send(ENTER)
     t.expect("Key saved")
     t.send(b"\x1f")
-    t.chat_frame("Ask bd to work")
+    t.chat_frame("Ask bd to work", "gpt-6.2-sol")
+    save_model(t, "openai/gpt-5.4-mini")
     assert b"sk-dummy-private" not in t.transcript
     return log
+
+
+def model_controls_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    settings = log.with_name("settings.json")
+    auth = log.with_name("auth.json")
+    saved = settings.read_bytes()
+    t.send("/login azure\r")
+    t.expect("azure API key (hidden)")
+    t.send(CTRL_L + CTRL_P + SHIFT_TAB + CTRL_S + b"demo/dummy-azure-key\r")
+    t.chat_frame("gpt-5.4-mini", "Key saved")
+    credentials = auth.read_bytes()
+    assert json.loads(credentials)["azure"]["key"] == "demo/dummy-azure-key"
+    termios.tcsetwinsize(t.slave, (10, 38))
+    t.chat_frame("Ask bd to work")
+    t.send("/model gpt-5.4-mini\r")
+    t.expect("Select model")
+    t.highlight("azure/gpt-5.4-mini")
+    t.send(DOWN)
+    t.highlight("openai/gpt-5.4-mini")
+    t.send(ESC)
+    t.chat_frame("Ask bd to work")
+    t.send("/login\r")
+    t.expect("Select authentication method")
+    t.send(DOWN + ENTER)
+    t.expect("Select provider")
+    t.send("no-such-provider")
+    t.expect("No matches")
+    t.send(ESC)
+    t.expect("Select authentication method")
+    t.send(ESC)
+    t.chat_frame("Ask bd to work")
+    termios.tcsetwinsize(t.slave, (24, 110))
+    t.chat_frame("gpt-5.4-mini  ·  Thinking: medium")
+    assert auth.read_bytes() == credentials and settings.read_bytes() == saved
+    t.send(CTRL_L)
+    t.expect("Select model")
+    t.send("openai/gpt-5.4-nano")
+    t.expect("→ openai/gpt-5.4-nano")
+    t.send(ENTER)
+    t.chat_frame("gpt-5.4-nano  ·  Thinking: medium")
+    t.send(SHIFT_TAB)
+    t.chat_frame("gpt-5.4-nano  ·  Thinking: high")
+    assert settings.read_bytes() == saved
+    t.send("/thinking\r")
+    t.expect("→ high")
+    t.send(CTRL_S)
+    t.chat_frame("Thinking: high")
+    saved = settings.read_bytes()
+    assert json.loads(saved)["thinking"] == "high"
+    t.send("/scoped-models\r")
+    t.expect("Scoped models")
+    t.send(b"\x18openai/gpt-5.4-")
+    t.expect("Scoped models · openai/gpt-5.4-")
+    mini, nano = "openai/gpt-5.4-mini", "openai/gpt-5.4-nano"
+    for name in (mini, nano):
+        t.highlight("[ ] " + name)
+        t.send(ENTER)
+        t.expect("→ [x] " + name)
+        if name == mini:
+            t.send(DOWN)
+    t.send(ESC)
+    t.chat_frame("gpt-5.4-nano  ·  Thinking: high")
+    t.send(CTRL_P)
+    t.chat_frame("gpt-5.4-mini  ·  Thinking: high")
+    assert settings.read_bytes() == saved
+    t.send("/scoped-models\r")
+    t.expect("Scoped models")
+    t.send(CTRL_S)
+    t.expect("Scoped models saved")
+    t.send(ESC)
+    t.chat_frame("Ask bd to work")
+    t.close()
+    assert json.loads(settings.read_text())["enabled_models"] == [mini, nano]
+    t.start(wsl=True)
+    t.chat_frame("gpt-5.4-mini  ·  Thinking: high")
+    t.send(CTRL_P)
+    t.chat_frame("gpt-5.4-nano  ·  Thinking: high")
+    t.send(b"\x1bp")
+    t.chat_frame("gpt-5.4-mini  ·  Thinking: high")
+    t.close()
+    assert not (t.root / "curl-count").exists()
+    assert b"dummy-azure-key" not in t.transcript
+    check_debug_log(log)
 
 
 def action_hints_round(t):
@@ -913,7 +1368,7 @@ def action_hints_round(t):
         busy = t.chat_frame("Thinking ·", "Enter steer", "Alt+Enter queue", "Esc stop")
         assert "Working…" not in busy and "Ready" not in busy and "Ctrl+D exit" not in busy
         if cols == 110:
-            assert "gpt-5.4-mini  ·  Thinking: default" in busy and "Ctrl+O details" in busy
+            assert "gpt-5.4-mini  ·  Thinking: medium" in busy and "Ctrl+O details" in busy
         t.send(CTRL_D)
         t.chat_frame("Wait or stop to exit", "Esc stop")
         t.send("Check docs")
@@ -1015,11 +1470,11 @@ def action_hints_round(t):
     t.chat_frame(RELOADED, reloads=1)
     settings.write_text(json.dumps({"provider": "openai-codex", "model": "gpt-6.3-astra"}))
     t.send("/reload\r")
-    t.chat_frame("Provider changed", reloads=1)
+    t.chat_frame(RELOADED, "gpt-5.4-mini", reloads=2)
     settings.write_bytes(saved)
     (config / "auth.json").write_text("{}")
     t.send("/reload\r")
-    t.chat_frame("The login changed", reloads=1)
+    t.chat_frame("The login changed", reloads=2)
     t.close()
 
 
@@ -1150,8 +1605,8 @@ def branches_round(t):
     source, = sessions.glob("*.jsonl")
     t.send("/tree\r")
     t.expect("→ ● bd: answer alpha")
-    t.send(UP + ENTER)
-    assert "answer alpha" not in t.chat_frame("shared answer", "❯ choice A")
+    t.send(UP + ENTER + ENTER)
+    assert "answer alpha" not in t.chat_frame("shared answer", "❯ choice A", "openai · gpt-5.4-mini")
     t.send(b"\x7fB\r")
     history = json.loads(t.request()[1])["input"]
     assert user_texts(history) == ["start", "choice B"] and "answer alpha" not in json.dumps(history)
@@ -1165,8 +1620,8 @@ def branches_round(t):
     original = source.read_bytes()
     t.send("/fork\r")
     t.expect("→ You: choice B")
-    t.send(ENTER)
-    t.chat_frame("Forked", "❯ choice B")
+    t.send(ENTER + ENTER)
+    t.chat_frame("Forked", "❯ choice B", "openai · gpt-5.4-mini")
     t.send(b"\x7fC\r")
     assert users(t) == ["start", "choice C"]
     t.respond(result(message("answer gamma")))
@@ -2073,13 +2528,14 @@ def skills_round(t):
     assert "queued" not in t.chat_frame("Unknown skill.", "Esc stop")
     # Page past the first eight commands and complete the skill while curl is waiting.
     t.send("/")
-    t.expect("1/16")
+    first_page = t.chat_frame("Tab complete", "PgUp/PgDn")
+    position = re.search(r"\b1/(\d+)\s+·\s+PgUp/PgDn", first_page)
+    assert position and int(position[1]) > 9
+    total = int(position[1])
     t.send(b"\x1b[6~")
-    t.expect("→ /trust")
-    t.expect("9/16")
-    t.send(DOWN * 7)
-    t.expect("→ /skill:personal-guide")
-    t.expect("16/16")
+    t.chat_frame("→ /trust", f"9/{total}")
+    t.send(DOWN * (total - 9))
+    t.chat_frame("→ /skill:personal-guide", f"{total}/{total}")
     t.send("\t")
     t.chat_frame("❯ /skill:personal-guide ", "Enter steer", "Alt+Enter queue")
     t.send("draft-argument\r")
@@ -2204,8 +2660,9 @@ def skills_round(t):
 
 def enable_auto(t):
     t.send("/settings\r")
-    t.expect("→ Model")
-    t.send(UP + UP + ENTER)
+    t.expect("Settings")
+    t.highlight("Approval")
+    t.send(ENTER)
     t.expect("Approval · Bash runs without a sandbox")
     t.expect("→ YOLO (default)")
     t.send(DOWN + ENTER)
@@ -2248,11 +2705,22 @@ def run(t):
     t.expect("/login to sign in")
     log = login_with_debug(t)
     assert t.statuses() == ["idle", AUTH, "idle"]
-    for choice, prompt in [(DOWN, "API key (hidden)"), (b"", "Paste redirect URL")]:
+    for choice, query, prompt in [(DOWN, "anthropic", "API key (hidden)"), (b"", "codex", "Paste redirect URL")]:
         t.send("/login\r")
-        t.expect("Select authentication method:")
-        t.send(choice + ENTER)
+        t.expect("→ Sign in with an account")
+        if choice:
+            t.send(choice)
+            t.expect("→ Sign in with an API key")
+        t.send(ENTER)
+        t.expect("→ ")
+        t.send(query)
+        t.highlight(query)
+        t.send(ENTER)
         t.expect(prompt)
+        t.send(ESC)
+        t.expect("Select provider")
+        t.send(ESC)
+        t.expect("Select authentication method")
         t.send(ESC)
         t.expect("gpt-5.4-mini  ·  Thinking:")
         t.send("[200~sk-late-paste\x1b[201~\r")
@@ -2273,14 +2741,18 @@ def run(t):
         t.expect("Choose model")
         t.send(b"\t")
         t.expect("→ /model")
+        fcntl.flock(lock, fcntl.LOCK_UN)
         t.send(ENTER)
         t.expect("Select model")
-        t.send(UP + ENTER)
+        t.send("openai/gpt-5.4-nano")
+        t.expect("→ openai/gpt-5.4-nano")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        t.send(CTRL_S)
         t.expect("Another bd is using ~/.bd")
-        t.send("/login\r")
-        t.expect("Select authentication method:")
-        t.send(DOWN + ENTER)
-        t.expect("API key (hidden)")
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        t.send("/login openai\r")
+        t.expect("openai API key (hidden)")
+        fcntl.flock(lock, fcntl.LOCK_EX)
         t.send("sk-busy\r")
         t.expect("Another bd is using ~/.bd")
         t.expect("gpt-5.4-mini  ·  Thinking:")
@@ -2290,10 +2762,13 @@ def run(t):
     t.expect("→ Model")
     t.send(ENTER)
     t.expect("Select model")
-    t.send(UP + ENTER)
-    t.expect("model  gpt-5.4")
+    t.send("openai/gpt-5.4")
+    t.expect("→ openai/gpt-5.4 ·")
+    t.send(CTRL_S)
+    t.chat_frame("gpt-5.4  ·  Thinking:")
     t.send("/model\r")
-    t.expect("→ gpt-5.4")
+    selected = t.highlight("openai/gpt-5.4")
+    assert "current" in selected and "default" in selected
     t.send(DOWN + ESC)
     t.expect("gpt-5.4  ·  Thinking:")
     t.close()
@@ -2513,10 +2988,8 @@ def run(t):
         other.expect("/resume      Resume a session")
         other.expect("Bash (Auto) runs as you, without a sandbox.")
         other.expect("gpt-5.4  ·  Thinking:")
-        other.send("/login\r")
-        other.expect("Select authentication method:")
-        other.send(DOWN + ENTER)
-        other.expect("API key (hidden)")
+        other.send("/login openai\r")
+        other.expect("openai API key (hidden)")
         other.send("sk-different-key\r")
         other.expect("Key saved")
         other.close()
@@ -2527,13 +3000,13 @@ def run(t):
     t.expect("The login changed")
     assert not (t.root / "request").exists()
     saved = (home / "auth.json").read_bytes()
-    t.send("/login\r\r")
+    t.send("/login openai-codex\r")
     t.expect("Paste redirect URL")
     t.send("http://localhost:1455/auth/callback?code=failed-code&state=wrong\r")
     t.expect("Invalid redirect URL")
     assert (home / "auth.json").read_bytes() == saved
     assert not (t.root / "request").exists()
-    t.send("/login\r\r")
+    t.send("/login openai-codex\r")
     t.expect("Paste redirect URL")
     url = re.findall(rb"https://auth.openai.com/[^\r\n]+", t.transcript)[-1].decode()
     state = parse_qs(urlsplit(url).query)["state"][0]
@@ -2546,11 +3019,14 @@ def run(t):
     t.respond(json.dumps({"access_token": f"a.{token}.dummy", "refresh_token": "dummy-refresh", "expires_in": 3600}))
     t.expect("Signed in with OpenAI")
     assert t.statuses()[-6:] == [AUTH, "working", "error", AUTH, "working", "idle"]
+    save_model(t, "openai-codex/gpt-6.3-astra")
+    assert not (t.root / "request").exists()
     t.send("check\r")
     raw, data = t.request()
-    assert "ChatGPT-Account-Id: dummy" in raw and "sk-dummy-private" not in raw
-    assert len(json.loads(data)["input"]) == 2
-    assert json.loads(data)["tools"] == auto["tools"]
+    assert "ChatGPT-Account-Id: dummy" in raw and "sk-dummy-private" not in raw and "sk-different-key" not in raw
+    request = json.loads(data)
+    assert request["model"] == "gpt-6.3-astra" and request["tools"] == auto["tools"]
+    assert "check again" in user_texts(request["input"]) and user_texts(request["input"])[-1] == "check"
     lines = "\n".join(f"line {i}" for i in range(30)) + "\nCodex ready"
     t.respond(result(message(lines)))
     t.expect("Codex ready")
@@ -2575,8 +3051,8 @@ def run(t):
     assert not (project / "never-written").exists()
     t.send("/settings\r")
     t.expect("Settings  ·  openai-codex")
-    t.expect("Debug mode      ·  On")
-    t.send(UP + ENTER)
+    assert "On" in t.highlight("Debug mode")
+    t.send(ENTER)
     t.expect("→ On")
     t.send(UP + ENTER)
     t.expect("debug  Off")
@@ -2607,6 +3083,7 @@ def run(t):
     selection = (home / "settings.json").read_bytes()
     auth = home / "auth.json"
     records = json.loads(auth.read_text())
+    assert records.pop("openai")["key"] == "sk-different-key"
     records["openai-codex"]["expires"] = 1
     auth.write_text(json.dumps(records))
     t.start()
@@ -2639,7 +3116,7 @@ def run(t):
     t.start()
     t.expect("/login to sign in")
     t.send("/model\r")
-    t.expect("Use /login before selecting a model")
+    t.expect("Use /login to configure a chat model")
     t.send("do not send\r")
     t.expect("Use /login to sign in first")
     t.send("/settings\r")
@@ -2655,15 +3132,16 @@ def run(t):
     # Replace ~/.bd between the model request and its automatic file read.
     t.start("/mock/home")
     t.expect("/login to sign in")
-    t.send("/login\r")
-    t.expect("Select authentication method:")
-    t.send(DOWN + ENTER)
-    t.expect("API key (hidden)")
+    t.send("/login openai\r")
+    t.expect("openai API key (hidden)")
     t.send("sk-original-session\r")
     t.expect("Key saved")
+    t.send("/model openai/gpt-5.4-mini\r")
+    t.chat_frame("gpt-5.4-mini  ·  Thinking:")
     t.send("/settings\r")
-    t.expect("Debug mode      ·  Off")
-    t.send(UP + ENTER)
+    t.expect("Settings")
+    assert "Off" in t.highlight("Debug mode")
+    t.send(ENTER)
     t.expect("→ Off")
     t.send(DOWN + ENTER)
     t.expect("debug  On")
@@ -2685,9 +3163,11 @@ def run(t):
     assert termios.tcgetattr(t.slave) == t.before
     assert not (t.root / "request").exists()
     assert not log.exists() and (home.with_name("previous") / "debug.log").read_bytes() == prior
-    for secret in (b"sk-dummy-private", b"dummy-refresh", b"dummy-code", b"failed-code",
-                   b"sk-replaced-private", b"sk-original-session", b"sk-busy", b"/auth/callback?code"):
-        assert secret not in t.transcript
+    protected = [t.transcript, prior, selection]
+    protected.extend(path.read_bytes() for path in (home.with_name("previous") / "sessions").glob("*.jsonl"))
+    for secret in (b"sk-dummy-private", b"dummy-refresh", b"dummy-code", b"failed-code", token.encode(),
+                   b"sk-different-key", b"sk-replaced-private", b"sk-original-session", b"sk-busy", b"/auth/callback?code"):
+        assert all(secret not in data for data in protected)
 
 
 def blood(uid, code):
@@ -3458,7 +3938,13 @@ def default_smoke():
         assert run_cli.returncode == code and text in (run_cli.stderr if code else run_cli.stdout)
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(run)
+    smoke(openrouter_round)
+    smoke(cancelled_provider_round)
+    smoke(refused_login_round)
+    smoke(model_argument_round)
+    smoke(llama_router_round)
     smoke(provider_round)
+    smoke(model_controls_round)
     smoke(lambda t: recovery_round(t, images=True))
     smoke(lambda t: recovery_round(t, images=False))
     smoke(action_hints_round)

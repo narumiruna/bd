@@ -32,25 +32,29 @@ priv fn mcp_links(settings: McpSettings, cwd: str) -> Vec<McpLink> {
     move links
 }
 
-priv fn mcp_disconnect(mut live: McpLive) needs { std.sys.Process, std.sys.Clock } {
-    if live.client.take() is .Some(client) { mcp_client.Client.abort(move client) }
+priv fn mcp_disconnect(mut live: McpLive, deadline: u64) needs { std.sys.Process, std.sys.Clock } {
+    if live.client.take() is .Some(client) { client.abort(deadline) }
     live.auth = ""
 }
 
 priv fn mcp_store(mut live: McpLive, move client: mcp_client.Client) needs { std.sys.Process, std.sys.Clock } {
-    if std.mem.replace(mut live.client, .Some(move client)) is .Some(previous) { mcp_client.Client.close(move previous) }
+    if std.mem.replace(mut live.client, .Some(move client)) is .Some(previous) { previous.abort(0) }
 }
 
 priv fn mcp_shutdown(links: [McpLink], dir: str, path: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let deadline = std.sys.Clock.now() + 500_000_000
     for i in 0..links.len() {
+        if std.sys.Clock.now() >= deadline { break }
         let link: view McpLink = links[i]
-        if link.server.config.url.is_empty() { continue }
+        if link.server.config.url.is_empty() {
+            link.live.with { mut live => mcp_disconnect(mut live, deadline) }
+            continue
+        }
         if (try mcp_guard(link, dir, path, deadline)).is_err() { continue }
         let (config, login_id) = mcp_access(dir, link.server, deadline) ?? continue
         let auth = mcp_connection_key(config, login_id)
         link.live.with { mut live =>
-            if live.auth == auth && live.client.take() is .Some(client) { client.close() }
+            if live.auth == auth && live.client.take() is .Some(client) { client.close(deadline) }
         }
     }
 }
@@ -71,7 +75,7 @@ priv fn mcp_release(move links: Vec<McpLink>) needs { std.sys.Process, std.sys.C
         let McpLink { server: _, cwd: _, live, report } = move link
         let _ = std.sync.Mutex.into_inner(move report)
         let active = std.sync.Mutex.into_inner(move live)
-        if move active.client is .Some(client) { mcp_client.Client.abort(move client) }
+        if move active.client is .Some(client) { client.abort(0) }
     }
 }
 
@@ -118,12 +122,12 @@ priv fn mcp_refresh_tools(link: McpLink, mut live: McpLive, dir: str, path: str,
     mcp_guard(link, dir, path, deadline)?
     let (config, login_id) = mcp_access(dir, link.server, deadline, .Some(mcp_pin(path, link.cwd, link.server.revision)))?
     let auth = mcp_connection_key(config, login_id)
-    if auth != live.auth { mcp_disconnect(mut live) }
+    if auth != live.auth { mcp_disconnect(mut live, deadline) }
     let client = match live.client.take() {
         .Some(existing) => move existing
         .None => mcp_client.connect_checked(config, deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end) }?
     }
-    errdefer mcp_client.Client.abort(move client)
+    errdefer client.abort(deadline)
     let tools = client.list_tools_checked(deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end) }?
     let updated = mcp_catalog(link.server, tools)
     mcp_exchange_guard(link, dir, path, auth, deadline)?
@@ -132,8 +136,8 @@ priv fn mcp_refresh_tools(link: McpLink, mut live: McpLive, dir: str, path: str,
     mcp_publish(link, move updated, "", login_id)
 }
 
-priv fn mcp_link_failed(link: McpLink, mut live: McpLive, error: mcp_client.Error) needs { std.sys.Process, std.sys.Clock } {
-    mcp_disconnect(mut live)
+priv fn mcp_link_failed(link: McpLink, mut live: McpLive, error: mcp_client.Error, deadline: u64) needs { std.sys.Process, std.sys.Clock } {
+    mcp_disconnect(mut live, deadline)
     mcp_publish(link, McpCatalog {}, mcp_problem(error))
 }
 
@@ -142,6 +146,7 @@ priv fn mcp_watch(link: McpLink, dir: str, path: str) needs { std.sys.Process, s
     while !std.tasks.scope_cancelled() {
         let _ = link.live.try_with { mut live =>
             let now = std.sys.Clock.now()
+            let deadline = now + 120_000_000_000
             try {
                 let refresh = now >= next
                 if !refresh && live.client.take() is .Some(client) {
@@ -150,12 +155,12 @@ priv fn mcp_watch(link: McpLink, dir: str, path: str) needs { std.sys.Process, s
                     refresh = changed?
                 }
                 if refresh {
-                    mcp_refresh_tools(link, mut live, dir, path, now + 120_000_000_000)?
+                    mcp_refresh_tools(link, mut live, dir, path, deadline)?
                     next = std.sys.Clock.now() + 30_000_000_000
                 }
             } catch {
                 e => {
-                    mcp_link_failed(link, mut live, e)
+                    mcp_link_failed(link, mut live, e, deadline)
                     next = std.sys.Clock.now() + 30_000_000_000
                 }
             }
@@ -172,7 +177,7 @@ priv fn mcp_send(link: McpLink, mut live: McpLive, entry: McpEntry, arguments: s
     dir: str, path: str, deadline: u64) -> mcp_client.CallResult
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     mcp_refresh_tools(link, mut live, dir, path, deadline) catch {
-        e => { mcp_link_failed(link, mut live, e); fail e }
+        e => { mcp_link_failed(link, mut live, e, deadline); fail e }
     }
     if !link.report.with(|mut report| mcp_matches(report, entry)) { fail .InvalidConfig }
     let .Some(client) = live.client.take() else { fail .Unavailable }
@@ -180,7 +185,7 @@ priv fn mcp_send(link: McpLink, mut live: McpLive, entry: McpEntry, arguments: s
         try mcp_exchange_guard(link, dir, path, live.auth, end)
     }
     mcp_store(mut live, move client)
-    if response is .Err(e) && e != .Remote && e != .InvalidArguments { mcp_link_failed(link, mut live, e) }
+    if response is .Err(e) && e != .Remote && e != .InvalidArguments { mcp_link_failed(link, mut live, e, deadline) }
     response?
 }
 

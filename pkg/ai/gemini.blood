@@ -50,13 +50,13 @@ priv struct GeminiCompat {
     thinking_level_map: Map<str, Option<str>> = Map.new()
 }
 
-priv fn gemini_level(compat: GeminiCompat, effort: Option<Effort>) -> str {
+priv fn gemini_level(compat: GeminiCompat, effort: Effort) -> str {
     let requested: u64 = match effort {
-        .None => 0
-        .Some(.Low) => 1
-        .Some(.Medium) => 2
-        .Some(.High) => 3
-        .Some(.Xhigh) => 4
+        .Off | .Minimal => 0
+        .Low => 1
+        .Medium => 2
+        .High => 3
+        .Xhigh | .Max => 4
     }
     let levels = ["minimal", "low", "medium", "high", "xhigh"]
     let fallback = "high"
@@ -79,14 +79,17 @@ priv struct GeminiThinking {
 }
 
 priv fn gemini_thinking(model: Model, compat: GeminiCompat, effort: Option<Effort>) -> Option<GeminiThinking> {
-    if !model.reasoning || effort.is_none() { return .None }
+    let .Some(level) = effort else { return .None }
+    if !model.reasoning { return .None }
     if compat.thinking_config == "level" {
-        return .Some(GeminiThinking { thinking_level: std.text.ascii_upper_str(gemini_level(compat, effort)) })
+        return .Some(GeminiThinking { thinking_level: std.text.ascii_upper_str(gemini_level(compat, level)) })
     }
-    let budget: i64 = match effort {
+    let budget: i64 = match level {
+        .Off => 0
         _ if !model.id.contains("2.5-") => -1
-        .Some(.Low) => 2048
-        .Some(.Medium) => 8192
+        .Minimal => if model.id.contains("2.5-flash-lite") { 512 } else { 128 }
+        .Low => 2048
+        .Medium => 8192
         _ => if model.id.contains("2.5-pro") { 32768 } else { 24576 }
     }
     .Some(GeminiThinking { thinking_budget: .Some(budget) })
@@ -246,16 +249,22 @@ priv fn gemini_body(model: Model, input: [Item], tools: [Tool], effort: Option<E
     std.json.encode(body)
 }
 
-priv fn gemini_usage(input: u64, output: u64, thought: u64, cached: Option<u64>, total: Option<u64>) -> Usage fails { Error } {
-    let generated = output.checked_add(thought) ?? fail .InvalidResponse
-    let usage = Usage { input_tokens: input, output_tokens: generated, total_tokens: total }
+priv fn gemini_usage(input: Option<u64>, output: Option<u64>, thought: u64, cached: Option<u64>, total: Option<u64>) -> Option<Usage> fails { Error } {
+    let prompt = input ?? return .None
+    let candidates = output ?? return .None
+    let generated = candidates.checked_add(thought) ?? fail .InvalidResponse
+    let usage = Usage { input_tokens: prompt, output_tokens: generated, total_tokens: total }
     if cached.is_some() { usage.input_tokens_details = .Some(InputDetails { cached_tokens: cached }) }
-    usage
+    .Some(usage)
 }
 
 priv fn gemini_part(mut s: Stream, part: std.json.Cursor) fails { Error, std.json.Bad } {
-    if !part.bool_or("thought", false)? && part.opt_str("text")? is .Some(text) { append_text(mut s, text) }
+    if part.opt_str("text")? is .Some(text) && !text.is_empty() {
+        s.usage = .None
+        if !part.bool_or("thought", false)? { append_text(mut s, text) }
+    }
     let .Some(call) = part.get_field("functionCall")? else { return }
+    s.usage = .None
     s.stage = .ToolCall
     if call.bool_or("willContinue", false)? || call.opt_field("partialArgs")?.is_some() { fail .Incomplete }
     let index = s.calls.len()
@@ -298,11 +307,12 @@ priv fn gemini_event(mut s: Stream, name: str, data: str) fails { Error, std.jso
         fail .Refused
     }
     if s.result.is_some() { s.stage = .EventOrder; fail .InvalidResponse }
+    capture_model(mut s, doc, "modelVersion")
     let finished = gemini_candidate(mut s, doc)?
     if doc.opt_field("usageMetadata")? is .Some(usage) {
         s.stage = .Usage
-        s.usage = .Some(gemini_usage(usage.u64_or("promptTokenCount", 0)?, usage.u64_or("candidatesTokenCount", 0)?,
-            usage.u64_or("thoughtsTokenCount", 0)?, usage.opt_u64("cachedContentTokenCount")?, usage.opt_u64("totalTokenCount")?)?)
+        s.usage = gemini_usage(usage.opt_u64("promptTokenCount")?, usage.opt_u64("candidatesTokenCount")?,
+            usage.u64_or("thoughtsTokenCount", 0)?, usage.opt_u64("cachedContentTokenCount")?, usage.opt_u64("totalTokenCount")?)?
     }
     if finished {
         s.calls.for_each_mut { _, mut call => call.complete = true }

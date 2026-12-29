@@ -5,13 +5,59 @@ priv fn reply(p: Provider) -> Completion needs { std.sys.Clock, Transport } fail
     complete_with(p.model("gpt-6.1-sol")?, credential, conversation())?
 }
 
+test "Responses attributes JSON and SSE to the terminal model, not the selected alias" {
+    let response = RESPONSE.replace("\"output\":", "\"model\":\"gpt-6.2-sol\",\"output\":")
+    for p in OPENAI_PROVIDERS {
+        let raw = if p is .OpenAI { response.clone() } else { terminal(response) }
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+            let result = reply(p)?
+            assert result.response_model == .Reported("gpt-6.2-sol")
+            assert result.usage is .Some(usage) && usage.input_tokens == 10
+        }
+    }
+}
+
+test "Responses leaves missing or unsafe model attribution unknown without losing usage" {
+    for value in ["null", "42", "\"\"", "\"sk-fake-key\"", "\"a\\nb\"", "\"http://localhost/secret\""] {
+        let raw = RESPONSE.replace("\"output\":", "\"model\":$value,\"output\":")
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+            let result = reply(.OpenAI)?
+            assert result.response_model is .Unknown && result.usage.is_some()
+        }
+    }
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(terminal(RESPONSE))) } {
+        assert reply(.OpenAICodex)?.response_model is .Omitted
+    }
+    assert reported_model("~test/model.v1:free") == .Reported("~test/model.v1:free")
+}
+
+test "Responses prefers the terminal model and falls back only when it was omitted" {
+    for event in ["response.created", "response.in_progress", "response.queued"] {
+        for (early, late, expected) in [
+            ("actual", "", ResponseModel.Reported("actual"))
+            ("other+variant", "", .Unknown)
+            ("early", "actual", .Reported("actual"))
+            ("early", "other+variant", .Unknown)
+        ] {
+            let raw = "data: {\"type\":\"$event\",\"response\":{\"model\":\"$early\"}}\n\n"
+            let final = if late.is_empty() { RESPONSE.clone() } else { RESPONSE.replace("\"output\":", "\"model\":\"$late\",\"output\":") }
+            raw.push(terminal(final))
+            provide { std.sys.Clock.Fixed, Endpoint(.Ok(move raw)) } {
+                let result = reply(.OpenAICodex)?
+                assert result.response_model == expected && result.usage.is_some()
+            }
+        }
+    }
+}
+
 test "Codex accepts a completed delta stream without replaying intermediate done events" {
     let raw = ": keepalive\n\n$DELTAS"
     raw.push("data: {\"type\":\"response.output_text.done\",\"text\":\"你好🌏!\"}\n\n")
-    raw.push("data: {\"type\":\"response.done\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n")
+    raw.push("data: {\"type\":\"response.done\",\"response\":{\"status\":\"completed\",\"model\":\"unknown-snapshot\",\"output\":[]}}\n\n")
     provide { std.sys.Clock.Fixed, Endpoint(.Ok(raw.clone())) } {
         let result = reply(.OpenAICodex)?
         assert result.text == "你好🌏!" && result.usage.is_none()
+        assert result.response_model == .Reported("unknown-snapshot")
     }
 }
 

@@ -1,0 +1,194 @@
+namespace coding_agent
+
+priv fn llama_fixture() -> ai.LlamaCatalog fails { ai.Error } {
+    ai.LlamaCatalog {
+        autoload: true
+        entries: [
+            ai.LlamaEntry { id: "owner/one", status: "sleeping", source: "preset" }
+            ai.LlamaEntry { id: "owner/two", status: "unloaded", source: "hf cache" }
+        ]
+        models: [ai.llama_model("owner/one", 65536, true)?, ai.llama_model("owner/two")?]
+    }
+}
+
+priv fn llama_app(home: str) -> App needs { std.sys.Fs } fails { StorageError, ai.Error } {
+    let app = picker_app(home)?
+    let local = ai.llama_credential("", "fake-router")?
+    save_login(app.dir, Settings { provider: "llama.cpp" }, local, .None, false)?
+    llama_menu(mut app)
+    assert app.chat.job.take() is .Some(.Router(.Local { action: .List, credential })) && credential == local
+    assert llama_receive(mut app, .Ok(.Catalog(llama_fixture()?))) is .Ok
+    move app
+}
+
+test "llama.cpp validates a hidden loopback login before saving or publishing models" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        submit(mut app, "/llama", false)
+        assert app.chat.job.is_none() && app.chat.screen is .Chat
+        submit(mut app, "/login llama.cpp", false)
+        assert app.chat.screen is .ApiKey && frame(mut app, 80, 15).contains("127.0.0.1:9931")
+        on_key(mut app, .Enter)
+        let anonymous = ai.llama_credential("", "")?
+        assert app.chat.job.take() is .Some(.Router(.Validate { credential: value, .. })) && value == anonymous
+        assert receive(mut app, .Router(.Err(.TransportFailed))) is .Provider(.TransportFailed)
+        submit(mut app, "/login llama.cpp", false)
+        on_key(mut app, .Paste("https://remote.invalid fake-secret"))
+        on_key(mut app, .Enter)
+        assert app.chat.job.is_none() && saved_identity(app.dir, "llama.cpp")?.is_none()
+        submit(mut app, "/login llama.cpp", false)
+        on_key(mut app, .Paste("http://localhost:9010 fake-secret"))
+        assert !frame(mut app, 72, 15).contains("fake-secret")
+        on_key(mut app, .Enter)
+        let local = ai.llama_credential("http://localhost:9010", "fake-secret")?
+        assert app.chat.job.take() is .Some(.Router(.Validate { credential: value, .. })) && value == local
+        assert saved_identity(app.dir, "llama.cpp")?.is_none()
+        let reply = RouterReply.Validated { credential: local.clone(), target: login_target(app), catalog: llama_fixture()? }
+        assert receive(mut app, .Router(.Ok(move reply))) is .Ok
+        assert app.chat.screen is .Chat && app.settings == key_settings() && load_settings(app.dir)? == key_settings()
+        assert app.binding == .Some(identity(fake_key())) && app.local_binding == .Some(identity(local))
+        assert !frame(mut app, 80, 24).contains("fake-secret") && app.chat.sent.is_empty()
+        select_model(mut app, "llama.cpp/owner/one")
+        assert app.settings.model == "owner/one" && app.binding == app.local_binding && app.chat.job.is_none()
+        let model = selected_model(app, .LlamaCpp, app.settings.model, app.binding)?
+        assert model.images && model.context_window == 65536
+        app.chat.session.history.push(.Message(ai.Message { role: .User, content: "picture", images: [ai.Image { data: [1], format: .Png }] }))
+        select_model(mut app, "llama.cpp/owner/two")
+        assert app.settings.model == "owner/one" && app.chat.transcript.contains("contains images")
+        app.local_models.clear()
+        assert (try selected_model(app, .LlamaCpp, app.settings.model, app.binding)) is .Err(.UnknownModel)
+    }
+}
+
+test "llama.cpp load and unload use the selected ID, a fresh confirmation and read-only retry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = llama_app(home.path())?
+        assert app.menu.title.contains("autoload on") && app.menu.labels[2].contains("sleeping")
+        app.menu.index = 2
+        app.menu.labels[2] = "unloaded · another model"
+        llama_select(mut app)
+        assert llama_confirming(app) && app.menu.index == 0 && app.chat.job.is_none()
+        app.menu.index = 1
+        let _ = frame(mut app, 32, 6)
+        assert app.menu.index == 0
+        llama_select(mut app)
+        assert !llama_confirming(app) && app.chat.job.is_none()
+        app.menu.index = 2
+        llama_select(mut app)
+        assert frame(mut app, 60, 8).contains("owner/one")
+        app.menu.index = 1
+        llama_select(mut app)
+        assert app.chat.job.take() is .Some(.Router(.Local { action: .Unload("owner/one"), .. }))
+        assert llama_receive(mut app, .Err(.Timeout)) is .Provider(.Timeout)
+        assert app.local_models.is_empty() && app.menu.labels[0].contains("Retry")
+        llama_select(mut app)
+        assert app.chat.job.take() is .Some(.Router(.Local { action: .List, .. }))
+        assert llama_receive(mut app, .Ok(.Catalog(llama_fixture()?))) is .Ok
+        app.menu.index = 3
+        llama_select(mut app)
+        assert frame(mut app, 60, 8).contains("owner/two")
+        app.menu.index = 1
+        llama_select(mut app)
+        assert app.chat.job.take() is .Some(.Router(.Local { action: .Load("owner/two"), .. }))
+    }
+}
+
+test "llama.cpp separates public search, gated quantization, download consent, progress and cancel" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = llama_app(home.path())?
+        app.menu.index = 1
+        llama_select(mut app)
+        llama_filter(mut app, .Paste("fake query界"))
+        llama_filter(mut app, .Backspace)
+        assert app.chat.job.is_none()
+        llama_select(mut app)
+        assert app.chat.job.take() is .Some(.Router(.Search("fake query")))
+        let repo = ai.LlamaRepo { id: "owner/repo" }
+        assert llama_receive(mut app, .Ok(.Repos([move repo]))) is .Ok
+        llama_select(mut app)
+        assert app.chat.job.take() is .Some(.Router(.Details("owner/repo")))
+        let details = ai.LlamaDetails { id: "owner/repo", gated: true, quants: [ai.LlamaQuant { name: "Q4_K_M", size: 5242880 }] }
+        assert llama_receive(mut app, .Ok(.Details(move details))) is .Ok
+        assert app.menu.title.contains("Gated") && app.menu.labels[0].contains("5 MiB")
+        llama_select(mut app)
+        assert llama_confirming(app) && app.menu.title.contains("HF_TOKEN") && app.menu.index == 0
+        llama_back(mut app)
+        assert app.llama.page is .Quants && app.chat.job.is_none()
+        llama_select(mut app)
+        let confirmation = frame(mut app, 32, 6)
+        assert confirmation.contains("HF_TOKEN") && confirmation.contains("owner/repo:Q4_K_M") && confirmation.contains("5 MiB")
+        app.menu.index = 1
+        llama_select(mut app)
+        assert app.chat.job.take() is .Some(.Router(.Local { action: .Download { id: "owner/repo:Q4_K_M", size: 5242880 }, .. }))
+        let entry = ai.LlamaEntry { id: "owner/repo:Q4_K_M", status: "downloading", done: 4, total: 10 }
+        let progress = ai.LlamaCatalog { entries: [move entry] }
+        assert llama_receive(mut app, .Ok(.Catalog(progress.clone()))) is .Ok
+        assert app.menu.labels[2].contains("4/10 B") && app.local_models.is_empty()
+        llama_select(mut app)
+        assert app.chat.job.take() is .Some(.Router(.Local { action: .Refresh, .. }))
+        assert llama_receive(mut app, .Ok(.Catalog(move progress))) is .Ok
+        app.menu.index = 2
+        llama_select(mut app)
+        assert llama_confirming(app) && frame(mut app, 40, 8).contains("Cancel download")
+        app.menu.index = 1
+        llama_select(mut app)
+        assert app.chat.job.take() is .Some(.Router(.Local { action: .CancelDownload("owner/repo:Q4_K_M"), .. }))
+        assert llama_receive(mut app, .Ok(.Catalog(llama_fixture()?))) is .Ok
+        llama_back(mut app)
+        assert app.chat.screen is .Chat && app.local_models.len() == 2
+    }
+}
+
+test "router confirmation shows the entire model, quantization and size before enabling a download" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = llama_app(home.path())?
+        let id = "owner/a-long-repository-name-shared-by-several-local-models"
+        app.llama.details = ai.LlamaDetails { id: id.clone(), quants: [ai.LlamaQuant { name: "Q4_K_M", size: 5242880 }] }
+        llama_quants(mut app)
+        llama_select(mut app)
+        assert app.menu.labels == ["Back"]
+        let page = frame(mut app, 26, 10)
+        assert page.replace("\r\n", "").contains("$id:Q4_K_M") && page.contains("5 MiB") && page.contains("Download")
+        app.menu.index = 1
+        assert frame(mut app, 26, 6).contains("Resize to review")
+        assert app.menu.index == 0 && app.menu.labels == ["Back"]
+        app.menu.index = 1
+        llama_select(mut app)
+        assert app.llama.page is .Quants && app.chat.job.is_none()
+        for suffix in ["-one", "-two"] {
+            llama_confirm(mut app, .Unload("$id$suffix"))
+            let rendered = frame(mut app, 26, 6)
+            assert rendered.replace("\r\n", "").contains("$id$suffix") && rendered.contains("Unload")
+            assert frame(mut app, 0, 0).contains("Resize to review") && app.menu.labels == ["Back"]
+        }
+    }
+}
+
+test "llama.cpp rejects changed credentials before a mutation and before publishing delayed results" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = llama_app(home.path())?
+        app.menu.index = 2
+        llama_select(mut app)
+        assert frame(mut app, 60, 8).contains("Unload")
+        let config = Settings { provider: "llama.cpp" }
+        save_login(app.dir, config, ai.llama_credential("", "fake-other")?, .None, false)?
+        app.menu.index = 1
+        llama_select(mut app)
+        assert app.chat.screen is .Chat && app.chat.job.is_none() && app.local_models.is_empty()
+        llama_menu(mut app)
+        assert app.chat.job.take() is .Some(.Router(.Local { action: .List, .. }))
+        save_login(app.dir, config, ai.llama_credential("", "fake-new")?, .None, false)?
+        assert llama_receive(mut app, .Ok(.Catalog(llama_fixture()?))) is .StorageError
+        assert app.local_binding.is_none() && app.local_models.is_empty() && app.binding == .Some(identity(fake_key()))
+    }
+}

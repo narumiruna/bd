@@ -46,7 +46,14 @@ test "Anthropic Messages selects parallel and disabled tools and budget thinking
     assert messages.index(2)?.field("content")?.index(1)?.field("tool_use_id")?.as_str()? == "other"
     assert !document(parallel)?.field("tool_choice")?.field("disable_parallel_tool_use")?.as_bool()?
     assert document(parallel)?.field("thinking")?.field("budget_tokens")?.as_u64()? == 8192
-    let disabled = anthropic_body(model, [], functions(), .None, .Disabled)?
+    let plain = anthropic_body(model, [], [], .None, .Single)?
+    assert document(plain)?.opt_field("thinking")?.is_none()
+    let minimal = anthropic_body(model, [], [], .Some(.Minimal), .Single)?
+    assert document(minimal)?.field("thinking")?.field("budget_tokens")?.as_u64()? == 1024
+    let adaptive = provider("anthropic")?.model("claude-opus-5-5")?
+    let max = anthropic_body(adaptive, [], [], .Some(.Max), .Single)?
+    assert document(max)?.field("output_config")?.field("effort")?.as_str()? == "max"
+    let disabled = anthropic_body(model, [], functions(), .Some(.Off), .Disabled)?
     assert document(disabled)?.field("tool_choice")?.field("type")?.as_str()? == "none"
     assert document(disabled)?.field("thinking")?.field("type")?.as_str()? == "disabled"
 }
@@ -55,7 +62,7 @@ priv fn anthropic_feed(mut s: Stream, data: str) fails { Error } {
     anthropic_event(mut s, "", data) catch { std.json.Bad { .. } => fail .InvalidResponse, _ => ? }
 }
 
-priv const ANTHROPIC_START: str = r#"{"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":12,"output_tokens":1,"cache_read_input_tokens":4,"cache_creation_input_tokens":2}}}"#
+priv const ANTHROPIC_START: str = r#"{"type":"message_start","message":{"role":"assistant","model":"claude-fallback","usage":{"input_tokens":12,"output_tokens":1,"cache_read_input_tokens":4,"cache_creation_input_tokens":2}}}"#
 priv const ANTHROPIC_CALL: str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"read","input":{}}}"#
 priv const ANTHROPIC_CLOSE: str = r#"{"type":"content_block_stop","index":0}"#
 priv const ANTHROPIC_DELTA: str = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":null,"output_tokens":9}}"#
@@ -74,10 +81,31 @@ test "Anthropic Messages joins tool fragments and cumulative usage only at messa
     anthropic_feed(mut s, ANTHROPIC_STOP)?
     let result = s.result ?? fail Error.InvalidResponse
     assert result.calls == [read_call()]
+    assert result.response_model == .Reported("claude-fallback")
     assert result.usage == .Some(Usage {
-        input_tokens: 18, output_tokens: 9, total_tokens: .Some(27), input_tokens_details: .Some(InputDetails { cached_tokens: .Some(4) })
+        input_tokens: 18, output_tokens: 9, total_tokens: .Some(27)
+        input_tokens_details: .Some(InputDetails { cached_tokens: .Some(4), cache_write_tokens: .Some(2) })
     })
     assert (try anthropic_feed(mut s, ANTHROPIC_CALL)) is .Err(.InvalidResponse)
+}
+
+test "Anthropic distinguishes missing usage counts from zero across messages" {
+    for input in [false, true] {
+        for output in [false, true] {
+            let s = Stream {}
+            let first = if input { r#"{"input_tokens":0,"output_tokens":1}"# } else { r#"{"output_tokens":1}"# }
+            let last = if output { r#"{"output_tokens":0}"# } else { "{}" }
+            anthropic_feed(mut s, "{\"type\":\"message_start\",\"message\":{\"usage\":$first}}")?
+            anthropic_feed(mut s, ANTHROPIC_CALL)?
+            anthropic_feed(mut s, ANTHROPIC_CLOSE)?
+            anthropic_feed(mut s, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":$last}")?
+            anthropic_feed(mut s, ANTHROPIC_STOP)?
+            let result = s.result ?? fail Error.InvalidResponse
+            if input && output {
+                assert result.usage == .Some(Usage { input_tokens: 0, output_tokens: 0, total_tokens: .Some(0) })
+            } else { assert result.usage.is_none() }
+        }
+    }
 }
 
 test "Anthropic Messages retains empty and prefilled tool inputs" {
@@ -106,7 +134,7 @@ test "Anthropic Messages previews text but not thinking" {
     ] { anthropic_feed(mut s, data)? }
     assert s.preview == "Hi!" && s.result.is_none()
     anthropic_feed(mut s, ANTHROPIC_STOP)?
-    assert s.result is .Some(result) && result.text == "Hi!" && result.calls.is_empty()
+    assert s.result is .Some(result) && result.text == "Hi!" && result.calls.is_empty() && result.usage.is_none()
 }
 
 test "Anthropic Messages rejects incomplete and unauthorized tool calls and provider stops" {

@@ -16,7 +16,7 @@ priv fn model_tools(app: App, model: ai.Model) -> (Vec<ai.Tool>, McpSnapshot) {
 
 priv fn available_tools(app: App) -> Vec<ai.Tool> {
     if app.chat.id == MAIN_ID && mcp_enabled(app.mcp) && (try settings_provider(app.settings)) is .Ok(provider) &&
-        (try provider.model(app.settings.model)) is .Ok(model) {
+        (try selected_model(app, provider, app.settings.model, app.binding)) is .Ok(model) {
         let (offered, _) = model_tools(app, model)
         return move offered
     }
@@ -96,7 +96,9 @@ priv fn communicate(mut app: App, call: ai.Call) -> ToolResult {
             .Err(reason) => return message_error(reason)
         }
         for peer in app.peers {
-            if targets.contains(peer.id) && peer.paused { return message_error("${peer.name} stopped. Wait for the user to restart them.") }
+            if !targets.contains(peer.id) { continue }
+            if peer.parked_binding.is_none() { return message_error("${peer.name} has no active login.") }
+            if peer.paused { return message_error("${peer.name} stopped. Wait for the user to restart them.") }
         }
     }
     let count = if spawn { 1 } else { targets.len() }
@@ -149,6 +151,12 @@ priv fn addressed(mut app: App, text: str, follow: bool) -> bool needs { std.sys
     if body.is_empty() || skill_credentials(body) {
         line(mut app, "  ! ", if body.is_empty() { "Enter a message after @$name." } else { CREDENTIAL_WARNING })
         return true
+    }
+    for peer in app.peers {
+        if (all || target == .Some(peer.id)) && peer.parked_binding.is_none() {
+            line(mut app, "  ! ", "Not sent. Select a model in ${peer.name} first.")
+            return true
+        }
     }
     if all || target == .Some(app.chat.id) {
         submit_content(mut app, body, body.clone(), follow, .Addressed)

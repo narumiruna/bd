@@ -26,12 +26,15 @@ priv fn Stdio.cancel(mut pipe: Stdio, id: i64) {
     let _ = pipe.child.write_some(note) ?? return
 }
 
-priv fn stdio_close(move pipe: Stdio, subscription: i64) needs { std.sys.Clock, std.sys.Process } {
-    pipe.cancel(subscription)
+priv fn stdio_close(move pipe: Stdio, subscription: i64, limit: u64 = std.u64.MAX) needs { std.sys.Clock, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    let deadline = std.num.min(limit, now.saturating_add(50_000_000))
+    if now < deadline { pipe.cancel(subscription) }
     pipe.child.close_stdin()
     for _ in 0..50 {
-        if (pipe.child.try_wait() ?? break).is_some() { break }
-        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        let left = deadline.saturating_sub(std.sys.Clock.now())
+        if left == 0 || (pipe.child.try_wait() ?? break).is_some() { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(left, 1_000_000).to_i64() })
     }
     pipe.child.abort()
 }

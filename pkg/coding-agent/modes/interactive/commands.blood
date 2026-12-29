@@ -49,6 +49,9 @@ priv fn local_command(text: str) -> bool {
 priv fn blocked_command(app: App, text: str) -> bool {
     if literal_input(app) || !local_command(text) || agent_command(text) { return false }
     if chat_busy(app.chat) { return true }
+    let name = std.text.lower(text[..command_end(text)])
+    if name == "/login" || name == "/logout" || name == "/model" || name == "/thinking" ||
+        name == "/scoped-models" || name == "/session" { return false }
     peers_busy(app) && text != "/help" && text != "/new" && text != "/compact" && text != "/resume" &&
         text != "/tree" && text != "/fork" && text != "/exit"
 }
@@ -79,7 +82,7 @@ priv fn request_exit(mut app: App) {
     if app.chat.notice.is_empty() { app.lifecycle = .Quit }
 }
 
-priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if text.is_empty() { return }
     if mcp_redirect_response(text) { return line(mut app, "  ! ", MCP_REDIRECT_WARNING) }
     if agent_command(text) { return manage_agents(mut app, text) }
@@ -91,7 +94,18 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
     }
     let manual = text.starts_with(SKILL_PREFIX)
     if text.starts_with("/") && !manual {
-        match text {
+        let end = command_end(text)
+        let name = std.text.lower(text[..end])
+        let arg = text[end..].trim()
+        if skill_credentials(arg) { return line(mut app, "  ! ", CREDENTIAL_WARNING) }
+        if name == "/login" {
+            if arg.is_empty() { return login_menu(mut app) }
+            return account_menu(mut app, .Both, arg)
+        }
+        if name == "/model" { return select_model(mut app, arg) }
+        if name == "/thinking" { return thinking_command(mut app, arg) }
+        if !arg.is_empty() { return line(mut app, "  ! ", "Unexpected argument. Type / to browse commands.") }
+        match name {
             "/exit" => request_exit(mut app)
             "/help" => show_help(mut app)
             "/compact" => manual_compact(mut app)
@@ -109,9 +123,10 @@ priv fn submit(mut app: App, text: str, follow: bool) needs { std.sys.Fs, std.sy
             "/reload" => request_reload(mut app)
             "/trust" => trust_menu(mut app, true)
             "/mcp" => mcp_menu(mut app)
-            "/login" => login_menu(mut app)
-            "/model" => model_menu(mut app)
-            "/thinking" => thinking_menu(mut app)
+            "/logout" => account_menu(mut app, .Logout)
+            "/scoped-models" => scoped_models_menu(mut app)
+            "/session" => session_info(mut app)
+            "/llama" => llama_menu(mut app)
             "/settings" => settings_menu(mut app)
             _ => line(mut app, "  ! ", "Commands: type / to browse or /help for shortcuts. Use /exit to quit.")
         }
@@ -175,7 +190,9 @@ priv fn submit_content(mut app: App, text: str, move content: str, follow: bool,
 priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     app.chat.transcript.follow()
     let screen = app.chat.screen
-    if screen is .Models && app.menu.labels.is_empty() { return }
+    if picker_screen(screen) { return picker_select(mut app, false) }
+    if screen is .Providers | .Logout { return begin_login(mut app, app.menu.index) }
+    if screen is .Llama { return llama_select(mut app) }
     app.chat.screen = .Chat
     let index = app.menu.index
     match screen {
@@ -185,14 +202,10 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
         .TrustSkills => select_trust(mut app, index)
         .Resumes => resume_chat(mut app, index)
         .Tree | .Fork => select_branch(mut app, screen, index)
-        .Login => begin_login(mut app, index)
-        .Models => {
-            let id = app.menu.labels[index].clone()
-            select_model(mut app, id)
-        }
-        .Thinking => select_thinking(mut app, index)
+        .Login => account_menu(mut app, if index == 0 { .Account } else { .Key })
         .Settings => {
-            if index + 1 == app.menu.labels.len() { debug_menu(mut app) }
+            if index + 1 == app.menu.labels.len() { model_defaults_menu(mut app) }
+            else if index + 2 == app.menu.labels.len() { debug_menu(mut app) }
             else if index == (if app.binding.is_none() { 1 } else { 5 }) { approval_menu(mut app) }
             else if index == 2 {
                 let labels: Vec<str> = ["Off"]
@@ -201,7 +214,7 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
             }
             else if index == 3 { mermaid_menu(mut app) }
             else if index == 4 { latex_menu(mut app) }
-            else if app.binding.is_none() || index == 1 { login_menu(mut app) }
+            else if index == (if app.binding.is_none() { 0 } else { 1 }) { login_menu(mut app) }
             else { model_menu(mut app) }
         }
         .Threshold => {
@@ -257,12 +270,21 @@ priv fn reset_recall(mut app: App) {
 // Escape closes the innermost UI first; clearing chat never aborts a job.
 priv fn stops_work(app: App, key: tui.Key) -> bool {
     if key is .Eof { return true }
-    if !app.chat.working.is_empty() && !app.chat.session.busy() { return key is .Interrupt }
+    if modal_job(app.chat) { return key is .Interrupt }
     chat_busy(app.chat) && app.chat.screen is .Chat && key is .Escape &&
         !suggesting(app) && !app.file_menu && app.chat.editing_follow.is_none()
 }
 
-priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+priv fn cancel_provider_job(mut app: App) {
+    app.chat.job = .None
+    app.chat.working = ""
+    app.login = .None
+    app.accounts = Accounts {}
+    app.llama = Router {}
+    app.chat.notice = "Cancelled. Already completed actions are not undone."
+}
+
+priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let prompt = prompt_text(app.chat.editor.text)
     if prompt.is_empty() { return }
     let queued = follow || app.chat.editing_follow == .Some(true)
@@ -309,6 +331,31 @@ priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Clock,
     }
 }
 
+priv fn model_shortcut(mut app: App, action: str) needs { std.sys.Fs } {
+    if picker_screen(app.chat.screen) && action == "Ctrl+S" { return picker_select(mut app, true) }
+    if app.chat.screen is .ScopedModels {
+        match action {
+            "Ctrl+A" => scope_action(mut app, .EnableAll)
+            "Ctrl+X" => scope_action(mut app, .ClearAll)
+            "Ctrl+P" => scope_action(mut app, .Provider)
+            "Alt+Up" => scope_action(mut app, .Up)
+            "Alt+Down" => scope_action(mut app, .Down)
+            _ => {}
+        }
+        return
+    }
+    if !use_chat_keys(app) || app.chat.editing_follow.is_some() { return }
+    if choice_blocked(app.chat) { app.chat.notice = BUSY_COMMAND.clone(); return }
+    dismiss_completion(mut app)
+    match action {
+        "select_model" => model_menu(mut app)
+        "cycle_model" => cycle_model(mut app, false)
+        "cycle_model_back" => cycle_model(mut app, true)
+        "cycle_thinking" => cycle_thinking(mut app)
+        _ => {}
+    }
+}
+
 priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if key is .AltDigit(_) || key is .Click { .. } {
         if use_chat_keys(app) && tab_target(app, key) is .Some(id) { focus_agent(mut app, id) }
@@ -334,6 +381,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     }
     if app.chat.screen is .Help { return help_key(mut app, key) }
     if app.chat.screen is .Resumes && resume_key(mut app, key) { return }
+    if key is .Shortcut(action) { return model_shortcut(mut app, action) }
     if (app.chat.screen is .Tree | .Fork) && branch_filter(mut app, key) { return }
     if key is .ToggleTools {
         if app.chat.screen is .Chat { app.chat.transcript.toggle_tools() }
@@ -366,15 +414,20 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         return
     }
     if stops_work(app, key) {
+        if key is .Interrupt { return cancel_provider_job(mut app) }
         withdraw(mut app)
         stop(mut app, "Stopped. Already completed actions are not undone.", .Cancelled)
         app.login = .None
         return
     }
-    if !app.chat.working.is_empty() && !app.chat.session.busy() { return }
+    if modal_job(app.chat) { return }
     if key is .Escape || key is .Interrupt {
         if app.chat.screen != .Chat {
-            if app.chat.screen is .ApiKey || app.chat.screen is .Callback { let _ = app.chat.editor.take() }
+            let screen = app.chat.screen
+            if account_screen(screen) { return account_back(mut app, screen) }
+            if screen is .ModelThinking { return show_models(mut app, .ModelDefaults) }
+            if screen is .Llama { return llama_back(mut app) }
+            if picker_screen(screen) { app.picker = ModelPicker {} }
             if app.chat.screen is .ConfirmRecovery { app.chat.compact.proposal = .None }
             if app.chat.screen is .Resumes { app.resumes = .None }
             if app.chat.screen is .Tree | .Fork { app.branches = .None }
@@ -395,7 +448,12 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     }
     if !editing(app) {
         if key is .Enter { select(mut app) }
-        else if app.chat.screen is .Models && (key is .Text(_) || key is .Backspace) { filter_models(mut app, key) }
+        else if key is .Text(_) | .Paste(_) | .Backspace | .KillStart {
+            if app.chat.screen is .Models | .ScopedModels | .ModelDefaults { filter_models(mut app, key) }
+            else if app.chat.screen is .Providers | .Logout { filter_accounts(mut app, key) }
+            else if app.chat.screen is .Llama { llama_filter(mut app, key) }
+            else { app.menu.apply(key) }
+        }
         else if app.chat.screen is .Drafts && key is .Delete {
             let index = app.menu.index
             discard_draft(mut app, index)
