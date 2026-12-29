@@ -1,0 +1,82 @@
+namespace blood_script
+
+priv extern service Bridge {
+    fn source(mut code: [u8]) -> i32 = "bd_source_v1"
+    fn call(request: [u8], mut reply: [u8]) -> i32 = "bd_call_v1"
+    fn result(status: i32, output: [u8]) = "bd_result_v1"
+}
+
+@derive(std.Json)
+priv struct Reply { id: u64, status: str, output: str, truncated: bool }
+
+priv fn signatures() -> Vec<codemode.Tool> {
+    let tools: Vec<codemode.Tool> = []
+    for name in ["read", "write", "edit", "bash"] {
+        tools.push(codemode.Tool { name: name.clone(), input: .Object, output: .Str })
+    }
+    tools.push(codemode.Tool { name: "list_namespaces", input: .None, output: .Object })
+    for name in ["list_tools", "search_tools", "describe_tool", "call_tool"] {
+        tools.push(codemode.Tool { name: name.clone(), input: .Object, output: .Object })
+    }
+    move tools
+}
+
+priv fn exchange(call: codemode.Call) -> Reply needs { Bridge } fails { codemode.Fault } {
+    let args = match call.arg {
+        .None => "{}"
+        .Json(text) => text.clone()
+        _ => fail codemode.Fault { code: "argument_type" }
+    }
+    let request = "{\"op\":\"call\",\"id\":${call.id},\"name\":${std.json.encode(call.name)},\"args\":$args}"
+    let buffer = Vec.filled<u8>(327680, 0)
+    let n = Bridge.call(request, mut buffer.items.slice_mut(0, buffer.len()))
+    if n <= 0 || n.to_u64() > buffer.len() { fail codemode.Fault { code: "reply" } }
+    let reply = std.json.decode_bytes<Reply>(buffer.view_of()[..n.to_u64()]) ?? fail codemode.Fault { code: "reply" }
+    if reply.id != call.id { fail codemode.Fault { code: "stale_reply" } }
+    move reply
+}
+
+priv fn interpret(code: str) needs { Bridge } fails { codemode.Fault } {
+    let program = codemode.compile(code, signatures())?
+    let (run, event) = codemode.start(move program, codemode.Limits { calls: 32 })
+    let skipped = false
+    let issued = 0u64
+    loop {
+        match move event {
+            .Waiting(calls) => {
+                if calls.len() != 1 || run.pending_ids().len() != 1 { fail codemode.Fault { code: "await_one_tool" } }
+                let reply = exchange(calls[0])?
+                issued += 1
+                skipped = reply.status == "skipped"
+                let result: codemode.Reply = if reply.status != "ok" || reply.truncated {
+                    .Error
+                } else if run.reply_kind(reply.id)? == .Str {
+                    if reply.output.len() > codemode.MAX_STRING { fail codemode.Fault { code: "string_limit" } }
+                    .Ok(.Text(move reply.output))
+                } else { .Ok(.Json(move reply.output)) }
+                event = run.resume(reply.id, move result)?
+            }
+            .Done(.Text(text)) => {
+                if issued != run.call_id() { fail codemode.Fault { code: "await_one_tool" } }
+                Bridge.result(2, text)
+                return
+            }
+            .Failed(reason) => {
+                if reason == "tool_error" && skipped { Bridge.result(4, ""); return }
+                Bridge.result(3, reason)
+                return
+            }
+            _ => fail codemode.Fault { code: "expected_string" }
+        }
+    }
+}
+
+pub fn main() {
+    provide { Bridge } {
+        let source = Vec.filled<u8>(codemode.MAX_SOURCE, 0)
+        let n = Bridge.source(mut source.items.slice_mut(0, source.len()))
+        if n <= 0 || n.to_u64() > source.len() { return }
+        let code = std.text.from_utf8_slice(source.view_of()[..n.to_u64()]) ?? return
+        interpret(code) catch { codemode.Fault { code: reason, at } => Bridge.result(3, "$reason at byte $at") }
+    }
+}

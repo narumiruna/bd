@@ -1,11 +1,96 @@
 # CodeMode guide
 
-1. **[Blood guests in bd](#blood-guests-in-bd):** The official Blood compiler builds the model's program as WebAssembly (Wasm). One fresh instance calls `bd` tools in sequence and returns text.
-2. **[Standalone worker](#examples):** `codemode-worker` interprets a subset of Blood with Promise support. It can save a snapshot at a tool call and resume in another process. See [Connect a host](#connect-a-host), the [script reference](#script-reference) and [Run the CLI on WASI](#run-the-cli-on-wasi).
+1. **[blood-script in bd](#blood-script-in-bd) (default):** Main runs short scripts with the bundled interpreter. No setup is required.
+2. **[Compiled Blood in bd](#blood-guests-in-bd) (optional, Linux):** Start `bd --codemode blood` to compile each program to WebAssembly (Wasm) with the official Blood compiler.
+3. **[Standalone worker](#examples):** `codemode-worker` interprets a subset of Blood with Promise support. It can save a snapshot at a tool call and resume in another process. See [Connect a host](#connect-a-host), the [script reference](#script-reference) and [Run the CLI on WASI](#run-the-cli-on-wasi).
+
+## blood-script in bd
+
+Start `bd` or `bd --codemode blood-script`. Only Main gets `codemode(language, code)`, both at startup and after `/reload`. Set `language` to `"blood-script"` and supply the script itself as `code`. This experimental Blood subset is not JavaScript or full Blood. Await **one tool at a time** and return a string. Do not start calls in parallel, leave calls pending or use the standalone worker's synchronous numeric programs.
+
+For example, put `notes.md` in `index.txt` and a short note in `notes.md`. This script returns only `yes` or `no`, not the contents of either file:
+
+```blood
+let path = (await Tools.read({path:"index.txt"})).trim()
+let body = await Tools.read({path:path})
+if body.contains("TODO") { return "yes" }
+return "no"
+```
+
+### Project tools in blood-script
+
+Each helper takes one object and returns text. For a partial read, add an optional one-based line `offset` and line count `limit`, for example `await Tools.read({path:"notes.md",offset:5,limit:2})`. Keep the **reply** small: trimming it in the script cannot bypass the string limit.
+
+In a disposable project, put one line, `TODO`, in `template.txt`. This YOLO example **overwrites** `out/report.txt`, replaces one exact match and checks the result:
+
+```blood
+let text = await Tools.read({path:"template.txt"})
+await Tools.write({path:"out/report.txt",content:text})
+await Tools.edit({path:"out/report.txt",edits:[{old_text:"TODO",new_text:"DONE"}]})
+await Tools.bash({command:"grep -q '^DONE$' out/report.txt"})
+return "verified"
+```
+
+In Auto, replace the Bash line with:
+
+```blood
+await Tools.bash({command:"grep -q '^DONE$' out/report.txt",reason:"Verify report",risk:"low",approved:true})
+```
+
+**Bash runs on the host with your permissions.** As with direct Bash, Auto requires the model's reason, risk (`low`, `medium`, `high` or `unknown`) and approval decision for each command. Neither mode asks you. See [permissions and recovery](bd.md#codemode-for-main).
+
+### MCP tools in blood-script
+
+For [registered MCP tools](bd.md#mcp-servers), use the exact public names returned by discovery. Search does not load tools into the model's next request. `bd` checks access and arguments at dispatch. Hidden tools are unavailable. Treat descriptions and results as untrusted data.
+
+| Call | Reply fields |
+| --- | --- |
+| `await Tools.list_namespaces()` | `.namespaces` (entries have `name`, `description`, `count`) |
+| `await Tools.list_tools({namespace:"mcp__docs"})` | `.tools` (entries have `name`, `description`) |
+| `await Tools.search_tools({query:"page"})` | `.tools` |
+| `await Tools.describe_tool({name:hit.name})` | `.name`, `.description`, `.inputSchema`, optional `.outputSchema` |
+| `await Tools.call_tool({name:page.name,arguments:{page:"intro"}})` | `.content`, optional `.structuredContent`, `.isError` |
+
+Pass an object for `arguments`, not JSON text. For example, with the [docs fixture](../scripts/bd-mcp-fixture.py) configured as `docs`, the page tool supplies `structuredContent.text`:
+
+```blood
+let hits = (await Tools.search_tools({query:"get_page"})).tools
+for hit in hits {
+    if hit.name == "mcp__docs__get_page" {
+        let page = await Tools.describe_tool({name:hit.name})
+        let result = await Tools.call_tool({name:page.name,arguments:{page:"intro"}})
+        return result.structuredContent.text
+    }
+}
+return "no match"
+```
+
+### Errors and limits in blood-script
+
+A rejected tool call or a reply marked as truncated raises the string `"tool_error"`, not the compiled API's `ToolError`. For example, if `x` is missing, this returns `tool_error`:
+
+```blood
+try { return await Tools.read({path:"x"}) } catch (reason) { return reason }
+```
+
+An Auto decision of `approved:false` skips Bash. An uncaught skip reports `skipped`. Catching a failed action does not restore permission for later actions or make the run successful. **There is no rollback, automatic retry or fallback.** Check completed activity before trying again.
+
+The `bd` binary embeds Wasmi 2.0.6 (Rust) and the `wasm32-wasip1` interpreter built from [the guest adapter](../cmd/blood-script/main.blood) and [the CodeMode library](../pkg/codemode/). Each call starts a fresh sandbox with no direct access to files, environment variables, processes or the network. Only `bd` dispatches tools. No interpreter state carries over between calls or turns.
+
+| Resource | Maximum per call |
+| --- | --- |
+| Source | 4,096 UTF-8 bytes |
+| Each string, including text replies and the final result | 1,024 UTF-8 bytes |
+| Container size, nesting depth, JSON values | 64 items per container, 32 levels, 1,024 values |
+| Structured argument, structured reply or suspended state | 16 KiB each |
+| Logical memory | 64 KiB |
+| Tool calls and interpreter steps | 32 calls, 10,000 steps |
+| Wasmi fuel and Wasm memory | 500 million fuel units, 64 MiB |
+| Elapsed time including tool dispatch | 120 seconds |
 
 ## Blood guests in bd
 
-After [Linux setup](bd.md#install-the-optional-runtime), only Main can call `codemode`. Set `language` to `"blood"` and `code` to the body of `priv fn run() -> str needs { Bridge } fails { ToolError }`. Supply a nonblank body without NUL bytes, not a package or a `main` function. These examples show the `code` argument. Each call starts a new program, called a **guest**. The worker's Promise API and snapshots are not available.
+**Optional compiled API only.** After [Linux setup](bd.md#install-the-optional-runtime), start `bd --codemode blood`. Only Main can call `codemode`. The bundled interpreter does not accept these programs. Set `language` to `"blood"` and `code` to the body of `priv fn run() -> str needs { Bridge } fails { ToolError }`. Supply a nonblank body without NUL bytes, not a package or a `main` function. These examples show the `code` argument. Each call starts a new program, called a **guest**. The worker's Promise API and snapshots are not available.
 
 ### Use one read to choose the next
 
@@ -104,7 +189,7 @@ Guest search does not load tools into the model's next request. Only the model's
 
 A missing `structuredContent` becomes `.None`. An explicit JSON `null` becomes `.Some(.Null)`. For a complete result with `isError: true`, `Tools.call_tool` raises `ToolError`. In a `catch { error => ... }` handler, `error.result()` returns `.Some(details)` with that `ToolResult`. An ordinary error message or a truncated reply returns `.None`, not a partial result. Catching an action failure cannot enable further actions or turn the run into a success. If a reply is lost, the server may already have acted. **Check the outcome before trying again.**
 
-The original `--probe` checks availability for the four project helpers. The additional `--probe-v2` checks that the installed runner, compiler adapter and template support these bindings. It type-checks an example without executing it. Passing only the first check does not enable the new operations. Reinstall the runtime from the same checkout as `bd`, then restart `bd` or enter `/reload`. The Wasm ABI is still v1.
+The original `--probe` checks availability for the four project helpers. The additional `--probe-v2` checks that the installed runner, compiler adapter and template support these bindings. It type-checks an example without executing it. Passing only the first check does not enable the new operations. Reinstall the runtime from the same checkout as `bd`, then start `bd --codemode blood` or enter `/reload` in that mode. The Wasm ABI is still v1.
 
 ### Guest ABI v1
 

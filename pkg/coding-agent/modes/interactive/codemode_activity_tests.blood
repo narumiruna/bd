@@ -1,8 +1,27 @@
 namespace coding_agent
 
+test "CodeMode defaults to the interpreter and selects only the requested dialect" {
+    assert options([]) is .Some(o) && o.dialect == .Script
+    assert options(["--no-mcp", "--codemode", "blood-script"]) is .Some(o) && o.dialect == .Script && o.no_mcp
+    assert options(["--codemode", "blood", "-p", "go"]) is .Some(o) && o.dialect == .Blood && o.prompt == "go"
+    assert options(["--codemode"]).is_none() && options(["--codemode", "js"]).is_none()
+    assert options(["--codemode", "blood", "--codemode", "blood-script"]).is_none()
+    let app = sample_app()
+    app.codemode = true
+    let script = example_guest("return \"answer\"", "blood-script")
+    let compiled = example_guest("return \"answer\"")
+    for dialect in [codemode.host.Dialect.Script, .Blood] {
+        app.dialect = dialect
+        let offered = available_tools(app)
+        assert (try ai.validate_call(offered, script)).is_ok() == (dialect == .Script)
+        assert (try ai.validate_call(offered, compiled)).is_ok() == (dialect == .Blood)
+        assert offered.filter { tool => tool.name == "read" || tool.name == "edit" || tool.name == "write" || tool.name == "bash" }.len() == 4
+    }
+}
+
 test "only a supported Main advertises and schedules CodeMode" {
     let app = sample_app()
-    let call = example_guest("return Tools.read(\"f\")?")
+    let call = example_guest(r#"return await Tools.read({path:"f"})"#, "blood-script")
     let base = ai.tool_tokens(available_tools(app))
     assert (try ai.validate_call(available_tools(app), call)).is_err()
     assert !app.skills.prompt().contains("codemode")
@@ -18,7 +37,7 @@ test "only a supported Main advertises and schedules CodeMode" {
     app.chat.id = 2
     assert (try ai.validate_call(available_tools(app), call)).is_err()
     assert !app.skills.teammate_prompt().contains("codemode")
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
         std.r#test.with_temp_dir("bd-guest-role") { root =>
             let project = std.sys.Fs.open(root, .Read)?
             defer std.sys.Fs.close_quiet(move project)
@@ -35,7 +54,7 @@ test "only a supported Main advertises and schedules CodeMode" {
                 defer worker.cancel()
                 for (enabled, read_only) in [(false, false), (true, true)] {
                     let job = Job.Tool { call: call.clone(), approval: .Auto }
-                    assert lane.start.try_send(Batch { jobs: [move job], grants: [], read_only, codemode: enabled }).is_ok()
+                    assert lane.start.try_send(Batch { jobs: [move job], grants: [], read_only, codemode: if enabled { .Some(.Script) } else { .None } }).is_ok()
                     assert lane.finish.try_send(true).is_ok()
                     assert lane.joined.recv()?.jobs.len() == 1
                     assert lane.replies.try_recv() is .Ok(item) && item.reply is .Tool(result) &&
@@ -44,6 +63,27 @@ test "only a supported Main advertises and schedules CodeMode" {
                 }
             }
         }?
+    }
+}
+
+test "live and resumed CodeMode labels use the recorded dialect, not the current selection" {
+    provide { std.sys.MemFs } {
+        for (language, selected) in [("blood-script", codemode.host.Dialect.Blood), ("blood", .Script)] {
+            let call = example_guest("return \"private\"", language)
+            let label = "CodeMode   $language"
+            assert activity(call, .Auto).literal == label
+            let app = sample_app()
+            app.dialect = selected
+            let session = agent.Session.new("test")
+            session.history.push(.Call(move call))
+            session.history.push(.Output { call_id: "guest", output: "ok" })
+            install_chat(mut app, Playback { session, saved: 0, recovery: Recovery {} }, Journal {})?
+            assert app.chat.transcript.contains(label) && !app.chat.transcript.contains("private")
+            assert app.chat.transcript.contains("blood-script") == (language == "blood-script")
+        }
+        for invalid in [example_guest("return 1", "unknown"), example_guest("", "blood-script")] {
+            assert activity(invalid, .Yolo).literal == "CodeMode"
+        }
     }
 }
 

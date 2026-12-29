@@ -13,7 +13,7 @@ For a usage question, explain the relevant actions without starting a terminal.
 
 1. If `bd_debug` is missing, ask the user to run `/reload` in Pi from the trusted repository root.
    For Linux prerequisites, see `docs/development.md` under “Debug the bd terminal from Pi”.
-2. If `bin/bd` is missing or bd has changed, run `blood build bd.main -o bin/bd` from the repository root.
+2. If `bin/bd` is missing or bd has changed, run `bash scripts/build-bd.sh` from the repository root.
    Stop any old test terminal before starting the rebuilt binary.
 3. Call `bd_debug` with `start`, then run one action at a time in the same terminal.
    The real binary runs offline with an empty project, a temporary home and a dummy login, not in the user's existing session.
@@ -71,7 +71,8 @@ Each line is a separate `bd_debug` call, not a shell command.
 {"action":"log"}
 {"action":"send","text":"/new","keys":["Enter"]}
 {"action":"resize","cols":80,"rows":12}
-{"action":"send","text":"/resume","keys":["Enter","Tab"],"waitFor":"→ 你好 👩‍💻 test"}
+{"action":"send","text":"/resume","keys":["Enter"],"waitFor":"Type to filter"}
+{"action":"send","keys":["Tab"],"waitFor":"→ 你好 👩‍💻 test"}
 {"action":"stop"}
 ```
 

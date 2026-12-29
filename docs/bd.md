@@ -1,6 +1,6 @@
 # bd terminal coding agent
 
-`bd` works in the directory where you start it. See [Quick start](../README.md#quick-start) for the runtime requirements and the installer for Linux x86-64 and Apple silicon Macs. The Linux [CodeMode runtime](#codemode-for-main) is optional.
+`bd` works in the directory where you start it. See [Quick start](../README.md#quick-start) for the runtime requirements and the installer for Linux x86-64 and Apple silicon Macs. [CodeMode for Main](#codemode-for-main) is built in.
 
 **Before you start:** `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Read [What bd can access](#what-bd-can-access) before you sign in.
 
@@ -8,7 +8,7 @@ To compile `bd`, install the [build prerequisites](../README.md#build-from-sourc
 
 ```sh
 blood pkg fetch
-blood build bd.main -o bin/bd
+bash scripts/build-bd.sh
 ./bin/bd
 ```
 
@@ -415,14 +415,14 @@ A project entry with its own transport replaces the personal entry of the same n
 
 | Exposure | How Main gets the tool | Example above |
 |---|---|---|
-| `codemode` (default) | Discover it in a [Blood guest](codemode.md#discover-and-call-registered-tools). No initial declaration. | `search` |
+| `codemode` (default) | Discover it in a [CodeMode script](codemode.md#mcp-tools-in-blood-script). No initial declaration. | `search` |
 | `deferred` | Use `tool_search` to load matching declarations for the **next** model request. | `get_page` |
 | `direct` | Include the declaration as soon as it is ready. | `get_index` |
 | `hidden` | Exclude it from discovery, declarations and calls. | `delete_page` |
 
 For each original tool name, an exact match wins, then the first matching `*` pattern in file order, then the server's `exposure`. Use the public name that `bd` reports, such as `mcp__docs__get_page`. Long names and names with special characters can have a hash suffix.
 
-The first request waits up to **10 seconds total** for servers with direct tools or direct overrides. The timer starts when discovery begins, after any project skill review. Other servers load in the background. A registered deferred tool enables `tool_search`. Both search and an updated CodeMode guest can find non-hidden tools, including those in the other indirect mode. Model search selects up to eight matches. Guest search never loads declarations. Without a compatible runner, use `direct` or `deferred`. `bd` never promotes a tool automatically.
+The first request waits up to **10 seconds total** for servers with direct tools or direct overrides. The timer starts when discovery begins, after any project skill review. Other servers load in the background. A registered deferred tool enables `tool_search`. Both search and CodeMode can find non-hidden tools, including those in the other indirect mode. Model search selects up to eight matches. CodeMode search never loads declarations. If you select an older compiled runner without MCP support, use `direct` or `deferred`. `bd` never promotes a tool automatically.
 
 To leave room for conversation, `bd` adds MCP declarations only while the estimated total for all tools fits within half the model's context window or 262,144 tokens, whichever is smaller. `bd` also limits each request to 128 declarations, including built-in tools and `tool_search`. Direct tools have priority, followed by saved selections in loading order. `tool_search` reports when matches do not fit. Switching models or resuming a branch applies the budget again. This limit does not restrict guest discovery. Main's context meter accounts for tools added or removed by discovery, search and access checks.
 
@@ -452,19 +452,32 @@ Calls run one at a time, apart from project tool groups. A tool error stops late
 
 ## CodeMode for Main
 
-With the optional Linux runtime, Main can call `codemode(language, code)` to run a short Blood program. For example, ask Main to read a filename from `index.txt`, read that file and return only `yes` or `no` depending on whether it contains `TODO`. The second read uses the first result without another model request. See the [Blood examples and limits](codemode.md#blood-guests-in-bd). This is a model tool, not a slash command.
+Main can call `codemode(language, code)` at startup and after `/reload`. Teammates cannot. This is a model tool, not a slash command. For example, ask Main:
 
-**Bash runs outside WebAssembly.** The program has no direct access to host files, the network or processes. It can ask `bd` to run `read`, `write`, `edit` and `bash`. An updated runner can also request [registered MCP tools](#mcp-servers). `bd` checks each request separately. File tools use the project restrictions [above](#what-bd-can-access). Before every tool call, `bd` checks that `~/.bd` is still the same private directory. If it changed, the program stops. CodeMode cannot read images or use the extra read access to indexed skills outside the project. Bash runs on the host with your permissions, even outside the project. In YOLO, each valid command runs. In Auto, the model supplies a reason, risk and approval decision for **each** command. Neither mode asks you.
+> Use CodeMode to read a filename from index.txt. Read that file and return only yes or no depending on whether it contains TODO.
+
+The second read uses the first result without another model request. Keep both files small: [blood-script](codemode.md#blood-script-in-bd) limits each string, including a read result, to 1,024 UTF-8 bytes.
+
+**Choose the language when you start `bd`:**
+
+1. **`bd` or `bd --codemode blood-script` (default).** Main can use only `language: "blood-script"`, an experimental subset of Blood. The single binary includes the interpreter and WebAssembly engine. No compiler, separate runner or first-use download is needed.
+2. **`bd --codemode blood` (Linux only).** Use this to keep running [compiled Blood programs](codemode.md#blood-guests-in-bd) with `language: "blood"`. Only this option checks for the [optional runtime](#install-the-optional-runtime). If the check fails, Main keeps the direct tools but has no CodeMode.
+
+`/reload` keeps the selected language. To switch, restart `bd`. Existing compiled programs do not run unchanged in the interpreter. Rewrite calls with `await` and object arguments or select `blood`. `bd` never switches runtimes on failure or runs a script natively.
+
+**Bash runs outside WebAssembly.** The program has no direct access to host files, the network or processes. It can ask `bd` to run `read`, `write`, `edit` and `bash`. The bundled interpreter and compatible compiled runners can also request [registered MCP tools](#mcp-servers). `bd` checks each request separately. File tools use the project restrictions [above](#what-bd-can-access). Before every tool call, `bd` checks that `~/.bd` is still the same private directory. If it changed, the program stops. CodeMode cannot read images or use the extra read access to indexed skills outside the project. Bash runs on the host with your permissions, even outside the project. In YOLO, each valid command runs. In Auto, the model supplies a reason, risk and approval decision for **each** command. Neither mode asks you.
 
 `bd` schedules the program on its own, not in a parallel group. Each tool finishes before the next starts. A program can handle a read error or an Auto skip and continue. If a write, edit, Bash command or MCP action fails, the program can still read, but `bd` blocks later actions and reports the whole call as an error, even if the program catches the failure. The usual rule for skipping undispatched actions in the same model response also applies.
 
-The terminal shows the steps in order. Press **Ctrl+O** to inspect paths, commands and Auto decisions. Successful writes and edits count toward the changed files even if a later step fails.
+The terminal shows the steps in order and labels each CodeMode call with its language, even when you resume with a different language selected. Press **Ctrl+O** to inspect paths, commands and Auto decisions. Successful writes and edits count toward the changed files even if a later step fails.
 
 The provider and the plaintext [session journal](#settings-and-saved-conversations) can receive the program and one result: the returned text or a status report. `bd` does not automatically add intermediate file contents, command output or MCP results to the conversation. The program can still return that data or send it elsewhere through Bash.
 
 Press **Esc** to stop. **There is no rollback.** A write, edit or command may already have taken effect, even on timeout or interruption. Neither a model request retry nor `/resume` replays the program. Check the files and command state before trying again.
 
 ### Install the optional runtime
+
+Skip this section unless you need compiled Blood with `bd --codemode blood`.
 
 Use Ubuntu 24.04 and run `bd` as a **non-root** user. In addition to the [usual prerequisites](../README.md#quick-start), you need:
 
@@ -488,7 +501,7 @@ sudo bash scripts/codemode/install.sh /opt/blood "$(command -v uv)"
 
 The installer sets up the Python `wasmtime` package at version `51.0.0` under `/usr/local/lib/bd-codemode/`. Keep `/opt/blood` in place: the runtime links to it. You do not need `codemode-worker` or the example host.
 
-`bd` checks whether to offer `codemode` only at startup and on `/reload`. After installation or repairs, restart `bd` or enter `/reload` while idle. If the check fails, Main keeps the direct tools but does not get `codemode`. Teammates never get it. `bd` does not fall back to running the program natively or in the interpreter. See [runtime checks](development.md#verify-bd-codemode) to test the installation offline.
+After installation or repairs, start `bd --codemode blood` or enter `/reload` if you already selected `blood`. See [runtime checks](development.md#verify-bd-codemode) to test the installation offline.
 
 ## Branch a conversation
 
@@ -636,4 +649,4 @@ To operate a disposable bd session step by step, see [Debug the bd terminal from
 
 After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, Codex and API key sign-in, [provider switching and model controls](development.md#verify-provider-and-model-commands-offline), an Anthropic tool round trip, the queue, the four project tools, concurrent agents, starting, cancelling and closing teammates from model requests, single- and multi-recipient messages, stale agent IDs, read-only enforcement, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live provider access.
 
-To test the optional runtime, also run the [CodeMode checks](development.md#verify-bd-codemode), including `uv run --no-project scripts/bd-smoke.py --codemode`.
+See [CodeMode checks](development.md#verify-bd-codemode) to test the bundled interpreter and the optional compiled runtime separately.

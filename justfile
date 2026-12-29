@@ -2,5 +2,5 @@ bd:
     blood pkg fetch
     blood check
     blood lint
-    blood build bd.main -o bin/bd
+    bash scripts/build-bd.sh
     ./bin/bd

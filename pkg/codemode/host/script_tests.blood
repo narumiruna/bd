@@ -1,0 +1,190 @@
+namespace codemode.host
+
+priv fn script_ok(output: str) -> Reply {
+    Reply { status: .Ok, output: output.clone() }
+}
+
+priv fn script_fixture(code: str, steps: Vec<(str, str, Reply)>, auto: bool = false) -> Outcome needs { ScriptEngine, std.sys.Clock } {
+    let count: u64 = 0
+    let outcome = run_script(Source { code: code.clone(), auto }) { request, deadline =>
+        assert count < steps.len()
+        let (name, args, reply) = steps[count]
+        count += 1
+        assert request.id == count && deadline > std.sys.Clock.now()
+        assert request.name == name && request.args_json == args
+        .Ok(reply.clone())
+    }
+    assert count == steps.len()
+    move outcome
+}
+
+priv fn expect_script_error(result: Outcome, code: str) {
+    assert result is .Error(reason) && reason.contains(code)
+}
+
+test "blood-script uses the first read to choose the second and returns only the answer" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"let path = (await Tools.read({path:"index.txt"})).trim()
+let body = await Tools.read({path:path})
+if body.contains("TODO") { return "yes" }
+return "no""#
+        for (body, expected) in [("private TODO", "yes"), ("private text", "no")] {
+            let result = script_fixture(code, [
+                ("read", r#"{"path":"index.txt"}"#, script_ok("notes.md\n"))
+                ("read", r#"{"path":"notes.md"}"#, script_ok(body))
+            ])
+            assert result is .Done(answer) && answer == expected
+        }
+    }
+}
+
+test "blood-script writes, edits and verifies in order with each Bash argument shape" {
+    provide { std.sys.Host, ScriptEngine } {
+        let prepare = r#"let text = await Tools.read({path:"template.txt"})
+await Tools.write({path:"out/report.txt",content:text})
+await Tools.edit({path:"out/report.txt",edits:[{old_text:"TODO",new_text:"DONE"}]})"#
+        for auto in [false, true] {
+            let bash = if auto {
+                r#"{"command":"grep -q '^DONE$' out/report.txt","reason":"Verify report","risk":"low","approved":true}"#
+            } else { r#"{"command":"grep -q '^DONE$' out/report.txt"}"# }
+            let code = "$prepare\nawait Tools.bash($bash)\nreturn \"verified\""
+            let result = script_fixture(code, [
+                ("read", r#"{"path":"template.txt"}"#, script_ok("TODO\n"))
+                ("write", r#"{"path":"out/report.txt","content":"TODO\n"}"#, script_ok("written"))
+                ("edit", r#"{"path":"out/report.txt","edits":[{"old_text":"TODO","new_text":"DONE"}]}"#, script_ok("edited"))
+                ("bash", bash.clone(), script_ok("exit 0"))
+            ], auto)
+            assert result is .Done("verified")
+        }
+    }
+}
+
+test "blood-script discovers MCP tools and calls the exact described name with an object" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"let catalog = await Tools.list_namespaces()
+let listed = await Tools.list_tools({namespace:catalog.namespaces[0].name})
+let hits = (await Tools.search_tools({query:"page"})).tools
+for hit in hits {
+    if hit.name == listed.tools[0].name {
+        let page = await Tools.describe_tool({name:hit.name})
+        let result = await Tools.call_tool({name:page.name,arguments:{page:"intro"}})
+        return result.structuredContent.text
+    }
+}
+return "no match""#
+        let namespaces = r#"{"namespaces":[{"name":"mcp__docs","description":"Docs","count":1}]}"#
+        let listed = r#"{"tools":[{"name":"mcp__docs__get_page","description":"Get page"}]}"#
+        let hits = r#"{"tools":[{"name":"other","description":"Other page"},{"name":"mcp__docs__get_page","description":"Get page"}]}"#
+        let page = r#"{"name":"mcp__docs__get_page","description":"Get page","inputSchema":{"type":"object"}}"#
+        let reply = r#"{"content":[],"structuredContent":{"text":"Intro"},"isError":false}"#
+        let result = script_fixture(code, [
+            ("list_namespaces", "{}", script_ok(namespaces))
+            ("list_tools", r#"{"namespace":"mcp__docs"}"#, script_ok(listed))
+            ("search_tools", r#"{"query":"page"}"#, script_ok(hits))
+            ("describe_tool", r#"{"name":"mcp__docs__get_page"}"#, script_ok(page))
+            ("call_tool", r#"{"name":"mcp__docs__get_page","arguments":{"page":"intro"}}"#, script_ok(reply))
+        ])
+        assert result is .Done("Intro")
+    }
+}
+
+test "blood-script catches rejected and truncated reads but not literal error text" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"try { return await Tools.read({path:"missing"}) }
+catch (reason) {
+    if reason != "tool_error" { return "unexpected" }
+    return await Tools.read({path:"fallback",offset:2,limit:1})
+}"#
+        for reply in [Reply { status: .Error, output: "missing" }, Reply { status: .Ok, output: "partial", truncated: true }] {
+            let result = script_fixture(code, [
+                ("read", r#"{"path":"missing"}"#, reply.clone())
+                ("read", r#"{"path":"fallback","offset":2,"limit":1}"#, script_ok("Error: plain text"))
+            ])
+            assert result is .Done("Error: plain text")
+        }
+    }
+}
+
+test "blood-script propagates an Auto skip unless the script catches it" {
+    provide { std.sys.Host, ScriptEngine } {
+        let args = r#"{"command":"pwd","reason":"Check directory","risk":"low","approved":false}"#
+        let steps: Vec<(str, str, Reply)> = [("bash", args.clone(), Reply { status: .Skipped, output: "skipped" })]
+        let code = "return await Tools.bash($args)"
+        assert script_fixture(code, steps, true) is .Skipped
+        assert script_fixture("try { $code } catch (reason) { return \"caught\" }", steps, true) is .Done("caught")
+    }
+}
+
+test "blood-script requires exactly one suspended tool before dispatch" {
+    provide { std.sys.Host, ScriptEngine } {
+        let batch = r#"return await Promise.all([Tools.write({path:"a",content:"x"}),Tools.write({path:"b",content:"y"})])"#
+        let ignored = r#"Tools.write({path:"a",content:"x"}); return "done""#
+        for code in [batch, ignored, "return await Promise.race([])"] {
+            expect_script_error(script_fixture(code, []), "await_one_tool")
+        }
+    }
+}
+
+test "interrupting a pending write stops blood-script without retry or recovery" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"try { await Tools.write({path:"a",content:"x"}) }
+catch (reason) { return "caught" }
+return await Tools.read({path:"a"})"#
+        let count: u64 = 0
+        let result = run_script(Source { code, auto: false }) { request, _ =>
+            count += 1
+            assert request.id == 1 && request.name == "write"
+            .Err("interrupted")
+        }
+        assert count == 1 && result is .Aborted("interrupted")
+        assert script_fixture(r#"return "ready""#, []) is .Done("ready")
+    }
+}
+
+test "blood-script starts fresh and rejects compiled syntax and nontext results" {
+    provide { std.sys.Host, ScriptEngine } {
+        assert script_fixture(r#"let value = "here"; return value"#, []) is .Done("here")
+        expect_script_error(script_fixture("return value", []), "unknown_name")
+        expect_script_error(script_fixture(r#"return Tools.read("index.txt")?"#, []), "argument_type")
+        expect_script_error(script_fixture(r#"return {answer:"ok"}"#, []), "expected_string")
+    }
+}
+
+test "blood-script charges pending tools against the same deadline" {
+    provide { std.sys.Clock.Test, ScriptEngine } {
+        let code = r#"await Tools.read({path:"f"}); return await Tools.write({path:"late",content:"x"})"#
+        let count: u64 = 0
+        let outcome = run_script(Source { code, auto: false }) { request, deadline =>
+            assert request.name == "read" && deadline == TIMEOUT_NS
+            count += 1
+            std.sys.Clock.Test.advance(std.time.nanos(TIMEOUT_NS))
+            .Ok(script_ok("ok"))
+        }
+        assert count == 1 && outcome is .Aborted("timed out")
+    }
+}
+
+test "blood-script counts calls across suspensions and bounds interpreter work" {
+    provide { std.sys.Host, ScriptEngine } {
+        let read = "await Tools.read({path:\"a\"})\n"
+        let calls = [("read", r#"{"path":"a"}"#, script_ok("ok")) for _ in 0..32]
+        let code = std.text.repeat(read, 33)
+        expect_script_error(script_fixture("$code return \"done\"", calls), "call_limit")
+        let start = "let text = \"${std.text.repeat("x", 1024)}\"\n"
+        let work = std.text.repeat("text.replace(\"x\",\"\")\n", 10)
+        expect_script_error(script_fixture("$start$work return \"done\"", []), "step_limit")
+    }
+}
+
+test "blood-script limits source and text replies by UTF-8 byte count" {
+    provide { std.sys.Host, ScriptEngine } {
+        let read = r#"return await Tools.read({path:"a"})"#
+        let code = "$read${std.text.repeat(" ", 4096 - read.len())}"
+        let text = std.text.repeat("é", 512)
+        let args = r#"{"path":"a"}"#
+        let result = script_fixture(code, [("read", args.clone(), script_ok(text))])
+        assert result is .Done(answer) && answer == text
+        expect_script_error(script_fixture(read, [("read", args.clone(), script_ok("$text!"))]), "string_limit")
+        assert script_fixture("$code ", []) is .Aborted(_)
+    }
+}

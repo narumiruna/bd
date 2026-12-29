@@ -35,7 +35,8 @@ export default function (pi) {
 				assert.match(await call("log"), /model\.finish/);
 				await call("send", { text: "/new", keys: ["Enter"] });
 				await call("resize", { cols: 80, rows: 12 });
-				const picker = await call("send", { text: "/resume", keys: ["Enter", "Tab"] });
+				await call("send", { text: "/resume", keys: ["Enter"], waitFor: "Type to filter" });
+				const picker = await call("send", { keys: ["Tab"] });
 				assert.match(picker, /→ 你好 👩‍💻 test +project  \d{4}-\d\d-\d\d \d\d:\d\dZ/);
 				await call("send", { keys: ["Esc"] });
 				await call("send", { text: "cancel me", keys: ["Enter"] });

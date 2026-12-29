@@ -82,6 +82,21 @@ priv fn next_guest_message(run: GuestRun, mut child: std.sys.IoChild) -> GuestMe
     fail GuestFailure { reason: "runner disconnected" }
 }
 
+priv fn dispatch_reply(mut run: GuestRun, call: Call, dispatch: (Call, u64) -> Result<Reply, str>) -> str
+    needs { std.sys.Clock } fails { GuestFailure } {
+    run.calls = call.id
+    let result = match dispatch(call, run.deadline) {
+        .Ok(reply) => move reply
+        .Err(reason) => fail GuestFailure { reason }
+    }
+    let _ = guest_budget(run)?
+    run.last = result.status
+    let reply = GuestReply { id: call.id, status: result.status, output: move result.output, truncated: result.truncated }
+    let line = std.json.encode(reply)
+    if line.len() > MAX_REPLY_BYTES { fail GuestFailure { reason: "reply too large" } }
+    move line
+}
+
 priv fn guest_exchange(mut run: GuestRun, mut child: std.sys.IoChild, source: Source,
     dispatch: (Call, u64) -> Result<Reply, str>) -> Outcome
     needs { std.sys.Clock } fails { GuestFailure, std.sys.IoError } {
@@ -92,16 +107,7 @@ priv fn guest_exchange(mut run: GuestRun, mut child: std.sys.IoChild, source: So
         match move message {
             .Finish(outcome) => return move outcome
             .Call(call) => {
-                run.calls = call.id
-                let result = match dispatch(call, run.deadline) {
-                    .Ok(reply) => move reply
-                    .Err(reason) => fail GuestFailure { reason }
-                }
-                let _ = guest_budget(run)?
-                run.last = result.status
-                let reply = GuestReply { id: call.id, status: result.status, output: move result.output, truncated: result.truncated }
-                let line = std.json.encode(reply)
-                if line.len() > MAX_REPLY_BYTES { fail GuestFailure { reason: "reply too large" } }
+                let line = dispatch_reply(mut run, call, dispatch)?
                 child.write_all("$line\n")?
             }
         }

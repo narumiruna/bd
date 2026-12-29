@@ -40,7 +40,7 @@ bd
 
 **Optional MCP servers:** [Connect tools](docs/bd.md#mcp-servers) over stdio or Streamable HTTP. Use `bd mcp --help` for setup, `/mcp` to manage servers in Main, or `bd --no-mcp` to skip connections. Direct and searchable tools do not need CodeMode.
 
-**Optional on Linux:** [Set up CodeMode](docs/bd.md#codemode-for-main) to let Main chain `read`, `write`, `edit` and `bash` in one Blood program and return only the selected text. Blood 0.0.25 compiles the program to WebAssembly. Wasmtime runs it, but **Bash still runs on the host with your permissions**. The four direct tools work without this setup.
+**[CodeMode](docs/bd.md#codemode-for-main) is built in.** Main can chain tool calls in one short `blood-script` program and return just the answer. For example, it can read a filename from one file and check the next file for `TODO`. No extra installation is needed. **Bash still runs on the host with your permissions.**
 
 ## Working with bd
 
@@ -70,19 +70,19 @@ Type `/` to find commands and skills. Skills can steer or queue work. Local comm
 See the [development guide](docs/development.md) for workspace checks, integration tests, and release notes. The workspace also includes:
 
 - [AI library](docs/ai.md) — stream chat replies, handle tool calls, generate images and classify inputs in Blood.
-- [CodeMode worker](docs/codemode.md#examples) — pause a script at a tool call and resume it in another process without repeating earlier calls. This experimental interpreter is separate from [the compiled guest in `bd`](docs/codemode.md#blood-guests-in-bd) and is not a security sandbox.
+- [Standalone CodeMode worker](docs/codemode.md#examples) — pause a script at a tool call and resume it in another process without repeating earlier calls. Unlike [CodeMode in `bd`](docs/codemode.md#blood-script-in-bd), the worker alone is not a security sandbox.
 
 ### Build from source
 
-On Linux or an Apple silicon Mac, install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16 or later. From the repository root, run:
+On Linux or an Apple silicon Mac, install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang 16 or later, `wasm-ld` and stable Rust with Cargo. On macOS, use `brew install llvm lld` for the WebAssembly build. From the repository root, run:
 
 ```sh
 blood pkg fetch
-blood build bd.main -o bin/bd
+bash scripts/build-bd.sh
 ./bin/bd
 ```
 
-To use your build in other projects, [install it on your `PATH`](docs/bd.md). The CodeMode host and workspace integration tests require Linux and `prlimit` from util-linux.
+To use your build in other projects, [install it on your `PATH`](docs/bd.md). The example CodeMode host and workspace integration tests require Linux and `prlimit` from util-linux.
 
 <details>
 <summary>Build the CodeMode worker and example host</summary>
