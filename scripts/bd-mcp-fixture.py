@@ -1,4 +1,4 @@
-"""Offline stdio fixture: uv run --no-project scripts/bd-mcp-fixture.py docs|archive LOG.jsonl"""
+"""Offline stdio fixture: uv run --no-project scripts/bd-mcp-fixture.py docs|archive|draft LOG.jsonl"""
 
 import json
 import os
@@ -16,6 +16,12 @@ def schema(required, **properties):
 
 
 def tools(server):
+    if server == "draft":
+        dialects = {"lookup": "http://json-schema.org/draft-07/schema#",
+                    "control": "https://json-schema.org/draft/2020-12/schema",
+                    "unknown": "https://example.invalid/unknown"}
+        return [{"name": name, "inputSchema": {"$schema": uri, **schema(["id"], id=STRING)}}
+                for name, uri in dialects.items()]
     inputs = {"search": schema(["query"], query=STRING)}
     if server == "docs":
         filters = schema(["tags"], tags={"type": "array", "items": STRING})
@@ -94,7 +100,7 @@ def serve(server, log):
                 if case == "rpc":
                     error(uid, -32603, "Fixture failure")
                     continue
-                text = f"{server} {name}: {args.get('query', args.get('page', ''))}"
+                text = f"{server} {name}: {args.get('query', args.get('page', args.get('id', '')))}"
                 if name == "get_index":
                     text = "Fixture refused" if case == "error" else "Error: docs index"
                 if case == "quoted":
@@ -109,6 +115,6 @@ def serve(server, log):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("docs", "archive"):
+    if len(sys.argv) != 3 or sys.argv[1] not in ("docs", "archive", "draft"):
         sys.exit(__doc__)
     serve(sys.argv[1], Path(sys.argv[2]))

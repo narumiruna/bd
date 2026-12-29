@@ -1,0 +1,106 @@
+namespace mcp_client
+
+priv struct SchemaPattern {
+    program: regex.Pike
+    cost: u64
+}
+
+priv fn schema_repeat(text: str) -> u64 fails { SchemaError } {
+    let bounds = text.split(",")
+    if bounds.len() > 2 { fail .Pattern }
+    let last: u64 = 0
+    for bound in bounds {
+        if bound.is_empty() || bound.len() > 3 { fail .Pattern }
+        for i in 0..bound.len() { if !std.text.is_ascii_digit(bound.byte(i)) { fail .Pattern } }
+        let n = std.num.parse_u64(bound) ?? fail .Pattern
+        if n > 128 { fail .Limit }
+        if n < last { fail .Pattern }
+        last = n
+    }
+    last
+}
+
+priv const ECMA_NONSPACE: str = r"[^\x09-\x0d\x20\xa0\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}]"
+
+priv fn schema_pattern_cost(text: str) -> u64 fails { SchemaError } {
+    if text == r"\S" { return 1 }
+    if text.len() > 256 { fail .Limit }
+    if !text.starts_with("^") { fail .Pattern }
+    let cost = text.len() + 1
+    let i: u64 = 1
+    let depth: u64 = 0
+    let atom = false
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if std.text.is_ascii_alnum(c) || c is '_' | '-' | ':' | '/' {
+            atom = true
+        } else if c == '\\' {
+            if i >= text.len() || !(text.byte(i) is '.' | '/') { fail .Pattern }
+            i += 1
+            atom = true
+        } else if c == '[' {
+            let end = text.find_from("]", i) ?? fail .Pattern
+            if end == i || text[i..end].contains("--") { fail .Pattern }
+            for j in i..end {
+                let b = text.byte(j)
+                if !std.text.is_ascii_alnum(b) && !(b is '_' | '-' | '.' | ':') { fail .Pattern }
+            }
+            i = end + 1
+            atom = true
+        } else if c == '(' {
+            if text[i..].starts_with("?:") { i += 2 }
+            depth += 1
+            atom = false
+        } else if c == ')' && depth > 0 {
+            depth -= 1
+            atom = true
+        } else if c == '|' && depth > 0 {
+            atom = false
+        } else if atom && (c is '*' | '+' | '?') {
+            atom = false
+        } else if atom && c == '{' && text.byte(i - 2) != ')' {
+            let end = text.find_from("}", i) ?? fail .Pattern
+            cost += schema_repeat(text[i..end])?
+            if cost > 512 { fail .Limit }
+            i = end + 1
+            atom = false
+        } else if c == '$' && depth == 0 && text[i..].starts_with("|^") {
+            i += 2
+            atom = false
+        } else if c != '$' || i != text.len() { fail .Pattern }
+    }
+    if depth != 0 { fail .Pattern }
+    cost
+}
+
+priv fn schema_pattern(text: str, mut budget: u64) -> SchemaPattern fails { SchemaError } {
+    let cost = schema_pattern_cost(text)?
+    schema_spend(mut budget, 4096 + cost * 128)?
+    let pattern = if text == r"\S" { ECMA_NONSPACE } else { text.clone() }
+    let program = regex.pike(pattern, regex.ascii()) ?? fail .Pattern
+    SchemaPattern { program, cost }
+}
+
+priv fn schema_pattern_matches(pattern: SchemaPattern, value: std.json.DocNode, mut budget: u64) -> bool fails { SchemaError } {
+    schema_spend(mut budget, pattern.cost * (value.len() + 1))?
+    let work = pattern.program.work()
+    regex.find_first_bytes(pattern.program, mut work, value.as_str_bytes() ?? fail .Invalid, 0).is_some()
+}
+
+priv fn schema_uri(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return false } }
+    let uri = std.url.parse_view(text) ?? return false
+    let punctuation = b"-._~!$&'()*+,;=:@/?"
+    for part in [uri.path.clone(), uri.query ?? "", uri.fragment ?? ""] {
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if c == '%' {
+                if i + 2 >= part.len() || !std.text.is_ascii_hexdigit(part.byte(i + 1)) || !std.text.is_ascii_hexdigit(part.byte(i + 2)) { return false }
+            } else if !std.text.is_ascii_alnum(c) && std.bytes.find_byte(punctuation, 0, punctuation.len(), c) == punctuation.len() {
+                return false
+            }
+        }
+    }
+    true
+}

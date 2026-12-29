@@ -15,7 +15,7 @@ priv fn registry_tool(name: str, description: str = "") -> mcp_client.Tool {
 test "MCP registry uses original names for exposure, keeps direct tools searchable and hides withdrawn tools" {
     let docs = registry_docs()
     let catalog = mcp_catalog(docs, [registry_tool("search"), registry_tool("get_page"), registry_tool("delete_page"), registry_tool("get_index")])
-    assert catalog.unsupported == 0 && catalog.tools.len() == 3
+    assert catalog.rejected.is_empty() && catalog.tools.len() == 3
     assert catalog.tools[0].name == "mcp__docs__get_index" && catalog.tools[0].exposure == .Direct
     assert catalog.tools[1].name == "mcp__docs__get_page" && catalog.tools[1].exposure == .Deferred
     assert catalog.tools[2].name == "mcp__docs__search" && catalog.tools[2].exposure == .Codemode
@@ -42,7 +42,7 @@ test "MCP registry aliases are stable across normalization collisions, list reor
     let reserved = one.tools[0].name.strip_prefix("mcp__docs__")?
     tools.push(registry_tool(reserved))
     let catalog = mcp_catalog(server, tools)
-    assert catalog.tools.len() == tools.len() && catalog.unsupported == 0
+    assert catalog.tools.len() == tools.len() && catalog.rejected.is_empty()
     let reversed: Vec<mcp_client.Tool> = []
     for i in 0..tools.len() { reversed.push(tools[tools.len() - 1 - i].clone()) }
     assert mcp_catalog(server, reversed) == catalog
@@ -130,6 +130,24 @@ test "MCP registry keeps saved selections across equivalent schema serialization
     assert mcp_target(snapshot, call, true, false).is_none() && mcp_target(snapshot, call, true, true).is_none()
 }
 
+test "MCP saved selections do not cross schema dialects or bypass argument validation" {
+    let page = registry_tool("get_page")
+    page.input_schema = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["id"]}"#
+    let original = mcp_catalog(registry_docs(), [page.clone()])
+    let saved = original.tools[0].identity.clone()
+    page.input_schema = page.input_schema.replace("https://json-schema.org/draft/2020-12/schema", "http://json-schema.org/draft-07/schema#")
+    let current = mcp_catalog(registry_docs(), [page.clone()])
+    assert current.tools.len() == 1 && current.tools[0].identity != saved
+    assert current.tools[0].tool.input_schema == page.input_schema
+    let tools: Vec<ai.Tool> = []
+    let snapshot = mcp_declare(mut tools, current, ai.Provider.OpenAI.model("gpt-5.4")?, [saved], true)
+    let call = ai.Call { name: "mcp__docs__get_page", call_id: "p", arguments: r#"{"id":"ok"}"# }
+    assert !snapshot.direct.contains(call.name) && mcp_target(snapshot, call, true, false).is_none()
+    assert mcp_target(snapshot, call, true, true).is_some()
+    call.arguments = "{}"
+    assert mcp_target(snapshot, call, true, true).is_none()
+}
+
 test "MCP catalog comparison detects schema, membership, exposure and unsupported count changes" {
     let server = registry_docs()
     let page = registry_tool("get_page")
@@ -147,7 +165,10 @@ test "MCP catalog comparison detects schema, membership, exposure and unsupporte
     assert !mcp_same_catalog(base, McpCatalog {})
     assert !mcp_same_catalog(base, mcp_catalog(server, [registry_tool("search")]))
     let invalid = mcp_client.Tool { name: "invalid", input_schema: "null" }
-    assert !mcp_same_catalog(base, mcp_catalog(server, [page.clone(), invalid]))
+    let rejected = mcp_catalog(server, [page.clone(), invalid.clone()])
+    assert !mcp_same_catalog(base, rejected)
+    invalid.input_schema = r#"{"type":"object","pattern":"secret"}"#
+    assert !mcp_same_catalog(rejected, mcp_catalog(server, [page.clone(), invalid]))
     let direct = server.clone()
     direct.overrides.insert("get_page", .Direct)
     assert !mcp_same_catalog(base, mcp_catalog(direct, [page.clone()]))
@@ -164,7 +185,11 @@ test "MCP registry rejects every ambiguous duplicate and invalid schema but coun
     output.output_schema = .Some(r#"{},"extra":true"#)
     let catalog = mcp_catalog(server, [registry_tool("valid"), invalid, hidden, duplicate, registry_tool("duplicate"), output,
         registry_tool(""), registry_tool(" \t"), registry_tool("broken\u{0}name"), registry_tool(std.text.repeat("x", 1025))])
-    assert catalog.tools.len() == 1 && catalog.tools[0].tool.name == "valid" && catalog.unsupported == 8
+    assert catalog.tools.len() == 1 && catalog.tools[0].tool.name == "valid" && catalog.rejected.len() == 8
+    let reasons: Vec<str> = []
+    for item in catalog.rejected { reasons.push(item.reason.clone()) }
+    reasons.sort()
+    assert reasons == ["invalid_name", "invalid_name", "invalid_name", "invalid_name", "invalid_schema", "invalid_schema", "name_collision", "name_collision"]
     let empty = mcp_catalog(server, [registry_tool("delete_page")])
     assert empty == McpCatalog {}
     assert mcp_summary(empty).is_empty()
@@ -176,13 +201,14 @@ test "MCP registry enforces per-source tool and data limits" {
     let tools: Vec<mcp_client.Tool> = []
     for i in 0..1025 { tools.push(registry_tool("t$i")) }
     let too_many = mcp_catalog(server, tools)
-    assert too_many.tools.is_empty() && too_many.unsupported == tools.len()
+    assert too_many.tools.is_empty() && too_many.rejected.len() == tools.len()
+    assert too_many.rejected.all { item => item.reason == "resource_limit" }
     tools.clear()
     let description = std.text.repeat("d", 4096)
     for i in 0..520 { tools.push(registry_tool("t$i", description)) }
     let large = mcp_catalog(server, tools)
     assert !large.tools.is_empty() && large.tools.len() * description.len() < 2 * 1024 * 1024
-    assert large.tools.len() + large.unsupported == tools.len()
+    assert large.tools.len() + large.rejected.len() == tools.len()
 }
 
 test "MCP search requires only a string query, deduplicates words and ranks at most eight visible tools" {

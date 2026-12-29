@@ -41,7 +41,7 @@ priv fn schema_required(names: std.json.DocNode, value: std.json.DocNode, mut bu
     true
 }
 
-priv fn schema_object(root: std.json.DocNode, rule: std.json.DocNode, value: std.json.DocNode, mut budget: u64) -> bool fails { SchemaError } {
+priv fn schema_object(rules: SchemaRules, rule: std.json.DocNode, value: std.json.DocNode, mut budget: u64) -> bool fails { SchemaError } {
     if !schema_size(rule, "minProperties", "maxProperties", value.len(), 0, mut budget)? { return false }
     if rule.get("required") is .Some(names) {
         if !schema_required(names, value, mut budget)? { return false }
@@ -50,17 +50,22 @@ priv fn schema_object(root: std.json.DocNode, rule: std.json.DocNode, value: std
     let extra = rule.get("additionalProperties")
     let required = rule.get("dependentRequired")
     let dependent = rule.get("dependentSchemas")
-    if properties.is_none() && extra.is_none() && required.is_none() && dependent.is_none() { return true }
+    let names = rule.get("propertyNames")
+    if properties.is_none() && extra.is_none() && required.is_none() && dependent.is_none() && names.is_none() { return true }
     let fields = value.fields()
     while fields.next(value) is .Some(field) {
         schema_spend(mut budget, 1 + field.key().len())?
         let key = field.key_str()
+        if names is .Some(sub) {
+            let name = std.json.Doc.parse(std.json.encode(key)) ?? fail .Invalid
+            if !schema_matches(rules, sub, name.root(), mut budget)? { return false }
+        }
         let child = extra
         if properties is .Some(props) {
             if schema_lookup(props, key, mut budget)? is .Some(named) { child = .Some(named) }
         }
         if child is .Some(sub) {
-            if !schema_matches(root, sub, field.value, mut budget)? { return false }
+            if !schema_matches(rules, sub, field.value, mut budget)? { return false }
         }
         if required is .Some(deps) {
             if schema_lookup(deps, key, mut budget)? is .Some(names) {
@@ -69,33 +74,33 @@ priv fn schema_object(root: std.json.DocNode, rule: std.json.DocNode, value: std
         }
         if dependent is .Some(deps) {
             if schema_lookup(deps, key, mut budget)? is .Some(sub) {
-                if !schema_matches(root, sub, value, mut budget)? { return false }
+                if !schema_matches(rules, sub, value, mut budget)? { return false }
             }
         }
     }
     true
 }
 
-priv fn schema_array(root: std.json.DocNode, rule: std.json.DocNode, value: std.json.DocNode, mut budget: u64) -> bool fails { SchemaError } {
+priv fn schema_array(rules: SchemaRules, rule: std.json.DocNode, value: std.json.DocNode, mut budget: u64) -> bool fails { SchemaError } {
     if !schema_size(rule, "minItems", "maxItems", value.len(), 0, mut budget)? { return false }
     let items = value.elems()
     if rule.get("prefixItems") is .Some(prefix) {
         let schemas = prefix.elems()
         while schemas.next(prefix) is .Some(sub) {
             let .Some(item) = items.next(value) else { break }
-            if !schema_matches(root, sub, item, mut budget)? { return false }
+            if !schema_matches(rules, sub, item, mut budget)? { return false }
         }
     }
     if rule.get("items") is .Some(sub) {
         while items.next(value) is .Some(item) {
-            if !schema_matches(root, sub, item, mut budget)? { return false }
+            if !schema_matches(rules, sub, item, mut budget)? { return false }
         }
     }
     if rule.get("contains") is .Some(sub) {
         let count: u64 = 0
         let all = value.elems()
         while all.next(value) is .Some(item) {
-            if schema_matches(root, sub, item, mut budget)? { count += 1 }
+            if schema_matches(rules, sub, item, mut budget)? { count += 1 }
         }
         if !schema_size(rule, "minContains", "maxContains", count, 1, mut budget)? { return false }
     }
@@ -105,13 +110,13 @@ priv fn schema_array(root: std.json.DocNode, rule: std.json.DocNode, value: std.
     true
 }
 
-priv fn schema_choice(root: std.json.DocNode, key: str, choices: std.json.DocNode, value: std.json.DocNode, mut budget: u64) -> bool fails { SchemaError } {
+priv fn schema_choice(rules: SchemaRules, key: str, choices: std.json.DocNode, value: std.json.DocNode, mut budget: u64) -> bool fails { SchemaError } {
     let items = choices.elems()
     let found = false
     while items.next(choices) is .Some(item) {
         if key == "enum" {
             if schema_equal(item, value, mut budget)? { return true }
-        } else if schema_matches(root, item, value, mut budget)? {
+        } else if schema_matches(rules, item, value, mut budget)? {
             if key == "anyOf" { return true }
             if key == "oneOf" && found { return false }
             found = true
@@ -120,7 +125,7 @@ priv fn schema_choice(root: std.json.DocNode, key: str, choices: std.json.DocNod
     found
 }
 
-priv fn schema_matches(root: std.json.DocNode, rule: std.json.DocNode, value: std.json.DocNode, mut budget: u64) -> bool fails { SchemaError } {
+priv fn schema_matches(rules: SchemaRules, rule: std.json.DocNode, value: std.json.DocNode, mut budget: u64) -> bool fails { SchemaError } {
     schema_spend(mut budget, 8 + rule.len())?
     if rule.as_bool() is .Some(allowed) { return allowed }
     let fields = rule.fields()
@@ -129,18 +134,31 @@ priv fn schema_matches(root: std.json.DocNode, rule: std.json.DocNode, value: st
         let arg = field.value
         let valid = match key {
             "type" => schema_types(arg, value, mut budget)?
+            "pattern" if value.is_str() => {
+                let program = rules.patterns.get_view(arg.as_str() ?? fail .Invalid) ?? fail .Invalid
+                schema_pattern_matches(program, value, mut budget)?
+            }
+            "format" if value.is_str() => {
+                schema_spend(mut budget, value.len())?
+                let text = value.as_str() ?? fail .Invalid
+                match arg.as_str() ?? fail .Invalid {
+                    "uri" => schema_uri(text)
+                    "uuid" => (try std.Uuid.parse(text)).is_ok()
+                    _ => fail .Format
+                }
+            }
             "const" => schema_equal(arg, value, mut budget)?
-            "enum" | "allOf" | "anyOf" | "oneOf" => schema_choice(root, key, arg, value, mut budget)?
-            "not" => !schema_matches(root, arg, value, mut budget)?
+            "enum" | "allOf" | "anyOf" | "oneOf" => schema_choice(rules, key, arg, value, mut budget)?
+            "not" => !schema_matches(rules, arg, value, mut budget)?
             "if" => {
-                let branch = if schema_matches(root, arg, value, mut budget)? { "then" } else { "else" }
-                if rule.get(branch) is .Some(sub) { schema_matches(root, sub, value, mut budget)? } else { true }
+                let branch = if schema_matches(rules, arg, value, mut budget)? { "then" } else { "else" }
+                if rule.get(branch) is .Some(sub) { schema_matches(rules, sub, value, mut budget)? } else { true }
             }
             r"$ref" => {
-                let defs = schema_lookup(root, r"$defs", mut budget)? ?? fail .Invalid
+                let defs = schema_lookup(rules.doc.root(), r"$defs", mut budget)? ?? fail .Invalid
                 let name = schema_reference(arg, mut budget)?
                 let target = schema_lookup(defs, name, mut budget)? ?? fail .Invalid
-                schema_matches(root, target, value, mut budget)?
+                schema_matches(rules, target, value, mut budget)?
             }
             "multipleOf" | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" if value.is_number() => {
                 let number = schema_number(value, mut budget)?
@@ -158,8 +176,8 @@ priv fn schema_matches(root: std.json.DocNode, rule: std.json.DocNode, value: st
         if !valid { return false }
     }
     match value.kind() {
-        .Object => schema_object(root, rule, value, mut budget)?
-        .Array => schema_array(root, rule, value, mut budget)?
+        .Object => schema_object(rules, rule, value, mut budget)?
+        .Array => schema_array(rules, rule, value, mut budget)?
         .Str if rule.get("minLength").is_some() || rule.get("maxLength").is_some() => {
             schema_spend(mut budget, value.len())?
             let text = value.as_str() ?? fail .Invalid

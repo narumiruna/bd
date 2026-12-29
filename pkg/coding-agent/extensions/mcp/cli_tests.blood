@@ -12,7 +12,17 @@ while (<STDIN>) {
     select undef, undef, undef, 0.6;
     my $result = $r->{method} eq 'server/discover'
         ? {supportedVersions => ['2026-07-28'], capabilities => {tools => {}}}
-        : {tools => [{name => 'show', inputSchema => {type => 'object'}}, {name => 'private', inputSchema => {type => 'object'}}]};
+        : {tools => [
+            {name => 'show', inputSchema => {type => 'object', '$schema' => 'http://json-schema.org/draft-07/schema#'}},
+            {name => 'private', inputSchema => {type => 'array'}},
+            {name => 'dialect', description => 'fake-description', inputSchema => {type => 'object', '$schema' => 'fake-dialect'}},
+            {name => 'rule', inputSchema => {type => 'object', 'fake-rule' => $ENV{TEST_KEY}}},
+            {name => 'bad', inputSchema => {type => 'object', required => 1}},
+            {name => 'limit', description => 'x' x 4097, inputSchema => {type => 'object'}},
+            {name => "fake-\x1b[2J", inputSchema => {type => 'object'}},
+            {name => 'pattern', inputSchema => {type => 'object', '$schema' => 'http://json-schema.org/draft-07/schema#', pattern => 'fake-regex'}},
+            {name => 'format', inputSchema => {type => 'object', '$schema' => 'http://json-schema.org/draft-07/schema#', format => 'fake-format'}}
+        ]};
     print encode_json({jsonrpc => '2.0', id => $r->{id}, result => $result}), "\n";
 }
 "#
@@ -144,7 +154,20 @@ test "bd mcp list applies idle timeouts per request, isolates failures and print
         let output = std.sys.Stdio.Capture.stdout_text()?
         let listing = std.json.decode<McpList>(output)?
         assert listing.warning.contains("/trust") && listing.servers.len() == 4
-        assert listing.servers[0].name == "docs" && listing.servers[0].status == "connected" && listing.servers[0].tools == 1
+        let docs = listing.servers[0]
+        assert docs.name == "docs" && docs.status == "connected" && docs.tools == 8
+        assert docs.unsupported == 7 && docs.rejected.len() == docs.unsupported
+        assert docs.rejected == [
+            McpRejection { name: "<redacted>", reason: "invalid_name" }
+            McpRejection { name: "bad", reason: "invalid_schema" }
+            McpRejection { name: "dialect", reason: "unsupported_dialect" }
+            McpRejection { name: "format", reason: "unsupported_format" }
+            McpRejection { name: "limit", reason: "resource_limit" }
+            McpRejection { name: "pattern", reason: "unsupported_pattern" }
+            McpRejection { name: "rule", reason: "unsupported_keyword" }
+        ]
+        assert !output.contains("\x1b") && !output.contains("inputSchema") && !output.contains(r"$schema")
+        assert !std.json.encode(listing.servers[3]).contains("rejected")
         assert listing.servers[1].status == "invalid" && listing.servers[2].status == "failed"
         assert listing.servers[3].status == "disabled" && !std.sys.Fs.exists(marker)?
         assert !output.contains("fake-") && !output.contains("private") && !output.contains("untrusted")
