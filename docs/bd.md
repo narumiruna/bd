@@ -464,7 +464,7 @@ A project entry with its own transport replaces the personal entry of the same n
 
 ### Check skipped tools
 
-A server can be `connected` even if none of its tools can register. Select the server in `/mcp` to see counts by reason. Run `bd mcp list --json` to identify the tools. For example, `"tools":3,"unsupported":1,"rejected":[{"name":"lookup","reason":"unsupported_dialect"}]` means two tools registered. Hidden tools are not counted. Names longer than 128 characters or outside ASCII letters, digits, `_`, `-` and `.` appear as `<redacted>` in the list of rejections.
+A server can be `connected` even if none of its tools can register. Select the server in `/mcp` to see counts by reason. If the counts do not fit, increase the terminal height or run `bd mcp list --json` to identify the tools. For example, `"tools":3,"unsupported":1,"rejected":[{"name":"lookup","reason":"unsupported_dialect"}]` means two tools registered. Hidden tools are not counted. Names longer than 128 characters or outside ASCII letters, digits, `_`, `-` and `.` appear as `<redacted>` in the list of rejections.
 
 | Reason | What to check on the server |
 |---|---|
