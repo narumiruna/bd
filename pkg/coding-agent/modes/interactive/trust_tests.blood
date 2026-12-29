@@ -38,8 +38,8 @@ test "the trust prompt checks above Git roots without indexing those skills" {
         assert app.chat.screen is .Trust && frame(mut app, 110, 24).contains(app.cwd)
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
-        assert app.project_trusted && app.skills.items.len() == 2 && !app.skills.prompt().contains("Guide for outside")
-        app.trust_cwd = "/"
+        assert app.trust.trusted && app.skills.items.len() == 2 && !app.skills.prompt().contains("Guide for outside")
+        app.trust.cwd = "/"
         app.review = TrustReview {}
         let page = trust_page(mut app, 110, 24)
         assert !page.contains("Trust parent folder") && !page.contains("Parent:")
@@ -64,17 +64,17 @@ test "one folder prompt precedes skill indexing and MCP loading; a session grant
         assert app.mcp.settings.servers.is_empty() && !app.skills.prompt().contains("Guide for local")
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
-        assert app.chat.screen is .Chat && app.project_trusted && app.skills.items.len() == 3
+        assert app.chat.screen is .Chat && app.trust.trusted && app.skills.items.len() == 3
         assert app.mcp.settings.servers.len() == 1 && app.mcp.settings.servers[0].project
         assert !std.sys.Fs.exists("${app.dir}/project-trust.json")?
         save_project_decision(app.dir, app.cwd, false)?
         app.settings.project_trust = .Some(.Never)
         refresh_skills(mut app, mut pins, true)
-        assert app.project_trusted && app.skills.items.len() == 3 && mcp_current(app)
+        assert app.trust.trusted && app.skills.items.len() == 3 && mcp_current(app)
         let fresh = skill_command_app(home.path())?
         fresh.settings.project_trust = .Some(.Always)
         refresh_skills(mut fresh, mut pins, true)
-        assert !fresh.project_trusted && fresh.skills.items.len() == 2 && fresh.chat.screen is .Chat
+        assert !fresh.trust.trusted && fresh.skills.items.len() == 2 && fresh.chat.screen is .Chat
     }
 }
 
@@ -90,7 +90,7 @@ test "CLI overrides, saved decisions and user defaults are applied before a prom
             let fresh = skill_command_app(home.path())?
             fresh.settings.project_trust = .Some(fallback)
             refresh_skills(mut fresh, mut pins, false)
-            assert fresh.chat.screen is .Chat && fresh.project_trusted == (fallback == .Always)
+            assert fresh.chat.screen is .Chat && fresh.trust.trusted == (fallback == .Always)
             assert fresh.skills.items.len() == (if fallback == .Always { 3 } else { 2 })
         }
         for saved in [true, false] {
@@ -98,14 +98,14 @@ test "CLI overrides, saved decisions and user defaults are applied before a prom
             let fresh = skill_command_app(home.path())?
             fresh.trust_override = .Some(!saved)
             refresh_skills(mut fresh, mut pins, true)
-            assert fresh.chat.screen is .Chat && fresh.project_trusted == !saved
+            assert fresh.chat.screen is .Chat && fresh.trust.trusted == !saved
             assert fresh.skills.items.len() == (if saved { 2 } else { 3 })
             assert load_project_decision(app.dir, app.cwd)? is .Some(d) && d.trusted == saved
         }
         write_private("${app.dir}/project-trust.json", "{")?
         app.settings.project_trust = .Some(.Always)
         refresh_skills(mut app, mut pins, true)
-        assert !app.project_trusted && app.skills.items.len() == 2 && app.chat.transcript.contains("project-trust.json")
+        assert !app.trust.trusted && app.skills.items.len() == 2 && app.chat.transcript.contains("project-trust.json")
     }
 }
 
@@ -132,7 +132,7 @@ test "trust management reports inherited and active state and only changes futur
         chat_key(mut app, pins, .Down)
         chat_key(mut app, pins, .Enter)
         let .Some(saved) = load_project_decision(app.dir, app.cwd)? else { assert false; return }
-        assert saved.trusted && saved.path == home.path() && !app.project_trusted
+        assert saved.trusted && saved.path == home.path() && !app.trust.trusted
         submit(mut app, "/trust mcp", false)
         assert app.chat.screen is .Chat && app.chat.transcript.contains("Use /trust")
         submit(mut app, "/trust", false)
@@ -166,9 +166,46 @@ test "changed sources or cwd cannot turn a pending decision into access" {
             chat_key(mut app, pins, .Down)
             chat_key(mut app, pins, .Down)
             chat_key(mut app, pins, .Enter)
-            assert !app.project_trusted && app.skills.items.len() == 2 && app.mcp.settings.servers.is_empty()
+            assert !app.trust.trusted && app.skills.items.len() == 2 && app.mcp.settings.servers.is_empty()
             assert !std.sys.Fs.exists("${app.dir}/project-trust.json")?
         }
+    }
+}
+
+test "a moved folder must finish review and MCP validation before a reload replaces the session trust" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = skill_command_app(home.path())?
+        let pins = SkillPins.new()
+        defer pins.close()
+        save_login(app.dir, app.settings, fake_key())?
+        let before = app.cwd.clone()
+        save_project_decision(app.dir, before, true)?
+        refresh_skills(mut app, mut pins, true)
+        start_project_mcp(mut app)
+        app.cwd = "$before-moved"
+        std.sys.Fs.rename(before, app.cwd)?
+        std.sys.Fs.create_dir("${app.cwd}/.bd")?
+        std.sys.write_text("${app.cwd}/.bd/mcp.json", "{")?
+        save_preference(app.dir, .Debug(true))?
+        submit(mut app, "/reload", false)
+        validate_reload(mut app, true)
+        assert app.chat.screen is .Trust && app.review.reload.is_some() && !app.trust.trusted
+        assert mcp_app_pin(app).cwd.is_empty() && !mcp_current(app)
+        let _ = frame(mut app, 110, 24)
+        chat_key(mut app, pins, .Down)
+        chat_key(mut app, pins, .Enter)
+        assert app.lifecycle is .Reload { .. }
+        validate_reload(mut app, true)
+        assert app.lifecycle is .Running && !app.settings.debug && app.mcp.pending.is_none()
+        assert app.trust.cwd == before && app.trust.trusted && !mcp_current(app)
+        assert app.chat.transcript.contains("Settings unchanged") && !app.chat.transcript.contains("✓ Reloaded")
+        save_preference(app.dir, .ProjectTrust(.Never))?
+        submit(mut app, "/reload", false)
+        validate_reload(mut app, true)
+        assert app.lifecycle is .Reload { .. } && app.trust.cwd == app.cwd && !app.trust.trusted
+        assert app.mcp.pending is .Some(next) && next.revision.policy == .Some(false)
     }
 }
 
@@ -187,7 +224,7 @@ test "the default project trust setting only applies to future decisions and pre
         on_key(mut app, .Down)
         on_key(mut app, .Enter)
         let saved = load_settings(app.dir)?
-        assert saved.project_trust == .Some(.Always) && saved.debug && !app.project_trusted
+        assert saved.project_trust == .Some(.Always) && saved.debug && !app.trust.trusted
         trust_default_menu(mut app)
         on_key(mut app, .Down)
         on_key(mut app, .Escape)

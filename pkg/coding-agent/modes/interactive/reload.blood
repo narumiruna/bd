@@ -51,12 +51,32 @@ priv fn request_reload(mut app: App, explicit: bool) needs { std.sys.Fs } {
         invalidate_compaction(mut app)
         return line(mut app, "  ! ", storage_message(.LoginChanged))
     }
-    app.lifecycle = .Reload { settings: move next, keys, explicit }
+    app.lifecycle = .Reload { settings: move next, keys, explicit, previous: app.trust.clone() }
+}
+
+priv fn cancel_reload(mut app: App, reason: str) {
+    if std.mem.replace(mut app.lifecycle, .Running) is .Reload { previous, .. } {
+        app.trust = move previous
+    }
+    app.mcp.pending = .None
+    line(mut app, "  ! ", "$reason Settings unchanged.")
+}
+
+priv fn validate_reload(mut app: App, ask: bool) needs { std.sys.Fs, std.sys.Env } {
+    refresh_project_location(mut app)
+    if app.trust.cwd != app.cwd {
+        decide_project(mut app, ask)
+        if trust_screen(app.chat.screen) {
+            app.review.reload = .Some(std.mem.replace(mut app.lifecycle, .Running))
+            return
+        }
+    }
+    mcp_validate_reload(mut app)
 }
 
 priv fn rebuild(mut app: App, mut pins: SkillPins, move cwd: str, ask: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    let .Reload { settings, keys, explicit } = std.mem.replace(mut app.lifecycle, .Running) else { return }
+    let .Reload { settings, keys, explicit, .. } = std.mem.replace(mut app.lifecycle, .Running) else { return }
     let next = bootstrap(app.dir, app.home, move settings, app.binding)
     let old = std.mem.replace(mut app, move next)
     app.lifecycle = .Reloading { explicit }
@@ -78,11 +98,9 @@ priv fn rebuild(mut app: App, mut pins: SkillPins, move cwd: str, ask: bool)
     app.project_anchor = move old.project_anchor
     app.session_ids = move old.session_ids
     app.trust_override = old.trust_override
-    app.trust_cwd = move old.trust_cwd
-    app.project_trusted = old.project_trusted
-    app.save_on_reload = old.save_on_reload
+    app.trust = move old.trust
     app.mcp.disabled = old.mcp.disabled
-    if app.trust_cwd == cwd { app.mcp.pending = move old.mcp.pending }
+    if app.trust.cwd == cwd { app.mcp.pending = move old.mcp.pending }
     app.keys = move keys
     app.reported = old.reported
     if app.settings.debug && !old.settings.debug { log_event(mut app, .Enabled) }

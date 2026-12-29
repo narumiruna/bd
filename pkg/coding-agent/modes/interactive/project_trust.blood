@@ -3,8 +3,15 @@ namespace coding_agent
 @derive(Copy, Eq)
 priv enum TrustChoice { Cancel, Once, Allow, Parent, Deny }
 
+priv struct SessionTrust {
+    cwd: str = ""
+    trusted: bool = false
+    save_on_reload: bool = false
+}
+
 priv struct TrustReview {
     managing: bool = false
+    reload: Option<Lifecycle> = .None
     saved: Option<ProjectDecision> = .None
     sources: Vec<(str, std.sys.Stat)> = []
     offset: u64 = 0
@@ -46,25 +53,27 @@ priv fn project_sources(cwd: str, home: str) -> Vec<(str, std.sys.Stat)> needs {
 }
 
 priv fn decide_project(mut app: App, ask: bool) needs { std.sys.Fs } {
-    app.project_trusted = false
-    app.save_on_reload = false
-    app.trust_cwd = app.cwd.clone()
+    app.trust = SessionTrust { cwd: app.cwd.clone() }
     if app.cwd.is_empty() { return }
-    if app.trust_override is .Some(allow) { app.project_trusted = allow; return }
+    if app.trust_override is .Some(allow) { app.trust.trusted = allow; return }
     let saved = load_project_decision(app.dir, app.cwd) catch {
         e => return startup_notice(mut app, "Cannot read project trust. ${storage_message(e)}")
     }
-    if saved is .Some(decision) { app.project_trusted = decision.trusted; return }
+    if saved is .Some(decision) { app.trust.trusted = decision.trusted; return }
     let sources = project_sources(app.cwd, app.home) catch {
         e => return startup_notice(mut app, "Cannot check project resources (${e.kind}). Project resources skipped.")
     }
     if sources.is_empty() {
-        app.project_trusted = app.lifecycle is .Running
-        app.save_on_reload = app.project_trusted
+        app.trust.trusted = app.lifecycle is .Running
+        app.trust.save_on_reload = app.trust.trusted
         return
     }
-    match app.settings.project_trust ?? .Ask {
-        .Always => app.project_trusted = true
+    let fallback = match app.lifecycle {
+        .Reload { settings, .. } => settings.project_trust
+        _ => app.settings.project_trust
+    }
+    match fallback ?? .Ask {
+        .Always => app.trust.trusted = true
         .Never => {}
         .Ask => if ask {
             app.review = TrustReview { sources }
@@ -74,19 +83,19 @@ priv fn decide_project(mut app: App, ask: bool) needs { std.sys.Fs } {
 }
 
 priv fn project_access(app: App) -> bool {
-    app.project_trusted && (!app.save_on_reload ||
+    app.trust.trusted && (!app.trust.save_on_reload ||
         app.lifecycle is .Reload { explicit: true, .. } | .Reloading { explicit: true })
 }
 
 priv fn remember_reload(mut app: App) needs { std.sys.Fs } {
-    if !app.save_on_reload || !app.project_trusted || !app.mcp.settings.warning.is_empty() { return }
+    if !app.trust.save_on_reload || !app.trust.trusted || !app.mcp.settings.warning.is_empty() { return }
     refresh_project_location(mut app)
-    if app.cwd.is_empty() || app.trust_cwd != app.cwd { return }
+    if app.cwd.is_empty() || app.trust.cwd != app.cwd { return }
     let sources = project_sources(app.cwd, app.home) catch {
         e => return startup_notice(mut app, "Cannot check project resources (${e.kind}). Trust not saved.")
     }
     if sources.is_empty() { return }
-    app.save_on_reload = false
+    app.trust.save_on_reload = false
     let saved = save_implicit_trust(app.dir, app.cwd) catch {
         e => return startup_notice(mut app, "Cannot save project trust. ${storage_message(e)}")
     }
@@ -95,7 +104,7 @@ priv fn remember_reload(mut app: App) needs { std.sys.Fs } {
 
 priv fn trust_menu(mut app: App) needs { std.sys.Fs } {
     refresh_project_location(mut app)
-    if app.cwd.is_empty() || app.cwd != app.trust_cwd {
+    if app.cwd.is_empty() || app.cwd != app.trust.cwd {
         return line(mut app, "  ! ", "Working directory changed. Use /reload before managing trust.")
     }
     let saved = load_project_decision(app.dir, app.cwd) catch {
@@ -122,7 +131,7 @@ priv fn select_trust(mut app: App, index: u64) {
 priv fn apply_trust(mut app: App, choice: TrustChoice) needs { std.sys.Fs } {
     if choice == .Cancel { return }
     refresh_project_location(mut app)
-    if app.cwd.is_empty() || app.trust_cwd != app.cwd || (!app.review.managing &&
+    if app.cwd.is_empty() || app.trust.cwd != app.cwd || (!app.review.managing &&
         (try project_sources(app.cwd, app.home)) != .Ok(std.mem.take(mut app.review.sources))) {
         return startup_notice(mut app, "Project changed during review. Trust not saved. Restart bd to review it again.")
     }
@@ -134,7 +143,7 @@ priv fn apply_trust(mut app: App, choice: TrustChoice) needs { std.sys.Fs } {
     }
     if app.review.managing {
         line(mut app, "  bd  ", "Saved trust decision: ${trust_status(allow)}. Restart bd for this to take effect.")
-    } else { app.project_trusted = allow }
+    } else { app.trust.trusted = allow }
 }
 
 priv fn chat_key(mut app: App, pins: SkillPins, key: tui.Key)
@@ -142,9 +151,12 @@ priv fn chat_key(mut app: App, pins: SkillPins, key: tui.Key)
     on_key(mut app, key)
     let .Some(choice) = app.review.choice.take() else { return }
     apply_trust(mut app, choice)
-    let managing = app.review.managing
-    app.review = TrustReview {}
-    if !managing {
+    let review = std.mem.replace(mut app.review, TrustReview {})
+    if move review.reload is .Some(reload) {
+        app.lifecycle = move reload
+        return
+    }
+    if !review.managing {
         load_skills(mut app, pins)
         start_project_mcp(mut app)
     }
@@ -155,16 +167,16 @@ priv fn trust_status(allowed: bool) -> str { if allowed { "trusted" } else { "un
 priv fn trust_page(mut app: App, cols: u64, rows: u64) -> str {
     app.review.next = .None
     if cols < 26 || rows < 5 { return "\x1b[1;1H${tui.label("Resize to review · Esc cancels", cols - 1)}" }
-    let cwd = tui.single_line(app.trust_cwd)
-    let parent = try std.path.parent(app.trust_cwd)
+    let cwd = tui.single_line(app.trust.cwd)
+    let parent = try std.path.parent(app.trust.cwd)
     let summary: Vec<str> = [cwd]
     if app.review.managing {
         let saved = if app.review.saved is .Some(d) {
-            let source = if d.path == app.trust_cwd { "here" } else { "inherited from ${tui.single_line(d.path)}" }
+            let source = if d.path == app.trust.cwd { "here" } else { "inherited from ${tui.single_line(d.path)}" }
             "${trust_status(d.trusted)} ($source)"
         } else { "none" }
         summary.push("Saved decision: $saved")
-        summary.push("Current session: ${trust_status(app.project_trusted)} · Changes apply after restart.")
+        summary.push("Current session: ${trust_status(app.trust.trusted)} · Changes apply after restart.")
     }
     if parent is .Ok(folder) { summary.push("Parent: ${tui.single_line(folder)} (includes sibling projects)") }
     let lines: Vec<str> = []

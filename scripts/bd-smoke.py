@@ -3936,6 +3936,41 @@ def empty_project_trust_round(t):
         assert t.proc.wait(timeout=4) == 2 and not trust.exists()
 
 
+def moved_project_reload(t):
+    config = t.root / "home/.bd"
+    config.mkdir(mode=0o700)
+    settings = config / "settings.json"
+    settings.touch(mode=0o600)
+    settings.write_text('{"debug":false}')
+    personal = config / "mcp.json"
+    personal.touch(mode=0o600)
+    personal.write_text('{"mcpServers":{}}')
+    t.start()
+    t.chat_frame("Ask bd to work")
+    moved = (t.root / "project").rename(t.root / "moved")
+    settings.write_text('{"debug":true}')
+    invalid = '{"mcpServers":{"bad":{"exposure":"invalid"},"other":{"command":"fixture","enabled":false}}}'
+    for broken in ["{", invalid]:
+        personal.write_text(broken)
+        t.send("/reload\r")
+        assert RELOADED not in t.chat_frame("Cannot reload MCP settings", "Settings unchanged")
+    personal.write_text('{"mcpServers":{}}')
+    project = moved / ".bd/mcp.json"
+    project.parent.mkdir()
+    project.write_text(invalid)
+    t.send("/reload\r")
+    t.expect("Trust project folder?")
+    t.expect("/mock/moved")
+    t.send(DOWN + ENTER)
+    assert RELOADED not in t.chat_frame("Cannot reload MCP settings", "Settings unchanged")
+    assert not (config / "project-trust.json").exists()
+    t.send("/reload\r")
+    t.expect("Trust project folder?")
+    t.send(ESC)
+    t.chat_frame(RELOADED, "Debug on", reloads=1)
+    t.close()
+
+
 def mcp_edit_empty_project(t):
     mcp_settings(t)
     personal = t.root / "home/.bd/mcp.json"
@@ -4549,6 +4584,7 @@ def default_smoke():
     smoke(project_trust_round)
     smoke(concurrent_project_trust_round)
     smoke(empty_project_trust_round)
+    smoke(moved_project_reload)
     smoke(mcp_edit_empty_project)
     smoke(mcp_initial_review)
     smoke(mcp_malformed_content)

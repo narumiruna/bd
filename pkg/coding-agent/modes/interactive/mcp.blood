@@ -37,13 +37,17 @@ priv fn mcp_enabled(state: McpState) -> bool {
     false
 }
 
+priv fn mcp_location_ready(app: App) -> bool {
+    app.review.reload.is_none() && (app.trust.cwd.is_empty() || app.trust.cwd == app.cwd)
+}
+
 priv fn mcp_app_pin(app: App) -> McpPin {
-    let cwd = if app.trust_cwd.is_empty() || app.trust_cwd == app.cwd { app.cwd.clone() } else { "" }
+    let cwd = if mcp_location_ready(app) { app.cwd.clone() } else { "" }
     mcp_pin(app.config_path, cwd, app.mcp.settings.revision)
 }
 
 priv fn mcp_current(app: App) -> bool needs { std.sys.Fs } {
-    if app.mcp.disabled || (try check_config(app)).is_err() || (!app.trust_cwd.is_empty() && app.trust_cwd != app.cwd) { return false }
+    if app.mcp.disabled || !mcp_location_ready(app) || (try check_config(app)).is_err() { return false }
     let revision = mcp_revision(app.dir, app.cwd, app.mcp.settings.revision.policy) ?? return false
     revision == app.mcp.settings.revision
 }
@@ -72,21 +76,13 @@ priv fn mcp_discovery(mut app: App) -> Vec<McpLink> needs { std.sys.Clock } {
 }
 
 priv fn mcp_validate_reload(mut app: App) needs { std.sys.Fs, std.sys.Env } {
-    if app.mcp.disabled { return }
-    refresh_project_location(mut app)
-    if app.cwd.is_empty() || (!app.trust_cwd.is_empty() && app.trust_cwd != app.cwd) { return }
+    if app.mcp.disabled || app.cwd.is_empty() { return }
     let next = mcp_load(app.dir, app.cwd, .Some(project_access(app))) catch {
-        e => {
-            app.lifecycle = .Running
-            line(mut app, "  ! ", "Cannot reload MCP settings ($e). Check mcp.json and file permissions. Settings unchanged.")
-            return
-        }
+        e => return cancel_reload(mut app, "Cannot reload MCP settings ($e). Check mcp.json and file permissions.")
     }
     for server in next.servers {
         if !server.problem.is_empty() {
-            app.lifecycle = .Running
-            line(mut app, "  ! ", "Cannot reload MCP settings. ${server.problem} Settings unchanged.")
-            return
+            return cancel_reload(mut app, "Cannot reload MCP settings. ${server.problem}")
         }
     }
     app.mcp.pending = .Some(move next)
