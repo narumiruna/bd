@@ -23,6 +23,21 @@ bd
 
 After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello world"`) to send the first message automatically. The interactive chat stays open for follow-up messages.
 
+## Update bd
+
+Run these commands in your shell, not at the chat prompt:
+
+```sh
+bd update
+bd --version
+```
+
+`bd update` checks the latest stable [GitHub release](https://github.com/narumiruna/bd/releases/latest) for Linux x86-64 or macOS on Apple silicon. If your installed release is the same or newer, nothing changes. No login or interactive terminal is required.
+
+The command updates the executable you ran, following symbolic links. You need write access to its directory. `bd` verifies the archive's SHA-256 checksum and runs the new binary with `--version` before replacing the old file in one rename. If a check fails, the old file stays in place. Open sessions keep using the old version until you restart them.
+
+Local builds report `bd dev`. Running `bd update` on a local build replaces it with the latest release. To keep your local changes, [rebuild from source](../README.md#build-from-source) instead. If your copy does not recognize `update`, rerun the [installer](../README.md#quick-start).
+
 ## Work with multiple agents
 
 You can run up to nine agents in one `bd` terminal. They share the project, saved logins, startup defaults and skill catalog. A new teammate starts with the creating tab's model, thinking level and model list. Each tab can then change these independently. **Only Main can edit files or run Bash.** Teammates can read files and exchange messages. They can see changes to the same files, but they do not inherit each other's conversations.

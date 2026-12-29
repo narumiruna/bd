@@ -2,6 +2,7 @@
 
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import pty
@@ -3939,12 +3940,54 @@ def smoke(scenario):
             terminal.cleanup()
 
 
+def update_round(t):
+    if os.uname().machine != "x86_64":
+        t.start("/mock/project", "update", stdin=subprocess.DEVNULL)
+        t.expect("Releases are available only")
+        assert t.proc.wait(timeout=4) == 1
+        return
+    alias = t.root / "home/.local/bin/bd"
+    installed = alias.rename(alias.with_name("installed bd"))
+    alias.symlink_to(installed.name)
+    original = installed.stat().st_ino
+    candidate = t.root / "bd"
+    candidate.write_text('#!/bin/sh\n[ "$1" = --version ] && echo bd 99.0.0\n')
+    archive = t.root / "bd-linux-x86_64.tar.gz"
+    subprocess.run(["tar", "-czf", archive, "-C", t.root, "bd"], check=True)
+    (t.root / "curl").write_text("""#!/bin/bash
+set -eu
+base=https://github.com/narumiruna/bd/releases
+[[ $1 == -q && "$*" == *'--proto =https'* && "$*" == *'--proto-redir =https'* ]]
+case "${!#}" in
+    "$base/latest") printf %s "$base/tag/v99.0.0" ;;
+    "$base/download/v99.0.0/bd-linux-x86_64.tar.gz.sha256") /usr/bin/cat /mock/checksum ;;
+    "$base/download/v99.0.0/bd-linux-x86_64.tar.gz") /usr/bin/cat /mock/bd-linux-x86_64.tar.gz ;;
+    *) exit 1 ;;
+esac
+""")
+    checksum = t.root / "checksum"
+    checksum.write_text(f"{'0' * 64}  {archive.name}\n")
+    t.start("/mock/project", "update", stdin=subprocess.DEVNULL)
+    t.expect("SHA-256 verification failed")
+    assert t.proc.wait(timeout=4) == 1 and installed.stat().st_ino == original
+    checksum.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+    t.start("/mock/project", "update", stdin=subprocess.DEVNULL)
+    t.expect("to 99.0.0.")
+    assert t.proc.wait(timeout=4) == 0 and installed.stat().st_ino != original
+    assert alias.is_symlink() and alias.read_bytes() == candidate.read_bytes() and os.access(alias, os.X_OK)
+    assert not (t.root / "home/.bd").exists()
+
+
 def default_smoke():
     for args, code, text in [(["--help"], 0, b"Usage: bd"), (["--bad"], 2, b"Usage: bd"),
+                             (["-h"], 0, b"bd update"),
+                             (["--version"], 0, b"bd "), (["update", "--help"], 0, b"Usage: bd update"),
+                             (["update", "extra"], 2, b"Usage: bd update"),
                              ([], 1, b"bd requires an interactive terminal.")]:
         run_cli = subprocess.run([BD, *args], stdin=subprocess.DEVNULL, capture_output=True)
         assert run_cli.returncode == code and text in (run_cli.stderr if code else run_cli.stdout)
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
+    smoke(update_round)
     smoke(run)
     smoke(openrouter_round)
     smoke(cancelled_provider_round)
