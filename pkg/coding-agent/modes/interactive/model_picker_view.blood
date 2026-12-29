@@ -5,6 +5,7 @@ priv struct ModelLayout {
     height: u64 = 0
     page: u64 = 0
     item_width: u64 = 0
+    needs_space: bool = false
     roomy: bool = false
     scope: bool = false
     details: bool = false
@@ -28,14 +29,38 @@ priv fn model_layout(app: App) -> ModelLayout {
     let page = std.num.min(available - fixed, std.num.max(1, app.picker.visible.len()))
     let cells = if app.cols == 0 { 79 } else { app.cols - 1 }
     let item_width = if available == 2 && cells >= 7 { cells - 4 } else { cells }
-    ModelLayout { height: fixed + page, page, item_width, roomy, scope, details, framed }
+    let needs_space = page == 0 || item_width < 11 || model_collision(app, item_width)
+    ModelLayout { height: fixed + page, page, item_width, needs_space, roomy, scope, details, framed }
 }
 
-priv fn model_provider(provider: str, cells: u64) -> str {
-    let text = tui.single_line(provider)
+priv fn model_fragment(value: str, cells: u64) -> str {
+    if cells < 4 { return tui.label(value, cells) }
+    let text = tui.single_line(value)
     if std.text.str_width(text) <= cells { return text }
     let start = cells / 3 + 1
     "${tui.label(text, start)}${tui.suffix(text, cells - start)}"
+}
+
+priv fn model_fields(row: ModelRow, saved: bool, cells: u64) -> (str, str, str) {
+    let suffix = if saved && cells >= 26 { " · default" } else { "" }
+    let room = cells - (if cells < 16 { 3 } else { 7 }) - std.text.str_width(suffix)
+    let source = model_fragment(row.provider, std.num.max(7, room - std.num.min(room / 2, 6)))
+    let model = model_fragment(row.model, room - std.text.str_width(source))
+    (model, source, suffix)
+}
+
+priv fn model_collision(app: App, cells: u64) -> bool {
+    let .Some(id) = app.picker.visible.get_view(app.menu.index) else { return false }
+    let .Some(row) = app.picker.rows.get_view(id) else { return true }
+    let label = model_fields(row, id == app.picker.saved, cells).0
+    if label == row.model { return false }
+    if label == "…" { return true }
+    for other in app.picker.visible {
+        if other == id { continue }
+        let .Some(candidate) = app.picker.rows.get_view(other) else { continue }
+        if candidate.provider == row.provider && model_fields(candidate, other == app.picker.saved, cells).0 == label { return true }
+    }
+    false
 }
 
 priv fn model_item(row: ModelRow, selected: bool, active: bool, saved: bool, cells: u64) -> str {
@@ -43,14 +68,8 @@ priv fn model_item(row: ModelRow, selected: bool, active: bool, saved: bool, cel
     let check = if active { "✓ " } else { "  " }
     let color = if selected { ACCENT } else { tui.PRIMARY }
     if cells < 11 { return "$color${tui.label("${arrow}Resize", cells)}$RESET" }
-    if cells < 16 {
-        let source = model_provider(row.provider, 7)
-        return "$color${tui.label("$arrow$source/${row.model}", cells)}$RESET"
-    }
-    let suffix = if saved && cells >= 26 { " · default" } else { "" }
-    let room = cells - 7 - std.text.str_width(suffix)
-    let source = model_provider(row.provider, std.num.max(7, room - std.num.min(room / 2, 6)))
-    let model = tui.label(row.model, room - std.text.str_width(source))
+    let (model, source, suffix) = model_fields(row, saved, cells)
+    if cells < 16 { return "$color$arrow$source/$model$RESET" }
     "$ACCENT$arrow${tui.SUCCESS}$check$color$model$DIM [$source]$suffix$RESET"
 }
 
@@ -104,7 +123,9 @@ priv fn model_picker_view(app: App, layout: ModelLayout, top: u64, cols: u64) ->
     for i in start..start + layout.page {
         let width = layout.item_width
         let esc = if width < cells { " Esc" } else { "" }
-        let item = if total == 0 { "$DIM${tui.label("No matches", width)}$RESET" } else {
+        let item = if total == 0 { "$DIM${tui.label("No matches", width)}$RESET" }
+        else if layout.height == 2 && layout.needs_space { tui.label("→ Resize", width) }
+        else {
             let id: view str = app.picker.visible[i]
             let .Some(model) = app.picker.rows.get_view(id) else { continue }
             if i == index { name = if model.name.is_empty() { model.model.clone() } else { model.name.clone() } }
@@ -126,7 +147,10 @@ priv fn model_picker_view(app: App, layout: ModelLayout, top: u64, cols: u64) ->
         if layout.roomy { row += 1 }
     }
     if layout.height >= 3 {
-        out.push("\x1b[$row;1H$DIM${model_hints(cells)}$RESET")
+        let hints = if layout.needs_space && total > 0 {
+            tui.label(if cells >= 22 { "Resize or filter · Esc" } else if cells >= 10 { "Resize Esc" } else { "Esc" }, cells)
+        } else { model_hints(cells) }
+        out.push("\x1b[$row;1H$DIM$hints$RESET")
         row += 1
     }
     if layout.framed {

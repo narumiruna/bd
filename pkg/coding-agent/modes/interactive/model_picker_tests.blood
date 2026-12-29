@@ -203,7 +203,44 @@ test "clipped model rows preserve regional provider suffixes for the same model"
     }
     for cells in 7..30 {
         let names = Set.new<str>()
-        for provider in ai.providers() { assert names.insert(model_provider(provider.id(), cells)) }
+        for provider in ai.providers() { assert names.insert(model_fragment(provider.id(), cells)) }
+    }
+}
+
+test "compact selections distinguish models that share a provider and ID prefix" {
+    let app = sample_app()
+    let rows = model_rows([
+        ai.Provider.OpenAI.model("gpt-5.4-mini")?
+        ai.Provider.OpenAI.model("gpt-5.4-nano")?
+    ])
+    app.picker = ModelPicker { rows, order: ["openai/gpt-5.4-mini", "openai/gpt-5.4-nano"], saved: "openai/gpt-5.4" }
+    app.settings.model = "gpt-5.4"
+    show_models(mut app, .Models)
+    filter_models(mut app, .Text("gpt-5.4-"))
+    let first = plain_screen(frame(mut app, 23, 4))
+    app.menu.apply(.Down)
+    let second = plain_screen(frame(mut app, 23, 4))
+    assert first.contains("mini [openai]") && second.contains("nano [openai]") && first != second
+}
+
+test "identical clipped results require filtering or resizing before selecting or saving" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        app.chat.scope = ["openai/gpt-5.4-mini", "openai/gpt-5.4-nano"]
+        model_menu(mut app)
+        on_key(mut app, .Down)
+        let selected = app.menu.index
+        assert app.picker.visible[selected] != settings_id(app.settings)
+        let narrow = plain_screen(frame(mut app, 12, 4))
+        on_key(mut app, .Enter)
+        on_key(mut app, .Shortcut("Ctrl+S"))
+        assert app.chat.screen is .Models && narrow.contains("Resize")
+        assert app.settings == key_settings() && load_settings(app.dir)? == key_settings()
+        let _ = frame(mut app, 23, 4)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.settings.model == "gpt-5.4-nano"
     }
 }
 
