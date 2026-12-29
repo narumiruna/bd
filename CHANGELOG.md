@@ -1,3 +1,17 @@
+## 0.0.5
+
+### Patch Changes
+
+- Blood applications can pass nested JSON Schema in `ai.Tool.schema` and check adapter support with `ai.supports_tool`. Validate these calls against the original schema instead of the flat `ai.validate_call` API. Use `ai.Item.Output.is_error` or `agent.Session.result_with_status` to report failures to chat providers that support tool result status.
+
+- bd highlights labeled code blocks as replies stream in, when they finish and when you reopen a conversation. In diff and patch blocks, additions appear green and deletions red.
+
+- Connect Main to trusted MCP servers over stdio or Streamable HTTP. Use `bd mcp` and `/mcp` to manage servers and choose direct, searchable, CodeMode or hidden tools. Start with `--no-mcp` to skip all MCP connections.
+
+- Type in /resume to filter saved conversation titles and first-prompt previews. Tab keeps your search when switching between Current and All.
+
+- Use CodeMode in Main without extra setup on Linux x86-64 and Apple silicon. The default language is now `blood-script`. To keep using compiled Blood on Linux, start `bd --codemode blood` with the optional runner installed.
+
 ## 0.0.4
 
 ### Patch Changes
