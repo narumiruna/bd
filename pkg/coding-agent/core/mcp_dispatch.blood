@@ -1,0 +1,131 @@
+namespace coding_agent
+
+priv fn mcp_action(name: str) -> bool { name.starts_with("mcp__") || name == "tool_search" }
+
+priv fn mcp_definition(entry: McpEntry) -> ai.Tool {
+    ai.Tool {
+        name: entry.name.clone(), description: entry.tool.description.clone()
+        parameters: [], schema: entry.tool.input_schema.clone()
+    }
+}
+
+priv fn mcp_allocate(catalog: McpCatalog, model: ai.Model, loaded: Vec<str>, reserved: u64, slots: u64) -> (Map<str, str>, bool) {
+    let remaining = std.num.min(model.context_window / 2, 262144).saturating_sub(reserved)
+    let names: Map<str, str> = Map.new()
+    let pending: Map<str, u64> = Map.new()
+    let priority: Vec<u64> = []
+    for i in 0..catalog.tools.len() {
+        let entry = catalog.tools[i]
+        if entry.exposure == .Direct { priority.push(i) }
+        else if entry.exposure != .Hidden && !loaded.is_empty() { pending.insert(entry.identity.clone(), i) }
+    }
+    for id in loaded { if pending.remove(id) is .Some(i) { priority.push(i) } }
+    let limited = false
+    for i in priority {
+        if names.len() >= slots { limited = true; break }
+        let entry = catalog.tools[i]
+        let tool = mcp_definition(entry)
+        if !ai.supports_tool(model, tool) { continue }
+        let size = ai.tool_tokens([move tool])
+        if size > remaining { limited = true; continue }
+        remaining -= size
+        names.insert(entry.name.clone(), entry.identity.clone())
+    }
+    (move names, limited)
+}
+
+priv fn mcp_declare(mut offered: Vec<ai.Tool>, catalog: McpCatalog, model: ai.Model, loaded: Vec<str>, guest: bool)
+    -> McpSnapshot {
+    let search = catalog.tools.any { entry => entry.exposure == .Deferred }
+    let reserved = ai.tool_tokens(offered) + if search { ai.tool_tokens([mcp_search_tool()]) } else { 0 }
+    let slots = 128u64.saturating_sub(offered.len() + if search { 1 } else { 0 })
+    let (direct, limited) = mcp_allocate(catalog, model, loaded, reserved, slots)
+    for entry in catalog.tools {
+        if direct.contains(entry.name) { offered.push(mcp_definition(entry)) }
+    }
+    if search { offered.push(mcp_search_tool()) }
+    McpSnapshot { catalog: catalog.clone(), guest, direct, search, reserved, slots, limited }
+}
+
+priv fn mcp_registered(catalog: McpCatalog, name: str) -> Option<view McpEntry> from { catalog } {
+    for entry in catalog.tools {
+        if entry.name == name && entry.exposure != .Hidden { return .Some(entry) }
+    }
+    .None
+}
+
+priv fn mcp_target(snapshot: McpSnapshot, call: ai.Call, main: bool, guest: bool)
+    -> Option<view McpEntry> from { snapshot } {
+    if !main || (guest && !snapshot.guest) || call.arguments.len() > 131072 { return .None }
+    let entry = mcp_registered(snapshot.catalog, call.name) ?? return .None
+    if !guest && snapshot.direct.get_view(call.name) != .Some(entry.identity) { return .None }
+    if !mcp_client.valid_arguments(entry.tool.input_schema, call.arguments) { return .None }
+    .Some(entry)
+}
+
+priv fn mcp_selected(snapshot: McpSnapshot, catalog: McpCatalog, call: ai.Call, model: ai.Model, main: bool, loaded: Vec<str> = [])
+    -> (ToolResult, Vec<str>) {
+    if !main || !snapshot.search { return (message_error("Tool search unavailable."), []) }
+    let args = ai.validate_call([mcp_search_tool()], call) ?? return (failed(INVALID.clone()), [])
+    let query = args.get_view("query") ?? return (failed(INVALID.clone()), [])
+    if query.trim().is_empty() || query.len() > 512 { return (failed(INVALID.clone()), []) }
+    let frozen: Map<str, u64> = Map.new()
+    for old in snapshot.catalog.tools { frozen.insert(old.identity.clone(), old.generation) }
+    let eligible = McpCatalog {}
+    for entry in catalog.tools {
+        if entry.exposure != .Hidden && frozen.lookup(entry.identity) == .Some(entry.generation) && ai.supports_tool(model, mcp_definition(entry)) {
+            eligible.tools.push(entry.clone())
+        }
+    }
+    let found = mcp_find(eligible, query)
+    let proposed = loaded.clone()
+    for entry in found {
+        if entry.exposure != .Direct { mcp_remember(mut proposed, [entry.identity.clone()]) }
+    }
+    let (allocated, _) = mcp_allocate(catalog, model, proposed, snapshot.reserved, snapshot.slots)
+    let accepted = found.filter { entry => allocated.get_view(entry.name) == .Some(entry.identity) }
+    let output = mcp_tools_json(accepted, accepted.len() < found.len())
+    if output.len() > OUTPUT_LIMIT { return (message_error("Tool search results too large. Narrow the query."), []) }
+    let ids: Vec<str> = []
+    for entry in accepted { if entry.exposure != .Direct { ids.push(entry.identity.clone()) } }
+    (ToolResult { output }, move ids)
+}
+
+priv fn mcp_output(result: mcp_client.CallResult, guest: bool) -> ToolResult {
+    let json = std.json.Writer.new()
+    json.begin_object()
+    json.field_raw("content", result.content) ?? return message_error("Invalid MCP content.")
+    if result.structured_content is .Some(value) {
+        json.field_raw("structuredContent", value) ?? return message_error("Invalid structured MCP content.")
+    }
+    json.field_bool("isError", result.is_error)
+    json.end_object()
+    let output = std.json.Writer.finish(move json)
+    let status: ToolStatus = if result.is_error { .Error } else { .Ok }
+    if !guest { return bounded(move output, status) }
+    ToolResult { output, status }
+}
+
+priv fn mcp_perform(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, main: bool, guest: bool,
+    dir: str, path: str, deadline: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if std.sys.Clock.now() >= deadline { fail .Timeout }
+    let entry = mcp_target(snapshot, call, main, guest) ?? return failed(INVALID.clone())
+    for i in 0..links.len() {
+        if links[i].server.name != entry.server { continue }
+        let result = mcp_invoke(links[i], entry, call.arguments, dir, path, deadline) catch {
+            mcp_client.Error.InvalidArguments => return message_error(mcp_problem(.InvalidArguments))
+            _ => ?
+        }
+        return mcp_output(result, guest)
+    }
+    fail .Unavailable
+}
+
+priv fn mcp_dispatch(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, main: bool, guest: bool,
+    dir: str, path: str, deadline: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    mcp_perform(snapshot, links, call, main, guest, dir, path, deadline) catch {
+        mcp_client.Error.Cancelled => interrupted()
+        e => message_error(mcp_problem(e))
+    }
+}

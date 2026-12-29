@@ -1,0 +1,103 @@
+namespace mcp_client
+
+priv struct Http {
+    session: str = ""
+    session_url: str = ""
+    unsupported: Vec<str> = []
+    parameters: Map<str, Vec<HttpParameter>> = Map.new()
+}
+
+priv fn http_rpc_error(body: str) -> Option<i64> {
+    let doc = http_json(body) ?? return .None
+    let error = doc.field("error") ?? return .None
+    let code = error.field("code") ?? return .None
+    .Some(code.as_i64() ?? return .None)
+}
+
+priv fn http_result(mut state: Http, url: str, method: str, move stream: HttpStream) -> Vec<str> fails { Error } {
+    let response = move stream.response
+    if response.status == 401 || response.status == 403 { fail .Unauthorized }
+    if response.status == 404 && !state.session.is_empty() {
+        state.session = ""
+        state.session_url = ""
+        fail .Unavailable
+    }
+    if response.status == 400 || response.status == 404 {
+        let code = http_rpc_error(response.body)
+        if response.status == 400 && method == "server/discover" && !(code is .Some(-32020) | .Some(-32021) | .Some(-32022)) { fail .Remote }
+        if code.is_some() { return [move response.body] }
+        fail .Protocol
+    }
+    if method.starts_with("notifications/") {
+        if response.status != 202 || !response.body.is_empty() { fail .Protocol }
+        return []
+    }
+    if response.status != 200 {
+        if method == "tools/call" && (response.status == 408 || response.status >= 500 || response.status < 300) { fail .UnknownOutcome }
+        fail .Unavailable
+    }
+    if !stream.sse {
+        if http_type(response) != "application/json" || !http_terminal(http_json(response.body)?)? { fail .Protocol }
+        stream.messages.push(move response.body)
+    }
+    if stream.messages.is_empty() { fail .Protocol }
+    if method == "initialize" && http_rpc_error(stream.messages[stream.messages.len() - 1]).is_none() {
+        if response.headers.get_view("mcp-session-id") is .Some(id) {
+            if id.is_empty() || !http_visible(id, false) { fail .Protocol }
+            state.session = id.to_owned()
+            state.session_url = url.clone()
+        }
+    }
+    move stream.messages
+}
+
+priv fn http_reply(url: str, headers: Map<str, str>, reply: str, deadline: u64, check: (u64) -> Result<(), Error>)
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    let response = http_request("POST", url, headers, reply, deadline, check)?
+    if response.status != 202 || !response.body.is_empty() { fail .Protocol }
+}
+
+priv fn http_rpc_checked(mut state: Http, config: Config, version: str, method: str, body: str, deadline: u64,
+    check: (u64) -> Result<(), Error>) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    let _ = remaining(deadline)?
+    let timeout = config.timeout_ms.saturating_mul(1_000_000)
+    let idle = std.num.min(deadline, std.sys.Clock.now().saturating_add(timeout))
+    if body.len() > RPC_LIMIT { fail .TooLarge }
+    let request = http_json(body)?
+    if (request.str_or("method", "") ?? fail .Protocol) != method { fail .Protocol }
+    let wire_version = if method == "server/discover" { MODERN } else { version.clone() }
+    let headers = http_headers(state, config, wire_version)?
+    headers.insert("Content-Type", "application/json")
+    headers.insert("Accept", "application/json, text/event-stream")
+    let params = request.field("params") ?? std.json.Cursor.new("{}")
+    let meta = params.field("_meta") ?? std.json.Cursor.new("{}")
+    if wire_version == MODERN {
+        if (meta.str_or("io.modelcontextprotocol/protocolVersion", "") ?? fail .Protocol) != MODERN { fail .Protocol }
+        headers.insert("Mcp-Method", method.clone())
+        if method == "tools/call" { http_tool_headers(state, params, mut headers) ?? fail .InvalidArguments }
+    }
+    let stream = HttpStream { deadline, idle, timeout, rpc: true, legacy: wire_version != MODERN, token: meta.opt_u64("progressToken") ?? .None }
+    http_transfer("POST", config.url, headers, body, mut stream, check) catch {
+        e => {
+            if method == "tools/call" {
+                if stream.sent { fail .UnknownOutcome }
+                if e == .TooLarge { fail .InvalidArguments }
+            }
+            fail e
+        }
+    }
+    http_result(mut state, config.url, method, move stream) catch {
+        Error.Protocol if method == "tools/call" => fail .UnknownOutcome
+        _ => ?
+    }
+}
+
+priv fn http_close(state: Http, config: Config, limit: u64, check: (u64) -> Result<(), Error>)
+    needs { std.sys.Clock, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    if state.session.is_empty() || now >= limit { return }
+    let deadline = std.num.min(limit, now.saturating_add(500_000_000))
+    let headers = http_headers(state, config, LEGACY) ?? return
+    let _ = http_request("DELETE", config.url, headers, "", deadline, check) ?? return
+}

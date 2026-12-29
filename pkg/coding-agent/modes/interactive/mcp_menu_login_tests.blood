@@ -1,0 +1,95 @@
+namespace coding_agent
+
+test "/mcp loopback sign-in keeps the URL ephemeral, hides the redirect, reloads on success and signs out separately" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Test, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", MCP_AUTH_FIXTURE])
+        cmd.env = .Some([])
+        cmd.cwd = "/"
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let line = std.bytes.Bytes.new()
+        while !line.to_str()?.ends_with("\n") { assert child.read_stdout_within(mut line, 5_000_000_000)? > 0 }
+        let base = line.to_str()?.trim()
+        let raw = r#"{"mcpServers":{"docs":{"url":"BASE/docs","headers":{"X-Private":"FAKE-header"}}}}"#
+        let app = mcp_test_menu(home.path(), raw.replace("BASE", base))?
+        let server = app.mcp.settings.servers[0].clone()
+        for cancel in [true, false] {
+            mcp_test_actions(mut app)
+            on_key(mut app, .End)
+            assert app.menu.labels[app.menu.index] == "Sign in"
+            on_key(mut app, .Enter)
+            assert app.mcp_menu.page is .SigningIn && app.chat.job.is_none() && program_status(app) == .Working
+            let result = try mcp_sign_in(app.dir, mcp_app_pin(app), server, .None, "")
+            mcp_sign_in_result(mut app, move result)
+            let .Some(login) = app.mcp_menu.login else { assert false; return }
+            let redirect = "${mcp_auth_callback(login, "docs:read")?}&iss=${login.client().issuer}"
+            assert app.mcp_menu.page is .Callback && frame(mut app, 80, 24).contains(login.url)
+            assert program_status(app) == .Auth
+            on_key(mut app, .Paste(redirect.clone()))
+            on_key(mut app, .Undo)
+            on_key(mut app, .External)
+            assert app.chat.editor.text.is_empty() && app.mcp_menu.callback.text == redirect
+            let small = frame(mut app, 20, 5)
+            let wide = frame(mut app, 140, 32)
+            assert !small.contains("/authorize") && !small.contains("code=%") && !small.contains("FAKE")
+            assert wide.contains("••••••") && !wide.contains("code=%") && !wide.contains("FAKE")
+            if cancel {
+                on_key(mut app, .Escape)
+                assert app.chat.screen is .Chat && app.mcp_menu.login.is_none() && app.mcp_menu.callback.text.is_empty()
+                assert program_status(app) == .Idle
+                assert !frame(mut app, 140, 32).contains("/authorize") && !std.sys.Fs.exists("${app.dir}/mcp-auth.json")?
+                continue
+            }
+            on_key(mut app, .Enter)
+            assert app.mcp_menu.page is .SigningIn && !frame(mut app, 80, 14).contains("/authorize")
+            assert program_status(app) == .Working
+            let result = try mcp_sign_in(app.dir, mcp_app_pin(app), server, app.mcp_menu.login, app.mcp_menu.callback.text)
+            mcp_sign_in_result(mut app, move result)
+        }
+        assert app.lifecycle is .Reload { .. } && app.chat.screen is .Chat && mcp_logged_in(app.dir, server)
+        assert program_status(app) == .Idle
+        assert app.mcp_menu.login.is_none() && app.mcp_menu.callback.text.is_empty()
+        app.lifecycle = .Running
+        mcp_test_actions(mut app)
+        on_key(mut app, .End)
+        assert app.menu.labels[app.menu.index] == "Sign out"
+        let signed = frame(mut app, 80, 20)
+        assert signed.contains("saved sign-in") && !signed.contains("FAKE") && !signed.contains("/authorize")
+        on_key(mut app, .Enter)
+        assert app.lifecycle is .Reload { .. } && !mcp_logged_in(app.dir, server)
+        assert app.chat.transcript.is_empty() && app.chat.sent.is_empty() && app.chat.session.history.len() == 1
+        assert app.binding.is_none() && app.login.is_none() && !std.sys.Fs.exists("${app.dir}/auth.json")?
+    }
+}
+
+test "/mcp refuses stale sign-in and sign-out, and clears pending input on interrupt or EOF" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let raw = r#"{"mcpServers":{"docs":{"url":"https://docs.example/mcp"}}}"#
+        let app = mcp_test_menu(home.path(), raw)?
+        let server = app.mcp.settings.servers[0].clone()
+        mcp_auth_replace(app.dir, server, .None, .Some(mcp_auth_sample(server)))?
+        for logout in [true, false] {
+            mcp_test_actions(mut app)
+            on_key(mut app, .End)
+            if !logout { on_key(mut app, .Up) }
+            write_private("${app.dir}/mcp.json", raw.replace("docs.example", "other.example"))?
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Chat && app.lifecycle is .Running && app.chat.notice.contains("/reload")
+            assert mcp_logged_in(app.dir, server) && app.mcp_menu.login.is_none()
+            write_private("${app.dir}/mcp.json", raw)?
+        }
+        for key in [tui.Key.Interrupt, .Eof] {
+            mcp_test_actions(mut app)
+            mcp_show(mut app, .Callback)
+            on_key(mut app, .Paste("FAKE-secret"))
+            on_key(mut app, key)
+            assert app.chat.screen is .Chat && app.mcp_menu.callback.text.is_empty()
+            assert !frame(mut app, 80, 24).contains("FAKE") && mcp_logged_in(app.dir, server)
+        }
+        assert app.lifecycle is .Quit && app.chat.sent.is_empty() && app.chat.transcript.is_empty()
+    }
+}

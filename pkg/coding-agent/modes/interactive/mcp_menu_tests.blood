@@ -1,0 +1,297 @@
+namespace coding_agent
+
+test "/mcp is local to idle Main, discoverable without login, and inert when disabled" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.binding = .None
+        submit(mut app, "/help", false)
+        assert frame(mut app, 80, 50).contains("Manage MCP servers (Main)")
+        on_key(mut app, .Escape)
+        on_key(mut app, .Text("/mc"))
+        assert app.chat.suggestions.labels == ["/mcp"]
+        on_key(mut app, .Tab)
+        assert app.chat.editor.text == "/mcp"
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.chat.notice.contains("bd mcp add")
+        app.mcp.settings.servers.push(registry_docs())
+        app.mcp.disabled = true
+        submit(mut app, "/mcp", false)
+        assert app.chat.screen is .Chat && app.chat.notice.contains("--no-mcp")
+        app.mcp.disabled = false
+        app.chat.id = 2
+        submit(mut app, "/mcp", false)
+        assert app.chat.screen is .Chat && app.chat.notice.contains("Main only")
+        app.chat.id = MAIN_ID
+        app.chat.working = "Thinking"
+        submit(mut app, "/mcp", false)
+        assert app.chat.screen is .Chat && app.chat.notice == BUSY_COMMAND
+        app.chat.working = ""
+        submit(mut app, "/mcp", false)
+        assert app.chat.screen is .Mcp
+        on_key(mut app, .Escape)
+        assert app.chat.screen is .Chat && app.chat.job.is_none() && app.chat.sent.is_empty()
+        assert app.chat.session.history.len() == 1 && app.chat.transcript.is_empty()
+    }
+}
+
+test "/mcp keeps similar server names distinct in narrow lists and action pages after resize" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        for suffix in ["staging", "production"] {
+            app.mcp.settings.servers.push(McpServer { name: "project-documentation-$suffix", identity: suffix.clone() })
+        }
+        submit(mut app, "/mcp", false)
+        let list = frame(mut app, 24, 8)
+        assert list.contains("#1 …") && list.contains("staging") && list.contains("#2 …") && list.contains("production")
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert frame(mut app, 24, 8).contains("MCP · #2 …") && frame(mut app, 24, 8).contains("production")
+        assert frame(mut app, 80, 12).contains("project-documentation-production")
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.mcp_menu.page is .Exposure && frame(mut app, 24, 8).contains("production")
+        on_key(mut app, .Escape)
+        on_key(mut app, .Escape)
+        on_key(mut app, .Up)
+        on_key(mut app, .Enter)
+        assert frame(mut app, 24, 8).contains("staging")
+        let _ = frame(mut app, 22, 8)
+        on_key(mut app, .Enter)
+        assert app.mcp_menu.page is .Actions
+    }
+}
+
+test "/mcp reflects live registrations, hides private details and shows effective exposure per alias" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        let docs = registry_docs()
+        docs.config = mcp_client.Config { command: "FAKE-command", args: ["FAKE-argument"], env: ["KEY=FAKE-key"] }
+        docs.description = "FAKE-description"
+        let remote = McpServer { name: "remote", identity: "FAKE-id", project: true, config: mcp_client.Config { url: "https://FAKE-url" } }
+        let fixed = remote.clone()
+        fixed.name = "fixed"
+        fixed.config.headers.insert("Authorization", "Bearer FAKE-token")
+        app.mcp.settings.servers = [docs.clone(), remote.clone(), fixed.clone(),
+            McpServer { name: "off", identity: "off", enabled: false, exposure: .Hidden },
+            McpServer { name: "bad", identity: "", problem: "FAKE-invalid" }]
+        app.mcp.versions.insert("remote", 1)
+        app.mcp.failures.insert("remote", mcp_problem(.Unauthorized))
+        app.mcp.failures.insert("fixed", "FAKE-stderr")
+        submit(mut app, "/mcp", false)
+        let list = frame(mut app, 100, 20)
+        assert list.contains("docs  ·  connecting") && list.contains("remote  ·  sign-in required  ·  project")
+        assert list.contains("fixed  ·  failed") && list.contains("off  ·  disabled") && list.contains("bad  ·  invalid")
+        assert !list.contains("FAKE")
+        app.mcp.versions.insert("docs", 1)
+        app.mcp.catalog = mcp_catalog(docs, [registry_tool("get_index"), registry_tool("get_page"),
+            registry_tool("delete_page"), registry_tool("search", "FAKE-description")])
+        assert frame(mut app, 100, 20).contains("docs  ·  connected  ·  user  ·  3 tools  ·  codemode + overrides")
+        on_key(mut app, .Enter)
+        assert app.mcp_menu.page is .Actions && !app.menu.labels.contains("Sign in")
+        assert frame(mut app, 80, 12).contains("user · stdio · connected")
+        on_key(mut app, .Enter)
+        let tools = frame(mut app, 80, 14)
+        assert tools.contains("direct  ·  mcp__docs__get_index  ·  override")
+        assert tools.contains("deferred  ·  mcp__docs__get_page  ·  override") && tools.contains("codemode  ·  mcp__docs__search")
+        assert !tools.contains("delete_page") && !tools.contains("FAKE")
+        on_key(mut app, .End)
+        assert app.menu.index == 2
+        app.mcp.catalog = mcp_catalog(docs, [registry_tool("search")])
+        let changed = frame(mut app, 80, 14)
+        assert app.menu.index == 0 && !changed.contains("get_index") && changed.contains("unavailable")
+        on_key(mut app, .Escape)
+        on_key(mut app, .Escape)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.menu.labels.contains("Sign in")
+        on_key(mut app, .Escape)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert !app.menu.labels.contains("Sign in")
+        let widths: [u64; 5] = [1, 10, 29, 80, 150]
+        let heights: [u64; 4] = [1, 4, 8, 24]
+        for cols in widths {
+            for rows in heights { assert !frame(mut app, cols, rows).contains("FAKE") }
+        }
+        on_key(mut app, .Escape)
+        on_key(mut app, .End)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.chat.notice.contains("Invalid MCP") && !app.chat.notice.contains("FAKE")
+        assert app.chat.transcript.is_empty() && app.chat.sent.is_empty()
+    }
+}
+
+priv fn mcp_test_menu(home: str, json: str) -> App needs { std.sys.Fs, std.sys.Env } fails { StorageError, std.sys.IoError } {
+    let dir = open_dir(home)?
+    let cwd = "$home/project"
+    std.sys.Fs.make_dir_all(cwd)?
+    write_private("$dir/mcp.json", json)?
+    let settings = mcp_load(dir, cwd)?
+    App { dir: dir.clone(), config_path: dir, cwd, settings: Settings {}, mcp: McpState { settings } }
+}
+
+priv fn mcp_test_actions(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    submit(mut app, "/mcp", false)
+    on_key(mut app, .Enter)
+    assert app.chat.screen is .Mcp && app.mcp_menu.page is .Actions
+}
+
+test "/mcp saves only an explicit default selection, preserves overrides and reloads when reconnecting" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let raw = r#"{"mcpServers":{"docs":{"command":"fixture","toolExposure":{"private*":"hidden"}}}}"#
+        let app = mcp_test_menu(home.path(), raw)?
+        mcp_test_actions(mut app)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.mcp_menu.page is .Exposure && app.menu.index == 0
+        on_key(mut app, .End)
+        on_key(mut app, .Escape)
+        assert app.menu.index == 1 && app.lifecycle is .Running && read_private("${app.dir}/mcp.json")? == .Some(raw)
+        on_key(mut app, .Enter)
+        on_key(mut app, .Down)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert mcp_apply_edit(mut app)
+        assert app.lifecycle is .Reload { .. } && app.chat.screen is .Chat
+        let next = mcp_load(app.dir, app.cwd)?
+        assert next.servers[0].exposure == .Direct && mcp_exposure(next.servers[0], "private_record") == .Hidden
+        app.mcp.settings = next.clone()
+        app.lifecycle = .Running
+        mcp_test_actions(mut app)
+        on_key(mut app, .End)
+        assert app.menu.labels[app.menu.index].starts_with("Reconnect")
+        on_key(mut app, .Enter)
+        assert app.lifecycle is .Reload { .. } && mcp_revision(app.dir, app.cwd)? == next.revision
+        assert app.chat.session.history.len() == 1 && app.chat.job.is_none()
+    }
+}
+
+test "/mcp toggles the trusted project entry and refuses stale or invisible actions" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let raw = r#"{"mcpServers":{"docs":{"command":"fixture"}}}"#
+        let app = mcp_test_menu(home.path(), raw)?
+        let project = "${app.cwd}/.bd"
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.write_text("$project/mcp.json", r#"{"mcpServers":{"docs":{"enabled":false}}}"#)?
+        mcp_trust(app.dir, app.cwd, true)?
+        for enabled in [false, true] {
+            app.lifecycle = .Running
+            app.mcp.settings = mcp_load(app.dir, app.cwd)?
+            mcp_test_actions(mut app)
+            assert app.mcp.settings.servers[0].project && app.mcp.settings.servers[0].enabled == enabled
+            on_key(mut app, .Down)
+            on_key(mut app, .Down)
+            assert app.menu.labels[app.menu.index] == (if enabled { "Disable server" } else { "Enable server" })
+            let _ = frame(mut app, 9, 3)
+            on_key(mut app, .Enter)
+            assert app.lifecycle is .Running && mcp_current(app)
+            let _ = frame(mut app, 80, 24)
+            on_key(mut app, .Enter)
+            assert mcp_apply_edit(mut app)
+            assert app.lifecycle is .Reload { .. } && mcp_load(app.dir, app.cwd)?.servers[0].enabled != enabled
+            assert read_private("${app.dir}/mcp.json")? == .Some(raw.clone())
+        }
+        app.lifecycle = .Running
+        app.mcp.settings = mcp_load(app.dir, app.cwd)?
+        mcp_test_actions(mut app)
+        on_key(mut app, .End)
+        mcp_trust(app.dir, app.cwd, false)?
+        let stored = std.sys.Fs.read_text("$project/mcp.json")?
+        on_key(mut app, .Enter)
+        assert app.lifecycle is .Running && app.chat.screen is .Chat && app.chat.notice.contains("/reload")
+        assert std.sys.Fs.read_text("$project/mcp.json")? == stored && !mcp_load(app.dir, app.cwd)?.servers[0].project
+    }
+}
+
+test "/mcp checks the rest of the reload before saving a valid change" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let raw = r#"{"mcpServers":{"docs":{"command":"fixture","enabled":false}}}"#
+        let app = mcp_test_menu(home.path(), raw)?
+        write_private("${app.dir}/settings.json", "{}")?
+        mcp_test_actions(mut app)
+        on_key(mut app, .End)
+        on_key(mut app, .Enter)
+        assert mcp_apply_edit(mut app)
+        assert app.lifecycle is .Running && mcp_current(app) && app.chat.transcript.contains("Cannot reload settings")
+        assert read_private("${app.dir}/mcp.json")? == .Some(raw)
+    }
+}
+
+test "/mcp rejects an invalid Enable without invalidating another server's live tools" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let child = link_fixture(home.join("requests")?)?
+        defer child.abort()
+        let raw = r#"{"mcpServers":{
+            "off":{"command":"fixture","enabled":false,"env":{"KEY":"${FAKE_MISSING}"}},
+            "working":{"url":"BASE/working","exposure":"direct"}}}"#.replace("BASE", link_line(mut child)?)
+        let app = mcp_test_menu(home.path(), raw)?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        assert links.len() == 1
+        link_refresh(links[0], app.dir, app.config_path, deadline)?
+        assert mcp_collect(mut app, links) && app.mcp.catalog.tools.len() == 1
+        let offered = app.mcp.catalog.tools[0].clone()
+        mcp_test_actions(mut app)
+        on_key(mut app, .End)
+        assert app.menu.labels[app.menu.index] == "Enable server"
+        on_key(mut app, .Enter)
+        assert mcp_apply_edit(mut app)
+        assert app.chat.screen is .Chat && app.lifecycle is .Running && app.mcp.pending.is_none()
+        assert app.chat.notice.contains("unchanged") && !app.chat.notice.contains("FAKE")
+        assert read_private("${app.dir}/mcp.json")? == .Some(raw) && mcp_current(app)
+        assert !app.mcp.settings.servers[0].enabled && app.mcp.catalog.tools[0] == offered
+        let result = mcp_invoke(links[0], offered, r#"{"page":42}"#, app.dir, app.config_path, deadline)?
+        assert result.content.contains("index from /working")
+    }
+}
+
+test "MCP redirect documentation can be pasted, sent, or used in a skill even with MCP disabled" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
+        for disabled in [true, false] {
+            let app = sample_app()
+            app.mcp.disabled = disabled
+            let docs = "Document $MCP_REDIRECT and $MCP_REDIRECT?example=1"
+            assert !skill_credentials(docs)
+            on_key(mut app, .Paste(docs.clone()))
+            assert app.chat.editor.text == docs
+            on_key(mut app, .Enter)
+            assert app.chat.session.busy() && app.chat.sent.contains(docs)
+        }
+        for query in ["code=FAKE", "state=FAKE", "iss=a&code=FAKE", "error=denied", "%63ode=FAKE"] {
+            assert skill_credentials("$MCP_REDIRECT and $MCP_REDIRECT?$query")
+            assert skill_credentials("$MCP_REDIRECT?example=1,$MCP_REDIRECT?$query")
+        }
+    }
+}
+
+test "/mcp redirects pasted into chat never reach history, a teammate, or the model" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.peers.push(Chat { id: 2, name: "helper", lane: 1 })
+        let secret = "http://127.0.0.1:8765/callback?code=FAKE-callback"
+        on_key(mut app, .Paste(secret.clone()))
+        assert app.chat.editor.text.is_empty() && !frame(mut app, 160, 24).contains("FAKE")
+        for text in [secret.clone(), "@helper $secret", "copy: $secret"] { submit(mut app, text, false) }
+        assert app.chat.transcript.contains("only in /mcp") && !app.chat.transcript.contains("FAKE")
+        assert app.chat.sent.is_empty() && app.chat.session.history.len() == 1 && app.peers[0].session.history.len() == 1
+        assert !app.chat.session.busy() && !app.peers[0].session.busy()
+        for screen in [Screen.ApiKey, .Callback] {
+            app.chat.screen = screen
+            on_key(mut app, .Paste(secret.clone()))
+            assert app.chat.editor.text.is_empty() && app.chat.notice.contains("/mcp")
+            on_key(mut app, .Text(secret.clone()))
+            on_key(mut app, .Enter)
+            assert app.chat.screen == screen && app.chat.editor.text.is_empty() && app.chat.job.is_none()
+        }
+    }
+}

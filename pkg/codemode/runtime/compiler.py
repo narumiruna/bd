@@ -10,6 +10,15 @@ _ROOT = Path(__file__).resolve().parent
 _CODE_LIMIT = 16 * 1024
 _WASM_LIMIT = 4 * 1024 * 1024
 _TIMEOUT = 45
+_BASIC_PROBE = b"namespace guest\n\npub fn main() -> u8 { 0 }\n"
+_EXTENDED_PROBE = '''let sources = Tools.list_namespaces()?
+let _ = Tools.list_tools(sources[0].name)?
+let tools = Tools.search_tools("probe")?
+let tool = Tools.describe_tool(tools[0].name)?
+let result = Tools.call_tool(tool.name, std.json.object().finish()) catch {
+    error => return std.json.encode(error.result())
+}
+return std.json.encode(result.content)'''
 _PACKAGE = b'''Package {
     name: "guest"
     entry: "guest.main"
@@ -95,18 +104,18 @@ def _buffer():
     return os.fdopen(os.memfd_create("bd-compile"), "w+b")
 
 
-def _run(command, deadline, source=None):
+def _run(command, deadline, source, *, probe=False):
     with _buffer() as package, _buffer() as main, _buffer() as output, _buffer() as errors:
         package.write(_PACKAGE)
         package.seek(0)
-        main.write(b"namespace guest\n\npub fn main() -> u8 { 0 }\n" if source is None else source)
+        main.write(source)
         main.seek(0)
         args = command + [
             "--ro-bind-data", str(package.fileno()), "/tmp/work/package.blood",
             "--ro-bind-data", str(main.fileno()), "/tmp/work/main.blood",
             "--remount-ro", "/", "--", "/bin/prlimit", "--core=0", "--cpu=35", f"--as={3 << 30}",
             "--nproc=128", "--nofile=128", f"--fsize={64 << 20}", "--", "/bin/python3", "-ISB", "-c", _DRIVER,
-            "probe" if source is None else str(_WASM_LIMIT),
+            "probe" if probe else str(_WASM_LIMIT),
         ]
         result = subprocess.run(
             args, env={}, cwd="/", stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
@@ -115,19 +124,21 @@ def _run(command, deadline, source=None):
         return result.returncode, os.pread(output.fileno(), _WASM_LIMIT + 1, 0), os.pread(errors.fileno(), 65536, 0)
 
 
-def _prepare(deadline):
+def _prepare(deadline, source=_BASIC_PROBE):
     command = _sandbox(deadline)
-    status, version, _ = _run(command, deadline)
+    status, version, _ = _run(command, deadline, source, probe=True)
     if status or not version.startswith(b"blood 0.0.25 "):
         raise ValueError
     return command
 
 
-def probe() -> bool:
+def probe(*, extended=False) -> bool:
     try:
+        deadline = time.monotonic() + 3
         _template(False)
-        _template(True)
-        _prepare(time.monotonic() + 3)
+        template = _template(True)
+        source = template.replace("@@CODE@@", _EXTENDED_PROBE).encode() if extended else _BASIC_PROBE
+        _prepare(deadline, source)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return False
     return True

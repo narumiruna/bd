@@ -19,6 +19,15 @@ priv fn send_batch(mut app: App, lane: Lane, move batch: Batch, traces: [Trace])
 
 priv fn start_job(mut app: App, lanes: [Lane], project: std.os.Fd, move job: Job)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { StorageError } {
+    if job is .Tool { call, .. } && call.name == "tool_search" {
+        let trace = start_trace(mut app, operation(job))
+        let (result, loaded) = mcp_search(mut app, call)
+        let reply = Reply.Tool(move result)
+        trace_reply(mut trace, reply)
+        let outcome = receive(mut app, move reply, 0, loaded)
+        log_event(mut app, .Finish { trace, outcome })
+        return
+    }
     if job is .Tool { call, .. } && communication(call.name) {
         let trace = start_trace(mut app, operation(job))
         let result = if call.name == "agent_cancel" || call.name == "agent_close" {
@@ -51,7 +60,8 @@ priv fn start_job(mut app: App, lanes: [Lane], project: std.os.Fd, move job: Job
     }
     if !app.chat.siblings.is_empty() { preview_tools(mut app) }
     let steering = jobs[0] is .Model { .. } && app.chat.session.has_steering()
-    let batch = Batch { jobs, grants, read_only: app.chat.id != MAIN_ID, codemode: app.codemode }
+    let offered = if app.chat.id == MAIN_ID { app.chat.offered.clone() } else { McpSnapshot {} }
+    let batch = Batch { jobs, grants, read_only: app.chat.id != MAIN_ID, codemode: app.codemode, offered }
     if !send_batch(mut app, lane, move batch, traces) { return }
     if steering { let _ = next_step(mut app) }
     app.chat.flight = .Some(Flight { traces })

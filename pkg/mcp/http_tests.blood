@@ -1,0 +1,382 @@
+namespace mcp_client
+
+priv const HTTP_FIXTURE: str = r#"
+use strict;
+use IO::Socket::INET;
+use JSON::PP;
+$| = 1;
+my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 8) or die;
+my $base = 'http://127.0.0.1:' . $server->sockport;
+print "$base\n";
+my ($lost, $closed, $deleted, $redirected) = (0, 0, 0, 0);
+my ($calls, $replies, $pending, $original) = (0, 0);
+sub send_response {
+    my ($c, $code, $headers, $body) = @_;
+    print $c "HTTP/1.1 $code Test\r\nConnection: close\r\n$headers", 'Content-Length: ', length($body), "\r\n\r\n$body";
+}
+while (my $c = $server->accept) {
+    $c->autoflush(1);
+    my ($verb, $path) = split ' ', scalar <$c>;
+    my %h;
+    while (my $line = <$c>) {
+        last if $line eq "\r\n";
+        $line =~ /^([^:]+): *(.*?)\r\n$/ or die;
+        $h{lc $1} = $2;
+    }
+    my $body = '';
+    my $len = $h{'content-length'} || 0;
+    while (length($body) < $len) { read($c, $body, $len - length($body), length($body)) or die }
+    my $json = "Content-Type: application/json; charset=utf-8\r\n";
+    my $sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: open\n\n";
+    if ($path eq '/stats') {
+        send_response($c, 200, '', "$lost $closed $deleted $redirected");
+    } elsif ($path eq '/ping-stats') {
+        send_response($c, 200, '', "$calls $replies");
+    } elsif ($path eq '/oauth') {
+        send_response($c, 401, "WWW-Authenticate: Bearer realm=fake\r\n", $body);
+    } elsif ($path eq '/redirect') {
+        send_response($c, 307, "Location: $base/sink\r\n", '');
+    } elsif ($path eq '/sink') {
+        ++$redirected;
+        send_response($c, 200, $json, '{}');
+    } elsif ($path eq '/legacy' && $verb eq 'DELETE') {
+        die unless $h{'mcp-session-id'} eq 'session-1' && $h{'mcp-protocol-version'} eq '2025-11-25';
+        ++$deleted;
+        send_response($c, 204, '', '');
+    } else {
+        die unless $verb eq 'POST' && $h{'content-type'} eq 'application/json' && $h{'accept'} eq 'application/json, text/event-stream';
+        my $msg = decode_json($body);
+        my $method = $msg->{method};
+        if (($path eq '/legacy' || $path eq '/ping') && $method ne 'server/discover') {
+            if ($method eq 'initialize') {
+                die if exists $h{'mcp-session-id'} || exists $h{'mcp-protocol-version'};
+                send_response($c, 200, $json . "MCP-Session-Id: session-1\r\n", encode_json({jsonrpc=>'2.0', id=>$msg->{id}, result=>{protocolVersion=>'2025-11-25', capabilities=>{tools=>{}}}}));
+            } else {
+                die unless $h{'mcp-session-id'} eq 'session-1' && $h{'mcp-protocol-version'} eq '2025-11-25';
+                if ($method eq 'notifications/initialized') { send_response($c, 202, '', '') }
+                elsif ($path eq '/ping') {
+                    die unless $h{'authorization'} eq 'Bearer FAKE-TOKEN';
+                    if ($method eq 'tools/list') {
+                        my $item = {name=>'echo',inputSchema=>{type=>'object'}};
+                        send_response($c, 200, $json, encode_json({jsonrpc=>'2.0',id=>$msg->{id},result=>{tools=>[$item]}}));
+                    } elsif ($method eq 'tools/call') {
+                        ++$calls;
+                        ($pending, $original) = ($c, $msg->{id});
+                        print $c $sse, 'data: {"jsonrpc":"2.0","method":"ping","id":"probe"}', "\n\n";
+                        next;
+                    } else {
+                        die if exists $msg->{method} || $msg->{jsonrpc} ne '2.0';
+                        ++$replies;
+                        if ($msg->{id} eq 'probe') {
+                            die unless encode_json($msg->{result}) eq '{}';
+                            send_response($c, 202, '', '');
+                            print $pending 'data: {"jsonrpc":"2.0","method":"unsupported","id":42}', "\n\n";
+                        } else {
+                            die unless $msg->{id} == 42 && $msg->{error}{code} == -32601;
+                            send_response($c, 202, '', '');
+                            print $pending 'data: ', encode_json({jsonrpc=>'2.0',id=>$original,result=>{content=>[]}}), "\n\n";
+                            close $pending;
+                        }
+                    }
+                }
+                else { send_response($c, 200, $json, encode_json({jsonrpc=>'2.0', id=>$msg->{id}, result=>{tools=>[]}})) }
+            }
+        } else {
+            die unless $h{'mcp-protocol-version'} eq '2026-07-28' && $h{'mcp-method'} eq $method && !exists $h{'mcp-session-id'};
+            die unless $msg->{params}{_meta}{'io.modelcontextprotocol/protocolVersion'} eq $h{'mcp-protocol-version'};
+            if ($path eq '/legacy' || $path eq '/ping') {
+                send_response($c, 400, '', 'initialize first');
+            } elsif ($path eq '/version') {
+                send_response($c, 400, $json, '{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"unsupported"}}');
+            } elsif ($method eq 'server/discover') {
+                my $info = {supportedVersions=>['2026-07-28'], capabilities=>{tools=>{}}};
+                send_response($c, 200, $json . "Mcp-Session-Id: never-use\r\n", encode_json({jsonrpc=>'2.0', id=>$msg->{id}, result=>$info}));
+            } elsif ($method eq 'tools/list' && $path ne '/stall') {
+                my $page = {'x-mcp-header'=>'Page', type=>'integer'};
+                my $bad = {'x-mcp-header'=>'Bad', type=>'number'};
+                my @tools = (
+                    {name=>'get_page', inputSchema=>{type=>'object', properties=>{page=>$page}}},
+                    {name=>'invalid', inputSchema=>{type=>'object', properties=>{page=>$bad}}}
+                );
+                send_response($c, 200, $json, encode_json({jsonrpc=>'2.0', id=>$msg->{id}, result=>{tools=>\@tools}}));
+            } elsif ($path eq '/badflag' || $path eq '/badtype' || $path eq '/badimage') {
+                die unless $h{'mcp-name'} eq 'get_page' && $method eq 'tools/call';
+                ++$lost;
+                my $result = $path eq '/badflag' ? {content=>[], isError=>undef} : {resultType=>'other', content=>[]};
+                $result = {content=>[{type=>'image'}]} if $path eq '/badimage';
+                send_response($c, 200, $json, encode_json({jsonrpc=>'2.0', id=>$msg->{id}, result=>$result}));
+            } elsif ($path eq '/drop' || $path eq '/drop-sse') {
+                die unless $h{'mcp-name'} eq 'get_page' && $method eq 'tools/call';
+                ++$lost;
+                if ($path eq '/drop') { print $c "HTTP/1.1 200 OK\r\n${json}Content-Length: 1000\r\n\r\n{}" }
+                else { print $c $sse, 'data: {"jsonrpc":"2.0","id":2,"result":{}}' }
+            } elsif ($path eq '/modern' || $path eq '/stall') {
+                print $c $sse;
+                if ($path eq '/modern') {
+                    die unless $h{'authorization'} eq 'Bearer FAKE-TOKEN' && $h{'mcp-name'} eq $msg->{params}{name};
+                    die unless $h{'mcp-param-page'} eq '42' && $msg->{params}{arguments}{page} == 42;
+                    print $c 'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":2,"progress":1}}', "\r\n\r\n";
+                    print $c 'data: {"jsonrpc":"2.0",', "\n", 'data: "id":', $msg->{id}, ',"result":{"content":[]}}', "\n\n";
+                } else { print "ready\n" }
+                my $n = read($c, my $rest, 1);
+                ++$closed if (defined($n) && $n == 0) || $!{ECONNRESET};
+            } else { die }
+        }
+    }
+    close $c;
+}
+"#
+
+priv const HTTP_DISCOVER: str = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#
+priv const HTTP_CALL: str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_page","arguments":{"page":42},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","progressToken":2}}}"#
+priv const HTTP_LIST: str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","progressToken":3}}}"#
+
+priv fn http_fixture() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", HTTP_FIXTURE])
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = 15_000_000_000
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn http_fixture_url(mut fixture: std.sys.IoChild) -> str fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = fixture.read_stdout_within(mut bytes, 5_000_000_000)?
+    bytes.to_str()?.trim()
+}
+
+priv fn http_test_deadline() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + 5_000_000_000
+}
+
+priv fn http_rpc(mut state: Http, config: Config, version: str, method: str, body: str, deadline: u64) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    http_rpc_checked(mut state, config, version, method, body, deadline) { _ => .Ok(()) }?
+}
+
+priv fn http_stats(base: str) -> str needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    let response = http_request("GET", "$base/stats", Map.new(), "", http_test_deadline(), |_| .Ok(()))?
+    response.body
+}
+
+test "MCP HTTP loopback verifies modern request metadata, JSON, and a terminal SSE response without EOF" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = http_fixture()?
+        defer fixture.abort()
+        let base = http_fixture_url(mut fixture)?
+        let config = Config { url: "$base/modern" }
+        config.headers.insert("Authorization", "Bearer FAKE-TOKEN")
+        let state = Http {}
+        let discovered = http_rpc(mut state, config, "2026-07-28", "server/discover", HTTP_DISCOVER, http_test_deadline())?
+        assert discovered.len() == 1 && discovered[0].contains("capabilities") && state.session.is_empty()
+        let tools: Vec<Tool> = [Tool { name: "get_page", input_schema: r#"{"properties":{"page":{"type":"integer","x-mcp-header":"Page"}}}"# }]
+        http_set_tools(mut state, mut tools)
+        let messages = http_rpc(mut state, config, "2026-07-28", "tools/call", HTTP_CALL, http_test_deadline())?
+        assert messages.len() == 2 && messages[0].contains("notifications/progress")
+        assert std.json.Cursor.new(messages[1]).field("id")?.as_u64()? == 2
+        http_close(state, config, http_test_deadline()) { _ => .Ok(()) }
+        assert http_stats(base)? == "0 1 0 0"
+    }
+}
+
+test "MCP HTTP loopback distinguishes modern errors from fallback and terminates legacy sessions with DELETE" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = http_fixture()?
+        defer fixture.abort()
+        let base = http_fixture_url(mut fixture)?
+        let config = Config { url: "$base/version" }
+        let state = Http {}
+        let modern = http_rpc(mut state, config, "2026-07-28", "server/discover", HTTP_DISCOVER, http_test_deadline())?
+        assert modern.len() == 1 && http_rpc_error(modern[0]) == .Some(-32022)
+        config.url = "$base/legacy"
+        assert (try http_rpc(mut state, config, "2026-07-28", "server/discover", HTTP_DISCOVER, http_test_deadline())) is .Err(.Remote)
+        let init = r#"{"jsonrpc":"2.0","method":"initialize","id":2,"params":{"protocolVersion":"2025-11-25"}}"#
+        let _ = http_rpc(mut state, config, "", "initialize", init, http_test_deadline())?
+        assert state.session == "session-1"
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        assert http_rpc(mut state, config, "2025-11-25", "notifications/initialized", ready, http_test_deadline())?.is_empty()
+        let list = r#"{"jsonrpc":"2.0","method":"tools/list","id":3}"#
+        assert http_rpc(mut state, config, "2025-11-25", "tools/list", list, http_test_deadline())?.len() == 1
+        let other = Config { url: "$base/sink" }
+        assert (try http_rpc(mut state, other, "2025-11-25", "tools/list", list, http_test_deadline())) is .Err(.InvalidConfig)
+        http_close(state, other, http_test_deadline()) { _ => .Ok(()) }
+        http_close(state, config, http_test_deadline()) { _ => .Ok(()) }
+        assert http_stats(base)? == "0 0 1 0"
+    }
+}
+
+test "MCP HTTP loopback preserves OAuth status and bytes, rejects unauthorized RPC, and never follows redirects" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = http_fixture()?
+        defer fixture.abort()
+        let base = http_fixture_url(mut fixture)?
+        let config = Config { url: "$base/oauth" }
+        config.headers.insert("Authorization", "Bearer FAKE-TOKEN")
+        let body = "@FAKE-DATA\r\n\"\\你好"
+        for _ in 0..14 { body.push(body.clone()) }
+        let response = http_request("POST", config.url, config.headers, body, http_test_deadline(), |_| .Ok(()))?
+        assert response.status == 401 && response.body == body
+        assert response.headers.get("www-authenticate")? == "Bearer realm=fake"
+        let state = Http {}
+        assert (try http_rpc(mut state, config, "2026-07-28", "server/discover", HTTP_DISCOVER, http_test_deadline())) is .Err(.Unauthorized)
+        config.url = "$base/redirect"
+        assert (try http_rpc(mut state, config, "2026-07-28", "server/discover", HTTP_DISCOVER, http_test_deadline())) is .Err(.Unavailable)
+        assert http_stats(base)? == "0 0 0 0"
+    }
+}
+
+test "MCP Client connects over both HTTP revisions and dispatches only a listed, valid tool" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = http_fixture()?
+        defer fixture.abort()
+        let base = http_fixture_url(mut fixture)?
+        let config = Config { url: "$base/modern" }
+        config.headers.insert("Authorization", "Bearer FAKE-TOKEN")
+        let modern = connect(config, http_test_deadline())?
+        defer modern.close()
+        let tools = modern.list_tools(http_test_deadline())?
+        assert tools.len() == 1 && tools[0].name == "get_page" && modern.unsupported_names() == ["invalid"]
+        assert (try modern.call("invalid", "{}", http_test_deadline())) is .Err(.Unavailable)
+        assert (try modern.call("get_page", r#"{"page":9007199254740992}"#, http_test_deadline())) is .Err(.InvalidArguments)
+        assert modern.call("get_page", r#"{"page":42}"#, http_test_deadline())?.content == "[]"
+        config.url = "$base/legacy"
+        let legacy = connect(config, http_test_deadline())?
+        let page = try legacy.list_tools(http_test_deadline())
+        legacy.close()
+        assert page is .Ok(items) && items.is_empty()
+        assert http_stats(base)? == "0 1 1 0"
+    }
+}
+
+test "MCP HTTP answers legacy server requests while tools/call is pending and rechecks access for every reply" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        for revoke in [false, true] {
+            let fixture = http_fixture()?
+            defer fixture.abort()
+            let base = http_fixture_url(mut fixture)?
+            let config = Config { url: "$base/ping", timeout_ms: 2000 }
+            config.headers.insert("Authorization", "Bearer FAKE-TOKEN")
+            let client = connect(config, http_test_deadline())?
+            defer client.abort()
+            assert client.list_tools(http_test_deadline())?.len() == 1
+            let checks = std.sync.Mutex.new(0u64)
+            defer { let _ = std.sync.Mutex.into_inner(move checks) }
+            let deadline = http_test_deadline()
+            let result = try client.call_checked("echo", "{}", deadline) { limit =>
+                let count = checks.with { mut n => n += 1; n }
+                if limit > deadline || (revoke && count == 3) { .Err(.Unauthorized) } else { .Ok(()) }
+            }
+            if revoke { assert result is .Err(.UnknownOutcome) }
+            else { assert result is .Ok(reply) && reply.content == "[]" }
+            assert checks.with(|mut n| n) == 3
+            let stats = http_request("GET", "$base/ping-stats", Map.new(), "", http_test_deadline(), |_| .Ok(()))?
+            assert stats.body == (if revoke { "1 1" } else { "1 2" })
+        }
+    }
+}
+
+test "MCP HTTP malformed tool results leave the outcome unknown and the client unavailable" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = http_fixture()?
+        defer fixture.abort()
+        let base = http_fixture_url(mut fixture)?
+        let count: u64 = 0
+        for mode in ["badimage", "badflag", "badtype"] {
+            let client = connect(Config { url: "$base/$mode" }, http_test_deadline())?
+            defer client.close()
+            assert client.list_tools(http_test_deadline())?.len() == 1
+            assert (try client.call("get_page", "{}", http_test_deadline())) is .Err(.UnknownOutcome)
+            assert (try client.call("get_page", "{}", http_test_deadline())) is .Err(.Unavailable)
+            count += 1
+            assert http_stats(base)? == "$count 0 0 0"
+        }
+    }
+}
+
+test "MCP HTTP loopback never retries tools/call after losing a JSON or SSE response" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = http_fixture()?
+        defer fixture.abort()
+        let base = http_fixture_url(mut fixture)?
+        let state = Http {}
+        let config = Config { url: "$base/drop" }
+        assert (try http_rpc(mut state, config, "2026-07-28", "tools/call", HTTP_CALL, 0)) is .Err(.Timeout)
+        assert http_stats(base)? == "0 0 0 0"
+        let client = connect(config, http_test_deadline())?
+        defer client.close()
+        assert client.list_tools(http_test_deadline())?.len() == 1
+        assert (try client.call("get_page", "{}", http_test_deadline())) is .Err(.UnknownOutcome)
+        assert (try client.call("get_page", "{}", http_test_deadline())) is .Err(.Unavailable)
+        assert http_stats(base)? == "1 0 0 0"
+        config.url = "$base/drop-sse"
+        assert (try http_rpc(mut state, config, "2026-07-28", "tools/call", HTTP_CALL, http_test_deadline())) is .Err(.UnknownOutcome)
+        assert http_stats(base)? == "2 0 0 0"
+    }
+}
+
+test "MCP HTTP stops a partial curl configuration write when permission changes before tools/call" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = http_fixture()?
+        defer fixture.abort()
+        let base = http_fixture_url(mut fixture)?
+        let client = connect(Config { url: "$base/drop" }, http_test_deadline())?
+        defer client.abort()
+        assert client.list_tools(http_test_deadline())?.len() == 1
+        let checks = std.sync.Mutex.new(0u64)
+        defer { let _ = std.sync.Mutex.into_inner(move checks) }
+        let args = "{\"page\":42,\"padding\":\"${std.text.repeat("x", 120000)}\"}"
+        let result = try client.call_checked("get_page", args, http_test_deadline()) { _ =>
+            let count = checks.with { mut n => n += 1; n }
+            if count == 1 { .Ok(()) } else { .Err(.Unauthorized) }
+        }
+        assert http_stats(base)? == "0 0 0 0"
+        assert checks.with(|mut n| n) == 2 && result is .Err(.Unauthorized)
+        assert (try client.call("get_page", "{}", http_test_deadline())) is .Err(.Unavailable)
+    }
+}
+
+test "MCP HTTP checks the deadline even when the curl input pipe stops accepting writes" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", "sleep 5"])
+        cmd.env = .Some([])
+        cmd.timeout_ns = 5_000_000_000
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let large = std.bytes.Bytes.zeroed(2 * 1024 * 1024)
+        let until = std.sys.Clock.now() + 100_000_000
+        let blocked = std.sync.Mutex.new(0u64)
+        defer { let _ = std.sync.Mutex.into_inner(move blocked) }
+        let result = try http_write(mut child, large, until) { _ =>
+            let n = blocked.with { mut count => count += 1; count }
+            if n > 2 { .Err(.Unauthorized) } else { .Ok(()) }
+        }
+        assert result is .Err(.Unauthorized)
+        assert (try http_write(mut child, large, until) { _ => .Ok(()) }) is .Err(.Timeout)
+    }
+}
+
+test "MCP HTTP loopback closes a pending SSE response on task cancellation and idle timeout" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let fixture = http_fixture()?
+        defer fixture.abort()
+        let base = http_fixture_url(mut fixture)?
+        let config = Config { url: "$base/stall" }
+        let deadline = http_test_deadline()
+        scope {
+            let worker = fork {
+                let state = Http {}
+                let _ = try http_rpc(mut state, config, "2026-07-28", "tools/list", HTTP_LIST, deadline)
+            }
+            defer worker.cancel()
+            let ready = std.bytes.Bytes.new()
+            let _ = fixture.read_stdout_within(mut ready, 3_000_000_000)?
+            assert ready.to_str()? == "ready\n"
+        }
+        assert std.sys.Clock.now() < deadline
+        assert http_stats(base)? == "0 1 0 0"
+        config.timeout_ms = 500
+        let state = Http {}
+        assert (try http_rpc(mut state, config, "2026-07-28", "tools/list", HTTP_LIST, http_test_deadline())) is .Err(.Timeout)
+        assert http_stats(base)? == "0 2 0 0"
+    }
+}

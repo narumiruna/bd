@@ -7,7 +7,10 @@ priv struct LoginTarget {
 }
 
 priv enum Job {
-    Model { model: ai.Model, effort: Option<ai.Effort>, input: Vec<ai.Item>, tools: Vec<ai.Tool>, binding: Option<[u8; 32]>, approval: Approval }
+    Model {
+        model: ai.Model, effort: Option<ai.Effort>, input: Vec<ai.Item>, tools: Vec<ai.Tool>,
+        binding: Option<[u8; 32]>, approval: Approval, disclosure: Option<McpDisclosure>
+    }
     Tool { call: ai.Call, approval: Approval }
     Login { target: LoginTarget, login: ai.Login, callback: str }
     Router(RouterJob)
@@ -45,10 +48,11 @@ priv fn model_login(gate: std.sync.Channel<bool>, dir: str, provider: ai.Provide
 priv fn work(job: Job, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, gate: std.sync.Channel<bool>,
     skill: Option<Skill> = .None, read_only: bool = false) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
     match job {
-        .Model { model, effort, input, tools, binding, .. } => {
+        .Model { model, effort, input, tools, binding, disclosure, .. } => {
             let credential = model_login(gate, dir, model.provider, binding, true) catch {
                 e => return .Storage(e)
             }
+            if !mcp_may_disclose(dir, disclosure) { return .Storage(.McpChanged) }
             let result = try ai.respond_stream_with_diagnostics(model, credential, input, tools, effort, true) { delta =>
                 buffer_text(pending, delta)
             }

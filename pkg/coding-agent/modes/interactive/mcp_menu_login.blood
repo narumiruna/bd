@@ -1,0 +1,88 @@
+namespace coding_agent
+
+priv fn mcp_callback_key(mut app: App, key: tui.Key) {
+    if key is .Enter || key is .AltEnter {
+        if !app.mcp_menu.callback.text.is_empty() { mcp_show(mut app, .SigningIn) }
+        return
+    }
+    app.mcp_menu.callback.apply_hidden(key)
+    if app.mcp_menu.callback.text.len() > 16 * 1024 {
+        mcp_close_menu(mut app, "MCP redirect URL too long. Start sign-in again.")
+    }
+}
+
+priv fn mcp_callback_view(app: App, cols: u64, rows: u64) -> str {
+    let .Some(login) = app.mcp_menu.login else { return "" }
+    let cells = cols - 1
+    let url = tui.single_line(login.url)
+    if cols < 28 || rows < 6 || std.text.str_width(url) > cols * (rows - 5) {
+        return "\x1b[H${tui.label("Resize for URL · Esc cancel", cells)}"
+    }
+    let server = mcp_server_label(app, app.mcp_menu.server)
+    let title = tui.label("MCP · $server · Sign in", cells)
+    let caption = tui.label("Copy the full redirect URL even if the page cannot load.", cells)
+    let hints = tui.label("Paste redirect URL (hidden) · Enter sign in · Esc cancel", cells)
+    let field = app.mcp_menu.callback.field(true, cols, "", "Esc cancel")
+    "\x1b[H$ACCENT$title$RESET\r\nOpen in your browser:\r\n$url\x1b[${rows - 2};1H$caption\r\n$DIM$hints$RESET\r\n$field"
+}
+
+priv fn mcp_sign_in(dir: str, pin: McpPin, server: McpServer, login: Option<mcp_client.Login>, callback: str) -> Option<mcp_client.Login>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { mcp_client.Error } {
+    let .Some(start) = login else { return .Some(mcp_begin(dir, pin, server)?) }
+    let secret = callback.trim()
+    defer secret.zeroize()
+    mcp_finish(dir, pin, server, start, secret)?
+    .None
+}
+
+priv fn mcp_sign_in_result(mut app: App, move result: Result<Option<mcp_client.Login>, mcp_client.Error>) needs { std.sys.Fs } {
+    match move result {
+        .Ok(.Some(login)) => {
+            if !mcp_can_change(mut app) { return }
+            app.mcp_menu.login = .Some(move login)
+            mcp_show(mut app, .Callback)
+        }
+        .Ok(.None) => mcp_reload(mut app)
+        .Err(.Cancelled) => mcp_close_menu(mut app, "MCP sign-in cancelled.")
+        .Err(.Timeout) => mcp_close_menu(mut app, "MCP sign-in timed out. Use /mcp to retry.")
+        .Err(_) => mcp_close_menu(mut app, "MCP sign-in failed. Check the server settings and use /mcp to retry.")
+    }
+}
+
+priv fn mcp_ui(mut app: App, mut terminal: tui.Terminal) -> bool
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    if app.chat.screen != .Mcp || mcp_apply_edit(mut app) { return true }
+    if app.mcp_menu.page != .SigningIn { return std.mem.replace(mut app.mcp_menu.changed, false) }
+    if !mcp_can_change(mut app) { return true }
+    let dir = app.dir.clone()
+    let pin = mcp_app_pin(app)
+    let server = app.mcp.settings.servers[app.mcp_menu.server].clone()
+    let login = app.mcp_menu.login.take()
+    let callback = app.mcp_menu.callback.take()
+    defer callback.zeroize()
+    report_status(mut app)
+    render(mut app, terminal)?
+    let replies = std.sync.Channel.new<Result<Option<mcp_client.Login>, mcp_client.Error>>(1)
+    defer std.sync.Channel.release(move replies)
+    let cancelled = false
+    scope {
+        let worker = fork { let _ = replies.try_send(try mcp_sign_in(dir, pin, server, login, callback)) }
+        defer worker.cancel()
+        while replies.len() == 0 {
+            let keys = terminal.read(true)?
+            if keys.contains(.Eof) { app.lifecycle = .Quit; break }
+            if keys.contains(.Escape) || keys.contains(.Interrupt) { cancelled = true; break }
+            let (cols, rows) = terminal.size()
+            if cols != app.cols || rows != app.rows { render(mut app, terminal)? }
+        }
+    }
+    let result: Result<Option<mcp_client.Login>, mcp_client.Error> = match replies.try_recv() {
+        .Ok(reply) => move reply
+        .Err(_) => .Err(mcp_client.Error.Cancelled)
+    }
+    if app.lifecycle is .Quit || (cancelled && !(result is .Ok(.None))) { mcp_close_menu(mut app, "MCP sign-in cancelled.") }
+    else { mcp_sign_in_result(mut app, move result) }
+    app.mcp_menu.changed = false
+    true
+}

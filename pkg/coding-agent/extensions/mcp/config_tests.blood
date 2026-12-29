@@ -1,0 +1,117 @@
+namespace coding_agent
+
+priv fn mcp_config_case(servers: str, project: str = "") -> McpSettings needs { std.sys.Env } fails { StorageError } {
+    let input = McpInput { location: "project", personal: .Some("{\"mcpServers\":{$servers}}") }
+    if !project.is_empty() { input.project = .Some("{\"mcpServers\":{$project}}") }
+    mcp_settings(input)?
+}
+
+test "MCP exact original names beat ordered wildcard rules and the server default" {
+    provide { std.sys.Env.Test } {
+        let settings = mcp_config_case(r#""docs":{"command":"docs-fixture","toolExposure":{
+            "get_*":"deferred","get_i*":"hidden","get_index":"direct","delete_*":"hidden","raw.*":"direct"}}"#)?
+        let server = settings.servers[0]
+        assert server.problem.is_empty() && server.enabled && server.config.timeout_ms == 60000
+        assert mcp_exposure(server, "search") == .Codemode
+        assert mcp_exposure(server, "get_page") == .Deferred
+        assert mcp_exposure(server, "get_info") == .Deferred
+        assert mcp_exposure(server, "get_index") == .Direct
+        assert mcp_exposure(server, "delete_page") == .Hidden
+        assert mcp_exposure(server, "raw.name") == .Direct && mcp_exposure(server, "raw_name") == .Codemode
+        assert mcp_pattern("a**b*c", "abc") && mcp_pattern("*中*", "例中") && mcp_pattern("*", "")
+        assert !mcp_pattern("a*b*c", "bca") && !mcp_pattern("a*a", "a") && !mcp_pattern("*ab*b", "ab")
+    }
+}
+
+test "MCP transports are exclusive and credentials resolve only in env and headers" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TEST_ONE", "fake-one")
+        std.sys.Env.Test.set("TEST_TWO", "fake-two")
+        let data = r#""local":{"command":"fixture","type":"stdio","args":["--arg","${TEST_ONE}","a b"],
+                "timeout":3,"env":{"KEY":"pre${TEST_ONE}:${TEST_TWO}post"},"description":"Search docs"},
+            "remote":{"url":"https://example.invalid/mcp","type":"streamable-http","exposure":"hidden",
+                "headers":{"Authorization":"Bearer ${TEST_TWO}"},"oauth":{"clientId":"example"}},
+            "off":{"command":"fixture","enabled":false,"env":{"API_KEY":"${NOT_SET}"}}"#
+        let settings = mcp_config_case(data)?
+        let local = settings.servers[0]
+        assert local.problem.is_empty() && local.config.command == "fixture" && local.config.url.is_empty()
+        assert local.config.args == ["--arg", r"${TEST_ONE}", "a b"]
+        assert local.config.env == ["KEY=prefake-one:fake-twopost"]
+        assert local.config.timeout_ms == 3000 && local.description == "Search docs"
+        let remote = settings.servers[1]
+        assert remote.problem.is_empty() && remote.client_id == "example" && remote.exposure == .Hidden
+        assert remote.config.command.is_empty() && remote.config.headers.get("Authorization")? == "Bearer fake-two"
+        assert !settings.servers[2].enabled && settings.servers[2].problem.is_empty()
+        assert local.identity.len() == 64 && local.identity != remote.identity
+        std.sys.Env.Test.set("TEST_ONE", "changed")
+        assert mcp_config_case(data)?.servers[0].identity == local.identity
+    }
+}
+
+test "MCP invalid entries are isolated and their diagnostics never include the offending value" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("UNSAFE", "private\r\nBad: value")
+        for bad in [
+            "null", "{}", r#"{"command":"private","url":"https://example.invalid"}"#, r#"{"command":null}"#,
+            r#"{"command":"x","enabled":"yes"}"#, r#"{"command":"x","args":[null]}"#, r#"{"command":"x","timeout":0}"#,
+            r#"{"command":"x","timeout":86401}"#, r#"{"command":"x","timeout":0.01}"#, r#"{"command":"x","description":false}"#,
+            r#"{"command":"x","enabled":true,"enabled":false}"#, r#"{"command":"x","exposure":"private"}"#,
+            r#"{"command":"x","toolExposure":{"*":"hidden","*":"direct"}}"#, r#"{"command":"x","type":"sse"}"#,
+            r#"{"command":"x","env":{"KEY":"!private"}}"#, r#"{"command":"x","env":{"KEY":"${NOT_SET}"}}"#,
+            r#"{"command":"x","env":{"BAD=NAME":"private"}}"#, r#"{"command":"x","env":{"K":"${UNFINISHED"}}"#,
+            r#"{"command":"x","headers":{"X":"private"}}"#, r#"{"url":"http://example.invalid/private"}"#,
+            r#"{"url":"https://example.invalid","env":{}}"#, r#"{"url":"https://example.invalid","args":[]}"#,
+            r#"{"url":"https://example.invalid","headers":{"X":"${UNSAFE}"}}"#,
+            r#"{"url":"https://example.invalid","headers":{"X":"a","x":"b"}}"#,
+            r#"{"url":"https://example.invalid","headers":{"Host":"private"}}"#,
+            r#"{"url":"https://example.invalid","oauth":{"clientSecret":"private"}}"#
+        ] {
+            let entries = mcp_config_case("\"bad\":$bad,\"ok\":{\"command\":\"fixture\"}")?.servers
+            assert entries.len() == 2 && entries[1].problem.is_empty()
+            assert !entries[0].problem.is_empty() && !entries[0].problem.contains("private")
+        }
+        for bad in ["", "[]", "{}", r#"{"mcpServers":{},"mcpServers":{}}"#, r#"{"mcpServers":{"a":{},"a":{}}}"#] {
+            assert (try mcp_file(.Some(bad.clone()))) is .Err(.InvalidSettings)
+        }
+        let invalid = mcp_config_case(r#""private\u001b[1m":{"command":"x"}"#)?.servers[0]
+        assert invalid.name == "<invalid>" && !invalid.problem.is_empty()
+    }
+}
+
+test "MCP limits the merged server set and rejects a duplicate server before resolving references" {
+    provide { std.sys.Env.Test } {
+        let entries: Vec<str> = []
+        for i in 0..32 { entries.push("\"docs$i\":{\"command\":\"fixture\"}") }
+        let full = std.text.join(entries, ",")
+        assert mcp_config_case(full)?.servers.len() == 32
+        assert (try mcp_config_case(full, r#""new":{"command":"new"}"#)) is .Err(.InvalidSettings)
+        assert (try mcp_config_case("$full,\"extra\":{}")) is .Err(.InvalidSettings)
+        let duplicate = r#""docs":{"command":"x","env":{"KEY":"${PROJECT_KEY}"}},"d\u006fcs":{"command":"other"}"#
+        provide { NoProjectSecret } { assert (try mcp_config_case(duplicate)) is .Err(.InvalidSettings) }
+    }
+}
+
+test "MCP project replacements cannot inherit user credentials and pure overrides retain the destination" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("KEY", "fake-key")
+        let user = r#""docs":{"url":"https://user.invalid","headers":{"X-Key":"${KEY}"},"oauth":{"clientId":"personal"},
+            "toolExposure":{"old":"direct"}},"local":{"command":"user","env":{"KEY":"${KEY}"}}"#
+        let local = r#""docs":{"url":"https://project.invalid"},"local":{"command":"project"}"#
+        let replaced = mcp_config_case(user, local)?.servers
+        assert replaced[0].problem.is_empty() && replaced[0].project && replaced[0].config.url == "https://project.invalid"
+        assert replaced[0].config.headers.is_empty() && replaced[0].client_id.is_empty() && replaced[0].overrides.is_empty()
+        assert replaced[1].problem.is_empty() && replaced[1].config.command == "project" && replaced[1].config.env.is_empty()
+        let override = r#""docs":{"exposure":"deferred","toolExposure":{"secret*":"hidden"}},"local":{"enabled":false}"#
+        let merged = mcp_config_case(user, override)?.servers
+        assert merged[0].problem.is_empty() && merged[0].project && merged[0].config.url == "https://user.invalid"
+        assert merged[0].config.headers.get("X-Key")? == "fake-key" && merged[0].client_id == "personal"
+        assert mcp_exposure(merged[0], "old") == .Deferred && mcp_exposure(merged[0], "secret") == .Hidden
+        assert merged[1].problem.is_empty() && !merged[1].enabled
+        assert merged[0].identity != replaced[0].identity
+        for bad in [r#""docs":{"headers":{"X":"new"}}"#, r#""docs":{"description":"x"}"#,
+            r#""docs":{"type":"http"}"#, r#""docs":{"args":["new"]}"#, r#""docs":{"url":null}"#] {
+            let server = mcp_config_case(user, bad)?.servers[0]
+            assert !server.problem.is_empty() && server.config.headers.is_empty()
+        }
+    }
+}

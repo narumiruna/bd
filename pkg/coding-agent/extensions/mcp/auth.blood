@@ -1,0 +1,165 @@
+namespace coding_agent
+
+priv fn mcp_oauth_server(server: McpServer) -> bool {
+    if !server.config.command.is_empty() || server.config.url.is_empty() { return false }
+    for key in server.config.headers.keys_view() {
+        if std.text.eq_ignore_ascii_case(key, "Authorization") { return false }
+    }
+    true
+}
+
+priv fn mcp_auth_records(root: str) -> Vec<mcp_client.OAuthToken> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(raw) = read_private("$root/mcp-auth.json")? else { return [] }
+    std.json.decode<Vec<mcp_client.OAuthToken>>(raw) ?? fail .InvalidAuth
+}
+
+priv fn mcp_auth_find(records: Vec<mcp_client.OAuthToken>, name: str, url: str) -> Option<mcp_client.OAuthToken> fails { StorageError } {
+    let found: Option<mcp_client.OAuthToken> = .None
+    for token in records {
+        if token.client.name != name || token.client.url != url { continue }
+        if found.is_some() { fail .InvalidAuth }
+        found = .Some(token.clone())
+    }
+    found
+}
+
+priv fn mcp_auth_read(dir: str, server: McpServer) -> Option<mcp_client.OAuthToken> needs { std.sys.Fs } fails { StorageError } {
+    let root = mcp_directory(dir)?
+    defer std.sys.Fs.close_quiet(move root)
+    check_dir(std.sys.Fs.stat_fd(root) ?? fail .StorageUnavailable)?
+    mcp_auth_find(mcp_auth_records(directory_path(root)?)?, server.name, server.config.url)?
+}
+
+priv fn mcp_auth_replace(dir: str, server: McpServer, expected: Option<mcp_client.OAuthToken>,
+    next: Option<mcp_client.OAuthToken>, pin: Option<McpPin> = .None)
+    needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let root = directory_path(lock)?
+    let records = mcp_auth_records(root)?
+    let current = mcp_auth_find(records, server.name, server.config.url)?
+    if next.is_some() && current != expected { fail .LoginChanged }
+    if current.is_none() && next.is_none() { return }
+    records.retain { token => token.client.name != server.name || token.client.url != server.config.url }
+    if next is .Some(token) { records.push(token.clone()) }
+    let json = std.json.encode(records)
+    if pin is .Some(origin) && !mcp_pin_current(origin, "$root/.") { fail .ConfigChanged }
+    write_private("$root/mcp-auth.json", json, .LoginUncertain)?
+}
+
+priv fn mcp_logged_in(dir: str, server: McpServer) -> bool needs { std.sys.Fs } {
+    if !mcp_oauth_server(server) { return false }
+    let .Some(token) = mcp_auth_read(dir, server) ?? return false else { return false }
+    token.client.matches(server.name, server.config.url, server.client_id) && token.valid()
+}
+
+priv fn mcp_logout(dir: str, server: McpServer, pin: Option<McpPin> = .None) needs { std.sys.Fs } fails { StorageError } {
+    if server.config.url.is_empty() { fail .InvalidSettings }
+    mcp_auth_replace(dir, server, .None, .None, pin)?
+}
+
+priv fn mcp_auth_deadline(server: McpServer) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(server.config.timeout_ms.saturating_mul(1_000_000))
+}
+
+priv fn mcp_auth_check(deadline: u64) needs { std.sys.Clock } fails { mcp_client.Error } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if std.sys.Clock.now() >= deadline { fail .Timeout }
+}
+
+priv fn mcp_oauth_guard(dir: str, pin: McpPin, deadline: u64) needs { std.sys.Fs, std.sys.Clock } fails { mcp_client.Error } {
+    mcp_auth_check(deadline)?
+    if !mcp_pin_current(pin, dir) { fail .InvalidConfig }
+}
+
+priv fn mcp_begin(dir: str, pin: McpPin, server: McpServer) -> mcp_client.Login
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { mcp_client.Error } {
+    if !server.enabled || !server.problem.is_empty() || !mcp_oauth_server(server) { fail .InvalidConfig }
+    mcp_client.begin_login_checked(server.name, server.config.url, server.client_id, mcp_auth_deadline(server)) { deadline =>
+        try mcp_oauth_guard(dir, pin, deadline)
+    }?
+}
+
+priv fn mcp_token_guard(dir: str, pin: McpPin, server: McpServer, expected: Option<mcp_client.OAuthToken>, deadline: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { mcp_client.Error } {
+    mcp_oauth_guard(dir, pin, deadline)?
+    let current = mcp_auth_read(dir, server) ?? fail .Unauthorized
+    if current != expected { fail .Unauthorized }
+}
+
+priv fn mcp_finish(dir: str, pin: McpPin, server: McpServer, login: mcp_client.Login, callback: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    let client = login.client()
+    if !server.enabled || !server.problem.is_empty() || !mcp_oauth_server(server) ||
+        !client.matches(server.name, server.config.url, server.client_id) { fail .InvalidConfig }
+    let deadline = mcp_auth_deadline(server)
+    mcp_oauth_guard(dir, pin, deadline)?
+    let saved = mcp_auth_read(dir, server) ?? fail .Unauthorized
+    if !client.dynamic && saved is .Some(old) && !old.client.dynamic && old.client.client_id == server.client_id &&
+        old.client.issuer != client.issuer { fail .Unauthorized }
+    let token = login.finish_checked(callback, deadline) { end => try mcp_token_guard(dir, pin, server, saved, end) }?
+    mcp_auth_check(deadline)?
+    mcp_auth_replace(dir, server, saved, .Some(move token), .Some(pin.clone())) ?? fail .Unauthorized
+}
+
+priv fn mcp_refresh(dir: str, pin: McpPin, server: McpServer, token: mcp_client.OAuthToken, deadline: u64) -> mcp_client.OAuthToken
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    if token.refresh.is_empty() { fail .Unauthorized }
+    let retired = token.clone()
+    retired.access = std.enc.hex_32(std.crypto.sha256(std.json.encode(token)))
+    retired.refresh = ""
+    retired.expires_ms = 0
+    mcp_auth_check(deadline)?
+    mcp_auth_replace(dir, server, .Some(token.clone()), .Some(retired.clone()), .Some(pin.clone())) ?? fail .Unauthorized
+    let updated = token.renew_checked(deadline) { end => try mcp_token_guard(dir, pin, server, .Some(retired.clone()), end) }?
+    mcp_auth_check(deadline)?
+    mcp_auth_replace(dir, server, .Some(move retired), .Some(updated.clone()), .Some(pin.clone())) ?? fail .Unauthorized
+    updated
+}
+
+priv fn mcp_login_id(token: mcp_client.OAuthToken) -> str {
+    if token.login_id.is_empty() { mcp_digest(token.access) } else { token.login_id.clone() }
+}
+
+priv fn mcp_access(dir: str, server: McpServer, deadline: u64, refresh: Option<McpPin> = .None) -> (mcp_client.Config, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    mcp_auth_check(deadline)?
+    if !server.enabled || !server.problem.is_empty() { fail .InvalidConfig }
+    let config = server.config.clone()
+    if !mcp_oauth_server(server) { return (move config, "") }
+    let saved = mcp_auth_read(dir, server) ?? fail .Unauthorized
+    mcp_auth_check(deadline)?
+    let .Some(token) = saved else { return (move config, "") }
+    if !token.client.matches(server.name, config.url, server.client_id) || !token.valid() { fail .Unauthorized }
+    if refresh is .Some(pin) && token.expired() { token = mcp_refresh(dir, pin, server, token, std.num.min(deadline, mcp_auth_deadline(server)))? }
+    mcp_auth_check(deadline)?
+    if token.expired() { fail .Unauthorized }
+    config.headers.insert("Authorization", "Bearer ${token.access}")
+    (move config, mcp_login_id(token))
+}
+
+priv fn mcp_login_cli(dir: str, pin: McpPin, server: McpServer) -> u8
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        std.sys.Stdio.eprintln("MCP sign-in requires an interactive terminal.")
+        return 1
+    }
+    let login = mcp_begin(dir, pin, server) ?? {
+        std.sys.Stdio.eprintln("Cannot start MCP sign-in. Check server metadata and public client registration.")
+        return 1
+    }
+    std.sys.Stdio.eprintln("Open this URL in your browser:\n${login.url}\nCopy the full redirect URL even if the page cannot load.")
+    let input = std.sys.Tty.prompt_no_echo("Paste the redirect URL (hidden): ", 16 * 1024) ?? {
+        std.sys.Stdio.eprintln("MCP sign-in cancelled.")
+        return 1
+    }
+    defer input.zeroize()
+    let callback = input.to_str() ?? return 1
+    defer callback.zeroize()
+    if (try mcp_finish(dir, pin, server, login, callback)) is .Err(error) {
+        std.sys.Stdio.eprintln(if error is .Cancelled { "MCP sign-in cancelled." } else { "MCP sign-in failed. Start sign-in again." })
+        return 1
+    }
+    std.sys.Stdio.eprintln("Signed in to the MCP server.")
+    0
+}

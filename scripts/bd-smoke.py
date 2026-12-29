@@ -4,18 +4,18 @@ import base64
 import fcntl
 import json
 import os
-from pathlib import Path
 import pty
 import re
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
 import termios
 import time
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
-
 
 # The script runs at /usr/bin/curl only in the test's mount namespace. A reply
 # arrives when the driver below has inspected the request and advanced the UI.
@@ -50,10 +50,18 @@ WAT_RUNNER = """import json, sys
 from pathlib import Path
 sys.path[:0] = ['/testing', '/']
 import runner
-if sys.argv[1:] == ['--probe']:
+if sys.argv[1:] in (['--probe'], ['--probe-v2']):
     sys.exit(runner.main())
 import test_runner
 runner.receive(128 * 1024, {'code', 'auto'})
+if Path('/mock/wat-replies').exists():
+    receive = runner.receive
+    def capture(*args):
+        reply = receive(*args)
+        with open('/mock/wat-replies', 'a') as out:
+            print(json.dumps(reply), file=out)
+        return reply
+    runner.receive = capture
 runner.serve(test_runner.guest(json.loads(Path('/mock/wat-requests').read_text())))
 """
 BD = "./bin/bd"
@@ -88,6 +96,8 @@ class Terminal:
             mounts = ["--ro-bind", config, cwd + "/alias",
                       "--ro-bind", config / "auth.json", cwd + "/alias-file",
                       "--ro-bind", config / "trust.json", cwd + "/alias-trust"]
+            for name in ("mcp", "mcp-auth", "mcp-trust"):
+                mounts.extend(["--ro-bind", config / f"{name}.json", f"{cwd}/alias-{name}"])
         if cwd == "/mock/home-alias":
             mounts = ["--ro-bind", self.root / "home", "/mock/home/view"]
         if cwd == "/mock/bundle-alias":
@@ -103,6 +113,9 @@ class Terminal:
             mounts = ["--bind", src, cwd + "/mirror", "--bind", src / "file", cwd + "/single"]
         if (self.root / "mock-git").is_file():
             mounts.extend(["--ro-bind", self.root / "mock-git", "/usr/bin/git"])
+        if (self.root / "home/.bd/mcp.json").is_file():
+            fixture = Path(__file__).resolve().with_name("bd-mcp-fixture.py")
+            mounts.extend(["--ro-bind", shutil.which("uv"), "/uv", "--ro-bind", fixture, "/mcp.py"])
         if codemode:
             mounts.extend(["--ro-bind", RUNTIME, RUNTIME, "--ro-bind", "/opt/blood", "/opt/blood"])
             if disabled:
@@ -284,7 +297,7 @@ def check_debug_log(path):
                 assert type(row["turn_id"]) is int and row["turn_id"] >= 0
             if kind == "tool":
                 fields.add("tool")
-                assert row["tool"] in ("read", "write", "edit", "bash", "codemode", "unknown")
+                assert row["tool"] in ("read", "write", "edit", "bash", "codemode", "mcp", "tool_search", "unknown")
             if phase == "finish":
                 fields.update(("result", "duration_ms"))
                 if kind == "model" and row["result"] == "ok":
@@ -2804,6 +2817,10 @@ def run(t):
     range_round(t, log)
     (home / "trust.json").touch(mode=0o600)
     (home / "trust.json").write_text("{}\n")
+    for name, content in (("mcp", '{"mcpServers":{}}'), ("mcp-auth", "[]"), ("mcp-trust", "{}")):
+        path = home / f"{name}.json"
+        path.touch(mode=0o600)
+        path.write_text(content)
     t.start("/mock/parent/project")
     t.expect("Bash (YOLO) runs as you, without a sandbox.")
     t.expect("gpt-5.4  ·  Thinking:")
@@ -2845,7 +2862,7 @@ def run(t):
     history = json.loads(t.request()[1])["input"]
     assert history[:-1] == req["input"] + tool_items([item], ["Exit status: 0\n"]), history[len(req["input"]):]
     assert user_texts(history[-1:]) == ["change"]
-    for name in ("alias/auth.json", "alias-file", "alias-trust"):
+    for name in ("alias/auth.json", "alias-file", "alias-trust", "alias-mcp", "alias-mcp-auth", "alias-mcp-trust"):
         t.respond(result(call("read", name, path=name)))
         _, data = t.request()
         assert "sk-dummy-private" not in data
@@ -3430,6 +3447,473 @@ return Tools.write("denied", "late")?''')
     assert [r["status"] for r in rows if r["type"] == "output" and r["call_id"] == "wait"] == ["interrupted"]
 
 
+MCP_INDEX = "mcp__docs__get_index"
+MCP_PAGE = "mcp__docs__get_page"
+MCP_HIDDEN = "mcp__docs__delete_page"
+MCP_SEARCH = "mcp__docs__search"
+MCP_ARCHIVE = "mcp__archive__search"
+MCP_FILTERS = {"filters": {"tags": ["intro", "β"]}}
+MCP_GUEST = '''
+let docs = false
+for ns in Tools.list_namespaces()? {
+    if ns.name == "mcp__docs" && ns.count == 3 { docs = true }
+}
+let tools = Tools.list_tools("mcp__docs")?
+if !docs || tools.len() != 3 || std.json.encode(tools).contains("delete_page") { return "bad list" }
+let matches = Tools.search_tools("get_page")?
+if !std.json.encode(matches).contains("mcp__docs__get_page") { return "bad search" }
+let index = Tools.describe_tool("mcp__docs__get_index")?
+if !index.input_schema.encode().contains("tags") || index.output_schema.is_none() { return "bad schema" }
+let query = std.json.object()
+query.push("query", .Str { value: "guest" })
+let found = Tools.call_tool("mcp__docs__search", query.finish())?
+if found.content.is_empty() || found.is_error { return "bad hit" }
+let tags: Vec<std.json.Value> = [.Str { value: "intro" }, .Str { value: "β" }]
+let filters = std.json.object()
+filters.push("tags", .List { items: move tags.items })
+let args = std.json.object()
+args.push("filters", filters.finish())
+let result = Tools.call_tool(index.name, args.finish())?
+let data = result.structured_content ?? return "no structure"
+if result.is_error || !data.encode().contains("docs index") { return "bad index" }
+return "verified"'''
+
+
+def mcp_settings(t, *, revoked=False):
+    servers = {}
+    for name in ("docs", "archive"):
+        servers[name] = {
+            "command": "/uv", "args": ["run", "--no-project", "--offline", "--no-python-downloads", "--python",
+                                        "/usr/bin/python3", "/mcp.py", name, "/mock/mcp.jsonl"],
+            "env": {"MCP_FIXTURE_TOKEN": "mcp-private-token"}, "description": name + " fixture",
+        }
+    exposure = {"get_*": "deferred", "get_index": "direct", "delete_*": "hidden"}
+    if revoked:
+        exposure["get_page"] = "hidden"
+    servers["docs"].update(exposure="codemode", toolExposure=exposure)
+    servers["archive"]["exposure"] = "deferred" if revoked else "direct"
+    path = t.root / "home/.bd/mcp.json"
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.touch(mode=0o600)
+    path.write_text(json.dumps({"mcpServers": servers}))
+
+
+def mcp_request(t, prefix="", *, timeout=15):
+    raw, body = t.request(prefix, timeout=timeout)
+    assert "mcp-private-" not in raw and "docs search: guest" not in body
+    request = json.loads(body)
+    rows = request["input"]
+    ids = [row["call_id"] for row in rows if row.get("type") == "function_call"]
+    assert len(set(ids)) == len(ids)
+    assert ids == [row["call_id"] for row in rows if row.get("type") == "function_call_output"]
+    return request, {tool["name"]: tool for tool in request["tools"]}
+
+
+def mcp_exchange(t, *calls, prefix="", timeout=15):
+    t.respond(result(*calls), prefix=prefix)
+    request, tools = mcp_request(t, prefix, timeout=timeout)
+    history = request["input"]
+    outputs = [row["output"] for row in history[-len(calls):]]
+    assert history[-2 * len(calls):] == tool_items(calls, outputs), history[-2 * len(calls):]
+    return tools, outputs
+
+
+def mcp_events(t):
+    return [json.loads(line) for line in (t.root / "mcp.jsonl").read_text().splitlines()]
+
+
+def mcp_calls(t):
+    return [(r["server"], r["name"], r["arguments"]) for r in mcp_events(t) if r["event"] == "tools/call"]
+
+
+def mcp_wait(t, case):
+    deadline = time.monotonic() + 10
+    while not any(args == {"case": case} for _, _, args in mcp_calls(t)):
+        assert time.monotonic() < deadline, (case, mcp_calls(t))
+        t.read(0.02)
+
+
+def mcp_guest(t, wat):
+    if wat:
+        wat_requests(t, ("list_namespaces", {}), ("list_tools", {"namespace": "mcp__docs"}),
+                     ("search_tools", {"query": "get_page"}), ("describe_tool", {"name": MCP_INDEX}),
+                     ("call_tool", {"name": MCP_SEARCH, "arguments": {"query": "guest"}}),
+                     ("call_tool", {"name": MCP_INDEX, "arguments": MCP_FILTERS}))
+    tools, outputs = mcp_exchange(t, blood("lookup", MCP_GUEST), timeout=60)
+    assert outputs == ["verified"] and MCP_PAGE not in tools and MCP_SEARCH not in tools, outputs
+    assert mcp_calls(t) == [("docs", "search", {"query": "guest"}), ("docs", "get_index", MCP_FILTERS)]
+    if wat:
+        replies = [json.loads(line) for line in (t.root / "wat-replies").read_text().splitlines()]
+        assert all(row["status"] == "ok" and not row["truncated"] for row in replies)
+        spaces, listed, found, desc, hit, index = [json.loads(row["output"]) for row in replies]
+        assert any(ns["name"] == "mcp__docs" and ns["count"] == 3 for ns in spaces["namespaces"])
+        assert {tool["name"] for tool in listed["tools"]} == {MCP_INDEX, MCP_PAGE, MCP_SEARCH}
+        assert MCP_PAGE in {tool["name"] for tool in found["tools"]} and MCP_HIDDEN not in str(found)
+        assert desc["inputSchema"] == tools[MCP_INDEX]["parameters"] and "text" in desc["outputSchema"]["properties"]
+        assert hit["content"][0]["text"] == "docs search: guest"
+    _, outputs = mcp_exchange(t, call(MCP_INDEX, "direct", **MCP_FILTERS))
+    direct = json.loads(outputs[0])
+    assert not direct["isError"] and direct["structuredContent"]["text"] == "Error: docs index"
+    if wat:
+        assert direct == index
+    assert mcp_calls(t)[1:] == [("docs", "get_index", MCP_FILTERS)] * 2
+
+
+def mcp_peer(t, wat):
+    t.send("/agent add Bob\r")
+    t.chat_frame("Bob · Read-only")
+    t.send("smoke-private-Bob\r")
+    request, tools = mcp_request(t, "bob-")
+    assert list(tools) == ["read", "agent_list", "agent_send"] and "mcp__" not in check_agent_prompt(request)
+    attempts = [call(MCP_INDEX, "peer"), call("tool_search", "peer-search", query="search")]
+    if wat:
+        wat_requests(t, ("call_tool", {"name": MCP_INDEX, "arguments": {}}))
+        attempts.append(blood("peer-guest", MCP_GUEST))
+    for item in attempts:
+        _, outputs = mcp_exchange(t, item, prefix="bob-")
+        assert outputs[0].startswith("Error:"), outputs
+    t.respond(result(message("Peer checked")), prefix="bob-")
+    t.chat_frame("Peer checked")
+    t.send("/agent close\r")
+    t.chat_frame("Ask bd to work", "Page checked")
+
+
+def mcp_failures(t, wat, expected):
+    def attempt(uid, name, args):
+        if not wat:
+            return call(name, uid, **args)
+        wat_requests(t, ("call_tool", {"name": name, "arguments": args}),
+                     ("call_tool", {"name": MCP_INDEX, "arguments": {}}))
+        return blood(uid, 'return "verified"')
+
+    for uid, name, args in [("withdrawn", MCP_PAGE, {"page": "intro"}), ("hidden", MCP_HIDDEN, {"page": "intro"}),
+                            ("invalid", MCP_INDEX, {"filters": {"tags": [1]}})]:
+        _, outputs = mcp_exchange(t, attempt(uid, name, args))
+        assert outputs[0].startswith("Error:"), outputs
+    assert mcp_calls(t) == expected
+    if wat:
+        wat_requests(t, (MCP_INDEX, {}))
+        _, outputs = mcp_exchange(t, blood("raw", 'return "verified"'))
+        assert outputs[0].startswith("Error:"), outputs
+        wat_requests(t, *[("list_namespaces", {})] * 32, ("call_tool", {"name": MCP_INDEX, "arguments": {}}))
+        _, outputs = mcp_exchange(t, blood("budget", 'return "verified"'))
+        assert "tool request limit exceeded" in outputs[0], outputs
+        quoted = {"case": "quoted"}
+        _, outputs = mcp_exchange(t, attempt("quoted", MCP_INDEX, quoted))
+        expected.append(("docs", "get_index", quoted))
+        assert "an action failed" in outputs[0], outputs
+        failure, after = [json.loads(line) for line in (t.root / "wat-replies").read_text().splitlines()[-2:]]
+        assert failure["id"] == 1 and failure["status"] == "error" and failure["truncated"]
+        assert "Do not retry" in failure["output"] and after["id"] == 2 and after["status"] == "skipped"
+    else:
+        tools, outputs = mcp_exchange(t, call("tool_search", "lookup-hidden", query="delete_page"))
+        assert MCP_HIDDEN not in outputs[0] and MCP_PAGE not in outputs[0] and MCP_HIDDEN not in tools
+        tools, _ = mcp_exchange(t, call("tool_search", "both", query="search"))
+        assert MCP_SEARCH in tools and MCP_ARCHIVE in tools
+        _, outputs = mcp_exchange(t, call(MCP_SEARCH, "one", query="hello"), call(MCP_ARCHIVE, "two", query="hello"))
+        assert [json.loads(s)["structuredContent"]["server"] for s in outputs] == ["docs", "archive"]
+        expected.extend((server, "search", {"query": "hello"}) for server in ("docs", "archive"))
+        gate = [call(MCP_INDEX, "gate", case="gate"), call("write", "after-gate", path="marker", content="done")]
+        t.respond(result(*gate))
+        mcp_wait(t, "gate")
+        t.send("Redirect\r")
+        t.chat_frame("Steering  Redirect", "Esc stop")
+        assert not (t.root / "project/marker").exists() and not (t.root / "request").exists()
+        (t.root / "mcp.release").touch()
+        history = mcp_request(t)[0]["input"]
+        assert user_texts(history[-1:]) == ["Redirect"]
+        assert history[-5:-1] == tool_items(gate, [history[-3]["output"], "Wrote 4 bytes."])
+        assert not json.loads(history[-3]["output"])["isError"]
+        expected.append(("docs", "get_index", {"case": "gate"}))
+    assert mcp_calls(t) == expected
+    for case in ("error", "rpc", "wait", "drop"):
+        args = {"case": case}
+        calls = [attempt(case, MCP_INDEX, args), call(MCP_INDEX, "after-" + case)]
+        expected.append(("docs", "get_index", args))
+        if case == "wait":
+            t.respond(result(*calls))
+            mcp_wait(t, case)
+            t.send(ESC)
+            t.chat_frame("Stopped. Already completed actions are not undone.")
+            assert not (t.root / "request").exists()
+            t.send("/reload\r")
+            t.chat_frame(RELOADED, timeout=15)
+            t.send("Continue safely\r")
+            request, tools = mcp_request(t)
+            interrupted = "Interrupted. Side effects may have occurred. Do not retry."
+            assert request["input"][-6:-2] == tool_items(calls, [interrupted] * 2)
+            assert MCP_INDEX in tools and mcp_calls(t) == expected
+            continue
+        _, (output, skipped) = mcp_exchange(t, *calls)
+        assert skipped.startswith("Skipped:"), (output, skipped)
+        if case == "error" and not wat:
+            assert json.loads(output)["isError"]
+        else:
+            assert output.startswith("Error:"), output
+        if case == "drop":
+            assert "outcome unknown" in output.lower(), output
+        assert mcp_calls(t) == expected
+    if wat:
+        replies = [json.loads(line) for line in (t.root / "wat-replies").read_text().splitlines()]
+        failure, = [r for r in replies if "Fixture refused" in r["output"]]
+        assert failure["status"] == "error" and json.loads(failure["output"])["isError"]
+    t.respond("{}", 429)
+    t.expect("Retry 1/3 in 2s")
+    mcp_request(t)
+    assert mcp_calls(t) == expected
+
+
+def mcp_untrusted(t):
+    (t.root / "alternate").mkdir()
+    t.start("/mock/alternate")
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.send("Other session\r")
+    t.request()
+    t.respond(result(message("Other reply")))
+    t.chat_frame("Other reply")
+    t.close()
+    sessions = t.root / "home/.bd/sessions"
+    original, = sessions.glob("*.jsonl")
+    os.utime(original, (946684800, 946684800))
+    settings = {"mcpServers": {
+        "local": {"command": "/usr/bin/touch", "args": ["/mock/started"], "exposure": "direct"},
+        "remote": {"url": "http://127.0.0.1:1234/mcp", "exposure": "direct"},
+    }}
+    for project in ("project", "alternate"):
+        folder = t.root / project / ".bd"
+        folder.mkdir()
+        (folder / "mcp.json").write_text(json.dumps(settings))
+    t.start("/mock/project", "--trust-project-skills", "-p", "Current session")
+    _, tools = mcp_request(t)
+    assert list(tools) == MAIN_TOOLS
+    t.respond(result(message("Current reply")))
+    t.chat_frame("Current reply")
+    t.send("/resume\r")
+    t.expect("Resume   Current   All")
+    t.expect("No chats in this directory.")
+    t.send("\t")
+    t.expect("Other session")
+    t.send(ENTER)
+    t.chat_frame("Other reply")
+    t.send("Check access\r")
+    _, tools = mcp_request(t)
+    assert list(tools) == MAIN_TOOLS
+    t.respond(result(message("No project grant")))
+    t.chat_frame("No project grant")
+    t.close()
+    assert not (t.root / "started").exists() and (t.root / "curl-count").read_bytes() == b"xxx"
+
+
+def mcp_initial_review(t):
+    mcp_settings(t)
+    skill = t.root / "project/.agents/skills/guide/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: guide\ndescription: Project guide\n---\nBody\n")
+    t.start()
+    t.expect("Trust project skills?")
+    t.expect("Skip for now")
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        t.read(0.05)
+        assert not (t.root / "mcp.jsonl").exists()
+    t.send(ESC)
+    t.chat_frame("/login to sign in")
+    t.send("/mcp\r")
+    t.expect("MCP servers")
+    t.expect("3 tools")
+    t.send(ESC)
+    t.chat_frame("/login to sign in")
+    t.close()
+
+
+def mcp_malformed_content(t):
+    mcp_settings(t)
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.send("Invalid tool result\r")
+    _, tools = mcp_request(t)
+    assert MCP_INDEX in tools
+    args = {"case": "badimage"}
+    _, (output, skipped) = mcp_exchange(t, call(MCP_INDEX, "invalid", **args), call(MCP_INDEX, "later"))
+    assert "outcome unknown" in output.lower() and skipped.startswith("Skipped:")
+    assert mcp_calls(t) == [("docs", "get_index", args)]
+    t.respond(result(message("Check the server")))
+    t.chat_frame("Check the server")
+    t.send("/mcp\r")
+    t.expect("MCP servers")
+    t.expect("docs  ·  failed")
+    t.send(ESC)
+    t.chat_frame("Check the server")
+    t.close()
+
+
+def mcp_reconnect_error(t):
+    mcp_settings(t)
+    path = t.root / "home/.bd/mcp.json"
+    settings = json.loads(path.read_text())
+    settings["mcpServers"]["archive"]["exposure"] = "invalid"
+    path.write_text(json.dumps(settings))
+    t.start()
+    t.expect("Skipped invalid MCP settings")
+    t.send("/mcp\r")
+    t.expect("MCP servers")
+    t.expect("3 tools")
+    t.send(ENTER)
+    t.expect("Reconnect all enabled servers")
+    t.send(DOWN * 3 + ENTER)
+    t.chat_frame("Cannot reload MCP settings", "Settings unchanged")
+    t.close()
+
+
+def mcp_manage(t):
+    mcp_settings(t)
+    path = t.root / "home/.bd/mcp.json"
+    saved = path.read_text()
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.close()
+    t.start("/mock/project", "-p", "/reload")
+    t.chat_frame(RELOADED, reloads=1)
+    t.send("Check connections\r")
+    _, tools = mcp_request(t)
+    assert MCP_INDEX in tools and MCP_ARCHIVE in tools
+    t.respond(result(message("Ready for changes")))
+    t.chat_frame("Ready for changes")
+    t.send("/mcp\r")
+    t.expect("MCP servers")
+    t.expect("3 tools")
+    t.send(ENTER)
+    t.expect("Registered tools")
+    t.send(ENTER)
+    t.expect("Effective exposure")
+    t.expect(MCP_INDEX)
+    t.send(ESC)
+    t.expect("Disable server")
+    t.send(DOWN * 2 + ENTER)
+    t.chat_frame(RELOADED)
+    disabled = json.loads(path.read_text())["mcpServers"]
+    assert not disabled["docs"]["enabled"] and disabled["archive"] == json.loads(saved)["mcpServers"]["archive"]
+    t.send("Check remaining server\r")
+    _, tools = mcp_request(t)
+    assert MCP_INDEX not in tools and MCP_ARCHIVE in tools
+    t.respond(result(message("One active")))
+    t.chat_frame("One active")
+    path.write_text("{")
+    t.send("/reload\r")
+    t.chat_frame("Cannot reload MCP settings", "Settings unchanged")
+    t.send("Try old connection\r")
+    request, tools = mcp_request(t)
+    assert MCP_ARCHIVE not in tools and "mcp__archive" not in json.dumps(request["input"][0])
+    _, outputs = mcp_exchange(t, call(MCP_ARCHIVE, "revoked", query="no"))
+    assert outputs[0].startswith("Error:") and not mcp_calls(t)
+    t.respond(result(message("No stale call")))
+    t.chat_frame("No stale call")
+    assert b"mcp-private-" not in t.transcript
+    t.close()
+
+
+def mcp_round(t, mode="direct"):
+    guest, wat = mode != "direct", mode == "WAT"
+    if wat:
+        (t.root / "wat-runner.py").write_text(WAT_RUNNER)
+        (t.root / "wat-replies").touch()
+    mcp_settings(t)
+    termios.tcsetwinsize(t.slave, (40, 120))
+    t.start(codemode=guest)
+    t.expect("/login to sign in", timeout=15)
+    log = login_with_debug(t)
+    t.send(b"\x0fCheck docs\r")
+    request, tools = mcp_request(t)
+    initial = {*MAIN_TOOLS, MCP_INDEX, MCP_ARCHIVE, "tool_search"}
+    if guest:
+        initial.add("codemode")
+    assert set(tools) == initial, tools.keys()
+    assert MCP_HIDDEN not in str(request) and "tags" in str(tools[MCP_INDEX]["parameters"])
+    assert {row["server"] for row in mcp_events(t) if row["event"] == "tools/list"} == {"docs", "archive"}
+    if guest:
+        assert "call_tool" in tools["codemode"]["description"]
+        mcp_guest(t, wat)
+    expected = mcp_calls(t)
+    assert guest or not expected
+    tools, (found, denied) = mcp_exchange(t, call("tool_search", "load", query="get_page"),
+                                         call(MCP_PAGE, "too-early", page="intro"))
+    assert MCP_PAGE in found and denied.startswith("Error:") and MCP_PAGE in tools, (found, denied)
+    assert mcp_calls(t) == expected
+    _, outputs = mcp_exchange(t, call(MCP_PAGE, "page", page="intro"))
+    assert json.loads(outputs[0])["structuredContent"]["text"] == "docs get_page: intro"
+    expected.append(("docs", "get_page", {"page": "intro"}))
+    assert mcp_calls(t) == expected
+    t.respond(result(message("Page checked")))
+    frame = t.chat_frame("Page checked", "✓ MCP", MCP_PAGE)
+    sessions = t.root / "home/.bd/sessions"
+    journal, = sessions.glob("*.jsonl")
+    if guest:
+        assert "✓ CodeMode" in frame and MCP_INDEX in frame and MCP_SEARCH in frame
+    if mode != "Blood":
+        mcp_peer(t, wat)
+        mcp_settings(t, revoked=True)
+        t.send("/reload\r")
+        t.chat_frame(RELOADED, timeout=15)
+        t.send("Check withdrawal\r")
+        _, tools = mcp_request(t)
+        assert MCP_PAGE not in tools and MCP_INDEX in tools
+        mcp_failures(t, wat, expected)
+        t.respond(result(message("MCP checks complete")))
+        t.chat_frame("MCP checks complete")
+        t.send("/mcp\r")
+        t.expect("MCP servers")
+        t.expect("docs  ·  failed")
+        t.send(ESC)
+        t.chat_frame("MCP checks complete")
+    t.close()
+    if not guest:
+        t.start("/mock/project", "-r", journal.stem, "-p", "Check saved tools")
+        _, tools = mcp_request(t)
+        assert MCP_PAGE not in tools and MCP_SEARCH in tools and mcp_calls(t) == expected
+        t.respond(result(message("No calls replayed")))
+        t.chat_frame("No calls replayed")
+        t.close()
+        before = mcp_events(t)
+        t.start("/mock/project", "--no-mcp", "-r", journal.stem)
+        t.chat_frame("No calls replayed")
+        t.send("/reload\r")
+        t.chat_frame(RELOADED)
+        t.send("Disabled\r")
+        _, tools = mcp_request(t)
+        assert list(tools) == MAIN_TOOLS
+        _, outputs = mcp_exchange(t, call(MCP_INDEX, "disabled"))
+        assert outputs[0].startswith("Error:")
+        t.respond(result(message("Disabled safely")))
+        t.chat_frame("Disabled safely")
+        t.close()
+        assert mcp_events(t) == before
+    rows = [json.loads(line) for line in journal.read_text().splitlines()]
+    calls = [row["call_id"] for row in rows if row["type"] == "call"]
+    outputs = [row for row in rows if row["type"] == "output"]
+    assert calls == [row["call_id"] for row in outputs] and len(set(calls)) == len(calls)
+    by_id = {row["call_id"]: row for row in outputs}
+    assert by_id["load"]["loaded"] and by_id["too-early"]["status"] == "error"
+    if guest:
+        assert by_id["lookup"]["output"] == "verified" and not by_id["lookup"].get("loaded")
+        assert calls[:5] == ["lookup", "direct", "load", "too-early", "page"]
+    if mode != "Blood":
+        assert by_id["error"]["status"] == "error" and by_id["wait"]["status"] == "interrupted"
+    for path in sessions.glob("*.jsonl"):
+        assert "docs search: guest" not in path.read_text() and "mcp-private-" not in path.read_text()
+    assert b"mcp-private-" not in t.transcript and "mcp-private-" not in log.read_text()
+    if wat:
+        assert "mcp-private-" not in (t.root / "wat-replies").read_text()
+    assert {"mcp", "tool_search"} <= {row.get("tool") for row in check_debug_log(log)}
+    for row in mcp_events(t):
+        if row["event"] == "start":
+            assert row["token"] and not (Path("/proc") / str(row["pid"])).exists(), row
+    assert mcp_calls(t) == expected
+    print("bd MCP:", mode, "offline calls", expected)
+
+
 def smoke(scenario):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -3479,6 +3963,12 @@ def default_smoke():
     smoke(shell_round)
     smoke(skills_round)
     smoke(mounted_skills_round)
+    smoke(mcp_untrusted)
+    smoke(mcp_initial_review)
+    smoke(mcp_malformed_content)
+    smoke(mcp_reconnect_error)
+    smoke(mcp_manage)
+    smoke(mcp_round)
     print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, agents, all tools, approvals, skills, session branches, resume and terminal restoration passed")
 
 
@@ -3497,5 +3987,7 @@ if __name__ == "__main__":
                 smoke(lambda t: codemode_workflow(t, auto, wat))
         smoke(codemode_policy)
         smoke(codemode_config_change)
+        smoke(lambda t: mcp_round(t, "Blood"))
+        smoke(lambda t: mcp_round(t, "WAT"))
     else:
         sys.exit("usage: bd-smoke.py [--codemode]")

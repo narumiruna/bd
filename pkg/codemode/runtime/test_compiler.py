@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +25,57 @@ let edits: Vec<Edit> = [Edit { old_text: "TODO", new_text: "DONE" }]
 let _ = Tools.edit("out/report.txt", edits)?
 let _ = Tools.bash(r"grep -q '^DONE$' out/report.txt"@@APPROVAL@@)?
 return "verified"'''
+
+
+CATALOG = '''let sources = Tools.list_namespaces()?
+if sources.len() != 1 || sources[0].count != 3 { return "wrong namespaces" }
+let tools = Tools.list_tools(sources[0].name)?
+if tools.len() != 3 { return "wrong tool list" }
+let hits = Tools.search_tools("page")?
+if hits.len() != 1 || hits[0].name != tools[1].name { return "wrong match" }
+let page = Tools.describe_tool(hits[0].name)?
+if page.output_schema.is_none() || page.description != "Get page" { return "wrong schema" }
+let row = std.json.object()
+row.push("id", std.json.Value.from_u64(9007199254740993))
+row.push("score", .Number { value: std.json.Number { text: "0.12345678901234567890" } })
+row.push("scale", .Number { value: std.json.Number { text: "1e400" } })
+let rows: Vec<std.json.Value> = [row.finish(), .Null]
+let args = std.json.object()
+args.push("pages", .List { items: move rows.items })
+let result = Tools.call_tool(page.name, args.finish())?
+let .Some(data) = result.structured_content else { return "missing result" }
+if !std.json.encode(result.content).contains("Error: text") || !data.encode().contains("例.txt") { return "wrong result" }
+let _ = Tools.call_tool("mcp__docs__delete_page", NoArgs {}) catch { error => return std.json.encode(error) }
+return "unexpected success"'''
+
+
+def catalog():
+    page = "mcp__docs__get_page"
+    tools = [
+        {"name": "mcp__docs__search", "description": "Search docs"},
+        {"name": page, "description": "Get page"},
+        {"name": "mcp__docs__get_index", "description": "Get index"},
+    ]
+    requests = [
+        {"name": "list_namespaces", "args": {}},
+        {"name": "list_tools", "args": {"namespace": "mcp__docs"}},
+        {"name": "search_tools", "args": {"query": "page"}},
+        {"name": "describe_tool", "args": {"name": page}},
+        (b'{"name":"call_tool","args":{"name":"mcp__docs__get_page","arguments":'
+         b'{"pages":[{"id":9007199254740993,"score":0.12345678901234567890,"scale":1e400},null]}}}'),
+        {"name": "call_tool", "args": {"name": "mcp__docs__delete_page", "arguments": {}}},
+    ]
+    results = [
+        {"namespaces": [{"name": "mcp__docs", "description": "Docs", "count": len(tools)}]},
+        {"tools": tools},
+        {"tools": [tools[1]]},
+        {**tools[1], "inputSchema": {"type": "object", "properties": {"pages": {"type": "array"}}},
+         "outputSchema": {"type": "object"}},
+        {"content": [{"type": "text", "text": "Error: text"}], "structuredContent": {"paths": ["例.txt", None]}, "isError": False},
+    ]
+    replies = [{"status": "ok", "output": test_runner.compact(x).decode(), "truncated": False} for x in results]
+    replies.append({"status": "error", "output": "Not allowed", "truncated": False})
+    return requests, replies
 
 
 def descendants(pid):
@@ -57,6 +109,14 @@ class CompilerTests(unittest.TestCase):
             self.assertFalse(compiler.probe())
             with self.assertRaisesRegex(ValueError, "^Isolated Blood compiler unavailable[.]$"):
                 compiler.compile_guest('return "ok"', False)
+
+    def test_extended_probe_requires_bindings(self):
+        self.assertTrue(compiler.probe(extended=True))
+        template = compiler._template(True)
+        legacy = template[:template.index("priv fn Tools.list_namespaces")] + template[template.index("priv fn run()"):]
+        with patch.object(compiler, "_template", return_value=legacy):
+            self.assertTrue(compiler.probe())
+            self.assertFalse(compiler.probe(extended=True))
 
     def test_existing_host_threads_do_not_consume_the_compiler_limit(self):
         stop = threading.Event()
@@ -100,6 +160,60 @@ return std.json.encode(ToolError { status: "ok", output: body, truncated: false 
                     self.assertEqual(call, {"op": "call", "id": 1, **read})
                     self.assertEqual(final["op"], "done")
                     self.assertEqual(json.loads(final["output"]), {"status": status, "output": text, "truncated": truncated})
+
+        requests, replies = catalog()
+        messages = b"".join(test_runner.reply(i, **reply) for i, reply in enumerate(replies, 1))
+        expected = [{"op": "call", "id": i, **(json.loads(req, parse_float=Decimal) if isinstance(req, bytes) else req)}
+                    for i, req in enumerate(requests, 1)]
+        expected.append({"op": "done", "output": test_runner.compact(replies[-1]).decode()})
+        blood = compiler.compile_guest(CATALOG, True)
+        wat = test_runner.guest(requests, None, imports=test_runner.SKIP, expected=replies)
+        for label, wasm in [("Blood", blood), ("WAT", wat)]:
+            with self.subTest(label=label), wasmtime.Engine() as engine, wasmtime.Module(engine, wasm) as module:
+                imports = {(item.module, item.name) for item in module.imports}
+                self.assertEqual(imports, {("env", "bd_call_v1"), ("env", "bd_finish_v1"),
+                                           ("env", "bd_skip_v1"), ("wasi_snapshot_preview1", "proc_exit")})
+                self.assertEqual(test_runner.exchange(wasm, messages), expected)
+                lost = test_runner.exchange(wasm, messages.splitlines(keepends=True)[0])
+                self.assertEqual(lost[:-1], expected[:2])
+                self.assertEqual(lost[-1]["op"], "error")
+
+    def test_structured_reply_status(self):
+        code = '''let page = Tools.describe_tool("mcp__docs__get_page")?
+if page.output_schema.is_some() { return "unexpected output schema" }
+let result = Tools.call_tool(page.name, NoArgs {}) catch {
+    error => {
+        if error.result() is .Some(details) { return "tool: ${std.json.encode(details)}" }
+        return "failed: ${error.output}"
+    }
+}
+return "ok: ${std.json.encode(result)}"'''
+        wasm = compiler.compile_guest(code, False)
+        page = '{"name":"mcp__docs__get_page","description":"Get page","inputSchema":{"type":"object"}}'
+        describe = test_runner.reply(output=page)
+        ok = '{"content":[],"isError":false}'
+        with_null = '{"content":[],"structuredContent":null,"isError":false}'
+        precise = '{"content":[],"structuredContent":[0.12345678901234567890],"isError":false}'
+        failed = '{"content":[{"type":"text","text":"Bad page"}],"structuredContent":{"code":404},"isError":true}'
+        invalid = "failed: Invalid tool reply"
+        for status, output, truncated, expected in [
+            ("ok", ok, False, "ok: " + ok),
+            ("ok", with_null, False, "ok: " + with_null),
+            ("ok", precise, False, "ok: " + precise),
+            ("error", failed, False, "tool: " + failed),
+            ("error", "Not allowed", False, "failed: Not allowed"),
+            ("error", failed, True, "failed: " + failed),
+            ("ok", ok, True, "failed: " + ok),
+            ("ok", failed, False, invalid),
+            ("ok", ok[:-1], False, invalid),
+            ("ok", '{"content":[]}', False, invalid),
+            ("ok", '{"content":[],"isError":false,"isError":true}', False, invalid),
+        ]:
+            with self.subTest(status=status, output=output, truncated=truncated):
+                events = test_runner.exchange(wasm, describe + test_runner.reply(2, status, output, truncated))
+                self.assertEqual(events[-1], {"op": "done", "output": expected})
+        malformed = test_runner.reply(output=page.replace('{"type":"object"}', 'null'))
+        self.assertEqual([e["op"] for e in test_runner.exchange(wasm, malformed)], ["call", "error"])
 
     def test_cold_builds(self):
         for auto in (False, True):

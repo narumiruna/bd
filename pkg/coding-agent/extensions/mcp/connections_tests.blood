@@ -1,0 +1,622 @@
+namespace coding_agent
+
+test "MCP live generations ignore schema formatting but reject a changed bound" {
+    provide { std.sys.Host } {
+        let server = registry_docs()
+        let links = mcp_links(McpSettings { servers: [server.clone()] }, "/")
+        defer mcp_release(move links)
+        let pool = links.view_linear()
+        let page = registry_tool("get_page")
+        page.input_schema = r#"{"type":"object","properties":{"index":{"minimum":1}}}"#
+        mcp_publish(pool[0], mcp_catalog(server, [page.clone()]))
+        let old = pool[0].report.with { mut report => report.catalog.tools[0].clone() }
+        old.generation = 1
+        page.input_schema = r#"{ "properties": {"index":{"minimum":1.00}}, "type": "object" }"#
+        mcp_publish(pool[0], mcp_catalog(server, [page.clone()]))
+        assert pool[0].report.with(|mut report| mcp_matches(report, old))
+        page.input_schema = r#"{"type":"object","properties":{"index":{"minimum":1.000000000000000001}}}"#
+        mcp_publish(pool[0], mcp_catalog(server, [page]))
+        assert pool[0].report.with(|mut report| report.serial == 2 && !mcp_matches(report, old))
+    }
+}
+
+priv const MCP_LINK_FIXTURE: str = r#"
+use strict;
+use IO::Socket::INET;
+use JSON::PP;
+$| = 1;
+alarm 30;
+open my $log, '>', $ARGV[0] or die;
+$log->autoflush(1);
+my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 8) or die;
+print 'http://127.0.0.1:', $server->sockport, "\n";
+my $json = JSON::PP->new->canonical;
+my $tool = {name=>'get_index', inputSchema=>{type=>'object', properties=>{page=>{type=>'integer'}}, required=>['page']}};
+my %lists;
+while (my $c = $server->accept) {
+    my ($verb, $path) = split ' ', scalar <$c>;
+    my ($len, $auth) = (0, '');
+    while (<$c>) {
+        last if /^\r?$/;
+        $len = $1 if /^Content-Length: (\d+)/i;
+        $auth = $1 if /^Authorization: (.*?)\r?$/i;
+    }
+    my $body = '';
+    while (length($body) < $len) { read($c, $body, $len - length($body), length($body)) or die }
+    if ($verb eq 'DELETE') {
+        print $log "$path DELETE\n";
+        if ($path eq '/slowclose') {
+            my $n = read($c, my $rest, 1);
+            print "closed\n" if (defined($n) && !$n) || $!{ECONNRESET};
+            close $c;
+            next;
+        }
+        print $c "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        close $c;
+        next;
+    }
+    my $msg = decode_json($body);
+    my ($method, $params) = @$msg{qw(method params)};
+    my $args = $method eq 'tools/call' ? " $params->{name} " . $json->encode($params->{arguments}) : '';
+    print $log "$path $method$args\n";
+    my %paused = ('/discover'=>'server/discover', '/init'=>'initialize', '/pages'=>'tools/list', '/revoke'=>'tools/list');
+    if (exists $paused{$path} && $paused{$path} eq $method && !$lists{$path}) {
+        print "pending\n";
+        die unless <STDIN> eq "resume\n";
+    }
+    my $signed = exists $paused{$path} || $path =~ m{^/(logout|retire|probe|setup)$} || ($path eq '/docs' && !$lists{$path});
+    my $expected = $signed ? 'Bearer FAKE-access' : '';
+    if ($path eq '/account') { $expected = $lists{$path} ? 'Bearer FAKE-second' : 'Bearer FAKE-access' }
+    die unless $auth eq $expected;
+    if ($path =~ m{^/(legacy|retire|probe|setup|discover|init|slowclose)$}) {
+        if ($method eq 'server/discover') {
+            print $c "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            close $c;
+            next;
+        }
+        if ($method eq 'notifications/initialized' && $path eq '/setup') {
+            print "initializing\n";
+            die unless <STDIN> eq "resume\n";
+            print $c "HTTP/1.1 500 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            close $c;
+            next;
+        }
+        if ($method eq 'notifications/initialized') {
+            print $c "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            close $c;
+            next;
+        }
+    }
+    my $result = {resultType=>'complete'};
+    my $header = '';
+    if ($method eq 'server/discover') {
+        $result->{capabilities} = {tools=>{}};
+        $result->{supportedVersions} = ['2026-07-28'];
+    } elsif ($method eq 'initialize') {
+        $result = {protocolVersion=>'2025-11-25',capabilities=>{tools=>{}}};
+        $header = "MCP-Session-Id: handle\r\n";
+    } elsif ($method eq 'tools/list') {
+        my $second = ++$lists{$path} == 2;
+        if ($second && $path eq '/archive') {
+            print $c "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer scope=\"read\"\r\nContent-Length: 0\r\n\r\n";
+            close $c;
+            next;
+        }
+        $result->{tools} = $second && $path eq '/changing' ? [] : [$tool];
+        if ($path =~ m{^/(mixed|unsupported|hidden)$}) {
+            my $bad = {name=>'invalid', inputSchema=>{type=>'object',properties=>{n=>{type=>'number','x-mcp-header'=>'Number'}}}};
+            $result->{tools} = $path eq '/mixed' ? [$tool, $bad] : [$bad];
+        }
+        if ($path eq '/params') {
+            push @{$result->{tools}}, {name=>'mirror',inputSchema=>{type=>'object',properties=>{
+                number=>{type=>'integer','x-mcp-header'=>'Number'},label=>{type=>'string','x-mcp-header'=>'Label'}}}};
+        }
+        if (!$second && $path =~ m{^/(pages|revoke)$}) { $result->{nextCursor} = 'next' }
+        if ($path eq '/probe' || ($second && $path =~ m{^/(logout|untrust|stop)$})) {
+            print "listing\n";
+            if ($path eq '/stop') {
+                my $n = read($c, my $rest, 1);
+                print "closed\n" if (defined($n) && !$n) || $!{ECONNRESET};
+                next;
+            }
+            die unless <STDIN> eq "resume\n";
+        }
+    } elsif ($method eq 'tools/call') {
+        $result->{content} = [{type=>'text', text=>"index from $path"}];
+    } else { die }
+    my $reject = ($method eq 'tools/list' && $path eq '/listfail' && $lists{$path} == 2)
+              || ($method eq 'tools/call' && $path eq '/reject');
+    my $response = $reject ? {error=>{code=>-32603, message=>'Rejected'}} : {result=>$result};
+    my $reply = $json->encode({jsonrpc=>'2.0', id=>$msg->{id}, %$response});
+    print $c "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n${header}Connection: close\r\nContent-Length: ", length($reply), "\r\n\r\n$reply";
+    close $c;
+}
+"#
+
+priv fn link_fixture(log: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", MCP_LINK_FIXTURE, log.clone()])
+    cmd.env = .Some([])
+    cmd.cwd = "/"
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn link_line(mut child: std.sys.IoChild) -> str fails { std.sys.IoError, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    while !line.to_str()?.ends_with("\n") { assert child.read_stdout_within(mut line, 5_000_000_000)? > 0 }
+    line.to_str()?.trim()
+}
+
+priv fn link_app(home: str, base: str, names: [str]) -> App
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, StorageError } {
+    let servers: Vec<str> = []
+    for name in names { servers.push("\"$name\":{\"url\":\"$base/$name\",\"exposure\":\"direct\"}") }
+    link_configured_app(home, std.text.join(servers, ","))?
+}
+
+priv fn link_configured_app(home: str, servers: str) -> App
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, StorageError } {
+    let app = sample_app()
+    app.dir = open_dir(home)?
+    app.config_path = app.dir.clone()
+    app.cwd = "${std.sys.Fs.resolve(home)?}/project"
+    std.sys.Fs.make_dir_all("${app.cwd}/.bd")?
+    std.sys.write_text("${app.cwd}/.bd/mcp.json", "{\"mcpServers\":{$servers}}")?
+    mcp_trust(app.dir, app.cwd, true)?
+    let settings = mcp_load(app.dir, app.cwd)?
+    mcp_start(mut app, move settings)
+    move app
+}
+
+priv fn link_login(dir: str, server: McpServer) needs { std.sys.Fs } fails { StorageError } {
+    let token = mcp_auth_sample(server)
+    token.login_id = "first"
+    token.expires_ms = std.u64.MAX
+    token.refresh = ""
+    mcp_auth_replace(dir, server, .None, .Some(move token))?
+}
+
+priv fn link_refresh(link: McpLink, dir: str, path: str, deadline: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    let result = link.live.with { mut live => try mcp_refresh_tools(link, mut live, dir, path, deadline) }
+    result?
+}
+
+priv fn link_declarations(mut app: App, links: [McpLink], deadline: u64) -> McpSnapshot
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error, StorageError, ai.Error } {
+    for i in 0..links.len() { link_refresh(links[i], app.dir, app.config_path, deadline)? }
+    assert mcp_collect(mut app, links)
+    let (_, offered) = model_tools(app, active_provider(app)?.model(app.settings.model)?)
+    assert offered.direct.len() == links.len()
+    move offered
+}
+
+priv fn link_call(server: str) -> ai.Call {
+    ai.Call { call_id: "index", name: "mcp__${server}__get_index", arguments: r#"{"page":42}"# }
+}
+
+priv const MCP_SPLIT_FIXTURE: str = r#"
+use strict;
+use JSON::PP;
+$| = 1;
+alarm 20;
+my ($path, $phase) = @ARGV;
+open my $log, '>', $path or die;
+$log->autoflush(1);
+my $lists = 0;
+while (my $line = <STDIN>) {
+    my $req = decode_json($line);
+    my $method = $req->{method};
+    print $log "$method\n";
+    my $result = {content=>[]};
+    my $pause = 0;
+    if ($method eq 'server/discover') {
+        $result = {supportedVersions=>['2026-07-28'], capabilities=>{tools=>{}}};
+    } elsif ($method eq 'tools/list') {
+        $result = {tools=>[{name=>'get_index', inputSchema=>{type=>'object'}}]};
+        $pause = ++$lists == 2;
+        $result->{nextCursor} = 'next' if $pause && $phase eq 'page';
+    }
+    my $reply = encode_json({jsonrpc=>'2.0', id=>$req->{id}, result=>$result})."\n";
+    if (!$pause) { print $reply; next }
+    $reply .= '{"jsonrpc":"2.0","method":"notifications/message","params":{';
+    die unless syswrite(STDOUT, $reply) == length($reply);
+    print ' ' x 1048576;
+    open my $ready, '>', "$path.ready" or die;
+    close $ready;
+    until (-e "$path.resume") { select undef, undef, undef, 0.001 }
+    print "}}\n";
+}
+"#
+
+test "MCP stdio rechecks project approval after a split notification before a call or another page" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for phase in ["call", "guest", "page", "unchanged"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let log = home.join("requests")?
+            let args: Vec<str> = ["-e", MCP_SPLIT_FIXTURE, log.clone(), phase.clone()]
+            let app = link_configured_app(home.path(), "\"docs\":{\"command\":\"/usr/bin/perl\",\"args\":${std.json.encode(args)},\"exposure\":\"direct\"}")?
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            let offered = link_declarations(mut app, links, deadline)?
+            offered.guest = phase == "guest"
+            scope {
+                let worker = fork { try mcp_perform(offered, links, link_call("docs"), true, offered.guest, app.dir, app.config_path, deadline) }
+                errdefer worker.cancel()
+                let stop = std.tasks.scope_token()
+                while !std.sys.Fs.exists("$log.ready")? {
+                    assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
+                }
+                if phase != "unchanged" { mcp_trust(app.dir, app.cwd, false)? }
+                std.sys.write_text("$log.resume", "")?
+                let result = worker.join_ok()
+                let requests = std.sys.Fs.read_text(log) ?? ""
+                let listed = "server/discover\ntools/list\ntools/list\n"
+                if phase == "unchanged" {
+                    assert requests == "${listed}tools/call\n"
+                    assert result is .Ok(output) && output.status == .Ok
+                } else {
+                    assert requests == listed
+                    assert result is .Err(.InvalidConfig)
+                }
+            }
+        }
+    }
+}
+
+test "MCP unsupported header declarations are reported without exposing hidden tools" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let base = link_line(mut child)?
+        let app = link_configured_app(home.path(), """
+            "mixed":{"url":"$base/mixed","exposure":"direct"},
+            "unsupported":{"url":"$base/unsupported","exposure":"direct"},
+            "hidden":{"url":"$base/hidden","toolExposure":{"invalid":"hidden"}}
+            """)?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        for i in 0..links.len() {
+            link_refresh(links[i], app.dir, app.config_path, deadline)?
+            let expected = if i == 2 { 0 } else { 1 }
+            assert links[i].report.with(|mut report| report.catalog.unsupported) == expected
+            let (total, skipped) = mcp_probe_tools(app.dir, app.config_path, app.cwd, links[i].server, deadline)?
+            assert total == 2 - i && skipped == expected
+        }
+        assert mcp_collect(mut app, links) && app.mcp.catalog.unsupported == 2
+        let model = active_provider(app)?.model(app.settings.model)?
+        let (tools, offered) = model_tools(app, model)
+        assert declared_mcp(tools) == ["mcp__mixed__get_index"]
+        mcp_hints(mut app, model, offered)
+        assert app.chat.transcript.contains("Skipped unsupported MCP tools")
+        submit(mut app, "/mcp", false)
+        let menu = frame(mut app, 110, 16)
+        assert menu.contains("1 tool · 1 unsupported") && menu.contains("0 tools · 1 unsupported")
+        assert !menu.contains("invalid") && !menu.contains("0 unsupported")
+    }
+}
+
+test "MCP HTTP rejects unrepresentable parameters without sending a call or retiring the other tools" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["params"])?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        link_refresh(links[0], app.dir, app.config_path, deadline)?
+        assert mcp_collect(mut app, links)
+        let (_, offered) = model_tools(app, active_provider(app)?.model(app.settings.model)?)
+        assert offered.direct.len() == 2
+        offered.guest = true
+        let large = std.text.repeat("x", 65536)
+        for guest in [false, true] {
+            for arguments in [r#"{"number":9007199254740992}"#, "{\"label\":\"$large\"}"] {
+                let call = ai.Call { call_id: "mirror", name: "mcp__params__mirror", arguments: arguments.clone() }
+                assert mcp_target(offered, call, true, guest).is_some()
+                let rejected = mcp_dispatch(offered, links, call, true, guest, app.dir, app.config_path, deadline)
+                assert rejected.status == .Error
+                assert links[0].live.with(|mut live| live.client.is_some())
+                assert !mcp_collect(mut app, links) && app.mcp.catalog.tools.len() == 2
+                assert rejected.output.contains("arguments") && !rejected.output.contains("response")
+            }
+        }
+        let valid = mcp_dispatch(offered, links, link_call("params"), true, false, app.dir, app.config_path, deadline)
+        assert valid.status == .Ok && valid.output.contains("index from /params")
+        let requests = std.sys.Fs.read_text(log)?.lines()
+        assert requests.filter(|line| line.contains("server/discover")).len() == 1
+        assert requests.filter(|line| line.contains("tools/call")) == [r#"/params tools/call get_index {"page":42}"#]
+    }
+}
+
+test "MCP pre-call discovery failure withdraws only the disconnected server, not a rejected tool" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["listfail", "reject"])?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let offered = link_declarations(mut app, links, deadline)?
+        for name in ["listfail", "reject"] {
+            assert (try mcp_perform(offered, links, link_call(name), true, false, app.dir, app.config_path, deadline)) is .Err(.Remote)
+        }
+        assert links[0].live.with(|mut live| live.client.is_none())
+        assert links[1].live.with(|mut live| live.client.is_some())
+        assert mcp_collect(mut app, links)
+        assert mcp_connection(app.mcp, links[0].server) == "failed"
+        assert mcp_connection(app.mcp, links[1].server) == "connected"
+        assert declared_mcp(available_tools(app)) == [link_call("reject").name]
+        let calls = std.sys.Fs.read_text(log)?.lines().filter { line => line.contains("tools/call") }
+        assert calls == [r#"/reject tools/call get_index {"page":42}"#]
+    }
+}
+
+test "MCP HTTP dispatch isolates a 401 and requires a fresh declaration after logout even for public tools" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["docs", "archive"])?
+        link_login(app.dir, app.mcp.settings.servers[0])?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let offered = link_declarations(mut app, links, deadline)?
+        let docs = link_call("docs")
+        let before = std.sys.Fs.read_text(log)?
+        assert (try mcp_perform(offered, links, docs, true, false, app.dir, app.config_path, 0)) is .Err(.Timeout)
+        assert mcp_dispatch(offered, links, docs, false, false, app.dir, app.config_path, deadline).status == .Error
+        let invalid = link_call("docs")
+        invalid.arguments = "{}"
+        assert mcp_dispatch(offered, links, invalid, true, false, app.dir, app.config_path, deadline).status == .Error
+        assert std.sys.Fs.read_text(log)? == before
+        let denied = mcp_dispatch(offered, links, link_call("archive"), true, false, app.dir, app.config_path, deadline)
+        assert denied.status == .Error && denied.output.contains(mcp_problem(.Unauthorized))
+        assert mcp_collect(mut app, links) && app.mcp.failures.contains("archive")
+        assert declared_mcp(available_tools(app)) == [docs.name.clone()]
+        mcp_logout(app.dir, app.mcp.settings.servers[0])?
+        assert (try mcp_perform(offered, links, docs, true, false, app.dir, app.config_path, deadline)) is .Err(.InvalidConfig)
+        assert mcp_collect(mut app, links) && !app.mcp.failures.contains("docs")
+        let (_, fresh) = model_tools(app, active_provider(app)?.model(app.settings.model)?)
+        assert fresh.direct.get(docs.name)? == offered.direct.get(docs.name)?
+        assert fresh.catalog.tools[0].generation != offered.catalog.tools[0].generation
+        let result = mcp_dispatch(fresh, links, docs, true, false, app.dir, app.config_path, deadline)
+        assert result.status == .Ok && result.output.contains("index from /docs")
+        let calls = std.sys.Fs.read_text(log)?.lines().filter { line => line.contains("tools/call") }
+        assert calls == [r#"/docs tools/call get_index {"page":42}"#]
+    }
+}
+
+test "MCP changing accounts on the same server invalidates outstanding calls even for identical tools" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["account"])?
+        let server = app.mcp.settings.servers[0].clone()
+        link_login(app.dir, server)?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let offered = link_declarations(mut app, links, deadline)?
+        let call = link_call("account")
+        let .Some(old) = mcp_auth_read(app.dir, server)? else { assert false; return }
+        let next = old.clone()
+        next.login_id = "replacement"
+        next.access = "FAKE-second"
+        mcp_auth_replace(app.dir, server, .Some(move old), .Some(move next))?
+        assert (try mcp_perform(offered, links, call, true, false, app.dir, app.config_path, deadline)) is .Err(.InvalidConfig)
+        assert !std.sys.Fs.read_text(log)?.contains("tools/call")
+        assert mcp_collect(mut app, links)
+        let (_, fresh) = model_tools(app, active_provider(app)?.model(app.settings.model)?)
+        assert fresh.catalog.tools[0].generation != offered.catalog.tools[0].generation
+        assert mcp_dispatch(fresh, links, call, true, false, app.dir, app.config_path, deadline).status == .Ok
+    }
+}
+
+test "bd mcp list bounds a stalled session DELETE by the remaining discovery budget" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["slowclose"])?
+        let deadline = std.sys.Clock.now() + 300_000_000
+        assert mcp_probe_tools(app.dir, app.config_path, app.cwd, app.mcp.settings.servers[0], deadline)? == (1, 0)
+        assert std.sys.Clock.now() < deadline + 120_000_000
+        assert link_line(mut child)? == "closed"
+        let deletes = std.sys.Fs.read_text(log)?.lines().filter { line => line.contains("DELETE") }
+        assert deletes == ["/slowclose DELETE"]
+    }
+}
+
+test "MCP interactive shutdown closes only still-authorized legacy HTTP sessions" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["legacy", "retire"])?
+        link_login(app.dir, app.mcp.settings.servers[1])?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let _ = link_declarations(mut app, links, std.sys.Clock.now() + 10_000_000_000)?
+        mcp_logout(app.dir, app.mcp.settings.servers[1])?
+        mcp_shutdown(links, app.dir, app.config_path)
+        assert links[0].live.with(|mut live| live.client.is_none())
+        assert links[1].live.with(|mut live| live.client.is_some())
+        let deletes = std.sys.Fs.read_text(log)?.lines().filter { line => line.contains("DELETE") }
+        assert deletes == ["/legacy DELETE"]
+    }
+}
+
+test "MCP authorization is checked between legacy handshake steps and every page of discovery" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for phase in ["pages", "discover", "init", "revoke"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let log = home.join("requests")?
+            let child = link_fixture(log)?
+            defer child.abort()
+            let app = link_app(home.path(), link_line(mut child)?, [phase.clone()])?
+            let server = app.mcp.settings.servers[0]
+            link_login(app.dir, server)?
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            scope {
+                let worker = fork {
+                    try {
+                        if phase == "revoke" || phase == "init" { link_refresh(links[0], app.dir, app.config_path, deadline)? }
+                        else { let _ = mcp_probe_tools(app.dir, app.config_path, app.cwd, server, deadline)? }
+                    }
+                }
+                errdefer worker.cancel()
+                assert link_line(mut child)? == "pending"
+                let before = std.sys.Fs.read_text(log)?
+                if phase == "revoke" { mcp_trust(app.dir, app.cwd, false)? }
+                else { mcp_logout(app.dir, server)? }
+                child.write_all("resume\n")?
+                let result = worker.join_ok()
+                assert (std.sys.Fs.read_text(log) ?? "") == before
+                if phase == "revoke" { assert result is .Err(.InvalidConfig) }
+                else { assert result is .Err(.Unauthorized) }
+            }
+        }
+    }
+}
+
+test "bd mcp list never sends a legacy DELETE after logout during negotiation or discovery" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for phase in ["setup", "probe"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let log = home.join("requests")?
+            let child = link_fixture(log)?
+            defer child.abort()
+            let app = link_app(home.path(), link_line(mut child)?, [phase.clone()])?
+            let server = app.mcp.settings.servers[0]
+            link_login(app.dir, server)?
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            scope {
+                let worker = fork { try mcp_probe_tools(app.dir, app.config_path, app.cwd, server, deadline) }
+                errdefer worker.cancel()
+                assert link_line(mut child)? == (if phase == "setup" { "initializing" } else { "listing" })
+                mcp_logout(app.dir, server)?
+                child.write_all("resume\n")?
+                let outcome = worker.join_ok()
+                if phase == "setup" { assert outcome is .Err(.Protocol) }
+                else { assert outcome is .Err(.Unauthorized) }
+            }
+            let requests = std.sys.Fs.read_text(log)?
+            assert !requests.contains("DELETE") && requests.contains("tools/list") == (phase == "probe")
+        }
+    }
+}
+
+test "MCP HTTP withdrawal and same-name reload never authorize an old declaration" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["changing"])?
+        let call = link_call("changing")
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let original = McpSnapshot {}
+        scope {
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            original = link_declarations(mut app, links, deadline)?
+            assert (try mcp_perform(original, links, call, true, false, app.dir, app.config_path, deadline)) is .Err(.InvalidConfig)
+            assert mcp_collect(mut app, links) && app.mcp.catalog.tools.is_empty() && app.mcp.failures.is_empty()
+            let restored = link_declarations(mut app, links, deadline)?
+            assert restored.direct == original.direct && restored.catalog.tools[0].generation != original.catalog.tools[0].generation
+            assert mcp_dispatch(original, links, call, true, false, app.dir, app.config_path, deadline).status == .Error
+            let file = "${app.cwd}/.bd/mcp.json"
+            std.sys.write_text(file, std.sys.Fs.read_text(file)?.replace("/changing", "/replacement"))?
+            mcp_trust(app.dir, app.cwd, true)?
+            mcp_validate_reload(mut app)
+            let before = std.sys.Fs.read_text(log)?
+            assert mcp_dispatch(restored, links, call, true, false, app.dir, app.config_path, deadline).status == .Error
+            assert std.sys.Fs.read_text(log)? == before
+        }
+        let .Some(next) = app.mcp.pending.take() else { assert false; return }
+        mcp_start(mut app, move next)
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let fresh = link_declarations(mut app, links, deadline)?
+        assert fresh.direct != original.direct
+        assert mcp_dispatch(original, links, call, true, false, app.dir, app.config_path, deadline).status == .Error
+        assert !std.sys.Fs.read_text(log)?.contains("tools/call")
+        let result = mcp_dispatch(fresh, links, call, true, false, app.dir, app.config_path, deadline)
+        assert result.status == .Ok && result.output.contains("index from /replacement")
+    }
+}
+
+test "MCP HTTP logout, revoked project approval and cancellation during re-list stop dispatch" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for action in ["logout", "untrust", "stop"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let log = home.join("requests")?
+            let child = link_fixture(log)?
+            defer child.abort()
+            let app = link_app(home.path(), link_line(mut child)?, [action.clone()])?
+            let server = app.mcp.settings.servers[0]
+            if action == "logout" { link_login(app.dir, server)? }
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            let offered = link_declarations(mut app, links, deadline)?
+            let call = link_call(action)
+            scope {
+                let worker = fork { mcp_dispatch(offered, links, call, true, false, app.dir, app.config_path, deadline) }
+                errdefer worker.cancel()
+                assert link_line(mut child)? == "listing"
+                if action == "stop" { worker.cancel() }
+                else {
+                    if action == "logout" { mcp_logout(app.dir, server)? }
+                    else { mcp_trust(app.dir, app.cwd, false)? }
+                    child.write_all("resume\n")?
+                    let result = worker.join_ok()
+                    let expected = if action == "logout" { mcp_problem(.Unauthorized) } else { mcp_problem(.InvalidConfig) }
+                    assert result.status == .Error && result.output.contains(expected)
+                }
+            }
+            if action == "stop" { assert link_line(mut child)? == "closed" && std.sys.Clock.now() < deadline }
+            assert links[0].live.with(|mut live| live.client.is_none() && live.auth.is_empty())
+            assert !std.sys.Fs.read_text(log)?.contains("tools/call")
+        }
+    }
+}

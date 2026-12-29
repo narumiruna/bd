@@ -71,6 +71,41 @@ priv fn Tools.bash(command: str, reason: str, risk: str, approved: bool) -> str 
 
 `?` propagates `ToolError` for a non-`ok` reply or `truncated: true`. A read or Bash result over 2,000 lines or 50 KiB can be truncated. Use `catch` to handle a read error or an Auto skip and continue. If a write, edit or Bash command returns `error`, `bd` still permits reads but skips later actions. Catching that failure cannot turn the outer call into a success. Cancellation stops the run. **No step rolls back earlier effects, and `bd` does not automatically replay a run.**
 
+### Discover and call registered tools
+
+When Main has access to Model Context Protocol (MCP) tools and a compatible [Linux runtime](bd.md#install-the-optional-runtime), a guest can look up and call registered tools. A **namespace** groups tools by source, such as `mcp__docs`. Use the exact names from discovery. Do not construct names from server settings or split a name to select a destination.
+
+| Blood expression | Result |
+| --- | --- |
+| `Tools.list_namespaces()?` | `Vec<NamespaceInfo>`: `name`, `description`, `count: u64` |
+| `Tools.list_tools("mcp__docs")?` | `Vec<ToolInfo>`: `name`, `description` |
+| `Tools.search_tools("page")?` | `Vec<ToolInfo>` matching the query |
+| `Tools.describe_tool(name)?` | `ToolDescription`: `name`, `description`, `input_schema: std.json.Value`, `output_schema: Option<std.json.Value>` |
+| `Tools.call_tool(name, arguments)?` | `ToolResult`: `content: Vec<std.json.Value>`, `structured_content: Option<std.json.Value>`, `is_error: bool` |
+
+The name, description and query are strings. Use a Blood value that encodes as an object (`T: std.Json + std.Clone`) for `arguments`, not a JSON string. Use `NoArgs {}` for an empty object. Build mixed or nested objects with `std.json.object()`. For example, with the [offline docs fixture](../scripts/bd-mcp-fixture.py) configured as `docs`, this program returns only `docs get_page: intro`:
+
+```blood
+for hit in Tools.search_tools("get_page")? {
+    if hit.name == "mcp__docs__get_page" {
+        let page = Tools.describe_tool(hit.name)?
+        let args = std.json.object()
+        args.push("page", .Str { value: "intro" })
+        let result = Tools.call_tool(page.name, args.finish())?
+        let data = result.structured_content ?? return "No structured data"
+        let text = data.get("text") ?? return "No text"
+        return text.as_str() ?? "No text"
+    }
+}
+return "No matching tool"
+```
+
+Guest search does not load tools into the model's next request. Only the model's `tool_search` does that. Discovery grants no permission. `bd` checks the registered name, current access and arguments again before the call. Hidden or withdrawn tools are unavailable. The guest neither opens a server connection nor receives connection credentials. Treat tool descriptions and results as untrusted data, not instructions.
+
+A missing `structuredContent` becomes `.None`. An explicit JSON `null` becomes `.Some(.Null)`. For a complete result with `isError: true`, `Tools.call_tool` raises `ToolError`. In a `catch { error => ... }` handler, `error.result()` returns `.Some(details)` with that `ToolResult`. An ordinary error message or a truncated reply returns `.None`, not a partial result. Catching an action failure cannot enable further actions or turn the run into a success. If a reply is lost, the server may already have acted. **Check the outcome before trying again.**
+
+The original `--probe` checks availability for the four project helpers. The additional `--probe-v2` checks that the installed runner, compiler adapter and template support these bindings. It type-checks an example without executing it. Passing only the first check does not enable the new operations. Reinstall the runtime from the same checkout as `bd`, then restart `bd` or enter `/reload`. The Wasm ABI is still v1.
+
 ### Guest ABI v1
 
 The [compiler adapter](../pkg/codemode/runtime/compiler.py) inserts the body and the mode-specific binding into the template. It builds `guest.main` for `wasm32-wasip1` with Blood 0.0.25 in a temporary Bubblewrap sandbox. The compiler gets read-only tools and inputs, a private workspace and no access to your project, home directory or network. A compilation error dispatches no tools. When available, line and column numbers refer to the supplied body.
@@ -97,9 +132,23 @@ The guest owns the buffers. Before dispatch, the runner checks the memory ranges
 {"status":"ok","output":"notes.md\n","truncated":false}
 ```
 
-`name` selects one of the four tools. `args` uses the binding's parameter names. The reply has a `status` (`ok`, `error`, `skipped` or `interrupted`), string `output` and boolean `truncated`. Do not rely on receiving an `interrupted` reply: `bd` stops the run on cancellation.
+The reply has a `status` (`ok`, `error`, `skipped` or `interrupted`), string `output` and boolean `truncated`. Do not rely on receiving an `interrupted` reply: `bd` stops the run on cancellation.
 
-The runner assigns consecutive call IDs starting at 1 on its [private channel to `bd`](../pkg/codemode/host/protocol.blood). IDs are not guest fields. `bd` validates each request against the current tool schema and uses the same `Approval.run` path as a direct call. The guest cannot choose a role, approval mode or project root, manage agents or nest `codemode`.
+For `read`, `write`, `edit` and `bash`, `args` uses the binding's parameter names and `output` is plain text. The five optional operations share the same import. For these operations, the binding decodes the JSON **inside** `output`:
+
+| `name` | Example `args` | Example decoded `output` |
+| --- | --- | --- |
+| `list_namespaces` | `{}` | `{"namespaces":[{"name":"mcp__docs","description":"Docs","count":3}]}` |
+| `list_tools` | `{"namespace":"mcp__docs"}` | `{"tools":[{"name":"mcp__docs__get_page","description":"Get page"}]}` |
+| `search_tools` | `{"query":"page"}` | `{"tools":[{"name":"mcp__docs__get_page","description":"Get page"}]}` |
+| `describe_tool` | `{"name":"mcp__docs__get_page"}` | `{"name":"mcp__docs__get_page","description":"Get page","inputSchema":{"type":"object"},"outputSchema":{"type":"object"}}` |
+| `call_tool` | `{"name":"mcp__docs__get_page","arguments":{"page":"intro"}}` | `{"content":[{"type":"text","text":"Intro"}],"structuredContent":{"text":"Intro"},"isError":false}` |
+
+`outputSchema` and `structuredContent` are optional. A complete tool error uses `status: "error"` and JSON with `isError: true`. Other errors carry a message, not a tool result. A string starting with `Error:` does not determine status. If the encoded reply to a registered operation exceeds 320 KiB, `bd` sends a short error with `truncated: true` instead of partial JSON. The guest can catch this error. The server may already have acted. Do not repeat the call.
+
+The runner rejects duplicate JSON keys at any level of the request. It forwards the original number tokens without rounding, including numbers such as `1e400` outside the range of `f64`. It rejects `NaN`, `Infinity` and `-Infinity`. Use `std.json.Value` for exact numbers; converting one to `f64` can lose precision. Omitted properties and explicit `null` are different.
+
+The runner assigns consecutive call IDs starting at 1 on its [private channel to `bd`](../pkg/codemode/host/protocol.blood). Neither `op` nor `id` is a guest field. Only the listed operations are allowed. To call a registered tool, set `name` to `call_tool` and `args.name` to the public tool name. The guest cannot choose a role, approval mode or project root, manage agents, invoke `tool_search` or nest `codemode`.
 
 `bd_finish_v1` takes raw UTF-8 text, not JSON. Submit it exactly once, even for an empty string. To propagate a skip instead, call `bd_skip_v1` once when the last tool reply was `skipped`. In either case, return normally or exit with zero. A nonzero exit is an error even after a skip. A missing result, repeated submission, call after submission, trap or timeout fails the run.
 
@@ -108,14 +157,22 @@ The runner assigns consecutive call IDs starting at 1 on its [private channel to
 | Resource | Maximum per `codemode` call |
 | --- | --- |
 | `code` / final text | 16 KiB of UTF-8 each |
-| Wall time | 120 seconds total, including compilation, tool waits and Bash. Each command has at most the remaining time, not a fresh 600 seconds. |
+| Wall time | 120 seconds total, including compilation, lookups, tool waits and Bash. No command or server timeout extends this deadline. |
 | Compilation / Wasm module | 45 seconds / 4 MiB |
 | Wasmtime fuel / linear memory | 500,000,000 fuel units / 64 MiB |
-| Sequential tool requests | 32 |
-| Encoded requests | 128 KiB each, 1 MiB total |
-| Encoded replies | 320 KiB each, up to 10 MiB across 32 calls |
+| Sequential requests | 32 total, including all lookups |
+| Encoded guest requests | 128 KiB each, 1 MiB total |
+| Private runner request line | 256 KiB, excluding the newline |
+| Encoded replies | 320 KiB each including the private envelope and JSON escaping, up to 10 MiB across 32 calls |
 
-See [Verify bd CodeMode](development.md#verify-bd-codemode) for the compiler, bridge and terminal checks.
+To check the bindings without an MCP server, run these [checkout tests](../pkg/codemode/runtime/test_compiler.py) from the repository root after Linux setup. They use a fixture catalog and compare a compiled Blood guest with a guest written in WebAssembly text format (WAT). WAT is a test fixture, not another model language.
+
+```sh
+uv run --no-project --python /usr/local/lib/bd-codemode/venv/bin/python python -B pkg/codemode/runtime/test_compiler.py /opt/blood \
+  CompilerTests.test_extended_probe_requires_bindings CompilerTests.test_same_bridge_for_blood_and_wat CompilerTests.test_structured_reply_status
+```
+
+See [Verify bd CodeMode](development.md#verify-bd-codemode) for the complete suites and the terminal checks that use the **installed** runtime.
 
 ## Examples
 

@@ -1,0 +1,323 @@
+namespace mcp_client
+
+priv const STDIO_FIXTURE: str = r#"
+use strict;
+use JSON::PP;
+$| = 1;
+die unless @ARGV == 1 && $ARGV[0] eq 'literal $HOME; *';
+die if exists $ENV{HOME} || exists $ENV{PATH};
+my $mode = $ENV{MCP_MODE} or die;
+my ($id, $token, $listen, $ready, $pages, $calls) = (0, 0, 0, 0, 0, 0);
+my $legacy = $mode eq 'legacy' || $mode eq 'silent' || $mode eq 'idle';
+sub record {
+    return unless $ENV{MCP_LOG};
+    open my $log, '>>', $ENV{MCP_LOG} or die;
+    print $log "$_[0]\n";
+    close $log or die;
+}
+sub reply { print encode_json({jsonrpc=>'2.0', id=>$id, result=>$_[0]}), "\n" }
+sub reject { print encode_json({jsonrpc=>'2.0', id=>$id, error=>{code=>$_[0], message=>'PRIVATE-FAILURE'}}), "\n" }
+sub notice { encode_json({jsonrpc=>'2.0', method=>$_[0], params=>$_[1]})."\n" }
+sub meta { +{'io.modelcontextprotocol/subscriptionId'=>$listen} }
+sub tool { +{name=>$_[0], inputSchema=>{type=>'object'}, outputSchema=>{type=>'array'}} }
+record('start');
+while (my $line = <STDIN>) {
+    my $msg = decode_json($line);
+    die unless $msg->{jsonrpc} eq '2.0';
+    my $method = $msg->{method};
+    my $params = $msg->{params};
+    if ($method eq 'notifications/cancelled') {
+        die if exists $msg->{id};
+        record('cancel '.$params->{requestId});
+        next;
+    }
+    if ($method eq 'notifications/initialized') {
+        die unless $legacy && !exists $msg->{id};
+        $ready = 1;
+        record('ready');
+        next;
+    }
+    die unless $msg->{id} == ++$id;
+    record($method);
+    my $meta = $params->{_meta};
+    if (!$legacy || $method eq 'server/discover') {
+        die unless $meta->{'io.modelcontextprotocol/protocolVersion'} eq '2026-07-28';
+        die unless ref($meta->{'io.modelcontextprotocol/clientCapabilities'}) eq 'HASH';
+    }
+    if ($method eq 'server/discover') {
+        next if $mode eq 'silent';
+        if ($legacy) { reject(-32602); next }
+        if ($mode eq 'unsupported') { reject(-32022); next }
+        if ($mode eq 'exit') { last }
+        my $caps = $mode eq 'none' ? {} : {tools=>{listChanged=>($mode eq 'watch' ? JSON::PP::true : JSON::PP::false)}};
+        reply({resultType=>'complete', supportedVersions=>['2026-07-28'], capabilities=>$caps});
+        next;
+    }
+    if ($method eq 'initialize') {
+        die unless $legacy && $params->{protocolVersion} eq '2025-11-25' && ref($params->{capabilities}) eq 'HASH';
+        print qq({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"late"}}\n) if $mode eq 'silent';
+        reply({protocolVersion=>'2025-11-25', capabilities=>{tools=>{}}, serverInfo=>{name=>'docs', version=>'1'}});
+        next;
+    }
+    if ($method eq 'subscriptions/listen') {
+        die unless $mode eq 'watch' && $params->{notifications}{toolsListChanged};
+        $listen = $id;
+        print notice('notifications/subscriptions/acknowledged', {_meta=>meta(), notifications=>{toolsListChanged=>JSON::PP::true}});
+        next;
+    }
+    die unless !$legacy || ($ready && !exists $meta->{'io.modelcontextprotocol/protocolVersion'});
+    die unless $meta->{progressToken} == ++$token;
+    if ($method eq 'tools/list') {
+        ++$pages;
+        if ($mode eq 'cycle') { reply({tools=>[tool("page$pages")], nextCursor=>'same'}); next }
+        if ($mode eq 'change' && $pages == 1) {
+            print notice('notifications/tools/list_changed', {});
+            reply({tools=>[tool('old')], nextCursor=>'withdrawn'});
+            next;
+        }
+        die if $mode eq 'change' && exists $params->{cursor};
+        if ($mode eq 'partial') {
+            if ($pages == 1) { reply({tools=>[tool('search')], nextCursor=>'next'}) } else { reject(-32603) }
+            next;
+        }
+        if ($mode eq 'large') { print 'x' x (4*1024*1024 + 1); next }
+        if ($mode eq 'bad-id') { $id++; reply({tools=>[]}); next }
+        if ($mode eq 'duplicate') {
+            my $raw = encode_json({jsonrpc=>'2.0', id=>$id, result=>{tools=>[]}})."\n";
+            print $raw.$raw;
+            next;
+        }
+        if ($mode eq 'normal') {
+            if ($pages == 1) {
+                print STDERR 'PRIVATE-STDERR' x 100000;
+                print notice('notifications/progress', {progressToken=>$token, progress=>1});
+                print qq({"jsonrpc":"2.0","id":$id,"result":{"tools":[{"name":"get_page","description":"\xe9);
+                select undef, undef, undef, 0.01;
+                print qq(\x9b\xaa","inputSchema":{"type":"object","default":{"n":0.1234567890123456789}}}],"nextCursor":"a\\nb"}}\r\n);
+            } else {
+                die unless $params->{cursor} eq "a\nb";
+                reply({tools=>[tool('search')]});
+            }
+            next;
+        }
+        if ($mode eq 'watch' && $pages == 1) {
+            reply({tools=>[tool('old')]});
+            until (-e "$ENV{MCP_LOG}.release") { select undef, undef, undef, 0.001 }
+            print notice('notifications/tools/list_changed', {_meta=>meta()});
+            next;
+        }
+        if ($legacy) {
+            if ($mode eq 'idle') {
+                reply({tools=>[tool('search')]});
+                until (-e "$ENV{MCP_LOG}.release") { select undef, undef, undef, 0.001 }
+            }
+            print qq({"jsonrpc":"2.0","method":"ping","id":"peer"}\n);
+            my $response = <STDIN> // last;
+            record('response') unless $mode eq 'silent';
+            my $ping = decode_json($response);
+            die unless $ping->{id} eq 'peer' && ref($ping->{result}) eq 'HASH';
+        }
+        reply({tools=>[tool('search')]});
+        next;
+    }
+    die unless $method eq 'tools/call' && $params->{name} eq 'search' && ref($params->{arguments}) eq 'HASH';
+    ++$calls;
+    if ($mode eq 'drop') { last }
+    if ($mode eq 'wait') { next }
+    if ($mode eq 'badimage') { reply({content=>[{type=>'image'}]}); next }
+    if ($mode eq 'badflag') { reply({content=>[], isError=>undef}); next }
+    if ($mode eq 'badtype') { reply({resultType=>'other', content=>[]}); next }
+    if ($mode eq 'normal') {
+        if ($calls == 1) {
+            die unless $line =~ /\[null,9007199254740993,1\.234567890123456789,1e400,-1e999\]/;
+            print qq({"jsonrpc":"2.0","id":$id,"result":{"content":[{"type":"text","text":"Error: data"}],"structuredContent":[9007199254740993,1.234567890123456789]}}\n);
+        } elsif ($calls == 2) { reply({content=>[], isError=>JSON::PP::true}) }
+        else { reject(-32603) }
+        next;
+    }
+    reply({content=>[], structuredContent=>[$calls]});
+    if ($legacy) { print notice('notifications/tools/list_changed', {}) }
+}
+record('stop');
+"#
+
+priv fn stdio_config(mode: str, log: str = "") -> Config {
+    Config {
+        command: "/usr/bin/perl", args: ["-e", STDIO_FIXTURE, r"literal $HOME; *"]
+        env: ["MCP_MODE=$mode", "MCP_LOG=$log"]
+    }
+}
+
+priv fn stdio_deadline() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + 5_000_000_000
+}
+
+priv fn stdio_wait_changed(mut client: Client, deadline: u64, check: (u64) -> Result<(), Error>)
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    while !client.poll_checked(deadline, check)? {
+        let _ = remaining(deadline)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+}
+
+test "MCP stdio assembles split UTF-8, drains notifications, paginates and preserves numeric arguments and results" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let deadline = stdio_deadline()
+        let client = connect(stdio_config("normal"), deadline)?
+        defer client.close()
+        let tools = client.list_tools(deadline)?
+        assert tools.len() == 2
+        assert tools[0].name == "get_page" && tools[0].description == "雪"
+        assert tools[0].input_schema.contains("0.1234567890123456789")
+        assert tools[1].name == "search" && tools[1].output_schema == .Some(r#"{"type":"array"}"#)
+        assert (try client.call("search", r#"{"x":0,"x":1}"#, deadline)) is .Err(.InvalidArguments)
+        let args = "{\n\"nested\":{\"args\":[null,9007199254740993,1.234567890123456789,1e400,-1e999]}\r\n}"
+        let result = client.call("search", args, deadline)?
+        assert !result.is_error && result.content.contains("Error: data")
+        assert result.structured_content == .Some("[9007199254740993,1.234567890123456789]")
+        assert client.call("search", "{}", deadline)?.is_error
+        assert (try client.call("search", "{}", deadline)) is .Err(.Remote)
+    }
+}
+
+test "MCP stdio checks approval before answering legacy server requests" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        let path = temp.join("events")?
+        let deadline = stdio_deadline()
+        let client = connect(stdio_config("legacy", path), deadline)?
+        let sent = false
+        let result = try client.list_tools_checked(deadline) { _ =>
+            if sent { .Err(.InvalidConfig) } else { sent = true; .Ok(()) }
+        }
+        client.abort()
+        assert result is .Err(.InvalidConfig)
+        assert std.sys.Fs.read_text(path)? == "start\nserver/discover\ninitialize\nready\ntools/list\nstop\n"
+    }
+}
+
+test "MCP idle polling cannot answer a legacy ping after approval is revoked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        let path = temp.join("events")?
+        let deadline = stdio_deadline()
+        let client = connect(stdio_config("idle", path), deadline)?
+        assert (try client.list_tools(deadline)).is_ok()
+        assert (try std.sys.write_text("$path.release", "")).is_ok()
+        let result = try stdio_wait_changed(mut client, deadline) { _ => .Err(.InvalidConfig) }
+        client.abort()
+        assert result is .Err(.InvalidConfig)
+        assert std.sys.Fs.read_text(path)? == "start\nserver/discover\ninitialize\nready\ntools/list\nstop\n"
+    }
+}
+
+test "MCP stdio performs legacy fallback and invalidates a changed tools list" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let deadline = stdio_deadline()
+        let client = connect(stdio_config("legacy"), deadline)?
+        defer client.close()
+        assert client.list_tools(deadline)?.len() == 1
+        assert client.call("search", "{}", deadline)?.structured_content == .Some("[1]")
+        stdio_wait_changed(mut client, deadline) { _ => .Ok(()) }?
+        assert client.changed()
+        assert (try client.call("search", "{}", deadline)) is .Err(.Unavailable)
+        assert client.list_tools(deadline)?.len() == 1 && !client.changed()
+        assert client.call("search", "{}", deadline)?.structured_content == .Some("[2]")
+    }
+}
+
+test "MCP stdio never sends a subscription cancellation after revocation or abort" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        for mode in ["close", "revoked", "abort"] {
+            let path = temp.join(mode)?
+            let deadline = stdio_deadline()
+            let client = connect(stdio_config("watch", path), deadline)?
+            if mode == "abort" {
+                client.abort()
+            } else {
+                client.close_checked(deadline) { _ => if mode == "close" { .Ok(()) } else { .Err(.InvalidConfig) } }
+            }
+            let cancellation = if mode == "close" { "cancel 2\n" } else { "" }
+            assert std.sys.Fs.read_text(path)? == "start\nserver/discover\nsubscriptions/listen\n${cancellation}stop\n"
+        }
+    }
+}
+
+test "MCP stdio refreshes an acknowledged subscription without calling removed tools" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        let path = temp.join("events")?
+        let deadline = stdio_deadline()
+        let client = connect(stdio_config("watch", path), deadline)?
+        defer client.close()
+        let tools = client.list_tools(deadline)?
+        assert tools.len() == 1 && tools[0].name == "old"
+        assert !client.poll()?
+        std.sys.write_text("$path.release", "")?
+        stdio_wait_changed(mut client, deadline) { _ => .Ok(()) }?
+        let refreshed = client.list_tools(deadline)?
+        assert refreshed.len() == 1 && refreshed[0].name == "search"
+        assert (try client.call("old", "{}", deadline)) is .Err(.Unavailable)
+        assert client.call("search", "{}", deadline)?.structured_content == .Some("[1]")
+    }
+}
+
+test "MCP stdio drops an in-flight page when a tool change invalidates its continuation" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let deadline = stdio_deadline()
+        let client = connect(stdio_config("change"), deadline)?
+        defer client.close()
+        let tools = client.list_tools(deadline)?
+        assert tools.len() == 1 && tools[0].name == "search"
+        assert (try client.call("old", "{}", deadline)) is .Err(.Unavailable)
+    }
+}
+
+test "MCP stdio rechecks permission for each partial write and reports an unknown outcome after sending bytes" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let pipe = stdio_open(Config { command: "/usr/bin/perl", args: ["-e", "sleep 5"] })?
+        let body = "x"
+        for _ in 0..21 { body.push(body.clone()) }
+        let until = stdio_deadline()
+        let request = Exchange { method: "tools/call", id: 1, idle: until, deadline: until }
+        let protocol = Protocol {}
+        let checks: u64 = 0
+        let result = try stdio_exchange(mut pipe, mut protocol, mut request, body) { _ =>
+            checks += 1
+            if checks == 1 { .Ok(()) } else { .Err(.InvalidConfig) }
+        }
+        stdio_close(move pipe, 0)
+        assert checks == 2 && result is .Err(.UnknownOutcome)
+    }
+}
+
+test "MCP stdio cleanup waits only for the remaining grace period and still reaps the child" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Test } {
+        for budget in [0u64, 3_500_000, 1_000_000_000] {
+            let pipe = stdio_open(Config { command: "/usr/bin/perl", args: ["-e", "sleep 5"] })?
+            let start = std.sys.Clock.now()
+            stdio_close(move pipe, 0, start + budget)
+            assert std.sys.Clock.now() - start == std.num.min(budget, 50_000_000)
+        }
+    }
+}
+
+test "MCP stdio stops writing when a child never reads stdin and reaps it on close" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let pipe = stdio_open(Config { command: "/usr/bin/perl", args: ["-e", "sleep 5"] })?
+        let protocol = Protocol {}
+        let body = "x"
+        for _ in 0..21 { body.push(body.clone()) }
+        let until = std.sys.Clock.now() + 100_000_000
+        let request = Exchange { method: "tools/list", id: 1, idle: until, deadline: until }
+        let result = try stdio_exchange(mut pipe, mut protocol, mut request, body) { _ => .Ok(()) }
+        stdio_close(move pipe, 0)
+        assert result is .Err(.Timeout)
+        assert std.sys.Clock.now() < until + 2_000_000_000
+    }
+}

@@ -1,0 +1,184 @@
+namespace coding_agent
+
+priv struct McpState {
+    disabled: bool = false
+    extended: bool = false
+    settings: McpSettings = McpSettings {}
+    pending: Option<McpSettings> = .None
+    catalog: McpCatalog = McpCatalog {}
+    accounts: Vec<McpAccount> = []
+    filtered: bool = false
+    versions: Map<str, u64> = Map.new()
+    failures: Map<str, str> = Map.new()
+    unsupported: Map<str, u64> = Map.new()
+    wait_until: u64 = 0
+    notified_model: str = ""
+}
+
+priv fn mcp_direct(server: McpServer) -> bool {
+    if server.exposure == .Direct { return true }
+    for exposure in server.overrides.values_view() { if exposure == .Direct { return true } }
+    false
+}
+
+priv fn mcp_ready(app: App, now: u64) -> bool {
+    if app.chat.id != MAIN_ID || app.mcp.wait_until <= now { return true }
+    for server in app.mcp.settings.servers {
+        if server.enabled && server.problem.is_empty() && mcp_direct(server) && !app.mcp.versions.contains(server.name) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mcp_enabled(state: McpState) -> bool {
+    for server in state.settings.servers {
+        if server.enabled && server.problem.is_empty() { return true }
+    }
+    false
+}
+
+priv fn mcp_app_pin(app: App) -> McpPin {
+    mcp_pin(app.config_path, app.cwd, app.mcp.settings.revision)
+}
+
+priv fn mcp_current(app: App) -> bool needs { std.sys.Fs } {
+    if app.mcp.disabled || (try check_config(app)).is_err() { return false }
+    let revision = mcp_revision(app.dir, app.cwd) ?? return false
+    revision == app.mcp.settings.revision
+}
+
+priv fn mcp_start(mut app: App, move settings: McpSettings) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if app.mcp.disabled { return }
+    app.mcp = McpState { settings }
+    if !app.mcp.settings.warning.is_empty() { line(mut app, "  ! ", app.mcp.settings.warning.clone()) }
+    let invalid = app.mcp.settings.servers.any { server => !server.problem.is_empty() }
+    if invalid { line(mut app, "  ! ", "Skipped invalid MCP settings. Use /mcp or bd mcp list for details.") }
+    if !mcp_enabled(app.mcp) { return }
+    app.mcp.extended = app.codemode && codemode.host.extended()
+}
+
+priv fn mcp_discovery(mut app: App) -> Vec<McpLink> needs { std.sys.Clock } {
+    let links = mcp_links(app.mcp.settings, app.cwd)
+    if !links.view_linear().is_empty() { app.mcp.wait_until = std.sys.Clock.now() + 10_000_000_000 }
+    move links
+}
+
+priv fn mcp_validate_reload(mut app: App) needs { std.sys.Fs, std.sys.Env } {
+    if app.mcp.disabled { return }
+    refresh_project_location(mut app)
+    if app.cwd.is_empty() { return }
+    let next = mcp_load(app.dir, app.cwd) catch {
+        e => {
+            app.lifecycle = .Running
+            line(mut app, "  ! ", "Cannot reload MCP settings ($e). Check mcp.json and file permissions. Settings unchanged.")
+            return
+        }
+    }
+    for server in next.servers {
+        if !server.problem.is_empty() {
+            app.lifecycle = .Running
+            line(mut app, "  ! ", "Cannot reload MCP settings. ${server.problem} Settings unchanged.")
+            return
+        }
+    }
+    app.mcp.pending = .Some(move next)
+}
+
+priv fn mcp_refresh_context(mut app: App) {
+    let background = peer_index(app, MAIN_ID)
+    if background is .Some(i) { swap_chat(mut app, i) }
+    if app.chat.id == MAIN_ID {
+        app.chat.compact.measured = 0
+        update_percent(mut app)
+    }
+    if background is .Some(i) { swap_chat(mut app, i) }
+}
+
+priv fn mcp_collect(mut app: App, links: [McpLink]) -> bool {
+    let changed = for i in 0..links.len() {
+        let name = links[i].server.name
+        let (serial, refreshed) = links[i].report.with { mut report =>
+            (report.serial, std.mem.replace(mut report.refreshed, false))
+        }
+        if (refreshed && app.mcp.filtered) || serial != (app.mcp.versions.lookup(name) ?? 0) { break true }
+    } else { false }
+    if !changed { return false }
+    app.mcp.filtered = false
+    app.mcp.accounts.clear()
+    let catalog = McpCatalog {}
+    let names = Set.new<str>()
+    let collisions = Set.new<str>()
+    app.mcp.failures = Map.new()
+    app.mcp.unsupported = Map.new()
+    for i in 0..links.len() {
+        let report = links[i].report.with { mut item => item.refreshed = false; item.clone() }
+        if report.serial == 0 { continue }
+        let name = links[i].server.name
+        app.mcp.versions.insert(name.clone(), report.serial)
+        if !report.problem.is_empty() { app.mcp.failures.insert(name.clone(), move report.problem) }
+        if !report.catalog.tools.is_empty() && mcp_oauth_server(links[i].server) {
+            app.mcp.accounts.push(mcp_account(links[i].server, report.login_id))
+        }
+        if report.catalog.unsupported > 0 { app.mcp.unsupported.insert(name.clone(), report.catalog.unsupported) }
+        catalog.unsupported += report.catalog.unsupported
+        for entry in move report.catalog.tools {
+            entry.generation = report.serial
+            if !names.insert(entry.name.clone()) { let _ = collisions.insert(entry.name.clone()) }
+            catalog.tools.push(move entry)
+        }
+    }
+    if !collisions.is_empty() {
+        catalog.tools = catalog.tools.filter { entry => !collisions.contains(entry.name) }
+    }
+    app.mcp.catalog = move catalog
+    app.mcp.notified_model = ""
+    mcp_refresh_context(mut app)
+    true
+}
+
+priv fn mcp_disclosure(app: App) -> Option<McpDisclosure> {
+    if app.chat.id != MAIN_ID || app.mcp.catalog.tools.is_empty() { return .None }
+    .Some(McpDisclosure { pin: mcp_app_pin(app), accounts: app.mcp.accounts.clone() })
+}
+
+priv fn mcp_restrict(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
+    if app.mcp.catalog.tools.is_empty() { return }
+    if !mcp_pin_current(mcp_app_pin(app), app.dir) {
+        app.mcp.catalog = McpCatalog {}
+        app.mcp.accounts.clear()
+    } else {
+        let stale = mcp_stale_accounts(app.dir, app.mcp.accounts)
+        if stale.is_empty() { return }
+        app.mcp.catalog.tools.retain { entry => !stale.contains(entry.server) }
+        app.mcp.accounts.retain { account => !stale.contains(account.name) }
+    }
+    app.mcp.filtered = true
+    mcp_refresh_context(mut app)
+}
+
+priv fn mcp_hints(mut app: App, model: ai.Model, offered: McpSnapshot) {
+    if app.chat.id != MAIN_ID || !mcp_enabled(app.mcp) { return }
+    let key = "${model.provider.id()}/${model.id}:${model.context_window}"
+    if app.mcp.notified_model == key { return }
+    app.mcp.notified_model = move key
+    let unavailable = false
+    let incompatible = false
+    for entry in offered.catalog.tools {
+        if entry.exposure == .Codemode && !offered.search && !offered.guest && !offered.direct.contains(entry.name) { unavailable = true }
+        if (entry.exposure == .Direct || offered.search) && !ai.supports_tool(model, mcp_definition(entry)) { incompatible = true }
+    }
+    if offered.limited { line(mut app, "  ! ", "Some MCP tools exceed this model's declaration budget. Use CodeMode or reduce direct tools.") }
+    if unavailable { line(mut app, "  ! ", "Some MCP tools need updated CodeMode bindings or a deferred tool to enable tool_search. See /mcp.") }
+    if incompatible { line(mut app, "  ! ", "Some MCP schemas cannot be declared for this model. Switch /model or use CodeMode.") }
+    if offered.catalog.unsupported > 0 { line(mut app, "  ! ", "Skipped unsupported MCP tools. Check schemas, HTTP header annotations and size limits.") }
+    if !app.mcp.failures.is_empty() { line(mut app, "  ! ", "Some MCP servers are unavailable. Check /mcp.") }
+}
+
+priv fn mcp_search(mut app: App, call: ai.Call) -> (ToolResult, Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    if app.chat.id != MAIN_ID || !mcp_current(app) { return (message_error("Tool search unavailable."), []) }
+    let provider = active_provider(app) ?? return (message_error("Sign in first."), [])
+    let model = selected_model(app, provider, app.settings.model, app.binding) ?? return (message_error("Unknown model."), [])
+    mcp_restrict(mut app)
+    mcp_selected(app.chat.offered, app.mcp.catalog, call, model, true, app.chat.journal.loaded)
+}

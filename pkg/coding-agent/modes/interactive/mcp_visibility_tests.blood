@@ -1,0 +1,97 @@
+namespace coding_agent
+
+priv const MCP_VISIBLE_FIXTURE: str = r#"
+"docs":{"url":"https://docs.example/api","description":"signed catalog","exposure":"direct","toolExposure":{"get_page":"deferred"}},
+"archive":{"command":"fixture","exposure":"direct"}
+"#
+
+test "MCP cached metadata is reauthorized for prompts, retries, summaries, tool search and guest discovery" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc } {
+        for change in ["untrust", "logout", "account", "expired", "rotation"] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = link_configured_app(home.path(), MCP_VISIBLE_FIXTURE)?
+            save_login(app.dir, app.settings, fake_key())?
+            let model = active_provider(app)?.model(app.settings.model)?
+            let project = std.sys.Fs.open(app.cwd, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let server = links[0].server
+            link_login(app.dir, server)?
+            mcp_publish(links[0], model_docs(server), "", "first")
+            mcp_publish(links[1], mcp_catalog(links[1].server, [registry_tool("search")]))
+            assert mcp_collect(mut app, links)
+            app.mcp.extended = true
+            app.codemode = true
+            let (_, snapshot) = model_tools(app, model)
+            assert snapshot.guest && snapshot.search && snapshot.direct.contains("mcp__docs__get_index")
+            app.chat.offered = snapshot.clone()
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let run = GuestRun { approval: .Auto, deadline: 10_000_000_000 }
+            let request = registry_request("list_namespaces")
+            let prior = guest_registered(mut run, request, project, app.dir, events, app.config_path, snapshot, links)?
+            assert prior.output.contains("signed catalog")
+            let (matched, ids) = mcp_search(mut app, page_query())
+            assert matched.output.contains("get_page") && ids.len() == 1
+            plan_request(mut app, model)
+            let .Some(frozen) = app.chat.job.take() else { assert false; return }
+            assert frozen is .Model { input, .. } && input[0] is .Message(m) && m.content.contains("signed catalog")
+            queue_summary(mut app, model, agent_context(app, app.chat.session), 100, true)?
+            let .Some(summary) = app.chat.compact.queued.take() else { assert false; return }
+            assert mcp_may_disclose(app.dir, summary.disclosure)
+            invalidate_compaction(mut app)
+            if change == "untrust" { mcp_trust(app.dir, app.cwd, false)? }
+            else if change == "logout" { mcp_logout(app.dir, server)? }
+            else {
+                let .Some(old) = mcp_auth_read(app.dir, server)? else { assert false; return }
+                let next = old.clone()
+                next.access = "FAKE-changed"
+                if change == "account" { next.login_id = "second" }
+                if change == "expired" {
+                    next.expires_ms = 1
+                    std.sys.Clock.Test.advance(std.time.Duration { ns: 2_000_000 })
+                }
+                mcp_auth_replace(app.dir, server, .Some(move old), .Some(move next))?
+            }
+            let allowed = change == "rotation"
+            assert mcp_may_disclose(app.dir, summary.disclosure) == allowed
+            if !allowed {
+                let gate = login_gate()
+                defer std.sync.Channel.release(move gate)
+                let pending = std.sync.Mutex.new("")
+                defer { let _ = std.sync.Mutex.into_inner(move pending) }
+                assert work(frozen, project, app.dir, pending, gate) is .Storage(.McpChanged)
+                assert summarize(app.dir, move summary, gate).failure is .StorageError
+            }
+            let found = try guest_registered(mut run, request, project, app.dir, events, app.config_path, snapshot, links)
+            if change == "untrust" { assert found is .Err(.InvalidConfig) }
+            else {
+                assert found is .Ok(reply) && reply.output.contains("signed catalog") == allowed && reply.output.contains("mcp__archive")
+            }
+            let (search, loaded) = mcp_search(mut app, page_query())
+            assert search.output.contains("get_page") == allowed && loaded.is_empty() != allowed
+            assert !mcp_collect(mut app, links)
+            mcp_publish(links[0], model_docs(server), "", "first")
+            let _ = mcp_collect(mut app, links)
+            assert !app.mcp.catalog.tools.is_empty()
+            let lanes = new_lanes()
+            defer release_lanes(move lanes)
+            let slots = lanes.view_linear()
+            let summaries = std.sync.Channel.new<Snapshot>(1)
+            defer std.sync.Channel.release(move summaries)
+            let current: Option<Ticket> = .None
+            submit(mut app, "next", false)
+            assert advance(mut app, slots, project, summaries, mut current)?
+            let .Ok(batch) = slots[0].start.try_recv() else { assert false; return }
+            let .Model { input, tools, disclosure, .. } = batch.jobs[0] else { assert false; return }
+            assert mcp_may_disclose(app.dir, disclosure)
+            assert input[0] is .Message(first) && first.content.contains("signed catalog") == allowed
+            let names = declared_mcp(tools)
+            assert names.contains("mcp__docs__get_index") == allowed && names.contains("tool_search") == allowed
+            assert names.contains("mcp__archive__search") == (change != "untrust")
+        }
+    }
+}

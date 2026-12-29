@@ -102,8 +102,22 @@ class LegacyExport(unittest.TestCase):
         for path in [self.dst, *self.dst.rglob("*")]:
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700 if path.is_dir() else 0o600)
 
+    def test_remove_mcp_selections_but_keep_search_history(self):
+        call = {"type": "call", "name": "tool_search", "call_id": "search", "arguments": '{"query":"page"}'}
+        output = {"type": "output", "call_id": "search", "output": "get_page", "status": "ok", "truncated": False}
+        records = lines(DEVELOPER, USER, {**call, "meter": METER}, {**output, "loaded": ["0123abcd" * 8]})
+        write(self.journal, records)
+        self.export()
+        converted = (self.dst / "sessions" / self.journal.name).read_bytes().splitlines()
+        self.assertEqual([json.loads(line) for line in converted], [DEVELOPER, USER, call, output])
+        self.assertEqual(self.journal.read_bytes(), records)
+        for invalid in ("bad", [None], ["fake-secret"], ["x" * 64], ["0" * 64] * 9):
+            write(self.journal, lines(DEVELOPER, USER, call, {**output, "loaded": invalid}))
+            self.assertIn("line 4", self.export(fails=True))
+
     def test_no_credentials_or_other_files_even_without_settings(self):
-        for name in ("auth.json", "trust.json", "debug.log", "keybindings.json", "extra.jsonl"):
+        for name in ("auth.json", "trust.json", "mcp.json", "mcp-auth.json", "mcp-trust.json",
+                     "debug.log", "keybindings.json", "extra.jsonl"):
             write(self.src / name, {"refresh": "fake-secret"})
         (self.src / "logs").mkdir()
         (self.sessions / "ignored").symlink_to(self.src / "auth.json")

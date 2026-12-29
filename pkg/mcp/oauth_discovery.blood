@@ -1,0 +1,177 @@
+namespace mcp_client
+
+priv struct Challenge {
+    metadata: str = ""
+    scope: str = ""
+}
+
+@derive(std.Json)
+priv struct ProtectedResource {
+    resource: str
+    authorization_servers: Vec<str>
+    scopes_supported: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct AuthorizationServer {
+    issuer: str
+    authorization_endpoint: str
+    token_endpoint: str
+    registration_endpoint: str = ""
+    code_challenge_methods_supported: Vec<str> = []
+    authorization_response_iss_parameter_supported: bool = false
+    token_endpoint_auth_methods_supported: Vec<str> = ["none"]
+    response_types_supported: Vec<str> = ["code"]
+    grant_types_supported: Vec<str> = ["authorization_code", "refresh_token"]
+}
+
+priv fn oauth_origin(url: str) -> str fails { Error } {
+    if !valid_url(url) || url.contains("?") { fail .InvalidConfig }
+    let parsed = std.url.parse(url) ?? fail .InvalidConfig
+    let origin = parsed.origin()
+    if url != parsed.text && url != origin { fail .InvalidConfig }
+    origin
+}
+
+priv fn oauth_challenge(header: str) -> Challenge fails { Error } {
+    let result = Challenge {}
+    let bearer = false
+    let quoted = false
+    let escaped = false
+    let start: u64 = 0
+    for i in 0..=header.len() {
+        if i < header.len() {
+            let c = header.byte(i)
+            if escaped { escaped = false; continue }
+            if quoted && c == '\\' { escaped = true; continue }
+            if c == '"' { quoted = !quoted; continue }
+            if quoted || c != ',' { continue }
+        }
+        if quoted { fail .Protocol }
+        let field = header[start..i].trim().replace("\t", " ")
+        start = i + 1
+        let pair = field.split_once("=") ?? {
+            bearer = std.text.eq_ignore_ascii_case(field, "Bearer")
+            continue
+        }
+        let key = pair.before.trim()
+        if (try key.split_once(" ")) is .Ok(parts) {
+            bearer = std.text.eq_ignore_ascii_case(parts.before, "Bearer")
+            key = parts.after.trim()
+        }
+        if !bearer { continue }
+        let metadata = std.text.eq_ignore_ascii_case(key, "resource_metadata")
+        if !metadata && !std.text.eq_ignore_ascii_case(key, "scope") { continue }
+        let value = pair.after.trim()
+        if value.starts_with("\"") && value.ends_with("\"") && value.len() >= 2 { value = value[1..value.len() - 1].clone() }
+        if value.is_empty() || value.contains("\"") || value.contains("\\") { fail .Protocol }
+        if metadata {
+            if !result.metadata.is_empty() { fail .Protocol }
+            result.metadata = move value
+        } else {
+            if !result.scope.is_empty() { fail .Protocol }
+            result.scope = move value
+        }
+    }
+    result
+}
+
+priv fn oauth_probe(url: str, deadline: u64, check: (u64) -> Result<(), Error>) -> Challenge needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Content-Type", "application/json")
+    headers.insert("Accept", "application/json, text/event-stream")
+    let protocol = Protocol {}
+    let probe = Exchange { method: "server/discover" }
+    headers.insert("MCP-Protocol-Version", MODERN.clone())
+    headers.insert("Mcp-Method", probe.method.clone())
+    let body = rpc_begin(mut protocol, mut probe, "")?
+    let response = http_request("POST", url, headers, body, deadline, check, true)?
+    if response.status is 401 | 403 {
+        return oauth_challenge(response.headers.get("www-authenticate") ?? "")?
+    }
+    Challenge {}
+}
+
+priv fn oauth_metadata(url: str, deadline: u64, check: (u64) -> Result<(), Error>) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Accept", "application/json")
+    let response = http_request("GET", url, headers, "", deadline, check)?
+    if response.status is 404 | 405 { return .None }
+    if response.status != 200 { fail .Unauthorized }
+    if response.body.len() > 256 * 1024 { fail .TooLarge }
+    .Some(move response.body)
+}
+
+priv fn oauth_resource(url: str, hint: str, deadline: u64, check: (u64) -> Result<(), Error>) -> ProtectedResource
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let origin = oauth_origin(url)?
+    let base = "$origin/.well-known/oauth-protected-resource"
+    let target = url.clone()
+    let raw = if !hint.is_empty() {
+        if oauth_origin(hint)? != origin { fail .Unauthorized }
+        oauth_metadata(hint, deadline, check)? ?? fail .Unauthorized
+    } else {
+        let path = url[origin.len()..url.len()]
+        let full: Option<str> = if path.is_empty() || path == "/" { .None } else { oauth_metadata("$base$path", deadline, check)? }
+        full ?? {
+            target = origin.clone()
+            oauth_metadata(base, deadline, check)? ?? fail .Unauthorized
+        }
+    }
+    let info = std.json.decode<ProtectedResource>(raw) ?? fail .Protocol
+    let root_hint = hint == base && info.resource == origin
+    if (info.resource != target && !root_hint) || info.authorization_servers.is_empty() { fail .Unauthorized }
+    info
+}
+
+priv fn oauth_metadata_urls(issuer: str) -> Vec<str> fails { Error } {
+    let origin = oauth_origin(issuer)?
+    let suffix = issuer[origin.len()..issuer.len()]
+    let path = suffix.strip_suffix("/") ?? suffix.clone()
+    let urls: Vec<str> = ["$origin/.well-known/oauth-authorization-server$path", "$origin/.well-known/openid-configuration$path"]
+    if !path.is_empty() { urls.push("$origin$path/.well-known/openid-configuration") }
+    urls
+}
+
+priv fn oauth_server(issuer: str, deadline: u64, check: (u64) -> Result<(), Error>) -> AuthorizationServer
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    for url in oauth_metadata_urls(issuer)? {
+        let .Some(raw) = oauth_metadata(url, deadline, check)? else { continue }
+        let server = std.json.decode<AuthorizationServer>(raw) ?? fail .Protocol
+        let origin = oauth_origin(issuer)?
+        if server.issuer != issuer || oauth_origin(server.authorization_endpoint)? != origin ||
+            oauth_origin(server.token_endpoint)? != origin { fail .Unauthorized }
+        if !server.code_challenge_methods_supported.contains("S256") || !server.response_types_supported.contains("code") ||
+            !server.grant_types_supported.contains("authorization_code") || !server.token_endpoint_auth_methods_supported.contains("none") {
+            fail .Unauthorized
+        }
+        return server
+    }
+    fail .Unauthorized
+}
+
+@derive(std.Json)
+priv struct Registration {
+    @std.Json(omit_empty)
+    client_id: str = ""
+    client_name: str = "bd"
+    application_type: str = "native"
+    token_endpoint_auth_method: str = "none"
+    redirect_uris: Vec<str> = [OAUTH_REDIRECT]
+    response_types: Vec<str> = ["code"]
+    grant_types: Vec<str> = ["authorization_code"]
+}
+
+priv fn oauth_register(server: AuthorizationServer, deadline: u64, check: (u64) -> Result<(), Error>) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if server.registration_endpoint.is_empty() || oauth_origin(server.registration_endpoint)? != oauth_origin(server.issuer)? {
+        fail .InvalidConfig
+    }
+    let request = Registration {}
+    if server.grant_types_supported.contains("refresh_token") { request.grant_types.push("refresh_token") }
+    let raw = oauth_post(server.registration_endpoint, "application/json", std.json.encode(request), deadline, check)?
+    let registration = std.json.decode<Registration>(raw) ?? fail .Protocol
+    if registration.token_endpoint_auth_method != "none" || !registration.redirect_uris.contains(OAUTH_REDIRECT) ||
+        !registration.response_types.contains("code") || !registration.grant_types.contains("authorization_code") { fail .Unauthorized }
+    registration.client_id.clone()
+}

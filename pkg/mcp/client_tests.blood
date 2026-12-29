@@ -1,0 +1,135 @@
+namespace mcp_client
+
+priv fn client_failure(config: Config, deadline: u64) -> Option<Error> needs { std.sys.Clock, std.sys.Process } {
+    let client = connect(config, deadline) catch { e => return .Some(e) }
+    client.close()
+    .None
+}
+
+test "MCP checks config and the absolute deadline before connecting" {
+    provide { std.sys.Clock.Test, std.sys.Process.Test } {
+        let config = Config { command: "fixture", url: "https://example.invalid/" }
+        assert client_failure(config, 1) == .Some(.InvalidConfig)
+        assert client_failure(Config {}, 1) == .Some(.InvalidConfig)
+        config.url = ""
+        config.timeout_ms = 0
+        assert client_failure(config, 1) == .Some(.InvalidConfig)
+        config.timeout_ms = 100
+        assert client_failure(config, 0) == .Some(.Timeout)
+    }
+}
+
+test "MCP skips list and call without a tools capability and closes on EOF" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        let path = temp.join("events")?
+        let deadline = stdio_deadline()
+        let client = connect(stdio_config("none", path), deadline)?
+        assert (try client.list_tools(deadline)) is .Ok(tools) && tools.is_empty()
+        assert (try client.call("search", "{}", deadline)) is .Err(.Unavailable)
+        client.abort()
+        assert std.sys.Fs.read_text(path)? == "start\nserver/discover\nstop\n"
+    }
+}
+
+test "MCP cancels silent discovery before legacy initialization and ignores the late probe response" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        let path = temp.join("events")?
+        let config = stdio_config("silent", path)
+        config.timeout_ms = 500
+        let deadline = stdio_deadline()
+        let client = connect(config, deadline)?
+        assert (try client.list_tools(deadline)) is .Ok(tools) && tools.len() == 1
+        client.close()
+        assert std.sys.Fs.read_text(path)? == "start\nserver/discover\ncancel 1\ninitialize\nready\ntools/list\nstop\n"
+    }
+}
+
+test "MCP never falls back on a modern error or a disconnected server" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        let path = temp.join("events")?
+        assert client_failure(stdio_config("unsupported", path), stdio_deadline()) == .Some(.Protocol)
+        assert std.sys.Fs.read_text(path)? == "start\nserver/discover\nstop\n"
+        assert client_failure(stdio_config("exit"), stdio_deadline()) == .Some(.Unavailable)
+    }
+}
+
+test "MCP refuses a partial list, cursor cycles, oversize frames, unsolicited and duplicate reply IDs" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        for mode in ["partial", "cycle", "large", "bad-id", "duplicate"] {
+            let deadline = stdio_deadline()
+            let client = connect(stdio_config(mode), deadline)?
+            defer client.close()
+            let result = try client.list_tools(deadline)
+            match mode {
+                "partial" => assert result is .Err(.Remote)
+                "large" => assert result is .Err(.TooLarge)
+                _ => assert result is .Err(.Protocol)
+            }
+            assert (try client.call("search", "{}", deadline)) is .Err(.Unavailable)
+        }
+    }
+}
+
+test "MCP never resends a tool call after a lost, timed out or malformed response and reaps the process" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        for mode in ["badimage", "badflag", "badtype", "wait", "drop"] {
+            let path = temp.join(mode)?
+            let deadline = stdio_deadline()
+            let client = connect(stdio_config(mode, path), deadline)?
+            assert (try client.list_tools(deadline)).is_ok()
+            assert (try client.call("search", "{}", 0)) is .Err(.Timeout)
+            let end = if mode == "wait" { std.sys.Clock.now() + 200_000_000 } else { deadline }
+            assert (try client.call("search", "{}", end)) is .Err(.UnknownOutcome)
+            assert (try client.call("search", "{}", deadline)) is .Err(.Unavailable)
+            client.close()
+            let cancellation = if mode == "wait" { "cancel 3\n" } else { "" }
+            assert std.sys.Fs.read_text(path)? == "start\nserver/discover\ntools/list\ntools/call\n${cancellation}stop\n"
+        }
+    }
+}
+
+test "MCP scope cancellation interrupts a pending read, sends the correct request ID and closes stdin" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        let path = temp.join("events")?
+        let config = stdio_config("wait", path)
+        let deadline = stdio_deadline()
+        scope {
+            let worker = fork {
+                let client = connect(config, deadline)?
+                defer client.close()
+                let _ = client.list_tools(deadline)?
+                let _ = client.call("search", "{}", deadline)?
+            }
+            defer worker.cancel()
+            let stop = std.tasks.scope_token()
+            while !(std.sys.Fs.read_text(path) ?? "").contains("tools/call") {
+                if stop.wait_timeout(std.num.min(remaining(deadline)?, 1_000_000)) { break }
+            }
+        }
+        assert std.sys.Clock.now() < deadline
+        assert std.sys.Fs.read_text(path)? == "start\nserver/discover\ntools/list\ntools/call\ncancel 3\nstop\n"
+    }
+}
+
+test "MCP abort drops a retired HTTP client without sending an authenticated DELETE" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = http_fixture()?
+        defer fixture.abort()
+        let base = http_fixture_url(mut fixture)?
+        let config = Config { url: "$base/legacy" }
+        config.headers.insert("Authorization", "Bearer FAKE-TOKEN")
+        let client = connect(config, http_test_deadline())?
+        client.abort()
+        assert http_stats(base)? == "0 0 0 0"
+    }
+}

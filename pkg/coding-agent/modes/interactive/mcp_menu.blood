@@ -1,0 +1,155 @@
+namespace coding_agent
+
+priv const MCP_REDIRECT_WARNING: str = "Not sent. Paste the MCP redirect URL only in /mcp."
+priv const MCP_STALE: str = "MCP settings changed or unavailable. Check mcp.json and use /reload."
+priv const MCP_EXPOSURES: [McpExposure; 4] = [.Codemode, .Deferred, .Direct, .Hidden]
+
+@derive(Copy, Eq)
+priv enum McpPage { Servers, Actions, Tools, Exposure, SigningIn, Callback }
+
+@derive(Copy)
+priv enum McpChoice { Tools, Exposure, Toggle, Reconnect, SignIn, SignOut }
+
+priv struct McpMenu {
+    page: McpPage = .Servers
+    changed: bool = false
+    server: u64 = 0
+    edit: Option<(bool, McpExposure)> = .None
+    signed_in: bool = false
+    login: Option<mcp_client.Login> = .None
+    callback: tui.Editor = tui.Editor.new()
+}
+
+priv fn mcp_choices(server: McpServer, signed_in: bool) -> Vec<McpChoice> {
+    let choices: Vec<McpChoice> = [.Tools, .Exposure, .Toggle]
+    if server.enabled { choices.push(.Reconnect) }
+    if mcp_oauth_server(server) {
+        if server.enabled { choices.push(.SignIn) }
+        if signed_in { choices.push(.SignOut) }
+    }
+    choices
+}
+
+priv fn mcp_show(mut app: App, page: McpPage, index: u64 = 0) {
+    app.mcp_menu.changed = app.mcp_menu.page != page
+    app.mcp_menu.page = page
+    app.menu = mcp_picker(app, index)
+}
+
+priv fn mcp_menu(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
+    if app.chat.id != MAIN_ID { app.chat.notice = "Manage MCP servers in Main only."; return }
+    if app.mcp.disabled { app.chat.notice = "MCP disabled by --no-mcp."; return }
+    if app.mcp.settings.servers.is_empty() {
+        app.chat.notice = if app.mcp.settings.warning.is_empty() { "No MCP servers. Use bd mcp add, then /reload." }
+            else { "No MCP servers loaded. Check mcp.json and project trust, then /reload." }
+        return
+    }
+    mcp_restrict(mut app)
+    app.chat.screen = .Mcp
+    app.mcp_menu = McpMenu {}
+    mcp_show(mut app, .Servers)
+}
+
+priv fn mcp_close_menu(mut app: App, notice: str = "") {
+    app.mcp_menu.callback.text.zeroize()
+    app.mcp_menu = McpMenu {}
+    app.menu = tui.Menu { title: "", labels: [] }
+    app.chat.screen = .Chat
+    app.chat.notice = notice.clone()
+    complete(mut app)
+}
+
+priv fn mcp_back(mut app: App) {
+    match app.mcp_menu.page {
+        .Servers => mcp_close_menu(mut app)
+        .Actions => mcp_show(mut app, .Servers, app.mcp_menu.server)
+        .Tools | .Exposure => mcp_show(mut app, .Actions, if app.mcp_menu.page is .Exposure { 1 } else { 0 })
+        .SigningIn | .Callback => mcp_close_menu(mut app, "MCP sign-in cancelled.")
+    }
+}
+
+priv fn mcp_can_change(mut app: App) -> bool needs { std.sys.Fs } {
+    if app.chat.id != MAIN_ID || !mcp_current(app) { mcp_close_menu(mut app, MCP_STALE); return false }
+    if chat_busy(app.chat) || peers_busy(app) || app.chat.session.queued() > 0 ||
+        app.chat.session.pending_call(0).is_some() || app.chat.compact.waiting {
+        mcp_close_menu(mut app, BUSY_COMMAND)
+        return false
+    }
+    true
+}
+
+priv fn mcp_reload(mut app: App) needs { std.sys.Fs } {
+    mcp_close_menu(mut app)
+    request_reload(mut app)
+}
+
+priv fn mcp_apply_edit(mut app: App) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some((enabled, exposure)) = app.mcp_menu.edit.take() else { return false }
+    let selected = app.mcp_menu.server
+    mcp_reload(mut app)
+    if !(app.lifecycle is .Reload { .. }) { return true }
+    if (try mcp_update(app.dir, app.cwd, app.mcp.settings.servers[selected], enabled, exposure)) is .Err(e) {
+        app.lifecycle = .Running
+        app.chat.notice = if e is .InvalidSettings { "MCP settings unchanged. Check mcp.json and environment variables." }
+            else { MCP_STALE.clone() }
+    }
+    true
+}
+
+priv fn mcp_select(mut app: App) needs { std.sys.Fs } {
+    let index = app.menu.index
+    if app.mcp_menu.page is .Servers {
+        let server = app.mcp.settings.servers.get_view(index) ?? return
+        if !server.problem.is_empty() { return mcp_close_menu(mut app, "Invalid MCP server. Check mcp.json and use /reload.") }
+        app.mcp_menu.server = index
+        app.mcp_menu.signed_in = mcp_oauth_server(server) && mcp_current(app) && mcp_logged_in(app.dir, server)
+        return mcp_show(mut app, .Actions)
+    }
+    if app.mcp_menu.page is .Tools { return mcp_back(mut app) }
+    let selected = app.mcp_menu.server
+    if app.mcp_menu.page is .Exposure {
+        if index >= MCP_EXPOSURES.len() { return }
+        let exposure = MCP_EXPOSURES[index]
+        if app.mcp.settings.servers[selected].exposure == exposure { return mcp_back(mut app) }
+        if !mcp_can_change(mut app) { return }
+        app.mcp_menu.edit = .Some((app.mcp.settings.servers[selected].enabled, exposure))
+        return
+    }
+    let choices = mcp_choices(app.mcp.settings.servers[selected], app.mcp_menu.signed_in)
+    let choice = choices.get_cloned(index) ?? return
+    if choice is .Tools { return mcp_show(mut app, .Tools) }
+    if choice is .Exposure {
+        for i in 0..MCP_EXPOSURES.len() {
+            if MCP_EXPOSURES[i] == app.mcp.settings.servers[selected].exposure { return mcp_show(mut app, .Exposure, i) }
+        }
+    }
+    if !mcp_can_change(mut app) { return }
+    let server = app.mcp.settings.servers[selected]
+    match choice {
+        .Toggle => { app.mcp_menu.edit = .Some((!server.enabled, server.exposure)); return }
+        .Reconnect => ()
+        .SignIn => return mcp_show(mut app, .SigningIn)
+        .SignOut => mcp_logout(app.dir, server, .Some(mcp_app_pin(app))) ?? return mcp_close_menu(mut app, "Cannot sign out. Check MCP credential storage.")
+        _ => return
+    }
+    mcp_reload(mut app)
+}
+
+priv fn mcp_menu_key(mut app: App, key: tui.Key) needs { std.sys.Fs } {
+    if app.chat.id != MAIN_ID || app.mcp.disabled { return mcp_close_menu(mut app) }
+    if key is .Escape || key is .Interrupt { return mcp_back(mut app) }
+    if app.mcp_menu.page is .SigningIn { return }
+    if app.mcp_menu.page is .Callback { return mcp_callback_key(mut app, key) }
+    if mcp_too_small(app.cols, app.rows) { return }
+    match key {
+        .Enter => mcp_select(mut app)
+        .WheelUp | .WheelDown => app.menu.scroll(key is .WheelUp, 1)
+        .PageUp | .PageDown => {
+            let rows = frame_rows(app.rows)
+            let details = mcp_menu_details(app).len()
+            let step = if details == 0 { app.menu.page_size(rows) } else { rows - 1 - std.num.min(details, rows - 2) }
+            app.menu.scroll(key is .PageUp, step)
+        }
+        _ => app.menu.apply(key)
+    }
+}

@@ -1,0 +1,40 @@
+namespace mcp_client
+
+test "MCP schema keys normalize exact decimals without rounding integers, fractions or extreme exponents" {
+    let tool = Tool {
+        name: "search"
+        input_schema: r#"{"type":"object","examples":[9007199254740993,-0.00,-0.10000000000000000001,1e-2000]}"#
+        output_schema: .Some(r#"{"examples":[1e5000]}"#)
+    }
+    let keys = tool.schema_keys()
+    assert keys.is_some()
+    tool.input_schema = r#"{"examples":[90071992547409930e-1,0,-10000000000000000001e-20,10e-2001],"type":"object"}"#
+    assert tool.schema_keys() == keys
+    for different in [
+        tool.input_schema.replace("90071992547409930", "90071992547409920")
+        tool.input_schema.replace("-10000000000000000001", "-10000000000000000002")
+        tool.input_schema.replace("10e-2001", "0")
+    ] {
+        let changed = tool.clone()
+        changed.input_schema = different.clone()
+        let actual = changed.schema_keys()
+        assert actual.is_some() && actual != keys
+    }
+    tool.output_schema = .Some(r#"{"examples":[2e5000]}"#)
+    let extreme = tool.schema_keys()
+    assert extreme.is_some() && extreme != keys
+}
+
+test "MCP schema keys require supported inputs and bounded unambiguous output objects" {
+    let tool = Tool { name: "search", input_schema: r#"{"type":"object","pattern":".*"}"# }
+    assert tool.schema_keys().is_none()
+    tool.input_schema = r#"{"type":"object"}"#
+    let absent = tool.schema_keys()
+    tool.output_schema = .Some(r#"{"type":"string","pattern":".*"}"#)
+    let present = tool.schema_keys()
+    assert present.is_some() && present != absent
+    for invalid in ["[]", "{}{}", r#"{"a":{"x":1,"\u0078":2}}"#, r#"{"x":"\ud800"}"#, "${std.text.repeat(" ", 128 * 1024)}{}"] {
+        tool.output_schema = .Some(invalid.clone())
+        assert tool.schema_keys().is_none()
+    }
+}

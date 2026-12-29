@@ -4,21 +4,32 @@ pub const MAX_CALLS: u64 = 32
 pub const MAX_BYTES: u64 = 16384
 pub const TIMEOUT_NS: u64 = 120_000_000_000
 priv const CODEMODE_HOME: str = "/usr/local/lib/bd-codemode"
+priv const PROBE_NS: u64 = 3_000_000_000
 
-priv fn runner_command(probe: bool) -> std.sys.Command {
+priv fn runner_command(probe: str = "") -> std.sys.Command {
     let argv: Vec<str> = ["$CODEMODE_HOME/venv/bin/python", "-I", "-B", "$CODEMODE_HOME/runner.py"]
-    if probe { argv.push("--probe") }
+    if !probe.is_empty() { argv.push(probe.clone()) }
     let cmd = std.sys.argv_command(argv)
     cmd.cwd = "/"
     cmd.env = .Some([])
-    cmd.timeout_ns = if probe { 3_000_000_000 } else { TIMEOUT_NS }
+    if !probe.is_empty() { cmd.stdout = .Capture }
+    cmd.timeout_ns = if probe.is_empty() { TIMEOUT_NS } else { PROBE_NS }
     cmd
 }
 
-pub fn available() -> bool needs { std.sys.Process, std.sys.Fs } {
+priv fn probe(mode: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     if std.os.macos() || !(std.sys.Fs.exists("$CODEMODE_HOME/runner.py") ?? false) { return false }
-    let result = std.sys.Process.run(runner_command(true)) ?? return false
+    let result = std.sys.Process.run(runner_command(mode)) ?? return false
     result.status == .Code(0) && result.stdout.is_empty() && result.stderr.is_empty()
+}
+
+pub fn available() -> bool needs { std.sys.Process, std.sys.Fs } {
+    probe("--probe")
+}
+
+pub fn extended() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    probe("--probe-v2") && std.sys.Clock.now() - start < PROBE_NS
 }
 
 @derive(std.Json)
@@ -44,7 +55,7 @@ pub enum Outcome { Done(str), Skipped, Error(str), Unavailable, Aborted(str) }
 
 pub fn run(source: Source, dispatch: (Call, u64) -> Result<Reply, str>) -> Outcome
     needs { std.sys.Process, std.sys.Clock } {
-    run_command(runner_command(false), source, dispatch)
+    run_command(runner_command(), source, dispatch)
 }
 
 priv fn run_command(cmd: std.sys.Command, source: Source, dispatch: (Call, u64) -> Result<Reply, str>) -> Outcome

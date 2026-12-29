@@ -3,6 +3,7 @@ import base64
 import fcntl
 import json
 import os
+import re
 import stat
 from collections import deque
 from contextlib import ExitStack, contextmanager
@@ -143,7 +144,10 @@ def entry(obj, index, pending):
         pending.append(obj["call_id"])
     elif tag in ("output", "image_output"):
         if tag == "output":
-            fields(obj, {"call_id": str, "output": str}, status=str | None, truncated=bool)
+            fields(obj, {"call_id": str, "output": str}, status=str | None, truncated=bool, loaded=list)
+            loaded = obj.pop("loaded", [])
+            require(len(loaded) <= 8 and all(isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key) for key in loaded),
+                    "invalid MCP tool selections")
             require(obj.get("status") in (None, "ok", "error", "skipped", "interrupted"), "invalid tool status")
         else:
             fields(obj, {"call_id": str, "output": str, "image": str})

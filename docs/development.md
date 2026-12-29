@@ -2,9 +2,10 @@
 
 [`cmd/bd`](../cmd/bd/) installs runtime services and passes the command-line arguments to `coding_agent.run`. [`pkg/coding-agent`](../pkg/coding-agent/) is the application. Its directories share the `coding_agent` namespace:
 
-- [`core/`](../pkg/coding-agent/core/) owns project tools, prompts, skills, settings, trust, session storage and replay, teammate rules and worker scheduling. Pass it the data it needs, not the interactive state or terminal widgets.
+- [`core/`](../pkg/coding-agent/core/) owns project tools, the MCP catalog and dispatch policy, prompts, skills, settings, trust, session storage and replay, teammate rules and worker scheduling. Pass it the data it needs, not the interactive state or terminal widgets.
 - [`modes/interactive/`](../pkg/coding-agent/modes/interactive/) owns `App` and `Chat`, the event loop, commands, tabs, pickers and terminal output. It maps application events to [TUI components](../pkg/tui/).
-- [`extensions/codemode/`](../pkg/coding-agent/extensions/codemode/) connects the optional CodeMode runner to the four project tools. This is built into the application, not a dynamically loaded plugin.
+- [`extensions/codemode/`](../pkg/coding-agent/extensions/codemode/) connects the optional CodeMode runner to the four project tools and the shared MCP registry.
+- [`extensions/mcp/`](../pkg/coding-agent/extensions/mcp/) owns MCP configuration, project approvals, credential storage, the CLI and connections. Both integrations are built into the application.
 
 [`pkg/agent`](../pkg/agent/) owns the session state machine, context and input queues. It depends only on [`pkg/ai`](../pkg/ai/) for model and message types. Provider requests and responses belong in `ai`; team permissions and tool selection belong in `coding_agent`.
 
@@ -36,7 +37,7 @@ blood lint
 
 The integration tests launch `./bin/codemode-worker` and `./bin/host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
 
-On Apple silicon Macs, build the binaries as above and run `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/coding-agent pkg/codemode/host` instead of the full Linux suite. These tests check the configuration directory, project tools, CodeMode host, skills and session storage. On macOS, `bd` uses volume and file IDs to access open files and directories on APFS. It checks each ID before use. On Linux, it uses `/proc/self/fd`. Blood callers of `coding_agent.local_bash` must provide both `std.sys.Fs` and `std.sys.Process`.
+On Apple silicon Macs, build the binaries as above and run `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/coding-agent pkg/codemode/host pkg/mcp` instead of the full Linux suite. These tests check the configuration directory, project tools, MCP, CodeMode host, skills and session storage. On macOS, `bd` uses volume and file IDs to access open files and directories on APFS. It checks each ID before use. On Linux, it uses `/proc/self/fd`. Blood callers of `coding_agent.local_bash` must provide both `std.sys.Fs` and `std.sys.Process`.
 
 To run only the standalone interpreter tests, use `blood test pkg/codemode/*_tests.blood --engine vm`. This does not require either executable. `blood test pkg/codemode` also selects the native host tests.
 
@@ -76,6 +77,46 @@ Run `uv run --no-project scripts/test-bd-export-legacy.py` to check legacy expor
 
 After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The offline terminal tests check the requests, file changes, queue and tab states for user and teammate messages. They also check which messages reach the model after `/tree`, `/fork` and `bd --fork ID`.
 
+## MCP client and offline tests
+
+The [MCP client](../pkg/mcp/) lives in `pkg/mcp` but imports as `mcp_client`. Blood already supplies an `mcp` server package. The client depends on Blood's `jsonrpc`, not on the application, agent loop, UI or CodeMode. The application owns the connection pool and credentials. See [server configuration and trust](bd.md#mcp-servers).
+
+- Probe `server/discover` for protocol `2026-07-28`. For a compatible legacy response, initialize `2025-11-25` instead. No tool call is a probe.
+- Use `mcp_client.connect(config, deadline)`, then `client.list_tools(deadline)` before `client.call(name, arguments, deadline)`. Pass absolute monotonic nanoseconds. Consume the client with `client.close(deadline)` or `client.abort(deadline)`. Cleanup uses the time left, at most 50 ms for a stdio child to exit or 500 ms for an HTTP DELETE. The client always reaps a child. On normal shutdown, the application shares a 500 ms budget across servers and sends DELETE only for legacy HTTP sessions with valid settings and credentials. Abort closes stdin without sending a subscription cancellation and skips DELETE. A failed handshake also aborts without sending a DELETE.
+- The application uses `mcp_client.connect_checked`, `client.list_tools_checked`, `client.call_checked`, `client.poll_checked` and `client.close_checked`. A callback checks the pinned settings, project approval and login before each write to curl or a stdio server. This includes replies to legacy server requests during a call or idle polling. The client checks again after waiting for a partial notification or a blocked pipe. If access changes, it stops without retrying.
+- OAuth discovery and registration use `mcp_client.begin_login_checked`. Token exchange and refresh use `login.finish_checked` and `token.renew_checked`. The initial challenge probe reads the final HTTP headers without waiting for the server to close its response. The application checks the original directory and approved revision before exchanging or saving credentials. It also checks the login identity before exposing cached tools to Main or a guest. If access changes while a model request or summary is queued, the worker stops rather than sending the old declarations.
+- The local transport uses newline-delimited JSON and a separate process group. Streamable HTTP uses `/usr/bin/curl` over HTTP/1.1, JSON or request-scoped server-sent events (SSE). It does not open a persistent HTTP notification stream. The application polls stdio, refreshes lists on change and every 30 seconds, and checks again before dispatch. Interrupted calls never resume on another connection.
+- During a `2025-11-25` SSE request, the client answers `ping` with an empty result and rejects unsupported server requests with `-32601`. It checks access again before each reply and uses the same endpoint, session and deadline. These replies do not repeat the tool call.
+- For HTTP protocol `2026-07-28`, `x-mcp-header` on a string, boolean or safe integer in a static `properties` path maps the argument to an `Mcp-Param-*` header. Invalid or unreachable annotations exclude the tool. After a successful list, `client.unsupported_names()` returns the names excluded by the HTTP transport. The host counts only non-hidden exclusions. Keys inside `examples`, `default`, `const` and `enum` are data, not annotations.
+- `client.call` returns `Error.InvalidArguments` without sending `tools/call` if the input fails schema validation or cannot fit in HTTP headers. A mirrored integer must be between −9007199254740991 and 9007199254740991. The encoded header configuration must fit in 64 KiB. The client remains available for other calls.
+- Limits include 4 MiB per stdio frame, 8 MiB per list, 128 pages and 1,024 tools per server. The registry keeps up to 2 MiB per server. Model search ranks up to eight matches with BM25. Public names use up to 64 ASCII characters. Use the registry rather than parsing aliases. The registry compares schema objects independently of key order and whitespace. It preserves array order and numeric precision. A new login invalidates pending calls, but refreshing an access token preserves the login identity.
+- Input schemas must have an object root and use JSON Schema 2020-12. The validator handles nested objects and arrays, types, `required`, `additionalProperties`, `enum`, `const`, lengths, exact decimal bounds, composition, conditions and bounded acyclic local `#/$defs/name` references. It rejects unsupported keywords, including `format`, `pattern` and external references. See [schema checks](../pkg/mcp/schema.blood) and [matching](../pkg/mcp/schema_match.blood). Schemas and arguments have a 128 KiB limit each. Output schemas are descriptive; the client does not validate result data against them.
+
+After the [workspace builds](#check-the-workspace), run these offline checks. Protocol tests use the system Perl interpreter and loopback listeners. No real credentials or external services are required.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test pkg/mcp pkg/coding-agent pkg/codemode/host pkg/ai
+uv run --no-project scripts/bd-smoke.py
+```
+
+To inspect stdio discovery without a model, run this from the repository root on Linux. The temporary home keeps the personal configuration and the fake server's request log separate. The project starts empty.
+
+```sh
+(
+  root=$PWD
+  home=$(mktemp -d) || exit 1
+  uvbin=$(command -v uv) || exit 1
+  export HOME="$home"
+  mkdir "$home/project" && cd "$home/project" || exit 1
+  "$root/bin/bd" mcp add docs --exposure deferred -- "$uvbin" run --offline --no-project "$root/scripts/bd-mcp-fixture.py" docs "$home/log.jsonl"
+  "$root/bin/bd" mcp list --json
+  "$root/bin/bd" mcp remove docs
+  printf 'Log: %s/log.jsonl\n' "$home"
+)
+```
+
+Expect `connected` with four tools and no `tools/call`. The [fixture](../scripts/bd-mcp-fixture.py) also accepts `archive` instead of `docs`. The [PTY suite](../scripts/bd-smoke.py) configures both, hides `delete_page`, checks exact-name precedence and sends each `search` to its own server. It checks that only the next model request can use a search hit, and that a lost reply produces one server call, including after retry and resume.
+
 ## Verify bd CodeMode
 
 Build `bin/bd` as above and [install the optional Linux runtime](bd.md#install-the-optional-runtime). The installation under `/usr/local/lib/bd-codemode/` contains:
@@ -84,7 +125,7 @@ Build `bin/bd` as above and [install the optional Linux runtime](bd.md#install-t
 - `toolchain`, a symlink to the unpacked Blood 0.0.25 release at `/opt/blood`.
 - Copies of `compiler.py`, `runner.py`, `guest.blood.txt`, `auto.blood.txt` and `yolo.blood.txt` from `pkg/codemode/runtime/`. Reinstall after changing these files. `bd` does not load scripts from the current project.
 
-At startup and on `/reload`, `bd` runs the installed `runner.py --probe` with `venv/bin/python -I -B`, an empty environment and `/` as the working directory. It requires exit status zero and no output on either stream within three seconds. The probe checks Wasmtime, both sets of bindings, the isolated compiler version and a Wasm link. It does not run a model program.
+At startup and on `/reload`, `bd` runs the installed `runner.py --probe` with `venv/bin/python -I -B`, an empty environment and `/` as the working directory. It requires exit status zero and no output on either stream within three seconds. The probe checks Wasmtime, both sets of bindings, the isolated compiler version and a Wasm link. It does not run a model program. When MCP is configured and enabled, `--probe-v2` also checks [the five new guest operations](codemode.md#discover-and-call-registered-tools). An old runner that passes only `--probe` can still use the four project tools.
 
 Run these checks from the repository root as a non-root user:
 
@@ -98,6 +139,8 @@ uv run --no-project scripts/bd-smoke.py --codemode
 CI checks that `/usr/bin/bwrap` can create namespaces before starting the PTY tests. If the check fails and Ubuntu restricts unprivileged user namespaces, CI loads an AppArmor profile for the system Bubblewrap executable on the disposable runner and repeats the check. The installer does not change host policy.
 
 The first two commands test the runner and compiler in the checkout. The offline terminal tests use a disposable project and scripted provider responses. The default run hides the optional runtime. `--codemode` requires the installation and runs Bubblewrap inside the test's own Bubblewrap environment. It fails if `bd` does not offer the tool.
+
+The compiler tests run both a Blood program and a WAT fixture against scripted registry replies without a server. The `--codemode` PTY tests then require the installed files to match this checkout. Both guest paths must return `verified`, use the same nested arguments as the direct `get_index` call and leave the model's declarations unchanged after guest search. The WAT tests also check withdrawal, cancellation, the 32-request limit and lost replies. The application uses `codemode.host.reply_fits` to count the encoded envelope and escaped output. A reply that exceeds 320 KiB after escaping must reach the guest as a truncated error, and the next action must not reach the server. These fixtures use the same ABI v1 host functions.
 
 The [four-tool example](codemode.md#read-write-edit-and-verify) runs in Auto and YOLO with both a compiled Blood guest and a WebAssembly text format (WAT) fixture. Each run must return one `verified` result, leave `template.txt` unchanged and write `DONE` to `out/report.txt`. WAT tests the same bridge and permissions, not a second model language. The Blood guest also tests both branches of the dependent reads: `yes` and `no` without the intermediate file contents in the next request or journal.
 

@@ -24,18 +24,65 @@ priv struct Edit { old_text: str, new_text: str }
 @derive(std.Json)
 priv struct EditArgs { path: str, edits: Vec<Edit> }
 
+@derive(std.Json)
+priv struct NamespaceInfo { name: str, description: str, count: u64 }
+
+@derive(std.Json)
+priv struct ToolInfo { name: str, description: str }
+
+@derive(std.Json)
+priv struct NamespaceList { namespaces: Vec<NamespaceInfo> }
+
+@derive(std.Json)
+priv struct ToolList { tools: Vec<ToolInfo> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolDescription {
+    name: str
+    description: str
+    input_schema: std.json.Value
+    @std.Json(omit_empty)
+    output_schema: Option<std.json.Value>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolResult {
+    content: Vec<std.json.Value>
+    @std.Json(omit_empty)
+    structured_content: Option<std.json.Value>
+    is_error: bool
+}
+
+@derive(Copy, std.Json)
+priv struct NoArgs {}
+
+@derive(std.Json)
+priv struct ListArgs { r#namespace: str }
+
+@derive(std.Json)
+priv struct SearchArgs { query: str }
+
+@derive(std.Json)
+priv struct DescribeArgs { name: str }
+
+@derive(std.Json)
+priv struct CallArgs<T> { name: str, arguments: T }
+
 @derive(Copy)
 priv struct Tools {}
+
+priv fn invalid_reply() -> ToolError {
+    ToolError { status: "error", output: "Invalid tool reply", truncated: false }
+}
 
 priv fn call<T: std.Json>(name: str, move args: T) -> str needs { Bridge } fails { ToolError } {
     let request = std.json.encode(Request { name: name.clone(), args: move args })
     let reply = Vec.filled<u8>(327680, 0)
     let n = Bridge.call(request, mut reply.items.slice_mut(0, reply.len()))
-    let invalid = ToolError { status: "error", output: "Invalid tool reply", truncated: false }
-    if n <= 0 || n.to_u64() > reply.len() { fail invalid }
-    let result = std.json.decode_bytes<ToolError>(reply.view_of()[..n.to_u64()]) catch {
-        std.json.Bad { .. } => fail invalid,
-    }
+    if n <= 0 || n.to_u64() > reply.len() { fail invalid_reply() }
+    let result = std.json.decode_bytes<ToolError>(reply.view_of()[..n.to_u64()]) ?? fail invalid_reply()
     if result.status != "ok" || result.truncated { fail result }
     result.output
 }
@@ -53,6 +100,54 @@ priv fn Tools.edit(path: str, edits: Vec<Edit>) -> str needs { Bridge } fails { 
 }
 
 @@BASH@@
+
+priv fn Tools.list_namespaces() -> Vec<NamespaceInfo> needs { Bridge } fails { ToolError } {
+    let output = call("list_namespaces", NoArgs {})?
+    let list = std.json.decode<NamespaceList>(output) ?? fail invalid_reply()
+    list.namespaces
+}
+
+priv fn Tools.list_tools(r#namespace: str) -> Vec<ToolInfo> needs { Bridge } fails { ToolError } {
+    let output = call("list_tools", ListArgs { r#namespace: r#namespace.clone() })?
+    let list = std.json.decode<ToolList>(output) ?? fail invalid_reply()
+    list.tools
+}
+
+priv fn Tools.search_tools(query: str) -> Vec<ToolInfo> needs { Bridge } fails { ToolError } {
+    let output = call("search_tools", SearchArgs { query: query.clone() })?
+    let list = std.json.decode<ToolList>(output) ?? fail invalid_reply()
+    list.tools
+}
+
+priv fn Tools.describe_tool(name: str) -> ToolDescription needs { Bridge } fails { ToolError } {
+    let output = call("describe_tool", DescribeArgs { name: name.clone() })?
+    let tool = std.json.decode<ToolDescription>(output) ?? fail invalid_reply()
+    if !tool.input_schema.is_object() { fail invalid_reply() }
+    if tool.output_schema is .Some(schema) && !schema.is_object() { fail invalid_reply() }
+    move tool
+}
+
+priv fn tool_result(output: str) -> ToolResult fails { std.json.Bad } {
+    let result = std.json.decode<ToolResult>(output)?
+    if result.structured_content.is_none() && std.json.Cursor.new(output).get_field("structuredContent")?.is_some() {
+        result.structured_content = .Some(.Null)
+    }
+    move result
+}
+
+priv fn ToolError.result(error: ToolError) -> Option<ToolResult> {
+    if error.status != "error" || error.truncated { return .None }
+    let result = tool_result(error.output) ?? return .None
+    if !result.is_error { return .None }
+    .Some(move result)
+}
+
+priv fn Tools.call_tool<T: std.Json + std.Clone>(name: str, arguments: T) -> ToolResult needs { Bridge } fails { ToolError } {
+    let output = call("call_tool", CallArgs { name: name.clone(), arguments: arguments.clone() })?
+    let result = tool_result(output) ?? fail invalid_reply()
+    if result.is_error { fail invalid_reply() }
+    move result
+}
 
 priv fn run() -> str needs { Bridge } fails { ToolError } {
 @@CODE@@

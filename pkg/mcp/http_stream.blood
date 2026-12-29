@@ -1,0 +1,160 @@
+namespace mcp_client
+
+priv struct HttpResponse {
+    status: u64 = 0
+    headers: Map<str, str> = Map.new()
+    body: str = ""
+}
+
+priv struct HttpStream {
+    deadline: u64
+    idle: u64
+    timeout: u64 = 0
+    token: Option<u64> = .None
+    progress: Option<f64> = .None
+    rpc: bool = false
+    legacy: bool = false
+    headers_only: bool = false
+    sent: bool = false
+    response: HttpResponse = HttpResponse {}
+    start: u64 = 0
+    line: u64 = 0
+    scanned: u64 = 0
+    lines: u64 = 0
+    sse: bool = false
+    data: str = ""
+    messages: Vec<str> = []
+    replies: Vec<str> = []
+    events: u64 = 0
+}
+
+priv fn http_terminal(doc: std.json.Cursor) -> bool fails { Error } {
+    let result = (doc.get_field("result") ?? fail .Protocol).is_some()
+    let error = (doc.get_field("error") ?? fail .Protocol).is_some()
+    if result && error { fail .Protocol }
+    result || error
+}
+
+priv fn http_json(message: str) -> std.json.Cursor fails { Error } {
+    let cursor = std.json.Cursor.new(message)
+    let .Some(doc) = cursor.next_doc() ?? fail .Protocol else { fail .Protocol }
+    if !cursor.at_end() || (doc.kind() ?? fail .Protocol) != .Object { fail .Protocol }
+    std.json.Cursor.new(message)
+}
+
+priv fn http_header(mut response: HttpResponse, line: str) fails { Error } {
+    if response.status == 0 {
+        if (!line.starts_with("HTTP/1.1 ") && !line.starts_with("HTTP/1.0 ")) || line.len() < 12 || !line.is_char_boundary(12) { fail .Protocol }
+        if line.len() > 12 && line.byte(12) != ' ' { fail .Protocol }
+        let code = std.num.parse_u64(line[9..12]) ?? fail .Protocol
+        if code < 100 || code > 599 || code == 101 { fail .Protocol }
+        response.status = code
+        return
+    }
+    let at = line.find(":") ?? fail .Protocol
+    let name = line[0..at].clone()
+    let key = std.text.ascii_lower_str(name)
+    if !http_token(key) { fail .Protocol }
+    let raw = line[at + 1..line.len()]
+    if key == "mcp-session-id" && !http_visible(raw, true) { fail .Protocol }
+    let value = raw.trim()
+    if response.headers.lookup(key) is .Some(old) {
+        if key == "mcp-session-id" || key == "content-type" { fail .Protocol }
+        response.headers.insert(key, "$old, $value")
+    } else {
+        response.headers.insert(key, value)
+    }
+}
+
+priv fn http_type(response: HttpResponse) -> str {
+    let .Some(value) = response.headers.get_view("content-type") else { return "" }
+    let end = value.find(";") ?? value.len()
+    std.text.ascii_lower_str(value[0..end].trim())
+}
+
+priv fn http_progress(mut stream: HttpStream, event: std.json.Cursor) needs { std.sys.Clock } {
+    let .Some(token) = stream.token else { return }
+    if (event.str_or("method", "") ?? return) != "notifications/progress" { return }
+    if (event.str_or("jsonrpc", "") ?? return) != "2.0" || (event.get_field("id") ?? return).is_some() { return }
+    let params = event.field("params") ?? return
+    if (params.opt_u64("progressToken") ?? return) != .Some(token) { return }
+    let value = (params.field("progress") ?? return).as_f64() ?? return
+    if stream.progress is .Some(last) && value <= last { return }
+    stream.progress = .Some(value)
+    stream.idle = std.num.min(stream.deadline, std.sys.Clock.now().saturating_add(stream.timeout))
+}
+
+priv fn http_event(mut stream: HttpStream, line: str) -> bool needs { std.sys.Clock } fails { Error } {
+    if line.starts_with("data:") || line == "data" {
+        if !stream.data.is_empty() { stream.data.push("\n") }
+        if line.len() > 5 {
+            let from: u64 = if line.byte(5) == ' ' { 6 } else { 5 }
+            stream.data.push(line[from..line.len()])
+        }
+    }
+    if !line.is_empty() || stream.data.is_empty() { return false }
+    stream.events += 1
+    if stream.events > 1024 { fail .TooLarge }
+    let message = std.mem.take(mut stream.data)
+    let doc = http_json(message)?
+    let terminal = http_terminal(doc)?
+    if !terminal {
+        if (doc.get_field("id") ?? fail .Protocol).is_some() {
+            if !stream.legacy { fail .Protocol }
+            let _ = rpc_envelope(message)?
+            let incoming = jsonrpc.parse_request_view(message) ?? fail .Protocol
+            stream.replies.push(rpc_answer(incoming)?)
+            return false
+        }
+        http_progress(mut stream, doc)
+    }
+    stream.messages.push(message)
+    terminal
+}
+
+priv fn http_feed(mut stream: HttpStream, raw: [u8]) -> bool needs { std.sys.Clock } fails { Error } {
+    while stream.start == 0 {
+        let end = std.bytes.find_byte(raw, stream.scanned, raw.len(), '\n')
+        if end >= HTTP_HEAD_LIMIT { fail .TooLarge }
+        stream.scanned = end
+        if end == raw.len() { return false }
+        let stop = if end > stream.line && raw[end - 1] == '\r' { end - 1 } else { end }
+        let line = std.text.from_utf8_slice(raw[stream.line..stop]) ?? fail .Protocol
+        stream.scanned += 1
+        stream.line = stream.scanned
+        stream.lines += 1
+        if stream.lines > 256 { fail .TooLarge }
+        if !line.is_empty() {
+            http_header(mut stream.response, line)?
+        } else if stream.response.status == 0 {
+            fail .Protocol
+        } else if stream.response.status < 200 {
+            stream.response = HttpResponse {}
+        } else {
+            stream.lines = 0
+            stream.start = stream.line
+            if stream.headers_only || (stream.rpc && (stream.response.status == 401 || stream.response.status == 403)) { return true }
+            stream.sse = stream.rpc && stream.response.status == 200 && http_type(stream.response) == "text/event-stream"
+        }
+    }
+    if raw.len() - stream.start > RPC_LIMIT { fail .TooLarge }
+    if !stream.sse { return false }
+    let complete = false
+    while stream.scanned < raw.len() {
+        let end = stream.scanned
+        stream.scanned += 1
+        if raw[end] != '\n' && raw[end] != '\r' { continue }
+        if raw[end] == '\n' && end > stream.start && raw[end - 1] == '\r' {
+            stream.line = stream.scanned
+            continue
+        }
+        stream.lines += 1
+        if stream.lines > 65536 { fail .TooLarge }
+        let line = std.text.from_utf8_slice(raw[stream.line..end]) ?? fail .Protocol
+        let skip: u64 = if stream.line == stream.start && line.starts_with("\u{feff}") { 3 } else { 0 }
+        stream.line = stream.scanned
+        if complete && line.starts_with("data:") { fail .Protocol }
+        if http_event(mut stream, line[skip..line.len()])? { complete = true }
+    }
+    complete
+}

@@ -143,7 +143,7 @@ The footer shows the actions available now. At an empty idle prompt, look for `/
 - Type `/` to browse commands and skills, even while `bd` works. The list shows up to eight matches at a time, fewer in short windows. For longer lists, `9/34` means you selected the ninth of 34 matches. Type more to filter, use ↑/↓ to move or PgUp/PgDn to change pages, and press Tab to complete. Esc hides suggestions without clearing your input.
 - Commands come first. To find a skill, type its name after `/` or `/skill:`. Exact names come before prefixes, then letters in order. Tab adds a space after a skill name if needed and keeps existing arguments. It never sends the prompt.
 - With suggestions open, `Enter runs` selects and runs a command when idle. During a task, `Enter fills` only fills in a **local command** such as `/reload`. A fixed `Run when idle` hint replaces repeated warnings. You must press Enter again when idle. A **skill** works like a message, even while busy.
-- Use `/reload` while idle to reread settings, chat keybindings and skills, check [CodeMode availability](#codemode-for-main), cancel unfinished background summaries and start fresh workers. It keeps the conversation, completed summaries, session ID, input history and each tab's model, thinking level and model list, even if the startup defaults changed. It does not replay startup commands or load a new executable. Invalid settings or keybindings cancel the reload. If the active login changed, use `/model` to confirm the destination before continuing.
+- Use `/reload` while idle to reread settings, chat keybindings, skills and [MCP servers](#mcp-servers), check [CodeMode availability](#codemode-for-main), cancel unfinished background summaries and start fresh workers. It keeps the conversation, completed summaries, session ID, input history and each tab's model, thinking level and model list, even if the startup defaults changed. It does not replay startup commands or load a new executable. Invalid settings, MCP configuration or keybindings cancel the reload. If the active login changed, use `/model` to confirm the destination before continuing.
 - Use `/resume` while idle. **Current** lists conversations from this working directory, most recently modified first. Press Tab to switch to **All** or back, even when Current is empty. All shows a project label for each conversation. Look for **Unknown project** to find older conversations without a recorded directory. Move with ↑/↓ or PgUp/PgDn. Press Enter to resume or Esc to cancel without changing the active conversation. [Resuming](#settings-and-saved-conversations) never changes your working directory.
 - Use `/tree` to [switch branches](#branch-a-conversation) in this conversation or `/fork` to start a separate one from a previous prompt.
 - Use `/compact` at an idle prompt, even with Auto compact off. Normally it requests a background summary, which can incur charges. If the request exceeds the 8 MiB budget, it offers [local recovery](#recover-an-oversized-conversation) instead. Neither path deletes the transcript or input history.
@@ -311,7 +311,7 @@ In `/settings`, select **LaTeX** → **On** or **Off**, or **Mermaid** → **Str
 
 `bd` previews assistant text, math and diagrams as they arrive, then formats the completed reply as Markdown. You can keep typing, scroll back, or press End to follow live output. Before a retry, `bd` clears the failed preview. If you stop a reply or the last attempt fails, any partial text stays on screen marked **Interrupted response**. Partial text is never saved or sent back to the model. Tools run only after the entire response passes validation.
 
-In terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), such as Rex, you can check `bd` from another tab. `bd` automatically sends OSC 7501 when its status changes. It stays `working` while any agent is running, including retries, tools, steering and queued follow-ups. When the team is idle, the selected tab determines the status. Waiting for sign-in input is `blocked` with `kind=auth`. Completion reports `done`, failure that stops the task reports `error`, and cancellation returns to `idle`. A manual `/compact` reports its own result unless you start other work. Background auto compaction does not replace the task status. Reports contain only `app=bd`, the state and, when blocked, the kind. They never include prompts, commands or credentials. Terminals without support should ignore them.
+In terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), such as Rex, you can check `bd` from another tab. `bd` automatically sends OSC 7501 when its status changes. It stays `working` while any agent is running, including retries, tools, steering and queued follow-ups. When the team is idle, the selected tab determines the status. MCP sign-in reports `working` during server requests. Waiting for sign-in input, including an MCP redirect URL, is `blocked` with `kind=auth`. Completion reports `done`, failure that stops the task reports `error`, and cancellation returns to `idle`. A manual `/compact` reports its own result unless you start other work. Background auto compaction does not replace the task status. Reports contain only `app=bd`, the state and, when blocked, the kind. They never include prompts, commands or credentials. Terminals without support should ignore them.
 
 The progress row above the input (the header in compact windows or when scrolling) counts whole seconds from the start of the current turn, including model requests, tools, waits and steering. A queued follow-up starts a new clock. Completion, cancellation and errors clear it. A moving pulse indicates activity, not a completion percentage. It shrinks to a spinner when space is limited. Set `BD_REDUCED_MOTION=1` to use a static marker without hiding elapsed time. On narrow screens the phase takes priority over the timer.
 
@@ -353,17 +353,110 @@ bd runs up to four consecutive calls from one model response concurrently: reads
 - `write` creates or replaces a file, including missing parent directories. `edit` takes a nonempty `edits` array of `old_text`/`new_text` pairs for one UTF-8 file up to 8 MiB. Each nonempty `old_text` must match exactly once in the original file, without overlapping other matches. bd validates all edits and checks for file changes before publishing one replacement. Avoid editing the file from another process: the check and replacement are not one atomic operation. Writes and edits stay inside the starting directory. File tools reject links, `..`, and the bd configuration directory.
 - `bash` starts in the project directory. It has no interactive input and a 10-minute timeout. Results over 2,000 lines or 50 KiB show the beginning and end. Large output alone does not stop the command.
 
+## MCP servers
+
+Use the Model Context Protocol (MCP) to give **Main** tools from other programs or HTTP services. Teammates cannot use them. No servers are configured by default. Start `bd --no-mcp` to skip all MCP settings and connections, including on `/reload`. This does not disable the built-in tools.
+
+**Only add servers you trust.** A local server runs with your permissions, not in the CodeMode sandbox. A remote server receives the requests sent to it. Enabled servers can start before the first prompt, even if all tools are hidden. MCP actions do not ask for confirmation. The Bash approval setting is not an MCP policy.
+
+### Add and check a server
+
+For a server you already installed, replace the example path or URL:
+
+```sh
+bd mcp add docs --exposure deferred -- /absolute/path/to/docs-server --stdio
+bd mcp add wiki --exposure direct --header 'Authorization=Bearer ${WIKI_TOKEN}' --url https://example.org/mcp
+bd mcp list --json
+```
+
+Use `--env KEY=VALUE` for a local server and `--header KEY=VALUE` for HTTP. Repeat the option for more values. Quote references to keep secrets out of shell history. Set the variables in the environment **before** starting `bd`. Use `bd mcp --help` for the syntax.
+
+- `add` and `bd mcp remove docs` edit only `~/.bd/mcp.json`. They do not start a server. Remove an existing entry before adding it again.
+- `bd mcp list` starts enabled servers and lists tools without calling them. It waits up to 10 seconds per server, 60 seconds in total, including graceful shutdown. The configured idle timeout applies separately to each request. An invalid entry or a failed connection returns status 1. `--json` reports `servers` (name, source, enabled, exposure, status, `tools`, `unsupported` and problem) and `warning`. `tools` counts non-hidden tools. `unsupported` counts how many of them `bd` cannot register.
+- In an idle Main chat, use `/mcp` to see connection status, registered tools and the number of unsupported tools. In a narrow terminal, a long name shows the server's list number and the end of its name. Widen the terminal to see the full name. Select a server to change its default exposure, enable or disable it, reconnect, or manage HTTP sign-in. Press **Esc** to go back. Changes reload the configuration. Use `/reload` after external edits. An invalid reload keeps the previous settings, but changed files block calls under the old configuration.
+
+### Configuration and trust
+
+Keep `~/.bd` at mode `0700` and personal files at `0600`. For example, in `~/.bd/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "command": "/absolute/path/to/docs-server",
+      "args": ["--stdio"],
+      "description": "Project documentation",
+      "toolExposure": {
+        "get_*": "deferred",
+        "get_index": "direct",
+        "delete_*": "hidden"
+      }
+    }
+  }
+}
+```
+
+Each of up to 32 servers needs a name of 1–128 ASCII letters, digits, underscores or hyphens. Use **one** transport:
+
+- `command` with optional `args` and `env` starts the executable directly. No shell expands the arguments. Specify the environment explicitly. Use absolute paths.
+- `url` with optional `headers` uses Streamable HTTP over HTTPS or loopback HTTP. Redirects, proxy environment variables and the old HTTP+SSE transport are not supported. Do not put credentials in a URL.
+
+The optional `type` must match: `stdio`, `http` or `streamable-http`. Set `enabled: false` to prevent connection. The optional `timeout` is an idle limit in seconds (1–86400, default 60). Only `env` and `headers` values expand `${NAME}`. `bd` resolves variables for enabled servers only. Missing or empty variables and `!command` values are errors. If enabling a server in `/mcp` would make the configuration invalid, `bd` keeps the previous settings. A bad server entry does not authorize another server in its place.
+
+A project's `.bd/mcp.json` requires a **separate** approval. Review the file in the directory where you start `bd`, including executable paths, network destinations and variable references. Run `bd mcp trust` there only if you approve them. Use `bd mcp untrust` to revoke access. Neither `-p` nor `--trust-project-skills` approves MCP. The private `~/.bd/mcp-trust.json` binds approval to the project, directory, file and contents. Review and approve external changes again.
+
+A project entry with its own transport replaces the personal entry of the same name. An entry with only `enabled`, `exposure` or `toolExposure` overrides those fields. A supplied `toolExposure` replaces the whole map. The menu edits the effective source. When it edits an approved project file, it retains approval only for that exact update.
+
+### Choose which tools Main can use
+
+| Exposure | How Main gets the tool | Example above |
+|---|---|---|
+| `codemode` (default) | Discover it in a [Blood guest](codemode.md#discover-and-call-registered-tools). No initial declaration. | `search` |
+| `deferred` | Use `tool_search` to load matching declarations for the **next** model request. | `get_page` |
+| `direct` | Include the declaration as soon as it is ready. | `get_index` |
+| `hidden` | Exclude it from discovery, declarations and calls. | `delete_page` |
+
+For each original tool name, an exact match wins, then the first matching `*` pattern in file order, then the server's `exposure`. Use the public name that `bd` reports, such as `mcp__docs__get_page`. Long names and names with special characters can have a hash suffix.
+
+The first request waits up to **10 seconds total** for servers with direct tools or direct overrides. The timer starts when discovery begins, after any project skill review. Other servers load in the background. A registered deferred tool enables `tool_search`. Both search and an updated CodeMode guest can find non-hidden tools, including those in the other indirect mode. Model search selects up to eight matches. Guest search never loads declarations. Without a compatible runner, use `direct` or `deferred`. `bd` never promotes a tool automatically.
+
+To leave room for conversation, `bd` adds MCP declarations only while the estimated total for all tools fits within half the model's context window or 262,144 tokens, whichever is smaller. `bd` also limits each request to 128 declarations, including built-in tools and `tool_search`. Direct tools have priority, followed by saved selections in loading order. `tool_search` reports when matches do not fit. Switching models or resuming a branch applies the budget again. This limit does not restrict guest discovery. Main's context meter accounts for tools added or removed by discovery, search and access checks.
+
+Search selections follow the conversation branch. They are not permissions. A different project, changed definition or revoked server can make a saved selection unusable. The host validates each call against the current registration and the original [input schema](development.md#mcp-client-and-offline-tests). Unsupported schemas are skipped. A model can also have [stricter limits](ai.md#function-calls).
+
+### Sign in to an HTTP server
+
+Use `bd mcp login NAME` in a terminal or **Sign in** in `/mcp`. Do not set an Authorization header for this method. Open the sign-in URL in a browser. Within ten minutes, copy the complete redirect URL into the **hidden sign-in field**, even if the browser cannot load the page. Never paste it into chat. `bd` does not run a callback listener.
+
+You can quote the bare redirect URL in chat. Paste an OAuth response with a code, state or error only into the sign-in prompt.
+
+This flow requires OAuth with PKCE S256 and a public client. For an existing registration, set `"oauth": {"clientId":"your-public-client-id"}` and register `http://127.0.0.1:8765/callback`. Otherwise the service must support dynamic registration. Endpoints must match the authorization server's origin. Use a resource URL without a query or fragment. The server can advertise its origin as the resource through `/.well-known/oauth-protected-resource` on that origin. Other metadata URLs must identify the exact MCP endpoint.
+
+`~/.bd/mcp-auth.json` contains **plaintext tokens** bound to the server name and URL. This login is separate from the model login. Signing in again or signing out invalidates outstanding calls and hides cached tool definitions from the previous login. If access changes while a request is queued for retry, `bd` stops the retry. This does not erase earlier conversation history. A failed or interrupted refresh can require a new login. `bd mcp logout NAME` removes the local login. It does not revoke the grant at the service.
+
+The project file tools block access to `~/.bd/mcp.json`, `~/.bd/mcp-trust.json` and `~/.bd/mcp-auth.json`, even if a file is mounted separately in the project. This restriction does not apply to Bash or local servers.
+
+### Results and interruptions
+
+`bd` checks the required fields in [MCP content blocks](https://modelcontextprotocol.io/specification/2026-07-28/schema#contentblock) for text, images, audio, resource links and embedded resources. It does not open resource links. If discovery fails or a reply is lost or invalid, `bd` removes the server's tools until it reconnects. Check `/mcp` for `failed` or `sign-in required`. A server can reject an individual tool call without losing its connection.
+
+For direct calls, `bd` uses the server's `isError` flag, not a text prefix, to report failure. It keeps the status when resuming the conversation. See [provider support](ai.md#function-calls).
+
+A server can change data outside the project. Treat its descriptions and results as untrusted data. Direct arguments and results can reach the model provider and the plaintext journal. Do not use a server that returns secrets in these fields. A guest can return intermediate data in its final text. Press **Ctrl+O** for activity and **Esc** to stop.
+
+Calls run one at a time, apart from project tool groups. A tool error stops later actions in that reply. A timeout, cancellation, lost reply or malformed tool result does not undo an action. If `bd` cannot confirm the outcome, the server may already have acted. **Check the server before trying again.** Reconnecting, retrying a model request and resuming a session do not resend the call.
+
 ## CodeMode for Main
 
 With the optional Linux runtime, Main can call `codemode(language, code)` to run a short Blood program. For example, ask Main to read a filename from `index.txt`, read that file and return only `yes` or `no` depending on whether it contains `TODO`. The second read uses the first result without another model request. See the [Blood examples and limits](codemode.md#blood-guests-in-bd). This is a model tool, not a slash command.
 
-**Bash runs outside WebAssembly.** The program has no direct access to host files, the network or processes. It can ask `bd` to run only `read`, `write`, `edit` and `bash`. `bd` checks each request separately. File tools use the project restrictions [above](#what-bd-can-access). Before every tool call, `bd` checks that `~/.bd` is still the same private directory. If it changed, the program stops. CodeMode cannot read images or use the extra read access to indexed skills outside the project. Bash runs on the host with your permissions, even outside the project. In YOLO, each valid command runs. In Auto, the model supplies a reason, risk and approval decision for **each** command. Neither mode asks you.
+**Bash runs outside WebAssembly.** The program has no direct access to host files, the network or processes. It can ask `bd` to run `read`, `write`, `edit` and `bash`. An updated runner can also request [registered MCP tools](#mcp-servers). `bd` checks each request separately. File tools use the project restrictions [above](#what-bd-can-access). Before every tool call, `bd` checks that `~/.bd` is still the same private directory. If it changed, the program stops. CodeMode cannot read images or use the extra read access to indexed skills outside the project. Bash runs on the host with your permissions, even outside the project. In YOLO, each valid command runs. In Auto, the model supplies a reason, risk and approval decision for **each** command. Neither mode asks you.
 
-`bd` schedules the program on its own, not in a parallel group. Each tool finishes before the next starts. A program can handle a read error or an Auto skip and continue. If a write, edit or Bash command fails, the program can still read, but `bd` blocks later actions and reports the whole call as an error, even if the program catches the failure. The usual rule for skipping undispatched actions in the same model response also applies.
+`bd` schedules the program on its own, not in a parallel group. Each tool finishes before the next starts. A program can handle a read error or an Auto skip and continue. If a write, edit, Bash command or MCP action fails, the program can still read, but `bd` blocks later actions and reports the whole call as an error, even if the program catches the failure. The usual rule for skipping undispatched actions in the same model response also applies.
 
 The terminal shows the steps in order. Press **Ctrl+O** to inspect paths, commands and Auto decisions. Successful writes and edits count toward the changed files even if a later step fails.
 
-The provider and the plaintext [session journal](#settings-and-saved-conversations) can receive the program and one result: the returned text or a status report. `bd` does not automatically add intermediate file contents or command output to the conversation. The program can still return that data or send it elsewhere through Bash.
+The provider and the plaintext [session journal](#settings-and-saved-conversations) can receive the program and one result: the returned text or a status report. `bd` does not automatically add intermediate file contents, command output or MCP results to the conversation. The program can still return that data or send it elsewhere through Bash.
 
 Press **Esc** to stop. **There is no rollback.** A write, edit or command may already have taken effect, even on timeout or interruption. Neither a model request retry nor `/resume` replays the program. Check the files and command state before trying again.
 
@@ -480,7 +573,7 @@ legacy_home=$(mktemp -d "$HOME/bd-legacy.XXXXXXXX") &&
   uv run --no-project scripts/bd-export-legacy.py "$HOME/.bd" "$legacy_home/.bd"
 ```
 
-After a successful export, start the older binary with `HOME="$legacy_home" /path/to/older/bd`. Sign in again and check the model before resuming. The copy keeps compatible settings, branches and tool history, but omits credentials, trust decisions, keybindings, per-model defaults, model lists, unsupported thinking levels, the llama.cpp startup selection and new journal metadata, including the project path. In older versions with project filters, use **All** to find exported conversations. Treat the copy as private plaintext. The original files remain unchanged.
+After a successful export, start the older binary with `HOME="$legacy_home" /path/to/older/bd`. Sign in again and check the model before resuming. The copy keeps compatible settings, branches and tool history, but omits credentials, trust decisions, keybindings, per-model defaults, model lists, unsupported thinking levels, the llama.cpp startup selection and new journal metadata, including the project path and MCP tool selections. It does not copy MCP configuration. In older versions with project filters, use **All** to find exported conversations. Treat the copy as private plaintext. The original files remain unchanged.
 
 ## Debug logging
 

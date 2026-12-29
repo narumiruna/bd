@@ -1,0 +1,43 @@
+namespace coding_agent
+
+priv struct McpAccount {
+    name: str
+    url: str
+    client_id: str
+    login_id: str
+}
+
+priv struct McpDisclosure {
+    pin: McpPin
+    accounts: Vec<McpAccount>
+}
+
+priv fn mcp_account(server: McpServer, login_id: str) -> McpAccount {
+    McpAccount {
+        name: server.name.clone(), url: server.config.url.clone(),
+        client_id: server.client_id.clone(), login_id: login_id.clone()
+    }
+}
+
+priv fn mcp_same_login(records: Vec<mcp_client.OAuthToken>, account: McpAccount) -> bool needs { std.sys.Clock } {
+    let saved = mcp_auth_find(records, account.name, account.url) ?? return false
+    let .Some(token) = saved else { return account.login_id.is_empty() }
+    token.client.matches(account.name, account.url, account.client_id) && token.valid() &&
+        !token.expired() && mcp_login_id(token) == account.login_id
+}
+
+priv fn mcp_stale_accounts(dir: str, accounts: [McpAccount]) -> Set<str> needs { std.sys.Fs, std.sys.Clock } {
+    let stale = Set.new<str>()
+    if accounts.is_empty() { return stale }
+    let records = try mcp_auth_records(dir)
+    for account in accounts {
+        if records is .Ok(saved) && mcp_same_login(saved, account) { continue }
+        let _ = stale.insert(account.name.clone())
+    }
+    stale
+}
+
+priv fn mcp_may_disclose(dir: str, disclosure: Option<McpDisclosure>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(access) = disclosure else { return true }
+    mcp_pin_current(access.pin, dir) && mcp_stale_accounts(dir, access.accounts).is_empty()
+}

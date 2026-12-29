@@ -1,0 +1,99 @@
+namespace coding_agent
+
+priv const MCP_REGISTRY_LIMIT: u64 = 2 * 1024 * 1024
+priv const MCP_REGISTRY_TOOLS: u64 = 1024
+priv const MCP_ALIAS_LIMIT: u64 = 64
+priv const MCP_SOURCE_COMPONENT_LIMIT: u64 = 28
+priv const MCP_SUFFIX_BYTES: u64 = 22
+
+priv struct McpCandidate {
+    name: str
+    index: u64
+    exposure: McpExposure
+}
+
+priv fn mcp_component(original: str, limit: u64) -> str {
+    let stem = ""
+    let separator = false
+    for c in original.chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
+            if separator { stem.push("_") }
+            std.text.push_char(mut stem, c)
+            separator = false
+        } else { separator = !stem.is_empty() }
+    }
+    let reserved = stem.len() > MCP_SUFFIX_BYTES && stem[stem.len() - MCP_SUFFIX_BYTES..stem.len()].starts_with("_h")
+    if stem == original && stem.len() <= limit && !reserved { return stem }
+    if stem.is_empty() { stem = "x" }
+    let end = std.num.min(stem.len(), limit - MCP_SUFFIX_BYTES)
+    if stem.byte(end - 1) == '_' { end -= 1 }
+    let digest = mcp_digest(original)
+    "${stem[0..end]}_h${digest[0..MCP_SUFFIX_BYTES - 2]}"
+}
+
+priv fn mcp_registry_name(name: str) -> bool {
+    name.len() <= 1024 && !name.trim().is_empty() && mcp_plain(name)
+}
+
+priv fn mcp_entry_identity(server: McpServer, tool: mcp_client.Tool, exposure: McpExposure) -> Option<str> {
+    let (input, output) = tool.schema_keys() ?? return .None
+    let fields: Vec<str> = [server.identity.clone(), server.name.clone(), tool.name.clone(), tool.description.clone(),
+        move input, move output, mcp_exposure_name(exposure)]
+    .Some(mcp_digest(std.json.encode(fields)))
+}
+
+priv fn mcp_same_catalog(a: McpCatalog, b: McpCatalog) -> bool {
+    if a.unsupported != b.unsupported || a.tools.len() != b.tools.len() { return false }
+    for i in 0..a.tools.len() {
+        let x = a.tools[i]
+        let y = b.tools[i]
+        if x.name != y.name || x.identity != y.identity || x.summary != y.summary || x.exposure != y.exposure { return false }
+    }
+    true
+}
+
+priv fn mcp_registry_bytes(server: McpServer, source: str, name: str, tool: mcp_client.Tool) -> u64 {
+    let output = if tool.output_schema is .Some(schema) { schema.len() } else { 0 }
+    name.len() + source.len() + server.description.len() + server.name.len() + 64 +
+        tool.name.len() + tool.description.len() + tool.input_schema.len() + output
+}
+
+priv fn mcp_catalog(server: McpServer, tools: [mcp_client.Tool], unsupported: Vec<str> = []) -> McpCatalog {
+    if !server.enabled || !server.problem.is_empty() || server.identity.is_empty() || !mcp_registry_name(server.name) {
+        return McpCatalog {}
+    }
+    let source = "mcp__${mcp_component(server.name, MCP_SOURCE_COMPONENT_LIMIT)}"
+    let candidates: Vec<McpCandidate> = []
+    let visible: u64 = 0
+    for i in 0..tools.len() {
+        let tool = tools[i]
+        let exposure = mcp_exposure(server, tool.name)
+        if exposure == .Hidden { continue }
+        visible += 1
+        if visible > MCP_REGISTRY_TOOLS || !mcp_registry_name(tool.name) { continue }
+        let component = mcp_component(tool.name, MCP_ALIAS_LIMIT - source.len() - 2)
+        candidates.push(McpCandidate { name: "${source}__$component", index: i, exposure })
+    }
+    for name in unsupported { if mcp_exposure(server, name) != .Hidden { visible += 1 } }
+    let catalog = McpCatalog { unsupported: visible }
+    if visible > MCP_REGISTRY_TOOLS { return catalog }
+    candidates.sort_by(|a, b| std.bytes.cmp(a.name, b.name))
+    catalog.tools = Vec.with_capacity<McpEntry>(candidates.len())
+    let remaining = MCP_REGISTRY_LIMIT - candidates.len() * std.mem.size_of<McpEntry>()
+    for i in 0..candidates.len() {
+        let item = candidates[i]
+        if i > 0 && candidates[i - 1].name == item.name { continue }
+        if i + 1 < candidates.len() && candidates[i + 1].name == item.name { continue }
+        let tool = tools[item.index]
+        let size = mcp_registry_bytes(server, source, item.name, tool)
+        if size > remaining || tool.description.len() > 4096 { continue }
+        let identity = mcp_entry_identity(server, tool, item.exposure) ?? continue
+        catalog.tools.push(McpEntry {
+            name: item.name.clone(), source: source.clone(), summary: server.description.clone(), server: server.name.clone()
+            identity, exposure: item.exposure, tool: tool.clone()
+        })
+        remaining -= size
+        catalog.unsupported -= 1
+    }
+    move catalog
+}

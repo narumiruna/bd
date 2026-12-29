@@ -38,6 +38,8 @@ bd
 
    > How do I run this project's tests? Show me the relevant files without changing them.
 
+**Optional MCP servers:** [Connect tools](docs/bd.md#mcp-servers) over stdio or Streamable HTTP. Use `bd mcp --help` for setup, `/mcp` to manage servers in Main, or `bd --no-mcp` to skip connections. Direct and searchable tools do not need CodeMode.
+
 **Optional on Linux:** [Set up CodeMode](docs/bd.md#codemode-for-main) to let Main chain `read`, `write`, `edit` and `bash` in one Blood program and return only the selected text. Blood 0.0.25 compiles the program to WebAssembly. Wasmtime runs it, but **Bash still runs on the host with your permissions**. The four direct tools work without this setup.
 
 ## Working with bd
