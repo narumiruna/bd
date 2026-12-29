@@ -131,6 +131,11 @@ priv fn mcp_refresh_tools(link: McpLink, mut live: McpLive, dir: str, path: str,
     mcp_publish(link, move updated, "", login_id)
 }
 
+priv fn mcp_link_failed(link: McpLink, mut live: McpLive, error: mcp_client.Error) needs { std.sys.Process, std.sys.Clock } {
+    mcp_disconnect(mut live)
+    mcp_publish(link, McpCatalog {}, mcp_problem(error))
+}
+
 priv fn mcp_watch(link: McpLink, dir: str, path: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let next: u64 = 0
     while !std.tasks.scope_cancelled() {
@@ -149,8 +154,7 @@ priv fn mcp_watch(link: McpLink, dir: str, path: str) needs { std.sys.Process, s
                 }
             } catch {
                 e => {
-                    mcp_disconnect(mut live)
-                    mcp_publish(link, McpCatalog {}, mcp_problem(e))
+                    mcp_link_failed(link, mut live, e)
                     next = std.sys.Clock.now() + 30_000_000_000
                 }
             }
@@ -166,13 +170,16 @@ priv fn mcp_matches(report: McpReport, entry: McpEntry) -> bool {
 priv fn mcp_send(link: McpLink, mut live: McpLive, entry: McpEntry, arguments: str,
     dir: str, path: str, deadline: u64) -> mcp_client.CallResult
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
-    mcp_refresh_tools(link, mut live, dir, path, deadline)?
+    mcp_refresh_tools(link, mut live, dir, path, deadline) catch {
+        e => { mcp_link_failed(link, mut live, e); fail e }
+    }
     if !link.report.with(|mut report| mcp_matches(report, entry)) { fail .InvalidConfig }
     let .Some(client) = live.client.take() else { fail .Unavailable }
     let response = try client.call_checked(entry.tool.name, arguments, deadline) { end =>
         try mcp_exchange_guard(link, dir, path, live.auth, end)
     }
     mcp_store(mut live, move client)
+    if response is .Err(e) && e != .Remote { mcp_link_failed(link, mut live, e) }
     response?
 }
 
@@ -182,12 +189,7 @@ priv fn mcp_invoke(link: McpLink, entry: McpEntry, arguments: str, dir: str, pat
         if std.tasks.scope_cancelled() { fail .Cancelled }
         if std.sys.Clock.now() >= deadline { fail .Timeout }
         let result = link.live.try_with { mut live =>
-            let r = try mcp_send(link, mut live, entry, arguments, dir, path, deadline)
-            if r is .Err(e) && e != .Remote {
-                mcp_disconnect(mut live)
-                if e != .InvalidConfig { mcp_publish(link, McpCatalog {}, mcp_problem(e)) }
-            }
-            r
+            try mcp_send(link, mut live, entry, arguments, dir, path, deadline)
         }
         if move result is .Some(reply) { return reply? }
         std.tasks.fiber_sleep(5_000_000)

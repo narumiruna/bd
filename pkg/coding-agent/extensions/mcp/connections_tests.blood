@@ -110,7 +110,10 @@ while (my $c = $server->accept) {
     } elsif ($method eq 'tools/call') {
         $result->{content} = [{type=>'text', text=>"index from $path"}];
     } else { die }
-    my $reply = $json->encode({jsonrpc=>'2.0', id=>$msg->{id}, result=>$result});
+    my $reject = ($method eq 'tools/list' && $path eq '/listfail' && $lists{$path} == 2)
+              || ($method eq 'tools/call' && $path eq '/reject');
+    my $response = $reject ? {error=>{code=>-32603, message=>'Rejected'}} : {result=>$result};
+    my $reply = $json->encode({jsonrpc=>'2.0', id=>$msg->{id}, %$response});
     print $c "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n${header}Connection: close\r\nContent-Length: ", length($reply), "\r\n\r\n$reply";
     close $c;
 }
@@ -246,6 +249,33 @@ test "MCP stdio rechecks project approval after a split notification before a ca
                 }
             }
         }
+    }
+}
+
+test "MCP pre-call discovery failure withdraws only the disconnected server, not a rejected tool" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["listfail", "reject"])?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let offered = link_declarations(mut app, links, deadline)?
+        for name in ["listfail", "reject"] {
+            assert (try mcp_perform(offered, links, link_call(name), true, false, app.dir, app.config_path, deadline)) is .Err(.Remote)
+        }
+        assert links[0].live.with(|mut live| live.client.is_none())
+        assert links[1].live.with(|mut live| live.client.is_some())
+        assert mcp_collect(mut app, links)
+        assert mcp_connection(app.mcp, links[0].server) == "failed"
+        assert mcp_connection(app.mcp, links[1].server) == "connected"
+        assert declared_mcp(available_tools(app)) == [link_call("reject").name]
+        let calls = std.sys.Fs.read_text(log)?.lines().filter { line => line.contains("tools/call") }
+        assert calls == [r#"/reject tools/call get_index {"page":42}"#]
     }
 }
 

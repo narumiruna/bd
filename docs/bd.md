@@ -365,7 +365,7 @@ For each original tool name, an exact match wins, then the first matching `*` pa
 
 The first request waits up to **10 seconds total** for servers with direct tools or direct overrides. The timer starts when discovery begins, after any project skill review. Other servers load in the background. A registered deferred tool enables `tool_search`. Both search and an updated CodeMode guest can find non-hidden tools, including those in the other indirect mode. Model search selects up to eight matches. Guest search never loads declarations. Without a compatible runner, use `direct` or `deferred`. `bd` never promotes a tool automatically.
 
-To leave room for conversation, `bd` adds MCP declarations only while the estimated total for all tools fits within half the model's context window or 262,144 tokens, whichever is smaller. `bd` also limits each request to 128 declarations, including built-in tools and `tool_search`. Direct tools have priority, followed by saved selections in loading order. `tool_search` reports when matches do not fit. Switching models or resuming a branch applies the budget again. This limit does not restrict guest discovery.
+To leave room for conversation, `bd` adds MCP declarations only while the estimated total for all tools fits within half the model's context window or 262,144 tokens, whichever is smaller. `bd` also limits each request to 128 declarations, including built-in tools and `tool_search`. Direct tools have priority, followed by saved selections in loading order. `tool_search` reports when matches do not fit. Switching models or resuming a branch applies the budget again. This limit does not restrict guest discovery. Main's context meter accounts for tools added or removed by discovery, search and access checks.
 
 Search selections follow the conversation branch. They are not permissions. A different project, changed definition or revoked server can make a saved selection unusable. The host validates each call against the current registration and the original [input schema](development.md#mcp-client-and-offline-tests). Unsupported schemas are skipped. A model can also have [stricter limits](ai.md#function-calls).
 
@@ -383,7 +383,7 @@ The project file tools block access to `~/.bd/mcp.json`, `~/.bd/mcp-trust.json` 
 
 ### Results and interruptions
 
-`bd` checks the required fields in [MCP content blocks](https://modelcontextprotocol.io/specification/2026-07-28/schema#contentblock) for text, images, audio, resource links and embedded resources. It does not open resource links. If a reply is lost or invalid, `/mcp` shows `failed` until the server reconnects.
+`bd` checks the required fields in [MCP content blocks](https://modelcontextprotocol.io/specification/2026-07-28/schema#contentblock) for text, images, audio, resource links and embedded resources. It does not open resource links. If discovery fails or a reply is lost or invalid, `bd` removes the server's tools until it reconnects. Check `/mcp` for `failed` or `sign-in required`. A server can reject an individual tool call without losing its connection.
 
 For direct calls, `bd` uses the server's `isError` flag, not a text prefix, to report failure. It keeps the status when resuming the conversation. See [provider support](ai.md#function-calls).
 
