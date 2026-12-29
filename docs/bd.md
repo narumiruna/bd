@@ -470,7 +470,8 @@ A server can be `connected` even if none of its tools can register. Select the s
 |---|---|
 | `unsupported_dialect`, `unsupported_keyword` | Check the schema version and rules. Use only supported rules, even in optional fields. |
 | `unsupported_pattern`, `unsupported_format` | Check the [supported string constraints](development.md#mcp-client-and-offline-tests). |
-| `invalid_schema`, `resource_limit` | Check the schema structure, description length and size or work limits. |
+| `invalid_schema` | Check the schema structure, types and bounds. |
+| `resource_limit` | Check description length, [numeric limits](development.md#mcp-client-and-offline-tests), schema size and validation cost. |
 | `http_annotation` | Check the placement, type and name of each `x-mcp-header` annotation. |
 | `invalid_name`, `name_collision` | Use distinct, nonempty tool names without control characters. |
 
