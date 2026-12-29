@@ -131,7 +131,7 @@ When project resources exist, the first applicable rule wins:
 
 Use `/trust` while idle to see the saved decision, where it came from and the current session's status. You can save a different decision even when you used a command-line override. **Restart bd for the change to take effect.** Neither `/reload` nor starting a new conversation changes an existing folder decision. To stop using an active server immediately, exit `bd`.
 
-**Empty-folder exception:** When no protected resources, saved decision or CLI override exist at startup, the session starts trusted. If you later add resources, a successful interactive `/reload` can load them and save trust, even with the default set to `"never"`. It does not overwrite a saved decision. Use `bd --no-approve` to prevent this.
+**Empty-folder exception:** When no protected resources, saved decision or CLI override exist at startup, the session starts trusted. If you later add resources, a successful interactive `/reload` can load them and save trust, even with the default set to `"never"`. It does not overwrite a saved decision. Automatic reloads after `/mcp` actions do not activate or save this exception. Use `bd --no-approve` to skip project resources even on an explicit reload.
 
 ### Migration from separate approvals
 

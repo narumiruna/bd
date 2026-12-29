@@ -3936,6 +3936,53 @@ def empty_project_trust_round(t):
         assert t.proc.wait(timeout=4) == 2 and not trust.exists()
 
 
+def mcp_edit_empty_project(t):
+    mcp_settings(t)
+    personal = t.root / "home/.bd/mcp.json"
+    servers = json.loads(personal.read_bytes())["mcpServers"]
+    personal.write_text(json.dumps({"mcpServers": {"docs": servers["docs"]}}))
+    settings = personal.with_name("settings.json")
+    settings.touch(mode=0o600)
+    settings.write_text('{"defaultProjectTrust":"never"}')
+    trust = personal.with_name("project-trust.json")
+    t.start()
+    t.chat_frame("/login to sign in")
+    t.send("/mcp\r")
+    t.expect("3 tools")
+    project = t.root / "project/.bd/mcp.json"
+    project.parent.mkdir()
+    project.write_text(json.dumps({"mcpServers": {"archive": servers["archive"]}}))
+    skill = t.root / "project/.agents/skills/guide/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\ndescription: Project guide\n---\nBody\n")
+    t.send(ENTER)
+    t.expect("Disable server")
+    t.send(DOWN * 2 + ENTER)
+    t.chat_frame(RELOADED)
+    assert not json.loads(personal.read_bytes())["mcpServers"]["docs"]["enabled"]
+    assert not trust.exists()
+    t.send("/skill:gu")
+    assert "/skill:guide" not in t.chat_frame("/skill:gu")
+    t.send(CLEAR)
+    t.chat_frame("Ask bd to work")
+    assert {row["server"] for row in mcp_events(t)} == {"docs"}
+    t.send("/reload\r")
+    t.chat_frame("Saved project trust after reload.")
+    assert json.loads(trust.read_bytes()) == {"/mock/project": True}
+    t.send("/skill:gu")
+    t.chat_frame("→ /skill:guide")
+    t.send(ESC)
+    t.chat_frame("/skill:gu")
+    t.send(CLEAR)
+    t.chat_frame("Ask bd to work")
+    t.send("/mcp\r")
+    t.expect("1 tool")
+    assert any(row["server"] == "archive" and row["event"] == "tools/list" for row in mcp_events(t))
+    t.send(ESC)
+    t.chat_frame("Ask bd to work")
+    t.close()
+
+
 def mcp_initial_review(t):
     mcp_settings(t)
     skill = t.root / "project/.agents/skills/guide/SKILL.md"
@@ -4502,6 +4549,7 @@ def default_smoke():
     smoke(project_trust_round)
     smoke(concurrent_project_trust_round)
     smoke(empty_project_trust_round)
+    smoke(mcp_edit_empty_project)
     smoke(mcp_initial_review)
     smoke(mcp_malformed_content)
     smoke(mcp_reconnect_error)
