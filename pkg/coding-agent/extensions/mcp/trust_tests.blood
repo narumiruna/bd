@@ -10,15 +10,48 @@ priv layer NoProjectSecret: std.sys.Env needs { std.sys.Env } {
     ..
 }
 
-priv layer NoProjectMcpRead: std.sys.Fs needs { std.sys.Fs } {
+priv layer NoProjectMcpRead(project: std.sys.FileId): std.sys.Fs needs { std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         if path.ends_with("/mcp.json") {
-            let resolved = std.sys.Fs.resolve(path) ?? ""
-            assert !resolved.ends_with("/project/.bd/mcp.json")
+            if (try std.sys.Fs.lstat(path)) is .Ok(st) { assert st.file_id() != .Some(project) }
         }
         std.sys.Fs.open(path, how)?
     }
     ..
+}
+
+test "untrusted MCP discovery checks metadata without opening the project file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, NoProjectSecret } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = open_dir(tmp.path())?
+        let cwd = tmp.join("project")?
+        std.sys.Fs.make_dir_all("$cwd/.bd")?
+        let file = "$cwd/.bd/mcp.json"
+        std.sys.write_text(file, MCP_LOCAL_FIXTURE)?
+        write_private("$dir/mcp.json", r#"{"mcpServers":{"docs":{"command":"personal"}}}"#)?
+        let .Some(id) = std.sys.Fs.lstat(file)?.file_id() else { assert false; return }
+        let .Some(personal) = std.sys.Fs.lstat(dir)?.file_id() else { assert false; return }
+        let project = mcp_directory(cwd)?
+        defer std.sys.Fs.close_quiet(move project)
+        let input = McpInput { location: mcp_location(project, cwd)? }
+        provide { NoProjectMcpRead(id) } {
+            mcp_project(mut input, personal, cwd, project, false)?
+            assert input.project.is_none() && input.warning.contains("/trust")
+            if !std.os.macos() {
+                let skipped = mcp_load(dir, cwd)?
+                assert skipped.warning == input.warning && skipped.revision == mcp_revision(dir, cwd)?
+                save_project_decision(dir, cwd, false)?
+                assert !mcp_pin_current(mcp_pin(dir, cwd, skipped.revision), dir)
+                assert mcp_load(dir, cwd)?.revision == mcp_revision(dir, cwd)?
+                let denied = mcp_load(dir, cwd, .Some(false))?
+                save_project_decision(dir, cwd, true)?
+                assert mcp_pin_current(mcp_pin(dir, cwd, denied.revision), dir)
+                assert mcp_load(dir, cwd, .Some(false))?.revision == denied.revision
+                mcp_update(dir, cwd, denied.servers[0], false, .Hidden)?
+            }
+        }
+    }
 }
 
 test "MCP disk policy requires saved folder trust before project file or environment access" {
@@ -33,7 +66,7 @@ test "MCP disk policy requires saved folder trust before project file or environ
         assert empty.revision == mcp_revision(dir, cwd)?
         std.sys.write_text("$cwd/.bd/mcp.json", MCP_LOCAL_FIXTURE)?
         std.sys.Env.Test.set("PROJECT_KEY", "synthetic-secret")
-        provide { NoProjectSecret, NoProjectMcpRead } {
+        provide { NoProjectSecret } {
             let skipped = mcp_load(dir, cwd)?
             assert skipped.servers.is_empty() && skipped.warning.contains("/trust")
             assert skipped.revision == mcp_revision(dir, cwd)? && skipped.revision != empty.revision
@@ -46,8 +79,9 @@ test "MCP disk policy requires saved folder trust before project file or environ
         write_private("$dir/mcp-auth.json", "[]")?
         assert mcp_revision(dir, cwd)? == trusted.revision
         save_project_decision(dir, cwd, false)?
-        provide { NoProjectSecret, NoProjectMcpRead } {
-            assert mcp_load(dir, cwd)?.servers.is_empty() && mcp_revision(dir, cwd)? != trusted.revision
+        provide { NoProjectSecret } {
+            let skipped = mcp_load(dir, cwd)?
+            assert skipped.servers.is_empty() && skipped.warning.is_empty() && mcp_revision(dir, cwd)? != trusted.revision
             assert !mcp_pin_current(mcp_pin(dir, cwd, trusted.revision), dir)
         }
         assert read_private("$dir/mcp-trust.json")?.is_none()
@@ -74,8 +108,9 @@ test "MCP session decisions stay fixed across saves and leave personal settings 
         mcp_update(dir, cwd, allowed.servers[0], false, .Hidden)?
         assert !mcp_pin_current(pin, dir) && read_private("$dir/project-trust.json")? == saved
         std.sys.write_text("$cwd/.bd/mcp.json", MCP_LOCAL_FIXTURE)?
-        provide { NoProjectSecret, NoProjectMcpRead } {
+        provide { NoProjectSecret } {
             let denied = mcp_load(dir, cwd, .Some(false))?
+            assert denied.warning.is_empty()
             assert denied.servers.len() == 1 && denied.servers[0].config.command == "personal"
             assert denied.revision.policy == .Some(false)
             save_project_decision(dir, cwd, true)?
