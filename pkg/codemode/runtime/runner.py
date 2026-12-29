@@ -32,8 +32,8 @@ def unique_object(pairs):
     return obj
 
 
-def decode(data, keys):
-    obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+def decode(data, keys, **options):
+    obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object, **options)
     if not isinstance(obj, dict) or obj.keys() != keys:
         raise Failure("invalid JSON fields")
     return obj
@@ -62,7 +62,7 @@ def send_line(line):
 
 
 def call_line(raw, call_id):
-    request = decode(raw, {"name", "args"})
+    request = decode(raw, {"name", "args"}, parse_int=lambda _: None, parse_float=lambda _: None)
     if not isinstance(request["name"], str) or not isinstance(request["args"], dict):
         raise Failure("invalid tool request")
     encode(request)

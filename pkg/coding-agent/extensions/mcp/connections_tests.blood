@@ -97,6 +97,10 @@ while (my $c = $server->accept) {
             next;
         }
         $result->{tools} = $second && $path eq '/changing' ? [] : [$tool];
+        if ($path eq '/params') {
+            push @{$result->{tools}}, {name=>'mirror',inputSchema=>{type=>'object',properties=>{
+                number=>{type=>'integer','x-mcp-header'=>'Number'},label=>{type=>'string','x-mcp-header'=>'Label'}}}};
+        }
         if (!$second && $path =~ m{^/(pages|revoke)$}) { $result->{nextCursor} = 'next' }
         if ($path eq '/probe' || ($second && $path =~ m{^/(logout|untrust|stop)$})) {
             print "listing\n";
@@ -249,6 +253,43 @@ test "MCP stdio rechecks project approval after a split notification before a ca
                 }
             }
         }
+    }
+}
+
+test "MCP HTTP rejects unrepresentable parameters without sending a call or retiring the other tools" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let app = link_app(home.path(), link_line(mut child)?, ["params"])?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        link_refresh(links[0], app.dir, app.config_path, deadline)?
+        assert mcp_collect(mut app, links)
+        let (_, offered) = model_tools(app, active_provider(app)?.model(app.settings.model)?)
+        assert offered.direct.len() == 2
+        offered.guest = true
+        let large = std.text.repeat("x", 65536)
+        for guest in [false, true] {
+            for arguments in [r#"{"number":9007199254740992}"#, "{\"label\":\"$large\"}"] {
+                let call = ai.Call { call_id: "mirror", name: "mcp__params__mirror", arguments: arguments.clone() }
+                assert mcp_target(offered, call, true, guest).is_some()
+                let rejected = mcp_dispatch(offered, links, call, true, guest, app.dir, app.config_path, deadline)
+                assert rejected.status == .Error
+                assert links[0].live.with(|mut live| live.client.is_some())
+                assert !mcp_collect(mut app, links) && app.mcp.catalog.tools.len() == 2
+                assert rejected.output.contains("arguments") && !rejected.output.contains("response")
+            }
+        }
+        let valid = mcp_dispatch(offered, links, link_call("params"), true, false, app.dir, app.config_path, deadline)
+        assert valid.status == .Ok && valid.output.contains("index from /params")
+        let requests = std.sys.Fs.read_text(log)?.lines()
+        assert requests.filter(|line| line.contains("server/discover")).len() == 1
+        assert requests.filter(|line| line.contains("tools/call")) == [r#"/params tools/call get_index {"page":42}"#]
     }
 }
 

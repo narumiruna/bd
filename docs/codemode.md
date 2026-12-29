@@ -146,7 +146,7 @@ For `read`, `write`, `edit` and `bash`, `args` uses the binding's parameter name
 
 `outputSchema` and `structuredContent` are optional. A complete tool error uses `status: "error"` and JSON with `isError: true`. Other errors carry a message, not a tool result. A string starting with `Error:` does not determine status. If the encoded reply to a registered operation exceeds 320 KiB, `bd` sends a short error with `truncated: true` instead of partial JSON. The guest can catch this error. The server may already have acted. Do not repeat the call.
 
-The runner rejects duplicate JSON keys at any level of the request. It forwards the original number tokens without rounding. Use `std.json.Value` for exact numbers; converting one to `f64` can lose precision. Omitted properties and explicit `null` are different.
+The runner rejects duplicate JSON keys at any level of the request. It forwards the original number tokens without rounding, including numbers such as `1e400` outside the range of `f64`. It rejects `NaN`, `Infinity` and `-Infinity`. Use `std.json.Value` for exact numbers; converting one to `f64` can lose precision. Omitted properties and explicit `null` are different.
 
 The runner assigns consecutive call IDs starting at 1 on its [private channel to `bd`](../pkg/codemode/host/protocol.blood). Neither `op` nor `id` is a guest field. Only the listed operations are allowed. To call a registered tool, set `name` to `call_tool` and `args.name` to the public tool name. The guest cannot choose a role, approval mode or project root, manage agents, invoke `tool_search` or nest `codemode`.
 

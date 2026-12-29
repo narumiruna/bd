@@ -317,7 +317,7 @@ bd mcp list --json
 Use `--env KEY=VALUE` for a local server and `--header KEY=VALUE` for HTTP. Repeat the option for more values. Quote references to keep secrets out of shell history. Set the variables in the environment **before** starting `bd`. Use `bd mcp --help` for the syntax.
 
 - `add` and `bd mcp remove docs` edit only `~/.bd/mcp.json`. They do not start a server. Remove an existing entry before adding it again.
-- `bd mcp list` starts enabled servers and lists tools without calling them. It waits up to 10 seconds per server, 60 seconds in total. An invalid entry or a failed connection returns status 1. `--json` reports `servers` (name, source, enabled, exposure, status, non-hidden tool count and problem) and `warning`. The count can include tools that `bd` cannot register.
+- `bd mcp list` starts enabled servers and lists tools without calling them. It waits up to 10 seconds per server, 60 seconds in total. The configured idle timeout applies separately to each request. An invalid entry or a failed connection returns status 1. `--json` reports `servers` (name, source, enabled, exposure, status, non-hidden tool count and problem) and `warning`. The count can include tools that `bd` cannot register.
 - In an idle Main chat, use `/mcp` to see connection status and registered tools. Select a server to change its default exposure, enable or disable it, reconnect, or manage HTTP sign-in. Press **Esc** to go back. Changes reload the configuration. Use `/reload` after external edits. An invalid reload keeps the previous settings, but changed files block calls under the old configuration.
 
 ### Configuration and trust
@@ -375,7 +375,7 @@ Use `bd mcp login NAME` in a terminal or **Sign in** in `/mcp`. Do not set an Au
 
 You can quote the bare redirect URL in chat. Paste an OAuth response with a code, state or error only into the sign-in prompt.
 
-This flow requires OAuth with PKCE S256 and a public client. For an existing registration, set `"oauth": {"clientId":"your-public-client-id"}` and register `http://127.0.0.1:8765/callback`. Otherwise the service must support dynamic registration. Endpoints must match the authorization server's origin. Use a resource URL without a query or fragment.
+This flow requires OAuth with PKCE S256 and a public client. For an existing registration, set `"oauth": {"clientId":"your-public-client-id"}` and register `http://127.0.0.1:8765/callback`. Otherwise the service must support dynamic registration. Endpoints must match the authorization server's origin. Use a resource URL without a query or fragment. The server can advertise its origin as the resource through `/.well-known/oauth-protected-resource` on that origin. Other metadata URLs must identify the exact MCP endpoint.
 
 `~/.bd/mcp-auth.json` contains **plaintext tokens** bound to the server name and URL. This login is separate from the model login. Signing in again or signing out invalidates outstanding calls and hides cached tool definitions from the previous login. If access changes while a request is queued for retry, `bd` stops the retry. This does not erase earlier conversation history. A failed or interrupted refresh can require a new login. `bd mcp logout NAME` removes the local login. It does not revoke the grant at the service.
 

@@ -115,23 +115,24 @@ class RuntimeTests(unittest.TestCase):
 
     def test_nested_request_precision_and_framing(self):
         raw = (b'\r\n { "args":\r\n {"name": "mcp__docs__get_page", "arguments": {"pages": [null,'
-               b'{"id": 123456789012345678901234567890, "values": [0.123456789012345678900, -0.00, 1e-999]},'
+               b'{"id": 123456789012345678901234567890, "values": [0.123456789012345678900, -0.00, 1e-999, 1e400, -1e999]},'
                b'{"name":"a\\r\\nb"}]}},\n"name":"call_tool"\n}\r\n')
         call_event, done = exchange(guest([raw]), reply())
         self.assertEqual(call_event, {"op": "call", "id": 1, **json.loads(raw, parse_float=Decimal)})
         values = call_event["args"]["arguments"]["pages"][1]["values"]
-        self.assertEqual([str(x) for x in values], ["0.123456789012345678900", "-0.00", "1E-999"])
+        self.assertEqual([str(x) for x in values], ["0.123456789012345678900", "-0.00", "1E-999", "1E+400", "-1E+999"])
         self.assertEqual(done, {"op": "done", "output": "verified"})
         for duplicate in [b'"\\u0069d":5, "id"', b'"id":null, "id"']:
             bad = raw.replace(b'"id"', duplicate)
             self.assertEqual(self.rejected(guest([bad])), "duplicate JSON key")
 
     def test_invalid_tool_requests(self):
-        for raw in [b'\xff', b'', b'null', b'[]', b'{}', b'{"name":1,"args":{}}', b'{"name":"read","args":[]}',
+        for raw in [b'\xff', b'', b'null', b'[]', b'{}', b'{"name":1,"args":{}}', b'{"name":1e400,"args":{}}',
+                    b'{"name":"read","args":[]}',
                     b'{"name":"read","args":{},"id":1}', b'{"name":"read","args":{},"role":"main"}',
                     b'{"name":"read","name":"bash","args":{}}', b'{"name":"read","args":{"x":[{"k":1,"\\u006b":2}]}}',
                     b'{"name":"read","args":{"x":NaN}}', b'{"name":"read","args":{"x":Infinity}}',
-                    b'{"name":"read","args":{"x":-1e999}}', b'{"name":"read","args":{"x":"\\ud800"}}',
+                    b'{"name":"read","args":{"x":-Infinity}}', b'{"name":"read","args":{"x":"\\ud800"}}',
                     compact(READ) + b'{}', compact(READ).decode().encode('utf-16')]:
             with self.subTest(raw=raw):
                 error = self.rejected(module(call(len(raw)) + finish(), raw))

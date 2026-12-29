@@ -38,6 +38,7 @@ if page.output_schema.is_none() || page.description != "Get page" { return "wron
 let row = std.json.object()
 row.push("id", std.json.Value.from_u64(9007199254740993))
 row.push("score", .Number { value: std.json.Number { text: "0.12345678901234567890" } })
+row.push("scale", .Number { value: std.json.Number { text: "1e400" } })
 let rows: Vec<std.json.Value> = [row.finish(), .Null]
 let args = std.json.object()
 args.push("pages", .List { items: move rows.items })
@@ -61,7 +62,7 @@ def catalog():
         {"name": "search_tools", "args": {"query": "page"}},
         {"name": "describe_tool", "args": {"name": page}},
         (b'{"name":"call_tool","args":{"name":"mcp__docs__get_page","arguments":'
-         b'{"pages":[{"id":9007199254740993,"score":0.12345678901234567890},null]}}}'),
+         b'{"pages":[{"id":9007199254740993,"score":0.12345678901234567890,"scale":1e400},null]}}}'),
         {"name": "call_tool", "args": {"name": "mcp__docs__delete_page", "arguments": {}}},
     ]
     results = [

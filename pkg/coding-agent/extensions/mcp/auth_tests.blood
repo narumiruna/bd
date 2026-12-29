@@ -51,13 +51,15 @@ while (my $c = $listener->accept) {
         close $c;
         next;
     }
-    if ($path =~ m{^/(docs|fallback|wrong|plain|missing|cross|mismatch)$}) {
+    if ($path =~ m{^/(docs|fallback|root|wrong|plain|missing|cross|mismatch|misplaced)$}) {
         die unless $method eq 'POST' && decode_json($body)->{method} eq 'server/discover';
         $status = 401;
         $header = qq{WWW-Authenticate: Bearer resource_metadata="$base/meta$path", scope="docs:read"\r\n} unless $path eq '/fallback';
+        $header = qq{WWW-Authenticate: Bearer resource_metadata="$base/.well-known/oauth-protected-resource"\r\n} if $path eq '/root';
     } elsif ($path =~ m{^/meta(/\w+)$}) {
         $reply = {resource => "$base$1", authorization_servers => ["$base/issuer$1"], scopes_supported => ['admin']};
         $reply->{resource} = "$base/unrelated" if $1 eq '/mismatch';
+        $reply->{resource} = $base if $1 eq '/misplaced';
     } elsif ($path eq '/.well-known/oauth-protected-resource') {
         $reply = {resource => $base, authorization_servers => ["$base/tenant"], scopes_supported => ['read', 'list']};
     } elsif ($path =~ m{^/\.well-known/oauth-authorization-server/issuer/(\w+)$} || $path eq '/tenant/.well-known/openid-configuration') {
@@ -127,7 +129,7 @@ test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, register
         let base = line.to_str()?.trim()
         let server = McpServer { name: "docs", identity: "docs", config: mcp_client.Config { url: "$base/docs" } }
         server.config.headers.insert("X-Private", "FAKE-private")
-        for path in ["wrong", "plain", "missing", "cross", "mismatch"] {
+        for path in ["wrong", "plain", "missing", "cross", "mismatch", "misplaced"] {
             let bad = server.clone()
             bad.config.url = "$base/$path"
             assert (try mcp_begin(dir, pin, bad)) is .Err(.Unauthorized)
@@ -153,9 +155,14 @@ test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, register
         fallback.config.url = "$base/fallback"
         fallback.client_id = "registered"
         assert !mcp_authorize(dir, fallback, deadline)?.headers.contains("Authorization")
-        let registered = mcp_begin(dir, pin, fallback)?
-        assert registered.client().resource == base && !registered.client().dynamic
-        mcp_finish(dir, pin, fallback, registered, mcp_auth_callback(registered, "read list")?)?
+        for path in ["fallback", "root"] {
+            let site = fallback.clone()
+            site.config.url = "$base/$path"
+            let registered = mcp_begin(dir, pin, site)?
+            assert registered.client().resource == base && !registered.client().dynamic
+            mcp_finish(dir, pin, site, registered, mcp_auth_callback(registered, "read list")?)?
+            assert mcp_logged_in(dir, site)
+        }
         for i in 1..=2 {
             std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
             let (fresh, renewed) = mcp_access(dir, server, deadline, .Some(pin.clone()))?
