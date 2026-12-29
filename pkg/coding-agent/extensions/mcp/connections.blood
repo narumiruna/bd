@@ -53,8 +53,11 @@ priv fn mcp_shutdown(links: [McpLink], dir: str, path: str) needs { std.sys.Proc
         if (try mcp_guard(link, dir, path, deadline)).is_err() { continue }
         let (config, login_id) = mcp_access(dir, link.server, deadline) ?? continue
         let auth = mcp_connection_key(config, login_id)
-        link.live.with { mut live =>
-            if live.auth == auth && live.client.take() is .Some(client) { client.close(deadline) }
+        let active: Option<mcp_client.Client> = link.live.with { mut live =>
+            if live.auth == auth { live.client.take() } else { .None }
+        }
+        if move active is .Some(client) {
+            client.close_checked(deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end) }
         }
     }
 }
@@ -129,7 +132,7 @@ priv fn mcp_refresh_tools(link: McpLink, mut live: McpLive, dir: str, path: str,
     }
     errdefer client.abort(deadline)
     let tools = client.list_tools_checked(deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end) }?
-    let updated = mcp_catalog(link.server, tools)
+    let updated = mcp_catalog(link.server, tools, client.unsupported_names())
     mcp_exchange_guard(link, dir, path, auth, deadline)?
     live.auth = move auth
     mcp_store(mut live, move client)

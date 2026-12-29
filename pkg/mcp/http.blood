@@ -3,6 +3,7 @@ namespace mcp_client
 priv struct Http {
     session: str = ""
     session_url: str = ""
+    unsupported: Vec<str> = []
     parameters: Map<str, Vec<HttpParameter>> = Map.new()
 }
 
@@ -52,8 +53,7 @@ priv fn http_result(mut state: Http, url: str, method: str, move stream: HttpStr
 
 priv fn http_reply(url: str, headers: Map<str, str>, reply: str, deadline: u64, check: (u64) -> Result<(), Error>)
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
-    check(deadline)?
-    let response = http_request("POST", url, headers, reply, deadline)?
+    let response = http_request("POST", url, headers, reply, deadline, check)?
     if response.status != 202 || !response.body.is_empty() { fail .Protocol }
 }
 
@@ -78,9 +78,7 @@ priv fn http_rpc_checked(mut state: Http, config: Config, version: str, method: 
         if method == "tools/call" { http_tool_headers(state, params, mut headers) ?? fail .InvalidArguments }
     }
     let stream = HttpStream { deadline, idle, timeout, rpc: true, legacy: wire_version != MODERN, token: meta.opt_u64("progressToken") ?? .None }
-    http_transfer("POST", config.url, headers, body, mut stream) { reply, limit =>
-        try http_reply(config.url, headers, reply, limit, check)
-    } catch {
+    http_transfer("POST", config.url, headers, body, mut stream, check) catch {
         e => {
             if method == "tools/call" {
                 if stream.sent { fail .UnknownOutcome }
@@ -95,10 +93,11 @@ priv fn http_rpc_checked(mut state: Http, config: Config, version: str, method: 
     }
 }
 
-priv fn http_close(state: Http, config: Config, limit: u64 = std.u64.MAX) needs { std.sys.Clock, std.sys.Process } {
+priv fn http_close(state: Http, config: Config, limit: u64, check: (u64) -> Result<(), Error>)
+    needs { std.sys.Clock, std.sys.Process } {
     let now = std.sys.Clock.now()
     if state.session.is_empty() || now >= limit { return }
     let deadline = std.num.min(limit, now.saturating_add(500_000_000))
     let headers = http_headers(state, config, LEGACY) ?? return
-    let _ = http_request("DELETE", config.url, headers, "", deadline) ?? return
+    let _ = http_request("DELETE", config.url, headers, "", deadline, check) ?? return
 }

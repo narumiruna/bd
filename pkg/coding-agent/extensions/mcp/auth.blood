@@ -80,6 +80,13 @@ priv fn mcp_begin(dir: str, pin: McpPin, server: McpServer) -> mcp_client.Login
     }?
 }
 
+priv fn mcp_token_guard(dir: str, pin: McpPin, server: McpServer, expected: Option<mcp_client.OAuthToken>, deadline: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { mcp_client.Error } {
+    mcp_oauth_guard(dir, pin, deadline)?
+    let current = mcp_auth_read(dir, server) ?? fail .Unauthorized
+    if current != expected { fail .Unauthorized }
+}
+
 priv fn mcp_finish(dir: str, pin: McpPin, server: McpServer, login: mcp_client.Login, callback: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     let client = login.client()
@@ -90,8 +97,7 @@ priv fn mcp_finish(dir: str, pin: McpPin, server: McpServer, login: mcp_client.L
     let saved = mcp_auth_read(dir, server) ?? fail .Unauthorized
     if !client.dynamic && saved is .Some(old) && !old.client.dynamic && old.client.client_id == server.client_id &&
         old.client.issuer != client.issuer { fail .Unauthorized }
-    mcp_oauth_guard(dir, pin, deadline)?
-    let token = login.finish(callback, deadline)?
+    let token = login.finish_checked(callback, deadline) { end => try mcp_token_guard(dir, pin, server, saved, end) }?
     mcp_auth_check(deadline)?
     mcp_auth_replace(dir, server, saved, .Some(move token), .Some(pin.clone())) ?? fail .Unauthorized
 }
@@ -105,8 +111,7 @@ priv fn mcp_refresh(dir: str, pin: McpPin, server: McpServer, token: mcp_client.
     retired.expires_ms = 0
     mcp_auth_check(deadline)?
     mcp_auth_replace(dir, server, .Some(token.clone()), .Some(retired.clone()), .Some(pin.clone())) ?? fail .Unauthorized
-    mcp_oauth_guard(dir, pin, deadline)?
-    let updated = token.renew(deadline)?
+    let updated = token.renew_checked(deadline) { end => try mcp_token_guard(dir, pin, server, .Some(retired.clone()), end) }?
     mcp_auth_check(deadline)?
     mcp_auth_replace(dir, server, .Some(move retired), .Some(updated.clone()), .Some(pin.clone())) ?? fail .Unauthorized
     updated

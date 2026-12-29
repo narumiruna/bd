@@ -155,7 +155,7 @@ priv fn http_rpc(mut state: Http, config: Config, version: str, method: str, bod
 }
 
 priv fn http_stats(base: str) -> str needs { std.sys.Clock, std.sys.Process } fails { Error } {
-    let response = http_request("GET", "$base/stats", Map.new(), "", http_test_deadline())?
+    let response = http_request("GET", "$base/stats", Map.new(), "", http_test_deadline(), |_| .Ok(()))?
     response.body
 }
 
@@ -174,7 +174,7 @@ test "MCP HTTP loopback verifies modern request metadata, JSON, and a terminal S
         let messages = http_rpc(mut state, config, "2026-07-28", "tools/call", HTTP_CALL, http_test_deadline())?
         assert messages.len() == 2 && messages[0].contains("notifications/progress")
         assert std.json.Cursor.new(messages[1]).field("id")?.as_u64()? == 2
-        http_close(state, config)
+        http_close(state, config, http_test_deadline()) { _ => .Ok(()) }
         assert http_stats(base)? == "0 1 0 0"
     }
 }
@@ -199,8 +199,8 @@ test "MCP HTTP loopback distinguishes modern errors from fallback and terminates
         assert http_rpc(mut state, config, "2025-11-25", "tools/list", list, http_test_deadline())?.len() == 1
         let other = Config { url: "$base/sink" }
         assert (try http_rpc(mut state, other, "2025-11-25", "tools/list", list, http_test_deadline())) is .Err(.InvalidConfig)
-        http_close(state, other)
-        http_close(state, config)
+        http_close(state, other, http_test_deadline()) { _ => .Ok(()) }
+        http_close(state, config, http_test_deadline()) { _ => .Ok(()) }
         assert http_stats(base)? == "0 0 1 0"
     }
 }
@@ -214,7 +214,7 @@ test "MCP HTTP loopback preserves OAuth status and bytes, rejects unauthorized R
         config.headers.insert("Authorization", "Bearer FAKE-TOKEN")
         let body = "@FAKE-DATA\r\n\"\\你好"
         for _ in 0..14 { body.push(body.clone()) }
-        let response = http_request("POST", config.url, config.headers, body, http_test_deadline())?
+        let response = http_request("POST", config.url, config.headers, body, http_test_deadline(), |_| .Ok(()))?
         assert response.status == 401 && response.body == body
         assert response.headers.get("www-authenticate")? == "Bearer realm=fake"
         let state = Http {}
@@ -235,7 +235,7 @@ test "MCP Client connects over both HTTP revisions and dispatches only a listed,
         let modern = connect(config, http_test_deadline())?
         defer modern.close()
         let tools = modern.list_tools(http_test_deadline())?
-        assert tools.len() == 1 && tools[0].name == "get_page"
+        assert tools.len() == 1 && tools[0].name == "get_page" && modern.unsupported_names() == ["invalid"]
         assert (try modern.call("invalid", "{}", http_test_deadline())) is .Err(.Unavailable)
         assert (try modern.call("get_page", r#"{"page":9007199254740992}"#, http_test_deadline())) is .Err(.InvalidArguments)
         assert modern.call("get_page", r#"{"page":42}"#, http_test_deadline())?.content == "[]"
@@ -269,7 +269,7 @@ test "MCP HTTP answers legacy server requests while tools/call is pending and re
             if revoke { assert result is .Err(.UnknownOutcome) }
             else { assert result is .Ok(reply) && reply.content == "[]" }
             assert checks.with(|mut n| n) == 3
-            let stats = http_request("GET", "$base/ping-stats", Map.new(), "", http_test_deadline())?
+            let stats = http_request("GET", "$base/ping-stats", Map.new(), "", http_test_deadline(), |_| .Ok(()))?
             assert stats.body == (if revoke { "1 1" } else { "1 2" })
         }
     }
@@ -314,6 +314,27 @@ test "MCP HTTP loopback never retries tools/call after losing a JSON or SSE resp
     }
 }
 
+test "MCP HTTP stops a partial curl configuration write when permission changes before tools/call" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = http_fixture()?
+        defer fixture.abort()
+        let base = http_fixture_url(mut fixture)?
+        let client = connect(Config { url: "$base/drop" }, http_test_deadline())?
+        defer client.abort()
+        assert client.list_tools(http_test_deadline())?.len() == 1
+        let checks = std.sync.Mutex.new(0u64)
+        defer { let _ = std.sync.Mutex.into_inner(move checks) }
+        let args = "{\"page\":42,\"padding\":\"${std.text.repeat("x", 120000)}\"}"
+        let result = try client.call_checked("get_page", args, http_test_deadline()) { _ =>
+            let count = checks.with { mut n => n += 1; n }
+            if count == 1 { .Ok(()) } else { .Err(.Unauthorized) }
+        }
+        assert http_stats(base)? == "0 0 0 0"
+        assert checks.with(|mut n| n) == 2 && result is .Err(.Unauthorized)
+        assert (try client.call("get_page", "{}", http_test_deadline())) is .Err(.Unavailable)
+    }
+}
+
 test "MCP HTTP checks the deadline even when the curl input pipe stops accepting writes" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live } {
         let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", "sleep 5"])
@@ -323,7 +344,14 @@ test "MCP HTTP checks the deadline even when the curl input pipe stops accepting
         defer child.abort()
         let large = std.bytes.Bytes.zeroed(2 * 1024 * 1024)
         let until = std.sys.Clock.now() + 100_000_000
-        assert (try http_write(mut child, large, until)) is .Err(.Timeout)
+        let blocked = std.sync.Mutex.new(0u64)
+        defer { let _ = std.sync.Mutex.into_inner(move blocked) }
+        let result = try http_write(mut child, large, until) { _ =>
+            let n = blocked.with { mut count => count += 1; count }
+            if n > 2 { .Err(.Unauthorized) } else { .Ok(()) }
+        }
+        assert result is .Err(.Unauthorized)
+        assert (try http_write(mut child, large, until) { _ => .Ok(()) }) is .Err(.Timeout)
     }
 }
 

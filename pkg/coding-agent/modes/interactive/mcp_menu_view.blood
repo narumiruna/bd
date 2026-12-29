@@ -23,6 +23,20 @@ priv fn mcp_default(server: McpServer) -> str {
 
 priv fn mcp_tool_count(n: u64) -> str { if n == 1 { "1 tool" } else { "$n tools" } }
 
+priv fn mcp_server_label(app: App, index: u64) -> str {
+    let name = app.mcp.settings.servers[index].name
+    let cols = if app.cols == 0 { 80 } else { app.cols }
+    if name.len() + 7 <= cols { return name.clone() }
+    let tail = cols.saturating_sub(12)
+    "#${index + 1} …${name[name.len() - tail..name.len()]}"
+}
+
+priv fn mcp_count_label(app: App, server: McpServer, count: u64) -> str {
+    let label = mcp_tool_count(count)
+    if app.mcp.unsupported.lookup(server.name) is .Some(n) { label.push(" · $n unsupported") }
+    label
+}
+
 priv fn mcp_picker(app: App, index: u64) -> tui.Menu {
     let menu = tui.Menu { title: "MCP servers", labels: [], index }
     if app.mcp_menu.page is .Servers {
@@ -30,15 +44,16 @@ priv fn mcp_picker(app: App, index: u64) -> tui.Menu {
         for entry in app.mcp.catalog.tools {
             if entry.exposure != .Hidden { counts.insert(entry.server.clone(), (counts.lookup(entry.server) ?? 0) + 1) }
         }
-        for server in app.mcp.settings.servers {
-            let count = mcp_tool_count(counts.lookup(server.name) ?? 0)
+        for i in 0..app.mcp.settings.servers.len() {
+            let server = app.mcp.settings.servers[i]
+            let count = mcp_count_label(app, server, counts.lookup(server.name) ?? 0)
             let status = mcp_connection(app.mcp, server)
-            menu.labels.push("${server.name}  ·  $status  ·  ${mcp_origin(server)}  ·  $count  ·  ${mcp_default(server)}")
+            menu.labels.push("${mcp_server_label(app, i)}  ·  $status  ·  ${mcp_origin(server)}  ·  $count  ·  ${mcp_default(server)}")
         }
         return move menu
     }
     let server = app.mcp.settings.servers[app.mcp_menu.server]
-    menu.title = "MCP · ${server.name}"
+    menu.title = "MCP · ${mcp_server_label(app, app.mcp_menu.server)}"
     match app.mcp_menu.page {
         .Actions => {
             for choice in mcp_choices(server, app.mcp_menu.signed_in) {
@@ -101,7 +116,7 @@ priv fn mcp_menu_details(app: App) -> Vec<str> {
             if entry.exposure == .Codemode { codemode = true }
         }
     }
-    details.push("${mcp_tool_count(count)} · Default: ${mcp_default(server)}")
+    details.push("${mcp_count_label(app, server, count)} · Default: ${mcp_default(server)}")
     if mcp_oauth_server(server) {
         details.push(if app.mcp_menu.signed_in { "OAuth · saved sign-in" } else { "OAuth · no saved sign-in" })
     }
@@ -113,7 +128,7 @@ priv fn mcp_menu_view(mut app: App, cols: u64, rows: u64) -> str {
     if app.mcp_menu.page is .SigningIn { return "\x1b[H${tui.label("MCP sign-in… · Esc cancel", cols - 1)}" }
     if app.mcp_menu.page is .Callback { return mcp_callback_view(app, cols, rows) }
     if mcp_too_small(cols, rows) { return "\x1b[H${tui.label("Resize · Esc back", cols - 1)}" }
-    if app.mcp_menu.page is .Servers | .Tools { app.menu = mcp_picker(app, app.menu.index) }
+    app.menu = mcp_picker(app, app.menu.index)
     let details = mcp_menu_details(app)
     "\x1b[H${app.menu.render_with_details(cols, rows, details)}"
 }

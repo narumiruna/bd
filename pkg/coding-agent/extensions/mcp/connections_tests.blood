@@ -103,6 +103,10 @@ while (my $c = $server->accept) {
             next;
         }
         $result->{tools} = $second && $path eq '/changing' ? [] : [$tool];
+        if ($path =~ m{^/(mixed|unsupported|hidden)$}) {
+            my $bad = {name=>'invalid', inputSchema=>{type=>'object',properties=>{n=>{type=>'number','x-mcp-header'=>'Number'}}}};
+            $result->{tools} = $path eq '/mixed' ? [$tool, $bad] : [$bad];
+        }
         if ($path eq '/params') {
             push @{$result->{tools}}, {name=>'mirror',inputSchema=>{type=>'object',properties=>{
                 number=>{type=>'integer','x-mcp-header'=>'Number'},label=>{type=>'string','x-mcp-header'=>'Label'}}}};
@@ -262,6 +266,43 @@ test "MCP stdio rechecks project approval after a split notification before a ca
     }
 }
 
+test "MCP unsupported header declarations are reported without exposing hidden tools" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let log = home.join("requests")?
+        let child = link_fixture(log)?
+        defer child.abort()
+        let base = link_line(mut child)?
+        let app = link_configured_app(home.path(), """
+            "mixed":{"url":"$base/mixed","exposure":"direct"},
+            "unsupported":{"url":"$base/unsupported","exposure":"direct"},
+            "hidden":{"url":"$base/hidden","toolExposure":{"invalid":"hidden"}}
+            """)?
+        let pool = mcp_links(app.mcp.settings, app.cwd)
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        for i in 0..links.len() {
+            link_refresh(links[i], app.dir, app.config_path, deadline)?
+            let expected = if i == 2 { 0 } else { 1 }
+            assert links[i].report.with(|mut report| report.catalog.unsupported) == expected
+            let (total, skipped) = mcp_probe_tools(app.dir, app.config_path, app.cwd, links[i].server, deadline)?
+            assert total == 2 - i && skipped == expected
+        }
+        assert mcp_collect(mut app, links) && app.mcp.catalog.unsupported == 2
+        let model = active_provider(app)?.model(app.settings.model)?
+        let (tools, offered) = model_tools(app, model)
+        assert declared_mcp(tools) == ["mcp__mixed__get_index"]
+        mcp_hints(mut app, model, offered)
+        assert app.chat.transcript.contains("Skipped unsupported MCP tools")
+        submit(mut app, "/mcp", false)
+        let menu = frame(mut app, 110, 16)
+        assert menu.contains("1 tool · 1 unsupported") && menu.contains("0 tools · 1 unsupported")
+        assert !menu.contains("invalid") && !menu.contains("0 unsupported")
+    }
+}
+
 test "MCP HTTP rejects unrepresentable parameters without sending a call or retiring the other tools" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.new()?
@@ -404,7 +445,7 @@ test "bd mcp list bounds a stalled session DELETE by the remaining discovery bud
         defer child.abort()
         let app = link_app(home.path(), link_line(mut child)?, ["slowclose"])?
         let deadline = std.sys.Clock.now() + 300_000_000
-        assert mcp_probe_tools(app.dir, app.config_path, app.cwd, app.mcp.settings.servers[0], deadline)? == 1
+        assert mcp_probe_tools(app.dir, app.config_path, app.cwd, app.mcp.settings.servers[0], deadline)? == (1, 0)
         assert std.sys.Clock.now() < deadline + 120_000_000
         assert link_line(mut child)? == "closed"
         let deletes = std.sys.Fs.read_text(log)?.lines().filter { line => line.contains("DELETE") }

@@ -21,6 +21,7 @@ priv struct McpListItem {
     exposure: str
     status: str
     tools: u64 = 0
+    unsupported: u64 = 0
     problem: str = ""
 }
 
@@ -93,7 +94,7 @@ priv fn mcp_probe_guard(dir: str, path: str, cwd: str, server: McpServer, auth: 
     mcp_check_access(dir, server, deadline, auth)?
 }
 
-priv fn mcp_probe_tools(dir: str, path: str, cwd: str, server: McpServer, end: u64) -> u64
+priv fn mcp_probe_tools(dir: str, path: str, cwd: str, server: McpServer, end: u64) -> (u64, u64)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     let now = std.sys.Clock.now()
     if now >= end { fail .Timeout }
@@ -104,11 +105,10 @@ priv fn mcp_probe_tools(dir: str, path: str, cwd: str, server: McpServer, end: u
     let client = mcp_client.connect_checked(config, deadline) { end => try mcp_probe_guard(dir, path, cwd, server, auth, end) }?
     errdefer client.abort(deadline)
     let tools = client.list_tools_checked(deadline) { end => try mcp_probe_guard(dir, path, cwd, server, auth, end) }?
+    let catalog = mcp_catalog(server, tools, client.unsupported_names())
     mcp_probe_guard(dir, path, cwd, server, auth, deadline)?
-    client.close(deadline)
-    let count: u64 = 0
-    for tool in tools { if mcp_exposure(server, tool.name) != .Hidden { count += 1 } }
-    count
+    client.close_checked(deadline) { end => try mcp_probe_guard(dir, path, cwd, server, auth, end) }
+    (catalog.tools.len() + catalog.unsupported, catalog.unsupported)
 }
 
 priv fn mcp_cli_list(dir: str, path: str, cwd: str, settings: McpSettings, json: bool) -> u8
@@ -126,7 +126,7 @@ priv fn mcp_cli_list(dir: str, path: str, cwd: str, settings: McpSettings, json:
             item.problem = server.problem.clone()
         } else if server.enabled {
             match try mcp_probe_tools(dir, path, cwd, server, end) {
-                .Ok(n) => { item.status = "connected"; item.tools = n }
+                .Ok((n, skipped)) => { item.status = "connected"; item.tools = n; item.unsupported = skipped }
                 .Err(e) => { item.status = "failed"; item.problem = "$e" }
             }
         }
@@ -139,6 +139,7 @@ priv fn mcp_cli_list(dir: str, path: str, cwd: str, settings: McpSettings, json:
         if !listing.warning.is_empty() { std.sys.Stdio.eprintln(listing.warning) }
         for item in listing.servers {
             let detail = if item.problem.is_empty() { "${item.tools} tools" } else { item.problem.clone() }
+            if item.unsupported > 0 { detail.push(" (${item.unsupported} unsupported)") }
             std.sys.Stdio.write_out("${item.name} (${item.source}, ${item.exposure}) ${item.status}: $detail\n") ?? return 1
         }
     }
