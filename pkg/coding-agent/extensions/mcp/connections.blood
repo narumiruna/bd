@@ -47,7 +47,10 @@ priv fn mcp_shutdown(links: [McpLink], dir: str, path: str) needs { std.sys.Proc
         if std.sys.Clock.now() >= deadline { break }
         let link: view McpLink = links[i]
         if link.server.config.url.is_empty() {
-            link.live.with { mut live => mcp_disconnect(mut live, deadline) }
+            let active: Option<mcp_client.Client> = link.live.with { mut live => live.client.take() }
+            if move active is .Some(client) {
+                client.close_checked(deadline) { end => try mcp_guard(link, dir, path, end) }
+            }
             continue
         }
         if (try mcp_guard(link, dir, path, deadline)).is_err() { continue }
@@ -153,7 +156,10 @@ priv fn mcp_watch(link: McpLink, dir: str, path: str) needs { std.sys.Process, s
             try {
                 let refresh = now >= next
                 if !refresh && live.client.take() is .Some(client) {
-                    let changed = try client.poll()
+                    let auth = live.auth.clone()
+                    let changed = try client.poll_checked(deadline) { end =>
+                        try mcp_exchange_guard(link, dir, path, auth, end)
+                    }
                     mcp_store(mut live, move client)
                     refresh = changed?
                 }

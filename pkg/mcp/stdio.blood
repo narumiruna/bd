@@ -70,7 +70,7 @@ priv fn Stdio.send(mut pipe: Stdio, body: str, request: Exchange, check: (u64) -
     }
 }
 
-priv fn Stdio.feed(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchange, chunk: [u8])
+priv fn Stdio.feed(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchange, chunk: [u8], check: (u64) -> Result<(), Error>)
     needs { std.sys.Clock } fails { Error } {
     let start: u64 = 0
     while start < chunk.len() {
@@ -82,13 +82,13 @@ priv fn Stdio.feed(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchang
         pipe.partial.clear()
         if reply is .Some(response) {
             let line = "$response\n"
-            if (pipe.child.write_some(line) ?? fail .Unavailable) != line.len() { fail .Unavailable }
+            if pipe.write_chunk(line, request.idle, check)? != line.len() { fail .Unavailable }
         }
         start = end + 1
     }
 }
 
-priv fn Stdio.read(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchange, poll: bool)
+priv fn Stdio.read(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchange, poll: bool, check: (u64) -> Result<(), Error>)
     needs { std.sys.Clock } fails { Error } {
     let chunk = std.bytes.Bytes.new()
     loop {
@@ -103,7 +103,7 @@ priv fn Stdio.read(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchang
         }
         if n == 0 { fail .Unavailable }
         if !poll { let _ = remaining(request.idle)? }
-        pipe.feed(mut protocol, mut request, chunk.view_of())?
+        pipe.feed(mut protocol, mut request, chunk.view_of(), check)?
         if !request.reply.is_empty() || (!poll && request.id == 0 && pipe.partial.is_empty()) { return }
         chunk.clear()
     }
@@ -112,19 +112,19 @@ priv fn Stdio.read(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchang
 priv fn stdio_exchange(mut pipe: Stdio, mut protocol: Protocol, mut request: Exchange, body: str, check: (u64) -> Result<(), Error>)
     needs { std.sys.Clock } fails { Error } {
     if request.method.is_empty() {
-        pipe.read(mut protocol, mut request, true)?
+        pipe.read(mut protocol, mut request, true, check)?
         return
     }
     if !pipe.partial.is_empty() {
         let pending = Exchange { idle: request.idle }
-        pipe.read(mut protocol, mut pending, false)?
+        pipe.read(mut protocol, mut pending, false, check)?
     }
     if protocol.changed && request.method == "tools/call" { fail .Unavailable }
     pipe.send(body, request, check)?
     if request.id == 0 || request.method == "subscriptions/listen" { return }
-    pipe.read(mut protocol, mut request, false) catch {
+    pipe.read(mut protocol, mut request, false, check) catch {
         e => {
-            if request.method != "initialize" && request.reply.is_empty() { pipe.cancel(request.id) }
+            if request.method != "initialize" && request.reply.is_empty() && check(request.deadline).is_ok() { pipe.cancel(request.id) }
             if request.method == "tools/call" { fail .UnknownOutcome }
             if request.method == "server/discover" && e == .Timeout && pipe.partial.is_empty() {
                 protocol.cancelled_probe = request.id

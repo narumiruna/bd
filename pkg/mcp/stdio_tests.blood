@@ -8,7 +8,7 @@ die unless @ARGV == 1 && $ARGV[0] eq 'literal $HOME; *';
 die if exists $ENV{HOME} || exists $ENV{PATH};
 my $mode = $ENV{MCP_MODE} or die;
 my ($id, $token, $listen, $ready, $pages, $calls) = (0, 0, 0, 0, 0, 0);
-my $legacy = $mode eq 'legacy' || $mode eq 'silent';
+my $legacy = $mode eq 'legacy' || $mode eq 'silent' || $mode eq 'idle';
 sub record {
     return unless $ENV{MCP_LOG};
     open my $log, '>>', $ENV{MCP_LOG} or die;
@@ -107,8 +107,14 @@ while (my $line = <STDIN>) {
             next;
         }
         if ($legacy) {
+            if ($mode eq 'idle') {
+                reply({tools=>[tool('search')]});
+                until (-e "$ENV{MCP_LOG}.release") { select undef, undef, undef, 0.001 }
+            }
             print qq({"jsonrpc":"2.0","method":"ping","id":"peer"}\n);
-            my $ping = decode_json(scalar <STDIN>);
+            my $response = <STDIN> // last;
+            record('response') unless $mode eq 'silent';
+            my $ping = decode_json($response);
             die unless $ping->{id} eq 'peer' && ref($ping->{result}) eq 'HASH';
         }
         reply({tools=>[tool('search')]});
@@ -146,8 +152,9 @@ priv fn stdio_deadline() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() + 5_000_000_000
 }
 
-priv fn stdio_wait_changed(mut client: Client, deadline: u64) needs { std.sys.Clock, std.sys.Process } fails { Error } {
-    while !client.poll()? {
+priv fn stdio_wait_changed(mut client: Client, deadline: u64, check: (u64) -> Result<(), Error>)
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    while !client.poll_checked(deadline, check)? {
         let _ = remaining(deadline)?
         std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
     }
@@ -173,6 +180,39 @@ test "MCP stdio assembles split UTF-8, drains notifications, paginates and prese
     }
 }
 
+test "MCP stdio checks approval before answering legacy server requests" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        let path = temp.join("events")?
+        let deadline = stdio_deadline()
+        let client = connect(stdio_config("legacy", path), deadline)?
+        let sent = false
+        let result = try client.list_tools_checked(deadline) { _ =>
+            if sent { .Err(.InvalidConfig) } else { sent = true; .Ok(()) }
+        }
+        client.abort()
+        assert result is .Err(.InvalidConfig)
+        assert std.sys.Fs.read_text(path)? == "start\nserver/discover\ninitialize\nready\ntools/list\nstop\n"
+    }
+}
+
+test "MCP idle polling cannot answer a legacy ping after approval is revoked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        let path = temp.join("events")?
+        let deadline = stdio_deadline()
+        let client = connect(stdio_config("idle", path), deadline)?
+        assert (try client.list_tools(deadline)).is_ok()
+        assert (try std.sys.write_text("$path.release", "")).is_ok()
+        let result = try stdio_wait_changed(mut client, deadline) { _ => .Err(.InvalidConfig) }
+        client.abort()
+        assert result is .Err(.InvalidConfig)
+        assert std.sys.Fs.read_text(path)? == "start\nserver/discover\ninitialize\nready\ntools/list\nstop\n"
+    }
+}
+
 test "MCP stdio performs legacy fallback and invalidates a changed tools list" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live } {
         let deadline = stdio_deadline()
@@ -180,11 +220,30 @@ test "MCP stdio performs legacy fallback and invalidates a changed tools list" {
         defer client.close()
         assert client.list_tools(deadline)?.len() == 1
         assert client.call("search", "{}", deadline)?.structured_content == .Some("[1]")
-        stdio_wait_changed(mut client, deadline)?
+        stdio_wait_changed(mut client, deadline) { _ => .Ok(()) }?
         assert client.changed()
         assert (try client.call("search", "{}", deadline)) is .Err(.Unavailable)
         assert client.list_tools(deadline)?.len() == 1 && !client.changed()
         assert client.call("search", "{}", deadline)?.structured_content == .Some("[2]")
+    }
+}
+
+test "MCP stdio never sends a subscription cancellation after revocation or abort" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        for mode in ["close", "revoked", "abort"] {
+            let path = temp.join(mode)?
+            let deadline = stdio_deadline()
+            let client = connect(stdio_config("watch", path), deadline)?
+            if mode == "abort" {
+                client.abort()
+            } else {
+                client.close_checked(deadline) { _ => if mode == "close" { .Ok(()) } else { .Err(.InvalidConfig) } }
+            }
+            let cancellation = if mode == "close" { "cancel 2\n" } else { "" }
+            assert std.sys.Fs.read_text(path)? == "start\nserver/discover\nsubscriptions/listen\n${cancellation}stop\n"
+        }
     }
 }
 
@@ -200,7 +259,7 @@ test "MCP stdio refreshes an acknowledged subscription without calling removed t
         assert tools.len() == 1 && tools[0].name == "old"
         assert !client.poll()?
         std.sys.write_text("$path.release", "")?
-        stdio_wait_changed(mut client, deadline)?
+        stdio_wait_changed(mut client, deadline) { _ => .Ok(()) }?
         let refreshed = client.list_tools(deadline)?
         assert refreshed.len() == 1 && refreshed[0].name == "search"
         assert (try client.call("old", "{}", deadline)) is .Err(.Unavailable)
