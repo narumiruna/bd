@@ -4068,8 +4068,10 @@ class PackagedTerminal(Terminal):
         return body
 
     def connect(self):
-        self.expect("Ask bd to work")
-        assert (b"CodeMode unavailable:" in self.transcript[self.start_offset:]) == self.legacy
+        frame = self.chat_frame("Ask bd to work")
+        assert ("CodeMode unavailable:" in frame) == self.legacy, frame
+        assert "bd can edit files and run commands without asking." in frame, frame
+        assert "runs as you, without a sandbox." in frame and "Commands can change files outside this project." in frame, frame
         self.send("/login llama.cpp\r")
         self.expect("Local router (hidden)")
         self.send(f"http://127.0.0.1:{self.router.server_port}\r")
