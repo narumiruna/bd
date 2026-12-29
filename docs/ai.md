@@ -14,7 +14,7 @@ Package {
 
 The [provider and model inventory](ai-models.md) covers all 44 built-in providers in `@earendil-works/pi-ai` 1.12.0: 1,767 chat, 92 image and 122 classifier entries. These are counts per provider and operation, not unique IDs. The library uses a local snapshot, not account discovery. It does not need Node.js or Pi at runtime.
 
-Call `ai.providers()` to list providers or `ai.provider(id)?` for one provider. Then select the operation:
+Call `ai.providers()` to list the built-in providers or `ai.provider(id)?` for one provider. [Local llama.cpp models](#local-llamacpp-models) are separate. For the built-in catalog, select the operation:
 
 | Operation | List | Look up one ID | Send a request |
 | --- | --- | --- | --- |
@@ -24,13 +24,19 @@ Call `ai.providers()` to list providers or `ai.provider(id)?` for one provider. 
 
 The same ID can have different limits or APIs. For example, OpenAI lists `gpt-6-luna` for both chat and classification. Passing the wrong kind to an operation fails with `.UnknownModel`. Use `model.api` for the protocol. `provider.api()` describes chat only: it returns `"mixed"` for multiple APIs or `""` if there are no chat models. Requests use the catalog endpoint for the provider, operation and ID, not overrides on a returned model.
 
-If you previously matched only `.OpenAI` and `.OpenAICodex`, add cases for other `ai.Provider` variants or a fallback. Use `provider.has_chat()` to exclude classifier-only providers from a chat picker.
+Update exhaustive matches on `ai.Provider` to include `.LlamaCpp` and any other missing variants, or add a fallback. Use `provider.has_chat()` to exclude classifier-only providers such as TypeSafe from a chat picker.
 
-Check `model.images` for image input, `model.text_input` and `model.text_output` for text, and `model.efforts` for selectable reasoning levels. The list excludes levels that would send an unchanged request. For example, the Gemini 2.5 Pro default leaves its thinking budget to the provider. The catalog does not guarantee account access or tool support. A model that cannot use tools may work with `ai.complete` but not with the coding agent.
+Check `model.images` for image input and `model.text_input` and `model.text_output` for text. The catalog does not guarantee account access or tool support. A model that cannot use tools may work with `ai.complete` but not with the coding agent.
+
+**Reasoning effort.** Update exhaustive matches on `ai.Effort` for `.Off`, `.Minimal`, `.Low`, `.Medium`, `.High`, `.Xhigh` and `.Max`. Use `model.efforts`, not `model.reasoning`, to build a picker. The list omits levels that the adapter cannot distinguish. See [differences from Pi](ai-models.md#reasoning-levels).
+
+Pass `.None` for the adapter default, not `.Some(.Off)`. The latter explicitly requests no reasoning where supported. For example, Gemini 2.5 Pro leaves the default budget to the provider and does not offer `off`. `ai.respond` treats unsupported levels as unspecified. To reject them, check `model.efforts.contains(level)` before making a request. [bd's thinking defaults](bd.md#thinking-and-model-shortcuts) apply in the terminal, not in the library.
 
 ## Provider credentials
 
-Use `ai.Credential.ApiKey { key: ... }` for a literal API key or token, except for [Codex OAuth](#codex-oauth). Use the same value in the hidden field in `bd`. Do not include a `Bearer ` prefix. `provider.check_credential(credential)?` checks the format locally, not account access. The following providers need a specific format:
+`provider.auth()` describes the request credential, not the available sign-in methods. `provider.supports_account()` is true for [OpenAI Codex](#codex-oauth) and [OpenRouter](#openrouter-account-sign-in). OpenAI (`openai`) takes an API key, not a Codex login. See [account requirements and limitations](provider-login.md).
+
+Use `ai.Credential.ApiKey { key: ... }` for a literal cloud API key or manual token. In `bd`, use the hidden key field in [`/login`](bd.md#first-session). Do not include a `Bearer ` prefix. `provider.check_credential(credential)?` checks the format locally, not account access. The following providers need a specific format:
 
 | Provider | Value |
 | --- | --- |
@@ -42,7 +48,7 @@ Use `ai.Credential.ApiKey { key: ... }` for a literal API key or token, except f
 | `google-ai-ultra` | OAuth access token from an authorized client |
 | `google-vertex` | Vertex AI express mode API key |
 
-The library does not load credentials from the environment, AWS profiles or Google Application Default Credentials. Only Codex has a built-in sign-in and refresh flow. Replace other expiring tokens yourself.
+The library does not load credentials from the environment, AWS profiles, Google Application Default Credentials or Pi. Only Codex supports refresh. Replace manual tokens yourself.
 
 ## OpenAI API key
 
@@ -59,7 +65,7 @@ pub fn ask_openai(key: str, prompt: str) -> ai.Completion
 
 ## Codex OAuth
 
-Call `let login = ai.begin_login()?` with `std.sys.Random`. Open `login.url` in the user's browser. Your application must collect the full redirect URL at `http://localhost:1455/auth/callback` and pass it to `ai.finish_login(login, callback)?`. The library does not start a listener. Keep the returned credential for ChatGPT Codex requests.
+Call `let login = ai.Provider.OpenAICodex.begin_login()?` with `std.sys.Random`. The existing `ai.begin_login()` is a Codex shortcut. Open `login.url` in the user's browser. Your application must collect the full redirect URL at `http://localhost:1455/auth/callback` and pass it to `ai.finish_login(login, callback)?`. The library does not start a listener. Keep the returned credential for ChatGPT Codex requests.
 
 The library identifies itself as `bd` in the `originator` query parameter during sign-in and in the `originator` header on Codex requests. OpenAI API key requests do not include this header.
 
@@ -71,7 +77,28 @@ pub fn ask_codex(credential: ai.Credential, prompt: str) -> ai.Completion
 }
 ```
 
-Both examples return `.text` and optional `.usage` after the response completes. Pass messages in conversation order, including earlier `.Assistant` replies. Codex sends `Follow the instructions in the conversation.` as its top-level instruction and keeps `.Developer` messages in order. Except for buffered OpenAI requests, chat uses server-sent events or the Bedrock binary event stream internally. Model requests have a 600-second curl timeout and an 8 MiB limit each for the curl input and response body. The library does not follow redirects, retry, switch providers, or refresh automatically.
+## OpenRouter account sign-in
+
+Call `let login = ai.Provider.OpenRouter.begin_login()?` with `std.sys.Random`. Open `login.url` in the browser. Pass the full redirect URL at `http://localhost:1455/openrouter/callback` to `ai.finish_login(login, callback)?` with `std.sys.Process` and `std.sys.Clock`. This returns an `.ApiKey` for OpenRouter, not a refreshable `.OAuth` credential. If the key expires or is revoked, sign in again or replace it with a manual OpenRouter key.
+
+**Protect credentials.** Store one record per provider. `ai.encode_credential` and `ai.decode_credential` handle one plaintext JSON record, not a file. Codex `expires` is Unix time in milliseconds. When `credential.expired()` is true, call `ai.Provider.OpenAICodex.refresh(credential)?` (or `ai.refresh(credential)?`) once and securely replace the record, including the rotated refresh token. A different account ID fails validation. Do not retry a possibly spent refresh token. Keep credentials, login state and callback URLs out of logs, scripts, worker messages and snapshots.
+
+## Local llama.cpp models
+
+Use a trusted loopback router. `ai.provider("llama.cpp")?` returns `.LlamaCpp`, but `provider.models()` is empty. Query the router instead:
+
+```blood
+let credential = ai.llama_credential("http://127.0.0.1:9931", "")?
+let catalog = ai.llama_list(credential)?
+```
+
+The second argument to `ai.llama_credential` is an optional router key, never a cloud credential. `catalog.entries` includes load and download states. Use `catalog.models` for chat: it includes loaded and sleeping models and, with router autoload, unloaded models. Prefer these models to `ai.llama_model(id)?`, which cannot discover current availability, image support or context size. Use the router credential with the usual chat functions.
+
+The [router functions](../pkg/ai/llama_router.blood) take `std.sys.Process`. `ai.llama_load`, `ai.llama_unload` and `ai.llama_cancel` act on a specific ID. `ai.llama_search(query)?` and `ai.llama_details(repo)?` contact **Hugging Face** without router credentials. Confirm the repository, quantization, size and permissions before calling `ai.llama_download(credential, id)?` with `owner/repo:quantization`. See [local router setup](bd.md#local-models-with-llamacpp).
+
+## Chat responses
+
+The OpenAI and Codex examples return `.text` and optional `.usage` after the response completes. Pass messages in conversation order, including earlier `.Assistant` replies. Codex sends `Follow the instructions in the conversation.` as its top-level instruction and keeps `.Developer` messages in order. Except for buffered OpenAI requests, chat uses server-sent events or the Bedrock binary event stream internally. Model requests have a 600-second curl timeout and an 8 MiB limit each for the curl input and response body. The library does not follow redirects, retry, switch providers, or refresh automatically.
 
 For a vision-capable model, attach one or more images to a user message in `ai.complete` or `ai.respond`. Supply encoded file bytes (`Vec<u8>`) in PNG, JPEG, WebP or non-animated GIF format. The library sends text first (omit it with `content: ""`), then images in order using the provider's base64 format. The 8 MiB request limit includes that encoding and all conversation history. File paths in text are not read automatically.
 
@@ -83,7 +110,13 @@ let message = ai.Message {
 }
 ```
 
-**Protect credentials in your application.** Keep a separate record per provider. `ai.encode_credential` and `ai.decode_credential` handle one plaintext JSON record, not a file. OAuth `expires` is Unix time in milliseconds. When `credential.expired()` is true, call `ai.refresh(credential)?` and securely replace the old record with the returned one before the next request. Keep credentials, login state and callback URLs out of logs, scripts, worker messages and snapshots.
+### Usage and cost estimates
+
+`Completion.response_model` is `.Reported(id)` for a valid model ID, `.Omitted` when the provider omits it, or `.Unknown` when bd rejects it. For Responses and Google Interactions streams, the terminal event takes priority. If it omits the ID, bd keeps the earlier response metadata. Use the requested model as a fallback only for `.Omitted`. Do not assign a price to `.Unknown`.
+
+Gemini, Completions and Mistral usage is preliminary if the stream produces more output. bd waits for updated counts before estimating a cost. Empty final text fragments do not invalidate earlier counts. Anthropic output counts at message start are preliminary. Without an output count in the final message delta, usage is unknown. `Usage.input_tokens` includes cache reads and writes. Do not add `input_tokens_details.cached_tokens` or `cache_write_tokens` to it again. Both cache counts are optional: `.None` means not reported, and `.Some(0)` means a reported zero. `cache_write_tokens` is an `Option<u32>` per request. bd sums these counts as `u64` across requests.
+
+Call `ai.estimate_cost(provider.id(), model_id, usage)` **per completed chat request**. It returns an optional USD estimate using the [snapshot rates](development.md#update-the-ai-model-catalog), including applicable input tiers and reported cache counts. Missing cache details are treated as zero cache tokens. Unknown models, missing rates for billed tokens or inconsistent totals can return `.None`. Do not treat this as zero cost. [Session estimates](bd.md#session-usage) are not invoices.
 
 ## Generate images
 

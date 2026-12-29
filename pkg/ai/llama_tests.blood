@@ -1,0 +1,177 @@
+namespace ai
+
+test "llama.cpp credentials pin the endpoint to a canonical loopback origin" {
+    let local = provider("llama.cpp")?
+    assert local == .LlamaCpp && local.has_chat() && local.models().is_empty()
+    assert !providers().contains(local) && local.api() == "openai-completions"
+    let anonymous = llama_credential("", "")?
+    assert llama_server(anonymous)? == "http://127.0.0.1:9931"
+    assert llama_router(anonymous, "/models")?.headers.is_empty()
+    let auth = llama_credential("http://localhost:8080/v1/", "LOCAL-KEY")?
+    assert llama_server(auth)? == "http://127.0.0.1:8080"
+    assert decode_credential(encode_credential(auth)?)? == auth
+    local.check_credential(auth)?
+    assert llama_server(llama_credential("https://[::1]:9931/", "")?)? == "https://[::1]:9931"
+    assert (try llama_credential("", "A\r\nB")) is .Err(.InvalidCredential)
+    for url in [
+        "http://example.invalid", "https://127.0.0.1.example.invalid", "http://0.0.0.0", "http://[::]",
+        "http://localhost@remote.invalid", "http://127.0.0.1:8123@remote.invalid", "file:///tmp/x",
+        "http://localhost:0", "http://localhost:65536", "http://localhost:abc", "http://localhost:123/extra",
+        "http://localhost#foo", "http://localhost?key=TOKEN", "http://127.0.0.1\\@remote.invalid"
+    ] {
+        assert (try llama_credential(url, "")) is .Err(.InvalidCredential)
+        assert (try llama_server(.ApiKey { key: "llama.cpp:$url|SECRET" })) is .Err(.InvalidCredential)
+    }
+    let req = llama_router(auth, "/models")?
+    let cmd = request_command(req)?
+    assert cmd.args.contains("=http") && !cmd.args.contains("=https") && cmd.env is .Some(_)
+    assert !cmd.args.contains("--location") && !cmd.args.contains("-L")
+    for arg in cmd.args { assert !arg.contains("LOCAL-KEY") }
+    assert !curl_config(req).contains("data-raw") && curl_config(req).contains("Bearer LOCAL-KEY")
+    req.url = "http://remote.invalid/models"
+    assert (try request_command(req)) is .Err(.InvalidCredential)
+    req.local = false
+    assert request_command(req)?.args.contains("=https")
+}
+
+test "llama.cpp chat uses completions with a local key only and rejects endpoint overrides" {
+    let auth = llama_credential("http://localhost:8000", "LOCAL-KEY")?
+    let model = provider("llama.cpp")?.model("owner/repo:Q4_K_M")?
+    assert model.base_url.is_empty() && !model.images && model.kind == .Chat
+    assert (try llama_model("name\nheader")) is .Err(.UnknownModel)
+    let input = [Item.Message(Message { role: .User, content: "hello" })]
+    let chunk = sse(r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#)
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("${chunk}data: [DONE]\n\n")) } {
+        let cloud = provider("openai")?.model("gpt-4.1")?
+        assert (try respond_with(cloud, auth, input, [])) is .Err(.WrongCredential)
+        assert (try respond_with(model, key(), input, [])) is .Err(.WrongCredential)
+        assert (try respond_with(model, oauth(), input, [])) is .Err(.WrongCredential)
+        let forged = model.clone()
+        forged.base_url = "https://remote.invalid"
+        assert (try respond_with(forged, auth, input, [])) is .Err(.UnknownModel)
+        assert Probe.requests().is_empty()
+        assert respond_with(model, auth, input, [])?.text == "hi"
+        let log = Probe.requests()
+        assert log.len() == 1 && !log[0].get && log[0].local
+        assert log[0].url == "http://127.0.0.1:8000/v1/chat/completions"
+        assert log[0].headers.contains("Authorization: Bearer LOCAL-KEY") && log[0].headers.contains("Accept: text/event-stream")
+        assert !log[0].body.contains("LOCAL-KEY") && !log[0].body.contains("127.0.0.1")
+        assert document(log[0].body)?.field("model")?.as_str()? == model.id
+        assert document(log[0].body)?.field("stream")?.as_bool()?
+    }
+}
+
+priv const LLAMA_FIXTURE: str = """
+    {"models_autoload":true,"data":[
+      {"id":"download","status":{"value":"downloading","progress":{"part1":{"done":1,"total":3},"part2":{"done":4,"total":7}}}},
+      {"id":"a","source":"models_dir","status":{"value":"unloaded"},"context_length":32000},
+      {"id":"z","source":"cache","status":{"value":"sleeping","args":["-c","4096"]}},
+      {"id":"b","source":"preset","status":{"value":"loaded"},"meta":{"n_ctx":8192},"architecture":{"input_modalities":["text","image"]},"base_url":"https://remote.invalid"},
+      {"id":"bad","status":{"value":"unloaded","failed":true}},
+      {"id":"classifier","status":{"value":"loaded"},"architecture":{"output_modalities":["decisions"]}},
+      {"id":"renderer","status":{"value":"loaded"},"architecture":{"output_modalities":["image"]}}
+    ]}
+    """
+
+test "llama.cpp discovery reads current router state without loading or waking models" {
+    let auth = llama_credential("", "")?
+    provide { Endpoint(.Ok(LLAMA_FIXTURE.clone())) } {
+        let catalog = llama_list_with(auth, true)?
+        let log = Probe.requests()
+        assert log.len() == 2 && log[0].url == "$LLAMA_DEFAULT/models?reload=1" && log[1].url == "$LLAMA_DEFAULT/props"
+        for req in log { assert req.get && req.local && req.body.is_empty() && req.headers.is_empty() }
+        assert catalog.autoload && catalog.entries.len() == 7 && catalog.models.len() == 3
+        assert catalog.models[0] == llama_model("b", 8192, true)?
+        assert catalog.models[1] == llama_model("z", 4096)?
+        assert catalog.models[2] == llama_model("a", 32000)?
+        let downloading = false
+        for entry in catalog.entries {
+            if entry.id == "download" {
+                downloading = true
+                assert entry.status == "downloading" && entry.done == 5 && entry.total == 10
+            }
+        }
+        assert downloading
+    }
+    let manual = llama_catalog(LLAMA_FIXTURE, false)?
+    assert manual.models.len() == 2 && manual.models[1].id == "z"
+}
+
+test "llama.cpp failures never replay an action or publish partial catalog data" {
+    let auth = llama_credential("", "")?
+    provide { Endpoint(.Err(.TransportFailed)) } {
+        assert (try llama_action(auth, "/models/load", "target")) is .Err(.TransportFailed)
+        assert (try llama_list_with(auth, false)) is .Err(.TransportFailed)
+        let log = Probe.requests()
+        assert log.len() == 2 && !log[0].get && log[1].get && log[1].url == "$LLAMA_DEFAULT/models"
+    }
+    for invalid in [
+        r#"{"data":[{"id":"single"}]}"#,
+        r#"{"data":[{"id":"a","status":{"value":"loaded"}},{"id":"a","status":{"value":"unloaded"}}]}"#,
+        r#"{"data":[{"id":"name\nheader","status":{"value":"loaded"}}]}"#,
+        r#"{"data":[{"id":"download","status":{"value":"downloading","progress":{"file":{"done":20,"total":5}}}}]}"#
+    ] {
+        provide { Endpoint(.Ok(invalid.clone())) } {
+            assert (try llama_list_with(auth, false)) is .Err(.InvalidResponse)
+        }
+    }
+    provide { Endpoint(.Ok(r#"{"error":{"message":"PRIVATE"}}"#)) } {
+        assert (try llama_action(auth, "/models", "owner/repo:Q4_K_M")) is .Err(.ResponseFailed)
+    }
+}
+
+test "llama.cpp load download and cancellation only affect the requested target" {
+    let auth = llama_credential("", "LOCAL-KEY")?
+    let target = "owner/repo:Q4_K_M"
+    provide { Endpoint(.Ok("{}")) } {
+        for invalid in ["*", "owner/../repo", "owner/repo:Q4_K_M?x", "owner/repo:BAD", "http://remote.invalid"] {
+            assert (try llama_action(auth, "/models", invalid)) is .Err(.UnknownModel)
+        }
+        assert (try llama_action(key(), "/models/load", target)) is .Err(.WrongCredential)
+        let paths = ["/models", "/models/load", "/models/unload"]
+        for path in paths { llama_action(auth, path, target)? }
+        let log = Probe.requests()
+        assert log.len() == paths.len()
+        for i in 0..paths.len() {
+            assert log[i].url == "$LLAMA_DEFAULT${paths[i]}" && !log[i].get && log[i].local
+            assert log[i].headers.contains("Authorization: Bearer LOCAL-KEY")
+            assert log[i].body == r#"{"model":"owner/repo:Q4_K_M"}"#
+        }
+    }
+}
+
+test "llama.cpp public Hugging Face search and quantization details are isolated from local authentication" {
+    provide { Endpoint(.Ok(r#"[{"id":"owner/repo","downloads":17},{"id":"owner/../other"}]"#)) } {
+        assert (try llama_details_with("owner/../other")) is .Err(.UnknownModel)
+        let repos = llama_search_with("q&x")?
+        assert repos.len() == 1 && repos[0].id == "owner/repo" && repos[0].downloads == 17
+        let log = Probe.requests()
+        assert log.len() == 1 && log[0].get && !log[0].local && log[0].headers.is_empty()
+        assert log[0].url == "https://huggingface.co/api/models?search=q%26x&filter=gguf&sort=downloads&direction=-1&limit=20"
+        assert request_command(log[0])?.args.contains("=https")
+    }
+    provide { Endpoint(.Ok(r#"{"id":"owner/repo","gated":"auto"}"#)) } {
+        let restricted = llama_details_with("owner/repo")?
+        assert restricted.gated && restricted.quants.is_empty()
+    }
+    let raw = """
+        {"id":"owner/repo","gated":"manual","siblings":[
+          {"rfilename":"sub/name-Q4_K_M-00001-of-00002.gguf","size":23},
+          {"rfilename":"sub/name-Q4_K_M-00002-of-00002.gguf","size":19},
+          {"rfilename":"mmproj-f16.gguf","size":12},
+          {"rfilename":"name-UD-IQ2_XXS.gguf","size":11},
+          {"rfilename":"name.mxfp4.GGUF"},
+          {"rfilename":"README.md"}
+        ]}
+        """
+    provide { Endpoint(.Ok(raw)) } {
+        let details = llama_details_with("owner/repo")?
+        assert details.gated && details.quants.len() == 3
+        assert details.quants[0].name == "Q4_K_M" && details.quants[0].size == 42
+        assert details.quants[1].name == "UD-IQ2_XXS" && details.quants[1].size == 11
+        assert details.quants[2].name == "MXFP4" && details.quants[2].size == 0
+        let log = Probe.requests()
+        assert log.len() == 1 && log[0].headers.is_empty() && log[0].get && !log[0].local
+        assert log[0].url == "https://huggingface.co/api/models/owner/repo?blobs=true"
+    }
+}

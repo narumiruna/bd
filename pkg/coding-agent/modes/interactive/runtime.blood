@@ -42,7 +42,7 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
             if busy { let _ = tick(mut app) }
             render(mut app, terminal)?
             // Input collected before a resize referred to the previous page.
-            if (app.chat.screen is .TrustSkills || confirming(app.chat.screen)) && events.contains(.Enter) { return .None }
+            if (app.chat.screen is .TrustSkills || confirming(app.chat.screen) || llama_confirming(app)) && events.contains(.Enter) { return .None }
         } else if busy && !events.is_empty() {
             let _ = tick(mut app)
         } else if busy && rows >= 3 && cols > 1 && app.chat.turn_start.is_some() {
@@ -58,7 +58,7 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
     check_config(app)?
     for physical in keys {
         let key = bound_key(app, physical)
-        if key is .Shortcut(_) { continue }
+        if key is .Shortcut("") { continue }
         // Stop the worker first so that it can snapshot completed operations.
         if app.chat.flight.is_some() && stops_work(app, key) { return .Some(move key) }
         if key is .External && app.chat.screen is .Chat {
@@ -72,19 +72,25 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
             render(mut app, terminal)?
             return .None
         }
-        let was_confirming = confirming(app.chat.screen)
+        let was_confirming = confirming(app.chat.screen) || llama_confirming(app)
         let previous = app.chat.screen
-        let hidden = previous is .ApiKey || previous is .Callback
+        let auth_command = submits_account_command(app, key)
+        let provider = app.settings.provider.clone()
+        let binding = app.binding
         chat_key(mut app, pins, key)
         // Render any new trust choices before accepting another key.
         if app.lifecycle is .Reload { .. } { return .None }
         save_session(mut app)
         // Consent must come in a separate read after the command was displayed.
-        if was_confirming != confirming(app.chat.screen) {
+        if was_confirming != (confirming(app.chat.screen) || llama_confirming(app)) {
             render(mut app, terminal)?
             return .None
         }
-        if app.lifecycle is .Quit || app.chat.job.is_some() || (hidden && app.chat.screen != previous) { return .None }
+        let auth_boundary = auth_command || (app.chat.screen != previous && (account_screen(previous) || account_screen(app.chat.screen)))
+        if auth_boundary { terminal.discard_partial_paste() }
+        if app.lifecycle is .Quit || app.chat.job.is_some() { return .None }
+        if auth_boundary || app.settings.provider != provider || app.binding != binding { break }
+        if app.chat.screen != previous && (previous is .Tree | .Fork | .Resumes | .Models || app.chat.screen is .Tree | .Fork | .Resumes | .Models) { break }
     }
     if busy { render(mut app, terminal)? }
     .None
@@ -238,8 +244,10 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
             redraw = !busy
             if input(mut app, mut pins, mut terminal, mut scan, busy)? is .Some(key) {
                 let lane = app.chat.lane
+                let provider_job = key is .Interrupt && modal_job(app.chat)
                 let _ = poll_job(mut app, slots[lane], true)?
-                on_key(mut app, key)
+                if provider_job { cancel_provider_job(mut app) }
+                else { on_key(mut app, key) }
                 save_session(mut app)
                 redraw = true
             }
@@ -420,7 +428,7 @@ Examples:
             1
         }
         StorageError.InvalidSettings => {
-            std.sys.Stdio.eprintln("Invalid ~/.bd/settings.json. Check the provider and model. If set, approval must be 'yolo' or 'auto' and debug must be true or false. compaction_threshold must be an integer from 0 to 100. Optional thinking levels: low, medium, high, xhigh.")
+            std.sys.Stdio.eprintln("Invalid ~/.bd/settings.json. Check the provider and model. If set, approval must be 'yolo' or 'auto' and debug must be true or false. compaction_threshold must be an integer from 0 to 100. Optional thinking levels: off, minimal, low, medium, high, xhigh, max.")
             std.sys.Stdio.eprintln("If set, markdown.mermaid must be 'streaming', 'final' or 'off' and markdown.latex must be true or false.")
             1
         }

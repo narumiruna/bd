@@ -66,7 +66,6 @@ priv fn chat_title(move entry: SessionEntry) -> str fails { StorageError } {
 }
 
 priv fn has_saved_chat(app: App) -> bool needs { std.sys.Fs } {
-    if app.binding.is_none() { return false }
     let chats = saved_chats(app, true) ?? return false
     !chats.is_empty()
 }
@@ -193,7 +192,6 @@ priv fn resume_key(mut app: App, key: tui.Key) -> bool needs { std.sys.Fs } {
 }
 
 priv fn resume_menu(mut app: App) needs { std.sys.Fs } {
-    if app.binding.is_none() { line(mut app, "  ! ", "Use /login to sign in first."); return }
     let chats = saved_chats(app) catch {
         e => return line(mut app, "  ! ", "Cannot list saved conversations. ${storage_message(e)}")
     }
@@ -210,7 +208,6 @@ priv fn resume_message(e: StorageError) -> str {
 }
 
 priv fn resume_by_id(mut app: App, id: str) needs { std.sys.Fs } fails { StorageError } {
-    if app.binding.is_none() { fail .LoginRequired }
     let chat = chat_by_id(app, id)?
     restore_chat(mut app, chat)?
     app.chat.startup_notices = true
@@ -227,7 +224,8 @@ priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
     }
     refresh_project_location(mut app)
     if !chat.cwd.is_empty() && chat.cwd != app.cwd {
-        app.chat.notice = "Resumed · Working directory unchanged"
+        let target = if app.binding.is_some() { destination(app) } else { "Use /model or /login" }
+        app.chat.notice = "$target  ·  Resumed · Working directory unchanged"
     }
 }
 
@@ -297,14 +295,14 @@ priv fn install_chat(mut app: App, move playback: Playback, move journal: Journa
     journal.generation = session.generation()
     journal.attachments = move recovery.attachments
     journal.received = move recovery.received
+    journal.usage = move recovery.usage
+    journal.legacy = recovery.choice.is_none()
     app.chat.journal = move journal
     app.chat.tab_turn = TabTurn {}
-    // Changing journals is not a new prompt. Respect both an existing stop
-    // on this tab and a restored instruction to wait for the user.
-    if session.history[session.history.len() - 1] is .Message(m) && m.role == .Developer && m.content == agent.STOP_NOTICE {
-        app.chat.paused = true
-    }
+    if session.history.len() > 1 { app.chat.paused = true }
     app.chat.session = move session
+    if move recovery.choice is .Some(choice) { restore_choice(mut app, choice) }
+    app.chat.journal.choice = .Some(current_choice(app))
     if !app.peers.is_empty() { app.resume_hint = has_saved_chat(app) }
     update_percent(mut app)
 }

@@ -19,9 +19,13 @@ pub struct Message {
     pub images: Vec<Image> = []
 }
 
+@derive(Eq)
+pub enum ResponseModel { Omitted, Unknown, Reported(str) }
+
 pub struct Completion {
     pub text: str
     pub usage: Option<Usage>
+    pub response_model: ResponseModel = .Omitted
     pub calls: Vec<Call> = []
     pub history_trimmed: bool = false
 }
@@ -38,18 +42,50 @@ pub struct Usage {
 @derive(Copy, std.Json, Eq, Show)
 pub struct InputDetails {
     pub cached_tokens: Option<u64>
+    @std.Json(omit_empty)
+    pub cache_write_tokens: Option<u32> = .None
+}
+
+priv fn cache_writes(doc: std.json.Cursor, field: str) -> Option<u32> fails { std.json.Bad } {
+    let .Some(n) = doc.opt_field(field)? else { return .None }
+    .Some(n.decode<u32>()?)
+}
+
+priv fn capture_model(mut s: Stream, doc: std.json.Cursor, key: str = "model") {
+    let reported = read_reported_model(doc, key)
+    if !(reported is .Omitted) { s.response_model = move reported }
 }
 
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "lowercase")
-pub enum Effort { Low, Medium, High, Xhigh }
+pub enum Effort { Off, Minimal, Low, Medium, High, Xhigh, Max }
+
+priv fn effort_name(level: Effort) -> str {
+    match level {
+        .Off => "off"
+        .Minimal => "minimal"
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        .Xhigh => "xhigh"
+        .Max => "max"
+    }
+}
 
 /// Controls whether a request offers single, parallel or no tool calls.
 @derive(Copy, Eq)
 pub enum ToolMode { Single, Parallel, Disabled }
 
-@derive(Copy, std.Json)
-priv struct Reasoning { effort: Effort }
+@derive(std.Json)
+priv struct Reasoning { effort: str }
+
+priv fn mapped_reasoning(compat: std.json.Cursor, level: Effort) -> Reasoning fails { std.json.Bad } {
+    let key = effort_name(level)
+    if compat.opt_field("thinkingLevelMap")? is .Some(levels) && levels.opt_str(key)? is .Some(value) {
+        return Reasoning { effort: move value }
+    }
+    Reasoning { effort: if level == .Off { "none" } else { key } }
+}
 
 @derive(std.Json)
 priv struct Body {
@@ -212,7 +248,7 @@ priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, e
     let body = Body { model: model.id.clone(), input: [], stream: stream || model.provider != .OpenAI }
     let compat = std.json.Cursor.new(model.compat)
     if supported is .Some(level) && (compat.bool_or("supportsReasoningEffort", true) ?? fail .UnknownModel) {
-        body.reasoning = .Some(Reasoning { effort: level })
+        body.reasoning = .Some(mapped_reasoning(compat, level) ?? fail .UnknownModel)
     }
     if model.provider is .OpenAICodex {
         // Keep developer messages in their original positions in the conversation.
@@ -326,7 +362,8 @@ pub fn respond_stream_with_diagnostics(model: Model, credential: Credential, inp
         e => fail stream_failure(e, .History)
     }
     let config = checked_config(req) catch { e => fail StreamDiagnostic { error: e } }
-    let result = stream_chat(curl_command(req.timeout_s), config, req.api, previous, preview)?
+    let command = request_command(req) catch { e => fail StreamDiagnostic { error: e } }
+    let result = stream_chat(command, config, req.api, previous, preview)?
     if !responses_api(req.api) && mode == .Single && result.calls.len() > 1 { fail stream_failure(.InvalidResponse, .ToolCall) }
     checked_reply(move result, previous, trimmed, mode) catch { e => fail stream_failure(e, .ReusedCall) }
 }

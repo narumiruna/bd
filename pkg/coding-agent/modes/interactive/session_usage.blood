@@ -1,0 +1,65 @@
+namespace coding_agent
+
+priv fn record_usage(mut app: App, response: ai.Completion, summary: bool) {
+    let choice = journal_choice(app)
+    let model = match response.response_model {
+        .Omitted => choice.model.clone()
+        .Reported(id) if id == choice.model => id.clone()
+        .Reported(id) => {
+            if (try ai.provider(choice.provider)) is .Ok(provider) && !(provider is .LlamaCpp) && (try provider.model(id)).is_ok() { id.clone() } else { "" }
+        }
+        .Unknown => ""
+    }
+    let meter = Meter { provider: choice.provider.clone(), model, usage: response.usage }
+    add_usage(mut app.chat.journal.usage, meter, summary)
+    if app.chat.journal.failed { return }
+    if summary { app.chat.journal.summary = .Some(move meter) }
+    else { app.chat.journal.meters.insert(app.chat.session.history.len(), move meter) }
+}
+
+priv fn estimate_label(cost: Option<f64>) -> str {
+    let .Some(usd) = cost else { return "cost unknown" }
+    if usd < 0.0 || usd > 1_000_000_000_000.0 { return "cost unknown" }
+    let micros = (usd * 1_000_000.0 + 0.5).to_u64()
+    let decimals = "${1_000_000 + micros % 1_000_000}"
+    "estimated USD ${micros / 1_000_000}.${decimals[1..]}"
+}
+
+priv fn usage_label(name: str, row: UsageTotals) -> str {
+    let requests = if row.requests == 1 { "1 request" } else { "${row.requests} requests" }
+    let text = "$name · $requests"
+    if row.summaries == 1 { text.push(" (1 summary)") }
+    else if row.summaries > 1 { text.push(" (${row.summaries} summaries)") }
+    if row.missing == row.requests { text.push(" · tokens unknown") }
+    else {
+        text.push(" · ${row.input} input · ${row.output} output")
+        if row.cache_reports == 0 { text.push(" · cache unknown") }
+        else {
+            text.push(" · ${row.cached} cached")
+            if row.cache_reports < row.requests { text.push(" (partial)") }
+        }
+        if row.write_reports > 0 {
+            text.push(" · ${row.writes} cache writes")
+            if row.write_reports < row.requests { text.push(" (partial)") }
+        }
+        text.push(" · ${row.tokens} tokens")
+        if row.missing > 0 { text.push(" (${row.missing} unknown)") }
+    }
+    text.push(" · ${estimate_label(row.cost)}")
+    move text
+}
+
+priv fn session_info(mut app: App) {
+    let ledger: view SessionUsage = app.chat.journal.usage
+    let id = app.chat.journal.name.strip_suffix(".jsonl") ?? "in memory"
+    let text = "Session Info · $id\n"
+    if ledger.total.requests == 0 { text.push("No recorded requests · tokens unknown · cost unknown") }
+    else {
+        for key in ledger.by_model.keys_view() {
+            let row = ledger.by_model.get_view(key) ?? continue
+            text.push("${usage_label(key, row)}\n")
+        }
+        text.push(usage_label("Total", ledger.total))
+    }
+    line(mut app, "  bd  ", text)
+}

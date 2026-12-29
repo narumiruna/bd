@@ -51,14 +51,17 @@ test "Mistral preserves indentation and line endings in tool results" {
 
 test "Mistral maps reasoning to each model's supported effort and respects disabled and single tools" {
     let small = provider("mistral")?.model("mistral-small-latest")?
-    let disabled = mistral_body(small, [], functions(), .None, .Disabled)?
+    let plain = mistral_body(small, [], [], .None, .Single)?
+    assert document(plain)?.opt_field("reasoning_effort")?.is_none()
+    let disabled = mistral_body(small, [], functions(), .Some(.Off), .Disabled)?
     assert document(disabled)?.str_or("tool_choice", "")? == "none"
     assert document(disabled)?.str_or("reasoning_effort", "")? == "none"
     let single = mistral_body(small, [], functions(), .Some(.Low), .Single)?
     assert !document(single)?.field("parallel_tool_calls")?.as_bool()?
     assert document(single)?.str_or("reasoning_effort", "")? == "high"
     let nano = provider("mistral")?.model("mistral-5-nano")?
-    let max = mistral_body(nano, [], [], .Some(.Xhigh), .Single)?
+    let max = mistral_body(nano, [], [], .Some(.Max), .Single)?
+    assert max == mistral_body(nano, [], [], .Some(.Xhigh), .Single)?
     assert document(max)?.str_or("reasoning_effort", "")? == "max"
 }
 
@@ -82,12 +85,57 @@ test "Mistral joins parallel calls, hides thinking and records prompt cache usag
     assert usage.input_tokens_details == .Some(InputDetails { cached_tokens: .Some(3) })
 }
 
+test "Mistral preserves inconsistent cache counts so pricing can reject them" {
+    let s = Stream {}
+    mistral_feed(mut s, r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"num_cached_tokens":4}}"#)?
+    let result = s.result ?? fail Error.InvalidResponse
+    let usage = result.usage ?? fail Error.InvalidResponse
+    assert usage.input_tokens_details == .Some(InputDetails { cached_tokens: .Some(4) })
+    assert estimate_cost("mistral", "mistral-small-latest", usage).is_none()
+    assert estimate_cost("mistral", "mistral-small-latest", Usage { input_tokens: 2, output_tokens: 3, total_tokens: .None }).is_some()
+}
+
+test "Mistral keeps usage across empty and null final content" {
+    for content in ["\"\"", "null", "[]", r#"[""]"#, r#"[{"type":"text","text":""}]"#, r#"["",{"type":"text","text":""}]"#] {
+        let s = Stream {}
+        mistral_feed(mut s, r#"{"choices":[{"delta":{"content":"text"}}],"usage":{"prompt_tokens":10,"completion_tokens":1}}"#)?
+        mistral_feed(mut s, "{\"choices\":[{\"delta\":{\"content\":$content},\"finish_reason\":\"stop\"}]}")?
+        assert s.result is .Some(reply) && reply.usage is .Some(u) && u.output_tokens == 1
+    }
+}
+
+test "Mistral invalidates earlier counts for structured output, thinking and tool calls" {
+    for event in [
+        r#"{"choices":[{"delta":{"content":["",{"type":"text","text":"!"}]}}]}"#
+        r#"{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"text":"more"}]}]}}]}"#
+        MISTRAL_OPEN
+    ] {
+        let s = Stream {}
+        mistral_feed(mut s, r#"{"choices":[{"delta":{"content":"text"}}],"usage":{"prompt_tokens":10,"completion_tokens":1}}"#)?
+        assert s.usage.is_some()
+        mistral_feed(mut s, event)?
+        assert s.usage.is_none()
+    }
+}
+
+test "Mistral drops stale counts even when a later stop has no usage" {
+    let s = Stream {}
+    mistral_feed(mut s, r#"{"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":10,"completion_tokens":1}}"#)?
+    assert s.usage.is_some()
+    mistral_feed(mut s, r#"{"choices":[{"delta":{"content":"b"}}]}"#)?
+    mistral_feed(mut s, MISTRAL_STOP)?
+    assert s.result is .Some(reply) && reply.text == "ab" && reply.usage.is_none()
+    mistral_feed(mut s, r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#)?
+    assert s.result is .Some(reply) && reply.usage is .Some(u) && u.output_tokens == 2
+}
+
 test "Mistral accepts trailing usage but not extra output or unsealed calls" {
     let s = Stream {}
-    mistral_feed(mut s, r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#)?
-    mistral_feed(mut s, r#"{"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}"#)?
+    mistral_feed(mut s, r#"{"model":"alias","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#)?
+    mistral_feed(mut s, r#"{"model":"mistral-actual","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}"#)?
     let result = s.result ?? fail Error.InvalidResponse
     assert result.text == "ok" && result.usage.is_some()
+    assert result.response_model == .Reported("mistral-actual")
     assert (try mistral_feed(mut s, MISTRAL_STOP)).is_err()
     for data in [MISTRAL_STOP, MISTRAL_STOP.replace("stop", "tool_calls"), "[DONE]"] {
         let open = Stream {}

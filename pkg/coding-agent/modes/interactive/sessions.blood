@@ -26,16 +26,35 @@ priv fn has_session_input(chat: Chat) -> bool {
     chat.session.history.len() > 1 || chat.journal.saved > 0 || !chat.journal.unsaved.is_empty()
 }
 
+priv fn journal_choice(app: App) -> ModelChoice {
+    let provider = ai.provider(app.settings.provider) ?? return ModelChoice {}
+    let model = provider.model(app.settings.model) ?? return ModelChoice {}
+    if provider is .LlamaCpp && (model.id.contains("://") || model.id.contains("?") || skill_credentials(model.id)) {
+        return ModelChoice {}
+    }
+    let thinking: Option<ai.Effort> = if app.settings.thinking is .Some(level) && model.efforts.contains(level) { .Some(level) } else { .None }
+    ModelChoice { provider: provider.id(), model: move model.id, thinking }
+}
+
 priv fn append_chat(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
     let fd = journal_writer(app.dir, app.config_path, mut app.session_ids, mut app.chat.journal)?
     defer std.sys.Fs.close_quiet(move fd)
     if app.chat.journal.saved == 0 { refresh_project_location(mut app) }
-    append_session(fd, mut app.chat.journal, app.chat.session, app.chat.skill_commands, app.cwd)?
+    let choice: Option<ModelChoice> = .None
+    if app.chat.journal.saved == 0 || (app.binding.is_some() &&
+        (app.chat.journal.legacy || app.chat.journal.choice != .Some(current_choice(app)))) {
+        choice = .Some(journal_choice(app))
+        app.chat.journal.choice = .Some(current_choice(app))
+        app.chat.journal.legacy = false
+    }
+    append_session(fd, mut app.chat.journal, app.chat.session, app.chat.skill_commands, app.cwd, move choice)?
 }
 
 priv fn save_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if app.chat.journal.failed || !has_session_input(app.chat) { return }
-    if app.chat.journal.saved == app.chat.session.history.len() && app.chat.journal.unsaved.is_empty() && app.chat.journal.generation == app.chat.session.generation() { return }
+    if app.chat.journal.saved == app.chat.session.history.len() && app.chat.journal.unsaved.is_empty() &&
+        app.chat.journal.generation == app.chat.session.generation() && app.chat.journal.summary.is_none() &&
+        (app.binding.is_none() || app.chat.journal.choice == .Some(current_choice(app))) { return }
     if (try append_chat(mut app)).is_err() {
         // A write may have left a partial line. Never append after a failure.
         app.chat.journal.failed = true

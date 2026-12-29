@@ -19,6 +19,7 @@ priv fn arguments(call: Call) -> str fails { Error } {
 
 priv fn chat_model(model: Model) -> Model fails { Error } {
     if model.kind != .Chat { fail .UnknownModel }
+    if model.provider is .LlamaCpp { return checked_llama_model(model)? }
     model.provider.model(model.id)?
 }
 
@@ -120,6 +121,22 @@ priv fn prepare_chat(mut req: Request, model: Model, input: [Item], tools: [Tool
     true
 }
 
+priv fn invalidate_nontext_usage(mut s: Stream, delta: std.json.Cursor) fails { std.json.Bad } {
+    if s.usage.is_none() { return }
+    let fields = delta
+    while fields.next_field()? is .Some(field) {
+        let kind = field.value.kind()?
+        if kind == .Null || field.key_str()? is "role" | "content" { continue }
+        if kind == .Str && field.value.as_str()?.is_empty() { continue }
+        if kind == .Array {
+            let items = field.value
+            if items.next_elem()?.is_none() { continue }
+        }
+        s.usage = .None
+        break
+    }
+}
+
 priv fn append_text(mut s: Stream, delta: str) {
     s.text.push(delta)
     if s.previewing { s.preview.push(delta) }
@@ -147,5 +164,5 @@ priv fn finish_chat(mut s: Stream, id_prefix: str = "") fails { Error } {
         }
     }
     if s.text.is_empty() && calls.is_empty() { s.stage = .EmptyOutput; fail .InvalidResponse }
-    s.result = .Some(Completion { text: std.mem.take(mut s.text), usage: s.usage, calls })
+    s.result = .Some(Completion { text: std.mem.take(mut s.text), usage: s.usage, calls, response_model: std.mem.replace(mut s.response_model, .Omitted) })
 }

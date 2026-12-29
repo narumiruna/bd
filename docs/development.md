@@ -46,13 +46,29 @@ If Blood warns that it ignores the workspace's `.blood/` directory, move that le
 
 ## Update the AI model catalog
 
-Use Node.js and a trusted local installation of `@earendil-works/pi-ai` with its dependencies. The current snapshot uses version 1.12.0. From the workspace root, pass the package directory, not its `dist` directory:
+Use Node.js and a trusted local installation of `@earendil-works/pi-ai` **1.12.0** with its dependencies. From the workspace root, set `pi_ai` to the package directory, not its `dist` directory:
 
 ```sh
-node scripts/ai-catalog.mjs node_modules/@earendil-works/pi-ai --check
+pi_ai="$HOME/.bun/install/global/node_modules/@earendil-works/pi-ai"
+node scripts/ai-catalog.mjs "$pi_ai" --check
+node scripts/ai-prices.mjs "$pi_ai" --check
 ```
 
-The script reads the installed package's built-in providers and models without calling a provider. Omit `--check` to regenerate [the Blood catalog](../pkg/ai/catalog.blood) and [the model inventory](ai-models.md). Review new API names, credentials and endpoints before accepting a new snapshot. Update the version and counts in [the catalog tests](../pkg/ai/models_tests.blood) and affected documentation. Run the [workspace checks](#check-the-workspace); the tests build requests for every model with dummy credentials.
+Both checks run offline. The first checks the [Blood catalog](../pkg/ai/catalog.blood) and [inventory and reasoning levels](ai-models.md): 44 built-in providers, 1,767 chat, 92 image and 122 classifier entries. The second checks the [price table](../pkg/ai/prices.blood) and each chat entry's price reference: 1,625 priced entries and 605 distinct rate profiles. The dynamic llama.cpp list is separate.
+
+To regenerate, run **both** commands without `--check`, then repeat the checks. Review changes to APIs, endpoints, credentials, reasoning levels and price tiers. For a new snapshot, update both scripts' version checks, the [catalog tests](../pkg/ai/models_tests.blood), [pricing tests](../pkg/ai/pricing_tests.blood) and affected docs. Run the [workspace checks](#check-the-workspace); the tests build requests with dummy credentials.
+
+## Verify provider and model commands offline
+
+Compare [first-login defaults](../pkg/coding-agent/modes/interactive/providers.blood) with `defaultModelPerProvider` in `@earendil-works/pi-coding-agent` 1.12.0 `dist/core/model-resolver.js`. The built-in catalog alone does not describe Pi's account methods or extensions. Check [account sign-in](provider-login.md) separately. Do not use a personal Pi or bd configuration.
+
+At an authentication screen change, discard the remaining events from that read and call `terminal.discard_partial_paste()` on the open `tui.Terminal`. The decoder ignores the rest of a bracketed paste that started before the change. Test both a split opening marker and a split closing marker.
+
+Run `uv run --no-project scripts/test-bd-export-legacy.py` to check legacy export with synthetic data. Never test a downgrade on your own files.
+
+1. Build `bin/bd` and run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The terminal test uses a temporary home, isolated network and scripted curl replies. It checks that adding OpenAI keeps the Anthropic conversation, switching sends no request, and the next prompt carries earlier tool results to the selected provider. It also exercises logout, hidden input, ambiguous model IDs, shortcuts and restart.
+2. Use [`bd_debug`](#debug-the-bd-terminal-from-pi) for interactive checks. Open `/model`, search for `gpt-5.4`, cancel, then compare `/thinking` and `/session` at normal and narrow widths. Use the PTY test for key sequences the debug tool cannot send.
+3. Record the bd revision, Pi versions and enabled extensions, terminal dimensions, selected IDs and redacted settings changes. Never publish raw sign-in screens, credentials or callback URLs. The offline checks do not verify live sign-in, account access, billing, router operation or model downloads.
 
 ## Verify steering in bd
 

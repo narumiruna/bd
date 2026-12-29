@@ -17,3 +17,24 @@ priv layer Endpoint(move answer: Result<str, Error>): Transport, Probe {
     }
     fn requests() -> Vec<Request> { log.with { mut items => items.clone() } }
 }
+
+test "local router credentials cannot be sent to cloud endpoints or vice versa" {
+    let local = llama_credential("", "PRIVATE-LOCAL")?
+    Provider.LlamaCpp.check_credential(local)?
+    assert (try Provider.LlamaCpp.check_credential(key())) is .Err(.WrongCredential)
+    for p in providers() {
+        assert (try p.check_credential(local)).is_err()
+    }
+    let .ApiKey { key: encoded } = local else { assert false; return }
+    let scoped = Credential.ApiKey { key: "account/gateway/$encoded" }
+    assert (try Provider.CloudflareAIGateway.check_credential(scoped)) is .Err(.WrongCredential)
+    let router = Provider.OpenRouter.model("openai/gpt-oss-120b")?
+    let llama = llama_model("local")?
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("UNEXPECTED")) } {
+        assert (try complete_with(router, local, conversation())) is .Err(.WrongCredential)
+        for cloud in [key(), oauth()] {
+            assert (try complete_with(llama, cloud, conversation())) is .Err(.WrongCredential)
+        }
+        assert Probe.requests().is_empty()
+    }
+}
