@@ -9,6 +9,7 @@ my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Lis
 my $base = 'http://127.0.0.1:' . $server->sockport;
 print "$base\n";
 my ($lost, $closed, $deleted, $redirected) = (0, 0, 0, 0);
+my ($calls, $replies, $pending, $original) = (0, 0);
 sub send_response {
     my ($c, $code, $headers, $body) = @_;
     print $c "HTTP/1.1 $code Test\r\nConnection: close\r\n$headers", 'Content-Length: ', length($body), "\r\n\r\n$body";
@@ -29,6 +30,8 @@ while (my $c = $server->accept) {
     my $sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: open\n\n";
     if ($path eq '/stats') {
         send_response($c, 200, '', "$lost $closed $deleted $redirected");
+    } elsif ($path eq '/ping-stats') {
+        send_response($c, 200, '', "$calls $replies");
     } elsif ($path eq '/oauth') {
         send_response($c, 401, "WWW-Authenticate: Bearer realm=fake\r\n", $body);
     } elsif ($path eq '/redirect') {
@@ -44,19 +47,44 @@ while (my $c = $server->accept) {
         die unless $verb eq 'POST' && $h{'content-type'} eq 'application/json' && $h{'accept'} eq 'application/json, text/event-stream';
         my $msg = decode_json($body);
         my $method = $msg->{method};
-        if ($path eq '/legacy' && $method ne 'server/discover') {
+        if (($path eq '/legacy' || $path eq '/ping') && $method ne 'server/discover') {
             if ($method eq 'initialize') {
                 die if exists $h{'mcp-session-id'} || exists $h{'mcp-protocol-version'};
                 send_response($c, 200, $json . "MCP-Session-Id: session-1\r\n", encode_json({jsonrpc=>'2.0', id=>$msg->{id}, result=>{protocolVersion=>'2025-11-25', capabilities=>{tools=>{}}}}));
             } else {
                 die unless $h{'mcp-session-id'} eq 'session-1' && $h{'mcp-protocol-version'} eq '2025-11-25';
                 if ($method eq 'notifications/initialized') { send_response($c, 202, '', '') }
+                elsif ($path eq '/ping') {
+                    die unless $h{'authorization'} eq 'Bearer FAKE-TOKEN';
+                    if ($method eq 'tools/list') {
+                        my $item = {name=>'echo',inputSchema=>{type=>'object'}};
+                        send_response($c, 200, $json, encode_json({jsonrpc=>'2.0',id=>$msg->{id},result=>{tools=>[$item]}}));
+                    } elsif ($method eq 'tools/call') {
+                        ++$calls;
+                        ($pending, $original) = ($c, $msg->{id});
+                        print $c $sse, 'data: {"jsonrpc":"2.0","method":"ping","id":"probe"}', "\n\n";
+                        next;
+                    } else {
+                        die if exists $msg->{method} || $msg->{jsonrpc} ne '2.0';
+                        ++$replies;
+                        if ($msg->{id} eq 'probe') {
+                            die unless encode_json($msg->{result}) eq '{}';
+                            send_response($c, 202, '', '');
+                            print $pending 'data: {"jsonrpc":"2.0","method":"unsupported","id":42}', "\n\n";
+                        } else {
+                            die unless $msg->{id} == 42 && $msg->{error}{code} == -32601;
+                            send_response($c, 202, '', '');
+                            print $pending 'data: ', encode_json({jsonrpc=>'2.0',id=>$original,result=>{content=>[]}}), "\n\n";
+                            close $pending;
+                        }
+                    }
+                }
                 else { send_response($c, 200, $json, encode_json({jsonrpc=>'2.0', id=>$msg->{id}, result=>{tools=>[]}})) }
             }
         } else {
             die unless $h{'mcp-protocol-version'} eq '2026-07-28' && $h{'mcp-method'} eq $method && !exists $h{'mcp-session-id'};
             die unless $msg->{params}{_meta}{'io.modelcontextprotocol/protocolVersion'} eq $h{'mcp-protocol-version'};
-            if ($path eq '/legacy') {
+            if ($path eq '/legacy' || $path eq '/ping') {
                 send_response($c, 400, '', 'initialize first');
             } elsif ($path eq '/version') {
                 send_response($c, 400, $json, '{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"unsupported"}}');
@@ -119,6 +147,11 @@ priv fn http_fixture_url(mut fixture: std.sys.IoChild) -> str fails { std.sys.Io
 
 priv fn http_test_deadline() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() + 5_000_000_000
+}
+
+priv fn http_rpc(mut state: Http, config: Config, version: str, method: str, body: str, deadline: u64) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    http_rpc_checked(mut state, config, version, method, body, deadline) { _ => .Ok(()) }?
 }
 
 priv fn http_stats(base: str) -> str needs { std.sys.Clock, std.sys.Process } fails { Error } {
@@ -212,6 +245,33 @@ test "MCP Client connects over both HTTP revisions and dispatches only a listed,
         legacy.close()
         assert page is .Ok(items) && items.is_empty()
         assert http_stats(base)? == "0 1 1 0"
+    }
+}
+
+test "MCP HTTP answers legacy server requests while tools/call is pending and rechecks access for every reply" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        for revoke in [false, true] {
+            let fixture = http_fixture()?
+            defer fixture.abort()
+            let base = http_fixture_url(mut fixture)?
+            let config = Config { url: "$base/ping", timeout_ms: 2000 }
+            config.headers.insert("Authorization", "Bearer FAKE-TOKEN")
+            let client = connect(config, http_test_deadline())?
+            defer client.abort()
+            assert client.list_tools(http_test_deadline())?.len() == 1
+            let checks = std.sync.Mutex.new(0u64)
+            defer { let _ = std.sync.Mutex.into_inner(move checks) }
+            let deadline = http_test_deadline()
+            let result = try client.call_checked("echo", "{}", deadline) { limit =>
+                let count = checks.with { mut n => n += 1; n }
+                if limit > deadline || (revoke && count == 3) { .Err(.Unauthorized) } else { .Ok(()) }
+            }
+            if revoke { assert result is .Err(.UnknownOutcome) }
+            else { assert result is .Ok(reply) && reply.content == "[]" }
+            assert checks.with(|mut n| n) == 3
+            let stats = http_request("GET", "$base/ping-stats", Map.new(), "", http_test_deadline())?
+            assert stats.body == (if revoke { "1 1" } else { "1 2" })
+        }
     }
 }
 

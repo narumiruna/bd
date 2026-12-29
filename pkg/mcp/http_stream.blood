@@ -13,6 +13,8 @@ priv struct HttpStream {
     token: Option<u64> = .None
     progress: Option<f64> = .None
     rpc: bool = false
+    legacy: bool = false
+    headers_only: bool = false
     sent: bool = false
     response: HttpResponse = HttpResponse {}
     start: u64 = 0
@@ -22,6 +24,8 @@ priv struct HttpStream {
     sse: bool = false
     data: str = ""
     messages: Vec<str> = []
+    replies: Vec<str> = []
+    events: u64 = 0
 }
 
 priv fn http_terminal(doc: std.json.Cursor) -> bool fails { Error } {
@@ -89,11 +93,21 @@ priv fn http_event(mut stream: HttpStream, line: str) -> bool needs { std.sys.Cl
         }
     }
     if !line.is_empty() || stream.data.is_empty() { return false }
-    if stream.messages.len() >= 1024 { fail .TooLarge }
+    stream.events += 1
+    if stream.events > 1024 { fail .TooLarge }
     let message = std.mem.take(mut stream.data)
     let doc = http_json(message)?
     let terminal = http_terminal(doc)?
-    if !terminal { http_progress(mut stream, doc) }
+    if !terminal {
+        if (doc.get_field("id") ?? fail .Protocol).is_some() {
+            if !stream.legacy { fail .Protocol }
+            let _ = rpc_envelope(message)?
+            let incoming = jsonrpc.parse_request_view(message) ?? fail .Protocol
+            stream.replies.push(rpc_answer(incoming)?)
+            return false
+        }
+        http_progress(mut stream, doc)
+    }
     stream.messages.push(message)
     terminal
 }
@@ -119,7 +133,7 @@ priv fn http_feed(mut stream: HttpStream, raw: [u8]) -> bool needs { std.sys.Clo
         } else {
             stream.lines = 0
             stream.start = stream.line
-            if stream.rpc && (stream.response.status == 401 || stream.response.status == 403) { return true }
+            if stream.headers_only || (stream.rpc && (stream.response.status == 401 || stream.response.status == 403)) { return true }
             stream.sse = stream.rpc && stream.response.status == 200 && http_type(stream.response) == "text/event-stream"
         }
     }

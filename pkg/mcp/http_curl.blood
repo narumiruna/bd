@@ -120,7 +120,8 @@ priv fn http_write(mut child: std.sys.IoChild, input: [u8], deadline: u64) needs
     }
 }
 
-priv fn http_transfer(method: str, url: str, headers: Map<str, str>, body: str, mut stream: HttpStream)
+priv fn http_transfer(method: str, url: str, headers: Map<str, str>, body: str, mut stream: HttpStream,
+    respond: (str, u64) -> Result<(), Error>)
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
     let input = http_input(method, url, headers, body)?
     let _ = remaining(stream.idle)?
@@ -138,7 +139,9 @@ priv fn http_transfer(method: str, url: str, headers: Map<str, str>, body: str, 
             let step = child.read_stdout_within(mut bytes, left) catch { e => fail http_io(e.kind) }
             let _ = remaining(stream.idle)?
             if step == 0 { break }
-            if http_feed(mut stream, bytes.view_of())? {
+            let complete = http_feed(mut stream, bytes.view_of())?
+            for reply in move std.mem.take(mut stream.replies) { respond(reply, stream.idle)? }
+            if complete {
                 child.abort()
                 return
             }
@@ -156,9 +159,9 @@ priv fn http_transfer(method: str, url: str, headers: Map<str, str>, body: str, 
     stream.response.body = bytes.to_str_range(stream.start, bytes.len()) ?? fail .Protocol
 }
 
-priv fn http_request(method: str, url: str, headers: Map<str, str>, body: str, deadline: u64) -> HttpResponse
+priv fn http_request(method: str, url: str, headers: Map<str, str>, body: str, deadline: u64, headers_only: bool = false) -> HttpResponse
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
-    let stream = HttpStream { deadline, idle: deadline }
-    http_transfer(method, url, headers, body, mut stream)?
+    let stream = HttpStream { deadline, idle: deadline, headers_only }
+    http_transfer(method, url, headers, body, mut stream) { _, _ => .Err(.Protocol) }?
     stream.response
 }

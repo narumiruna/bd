@@ -115,6 +115,28 @@ test "MCP SSE handles byte splits, UTF-8, CR, CRLF, comments, priming, and multi
     }
 }
 
+test "MCP legacy SSE separates requests from results and charges both to the event limit" {
+    provide { std.sys.Clock.Fixed } {
+        let ping = r#"{"jsonrpc":"2.0","method":"ping","id":9}"#
+        let prelude = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: "
+        let result = r#"{"jsonrpc":"2.0","id":9,"result":{"content":[]}}"#
+        let raw = "$prelude$ping\n\ndata: $result\n\n"
+        let modern = HttpStream { deadline: 10, idle: 10, rpc: true }
+        assert (try http_feed(mut modern, raw)) is .Err(.Protocol)
+        let legacy = HttpStream { deadline: 10, idle: 10, rpc: true, legacy: true }
+        assert http_feed(mut legacy, raw)?
+        assert legacy.messages == [result] && legacy.replies.len() == 1 && legacy.events == 2
+        let reply = http_json(legacy.replies[0])?
+        assert reply.field("id")?.as_u64()? == 9 && reply.field("result")?.kind()? == .Object
+        let full = HttpStream { deadline: 10, idle: 10, rpc: true, legacy: true, events: 1023 }
+        assert (try http_feed(mut full, raw)) is .Err(.TooLarge)
+        let invalid = HttpStream { deadline: 10, idle: 10, rpc: true, legacy: true }
+        let duplicate = r#"{"jsonrpc":"2.0","method":"ping","id":1,"id":2}"#
+        assert (try http_feed(mut invalid, "$prelude$duplicate\n\n")) is .Err(.Protocol)
+        assert invalid.replies.is_empty()
+    }
+}
+
 test "MCP SSE ignores wrong or repeated progress and cannot extend the absolute budget" {
     provide { std.sys.Clock.Test } {
         let stream = HttpStream { deadline: 17, idle: 10, timeout: 10, token: .Some(1), rpc: true }

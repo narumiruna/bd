@@ -44,6 +44,16 @@ while (my $c = $listener->accept) {
         }
     }
     my ($status, $header, $reply) = (200, '', {});
+    if ($path eq '/public') {
+        die unless $method eq 'POST' && decode_json($body)->{method} eq 'server/discover';
+        $c->autoflush(1);
+        print $c "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        print $c 'data: {"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}', "\n\n";
+        my $n = read($c, my $rest, 1);
+        die unless (defined($n) && $n == 0) || $!{ECONNRESET};
+        close $c;
+        next;
+    }
     if ($path eq '/stall') {
         print "pending\n";
         my $n = read($c, my $rest, 1);
@@ -196,6 +206,20 @@ test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, register
         let _ = child.read_stdout_within(mut closed, 5_000_000_000)?
         assert closed.to_str()? == "closed\n" && !mcp_logged_in(dir, server)
         assert !std.sys.Fs.exists("$dir/auth.json")?
+    }
+}
+
+test "MCP OAuth continues to metadata discovery without EOF on a public SSE endpoint" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", MCP_AUTH_FIXTURE])
+        cmd.env = .Some([])
+        cmd.cwd = "/"
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let base = link_line(mut child)?
+        let login = mcp_client.begin_login("docs", "$base/public", "registered", std.sys.Clock.now() + 3_000_000_000)?
+        assert login.client().resource == base && login.client().issuer == "$base/tenant"
+        let _ = mcp_auth_callback(login, "read list")?
     }
 }
 

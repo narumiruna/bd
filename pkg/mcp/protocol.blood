@@ -140,30 +140,43 @@ priv fn Protocol.notice(mut protocol: Protocol, mut request: Exchange, method: s
     }
 }
 
+priv fn rpc_envelope(raw: [u8]) -> std.json.Doc fails { Error } {
+    let doc = std.json.Doc.parse_bytes_with(raw, std.json.ParseOptions { max_depth: 64, surrogates: .Reject }) ?? fail .Protocol
+    let root = doc.root()
+    if !root.is_object() { fail .Protocol }
+    rpc_unique(root)?
+    doc
+}
+
+priv fn rpc_answer(incoming: jsonrpc.RequestView) -> str fails { Error } {
+    let key = incoming.id ?? fail .Protocol
+    if key.is_null() { fail .Protocol }
+    let method = incoming.method_str() ?? fail .Protocol
+    let id = key.to_id() ?? fail .Protocol
+    let buf = std.bytes.Bytes.new()
+    if method == "ping" {
+        jsonrpc.encode_result_raw_into(id, "{}", mut buf) ?? fail .Protocol
+    } else {
+        jsonrpc.encode_error_into(id, jsonrpc.RpcError.method_not_found(), mut buf)
+    }
+    buf.to_str() ?? fail .Protocol
+}
+
 priv fn rpc_receive(mut protocol: Protocol, mut request: Exchange, raw: [u8]) -> Option<str>
     needs { std.sys.Clock } fails { Error } {
     request.messages += 1
     request.bytes += raw.len()
     if request.messages > 1024 || request.bytes > RPC_LIMIT { fail .TooLarge }
-    let doc = std.json.Doc.parse_bytes_with(raw, std.json.ParseOptions { max_depth: 64, surrogates: .Reject }) ?? fail .Protocol
+    let doc = rpc_envelope(raw)?
     let root = doc.root()
-    if !root.is_object() { fail .Protocol }
-    rpc_unique(root)?
     if root.get("method").is_some() {
         if root.get("result").is_some() || root.get("error").is_some() { fail .Protocol }
         let incoming = jsonrpc.parse_request_view(raw) ?? fail .Protocol
-        let method = incoming.method_str() ?? fail .Protocol
-        if incoming.id is .Some(key) {
-            if protocol.version == MODERN || key.is_null() { fail .Protocol }
-            let buf = std.bytes.Bytes.new()
-            let id = key.to_id() ?? fail .Protocol
-            if method == "ping" {
-                jsonrpc.encode_result_raw_into(id, "{}", mut buf) ?? fail .Protocol
-            } else {
-                jsonrpc.encode_error_into(id, jsonrpc.RpcError.method_not_found(), mut buf)
-            }
-            return .Some(buf.to_str() ?? fail .Protocol)
+        if incoming.id.is_some() {
+            if protocol.version == MODERN { fail .Protocol }
+            return .Some(rpc_answer(incoming)?)
         }
+        let method = incoming.method_str() ?? fail .Protocol
         protocol.notice(mut request, method, root)?
         return .None
     }

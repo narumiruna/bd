@@ -50,7 +50,15 @@ priv fn http_result(mut state: Http, url: str, method: str, move stream: HttpStr
     move stream.messages
 }
 
-priv fn http_rpc(mut state: Http, config: Config, version: str, method: str, body: str, deadline: u64) -> Vec<str>
+priv fn http_reply(url: str, headers: Map<str, str>, reply: str, deadline: u64, check: (u64) -> Result<(), Error>)
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    check(deadline)?
+    let response = http_request("POST", url, headers, reply, deadline)?
+    if response.status != 202 || !response.body.is_empty() { fail .Protocol }
+}
+
+priv fn http_rpc_checked(mut state: Http, config: Config, version: str, method: str, body: str, deadline: u64,
+    check: (u64) -> Result<(), Error>) -> Vec<str>
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
     let _ = remaining(deadline)?
     let timeout = config.timeout_ms.saturating_mul(1_000_000)
@@ -69,8 +77,10 @@ priv fn http_rpc(mut state: Http, config: Config, version: str, method: str, bod
         headers.insert("Mcp-Method", method.clone())
         if method == "tools/call" { http_tool_headers(state, params, mut headers) ?? fail .InvalidArguments }
     }
-    let stream = HttpStream { deadline, idle, timeout, rpc: true, token: meta.opt_u64("progressToken") ?? .None }
-    http_transfer("POST", config.url, headers, body, mut stream) catch {
+    let stream = HttpStream { deadline, idle, timeout, rpc: true, legacy: wire_version != MODERN, token: meta.opt_u64("progressToken") ?? .None }
+    http_transfer("POST", config.url, headers, body, mut stream) { reply, limit =>
+        try http_reply(config.url, headers, reply, limit, check)
+    } catch {
         e => {
             if method == "tools/call" {
                 if stream.sent { fail .UnknownOutcome }
