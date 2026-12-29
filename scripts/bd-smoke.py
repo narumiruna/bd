@@ -771,6 +771,8 @@ def recovery_round(t, images):
         t.chat_frame("Ask bd to work")
         t.send("/resume\r")
         t.expect("Resume   Current   All")
+        t.send("first")
+        t.expect("❯ first")
         t.send(ENTER)
         t.chat_frame("recovery-blocked", "Ask bd to work", timeout=30)
 
@@ -1170,6 +1172,9 @@ def provider_round(t):
     t.chat_frame(sonnet)
     t.send("/resume\r")
     t.expect("Resume   Current   All")
+    t.expect("Type to filter")
+    t.send("sAmPl")
+    t.expect("❯ sAmPl")
     t.send(ENTER)
     t.chat_frame("OpenAI reply", "gpt-5.4-mini  ·  Thinking: high")
     assert settings.read_bytes() == saved
@@ -1518,6 +1523,9 @@ def resume_projects_round(t):
     t.expect("Resume   Current   All")
     t.expect("1/1")
     assert t.expect("↑↓ move").decode().split() == f"→ {prompt} 2000-01-01 00:00Z".split()
+    t.expect("Type to filter")
+    t.send("THis")
+    t.expect("❯ THis")
     t.send("\t")
     t.expect("2/2")
     rows = t.expect("↑↓ move").decode().strip().splitlines()
