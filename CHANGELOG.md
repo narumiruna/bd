@@ -1,3 +1,15 @@
+## 0.0.8
+
+### Patch Changes
+
+- The bd model picker now has an editable search field. The arrow tracks browsing, the check marks the active model and `default` marks the startup model. Press Esc to return to your draft.
+
+- In bd, one folder decision now covers project skills and MCP servers, including changed files, subfolders and skills from parent directories. The nearest saved decision wins. Old approvals do not carry over; denials apply to both resources. Replace `bd mcp trust` and `bd mcp untrust` with `/trust`, then restart. Replace `--trust-project-skills` with `--approve --no-mcp` (also disables personal servers). Use `--no-approve` to skip project resources for one run, including resources added before `/reload` in an initially empty folder.
+
+- In bd, slash commands and skills appear below the input box. The cursor stays in your draft while you browse.
+
+- bd can now register and validate MCP tools that use a supported subset of JSON Schema Draft-07, including Firecrawl tools. Select a server in `/mcp` for skipped tool counts by reason, or run `bd mcp list --json` for individual reasons.
+
 ## 0.0.7
 
 ### Patch Changes
