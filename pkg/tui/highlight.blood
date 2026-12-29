@@ -1,0 +1,59 @@
+namespace tui
+
+priv struct Highlighter {
+    lexer: syntax.Lexer = syntax.start("")
+    tokens: Vec<syntax.Span> = []
+}
+
+priv fn highlight_line(mut code: Highlighter, line: str, base: u64, mut spans: Vec<Span>) {
+    if code.lexer.language is .Plain {
+        spans.push(Span { start: base, end: base + line.len(), style: .Fence(.Plain) })
+        return
+    }
+    syntax.lex_line(mut code.lexer, line, mut code.tokens)
+    if line.is_empty() { spans.push(Span { start: base, end: base, style: .Fence(.Plain) }) }
+    for token in code.tokens {
+        let n = spans.len()
+        if token.start > 0 && spans[n - 1].style is .Fence(prev) && code_color(prev) == code_color(token.tone) {
+            spans[n - 1].end = base + token.end
+        } else {
+            spans.push(Span { start: base + token.start, end: base + token.end, style: .Fence(token.tone) })
+        }
+    }
+}
+
+priv struct CodePreview {
+    fence: Option<Fence> = .None
+    code: Highlighter = Highlighter {}
+    spans: Vec<Span> = []
+    line_start: u64 = 0
+    stable_spans: u64 = 0
+}
+
+priv fn highlight_preview(mut p: CodePreview, text: str, from: u64) {
+    if p.line_start == 0 { p.line_start = from }
+    p.spans.truncate(p.stable_spans)
+    let at = from
+    while at < text.len() {
+        let end = text.find_from("\r\n", at) ?? text.len()
+        let complete = end < text.len()
+        let line = text[p.line_start..end]
+        if p.fence is .Some(mark) {
+            if closes_fence(mark, line) {
+                if complete { p.fence = .None }
+            } else {
+                let before = p.code.lexer
+                highlight_line(mut p.code, line, p.line_start, mut p.spans)
+                if !complete { p.code.lexer = before }
+                if line.is_empty() { p.spans[p.spans.len() - 1].end += 2 }
+            }
+        } else if complete && open_fence(line) is .Some((mark, info)) {
+            p.fence = .Some(mark)
+            p.code.lexer = syntax.start(fence_lang(info))
+        }
+        if !complete { break }
+        at = end + 2
+        p.line_start = at
+        p.stable_spans = p.spans.len()
+    }
+}

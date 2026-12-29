@@ -1,5 +1,7 @@
 namespace tui
 
+priv const PREVIEW_LIMIT: u64 = 65536
+
 // Store sanitized text once. Row starts are byte offsets, independent of ANSI
 // styling. A resize rebuilds the index; normal appends index only the new text.
 pub struct Transcript {
@@ -29,6 +31,7 @@ pub struct Transcript {
     // must not copy the entire transcript (including all earlier results).
     priv live: str = ""
     priv live_source: str = ""
+    priv live_code: CodePreview = CodePreview {}
     priv live_art: Vec<u64> = []
     priv live_math: Map<u64, u64> = Map.new()
     priv message_end: u64 = 0
@@ -222,7 +225,7 @@ priv fn Transcript.needs_gap(t: Transcript) -> bool {
     if !t.text.ends_with("\r\n\r\n") || t.prompts.contains(t.latest) || t.tools.contains(t.latest) { return true }
     if t.spans.is_empty() { return false }
     let last = t.spans[t.spans.len() - 1]
-    last.style is .Fence && last.end == t.text.len()
+    last.style is .Fence(_) && last.end == t.text.len()
 }
 
 priv fn Transcript.gap(mut t: Transcript) {
@@ -314,7 +317,7 @@ pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str, options:
     t.text.push(doc.text)
     for span in doc.spans {
         // Include the terminating CRLF so a final empty code row is styled.
-        let stop = if span.style is .Fence { span.end + 2 } else { span.end }
+        let stop = if span.start == span.end && span.style is .Fence(_) { span.end + 2 } else { span.end }
         t.spans.push(Span { start: base + span.start, end: base + stop, style: span.style })
     }
     for pos in doc.prose { let _ = t.prose.insert(base + pos) }
@@ -345,7 +348,7 @@ pub fn Transcript.dismiss_preview(mut t: Transcript) {
         let _ = t.gaps.remove(t.text.len())
         t.live = ""
         t.live_source = ""
-        t.clear_live_art()
+        t.clear_live_rendering()
         t.latest = t.text.len()
     } else {
         t.spans.truncate(t.spans.len() - 1)
@@ -433,27 +436,27 @@ priv fn sgr(style: Style) -> str {
         .Italic => "\x1b[3m"
         .Inline => INLINE
         .Language => "$PANEL$MUTED"
-        .Fence => "$PANEL$COMMAND"
+        .Fence(tone) => "$PANEL${code_color(tone)}"
         .Muted => MUTED
         .Link => "\x1b[4;38;2;137;180;250m"
     }
 }
 
-priv fn Transcript.first_span(t: Transcript, start: u64) -> u64 {
+priv fn first_span(spans: Vec<Span>, start: u64) -> u64 {
     let low: u64 = 0
-    let high = t.spans.len()
+    let high = spans.len()
     while low < high {
         let mid = (low + high) / 2
-        if t.spans[mid].end <= start { low = mid + 1 } else { high = mid }
+        if spans[mid].end <= start { low = mid + 1 } else { high = mid }
     }
     low
 }
 
 // Change style only between graphemes, even when removing markup joined two scalars.
-priv fn Transcript.draw(t: Transcript, mut out: str, start: u64, limit: u64, mut index: u64) {
+priv fn Transcript.draw(t: Transcript, mut out: str, text: str, spans: Vec<Span>, start: u64, limit: u64, mut index: u64) {
     if start == limit {
-        while index < t.spans.len() && t.spans[index].end <= start { index += 1 }
-        if index < t.spans.len() && t.spans[index].start <= start && t.spans[index].style is .Fence {
+        while index < spans.len() && spans[index].end <= start { index += 1 }
+        if index < spans.len() && spans[index].start <= start && spans[index].style is .Fence(_) {
             out.push("$PANEL\x1b[K$RESET")
         }
         return
@@ -463,14 +466,15 @@ priv fn Transcript.draw(t: Transcript, mut out: str, start: u64, limit: u64, mut
     let linked = false
     let run = start
     while at < limit {
-        while index < t.spans.len() && t.spans[index].end <= at { index += 1 }
-        let styled = index < t.spans.len() && t.spans[index].start <= at
-        if active != styled || (styled && t.spans[index].start == at) {
-            out.push(t.text[run..at])
+        let previous = index
+        while index < spans.len() && spans[index].end <= at { index += 1 }
+        let styled = index < spans.len() && spans[index].start <= at
+        if active != styled || (styled && index != previous) {
+            out.push(text[run..at])
             if linked { out.push("\x1b]8;;\x1b\\"); linked = false }
             if active { out.push(RESET) }
             if styled {
-                let span = t.spans[index]
+                let span = spans[index]
                 if span.style is .Node && t.nodes.get_view(span.start) is .Some(node) {
                     out.push(node.color)
                     if t.web_links && !node.link.is_empty() {
@@ -482,18 +486,18 @@ priv fn Transcript.draw(t: Transcript, mut out: str, start: u64, limit: u64, mut
             active = styled
             run = at
         }
-        at = std.text.cluster_in(t.text, at, limit).end
+        at = std.text.cluster_in(text, at, limit).end
     }
-    out.push(t.text[run..limit])
+    out.push(text[run..limit])
     if linked { out.push("\x1b]8;;\x1b\\") }
     if !active { return }
-    let span = t.spans[index]
-    if span.style is .Fence || span.style is .Language {
-        if std.text.str_width_range(t.text, start, limit) < t.cols { out.push("\x1b[K") }
+    let span = spans[index]
+    if span.style is .Fence(_) | .Language {
+        if std.text.str_width_range(text, start, limit) < t.cols { out.push("\x1b[K") }
     }
     out.push(RESET)
     if span.style is .Heading && span.end == limit {
-        let used = std.text.str_width_range(t.text, start, limit)
+        let used = std.text.str_width_range(text, start, limit)
         if used + 3 <= t.cols {
             let length: u64 = if t.cols >= 60 { 12 } else { 6 }
             let rule = std.text.repeat("─", std.num.min(length, t.cols - used - 1))
@@ -539,7 +543,7 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: b
     let thumb = if scrollbar { std.num.max(1, height * height / t.starts.len()) } else { 0 }
     let offset = if scrollbar { first * (height - thumb) / last } else { 0 }
     let out = ""
-    let index = t.first_span(t.starts[first])
+    let index = first_span(t.spans, t.starts[first])
     for i in first..end {
         let start = t.starts[i]
         let stop = t.starts.get_cloned(i + 1) ?? (t.text.len() + t.live.len())
@@ -568,11 +572,17 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: b
             let line = entry[0..entry.find("\r") ?? entry.len()]
             out.push("$MUTED${label(line, cols)}$RESET")
         } else if live {
-            let part = t.live[start - t.text.len()..limit - t.text.len()]
+            let at = start - t.text.len()
+            let until = limit - t.text.len()
+            let part = t.live[at..until]
+            let code = first_span(t.live_code.spans, at)
             if start == t.latest && part == STAMP { out.push("$BADGE$STAMP$RESET") }
-            else if !part.is_empty() { out.push("$COMMAND${label(part, cols)}$RESET") }
+            else if code < t.live_code.spans.len() && t.live_code.spans[code].start <= at &&
+                (cols > 1 || std.text.str_width(part) <= 1) {
+                t.draw(mut out, t.live, t.live_code.spans, at, until, mut code)
+            } else if !part.is_empty() { out.push("$COMMAND${label(part, cols)}$RESET") }
         } else if cols == 1 && std.text.str_width_range(t.text, start, limit) > 1 { out.push("…") }
-        else { t.draw(mut out, start, limit, mut index) }
+        else { t.draw(mut out, t.text, t.spans, start, limit, mut index) }
         // URLs soft-wrap for copying. Advance prompts explicitly before CSI K
         // can erase the last cell of a row still waiting for auto-wrap.
         if scrollbar {
@@ -641,10 +651,11 @@ priv fn Transcript.begin_live(mut t: Transcript, message: bool) {
     t.latest = base + t.live.len()
 }
 
-priv fn Transcript.clear_live_art(mut t: Transcript) {
+priv fn Transcript.clear_live_rendering(mut t: Transcript) {
     for pos in t.live_art { let _ = t.art.remove(pos) }
     t.live_art.clear()
     t.live_math.clear()
+    t.live_code = CodePreview {}
 }
 
 // A fence language may be divided between arbitrary deltas. Do not switch
@@ -668,18 +679,18 @@ pub fn Transcript.append_preview(mut t: Transcript, tag: str, delta: str, option
         t.live.push("\r\n")
     }
     let base = t.text.len()
+    let body = (t.live.find_from("\r\n", t.latest - base) ?? return) + 2
     let clean = plain(delta)
-    let bounded = t.live.len() + clean.len() <= 65536
+    let bounded = t.live.len() - body + clean.len() <= PREVIEW_LIMIT
     let math = options.latex && (clean.contains("$") || clean.contains("\\)") || clean.contains("\\]") ||
         (t.live.ends_with("\\") && (clean.starts_with(")") || clean.starts_with("]"))))
     let fence = bounded && options.mermaid is .Streaming && mermaid_delta(t.live, clean)
     if !t.live_source.is_empty() || (bounded && (math || fence)) {
-        let body = (t.live.find_from("\r\n", t.latest - base) ?? return) + 2
         if t.live_source.is_empty() { t.live_source = t.live[body..t.live.len()].clone() }
         t.live_source.push(clean)
         t.live = t.live[0..body].clone()
-        t.clear_live_art()
-        if t.live_source.len() <= 65536 {
+        t.clear_live_rendering()
+        if t.live_source.len() <= PREVIEW_LIMIT {
             let doc = markdown(t.live_source, options, .Preview)
             t.live.push(doc.text)
             if !fence && doc.text == t.live_source && !std.text.ascii_lower_str(t.live_source).contains("mermaid") {
@@ -687,6 +698,7 @@ pub fn Transcript.append_preview(mut t: Transcript, tag: str, delta: str, option
             }
             t.add_art(move doc.art, base + body, true)
             for item in doc.math { t.live_math.insert(body + item.start, item.bytes) }
+            highlight_preview(mut t.live_code, t.live, body)
         } else {
             t.live.push(t.live_source)
             t.live_source = ""
@@ -700,11 +712,14 @@ pub fn Transcript.append_preview(mut t: Transcript, tag: str, delta: str, option
         if t.top is .Some(top) && top >= t.starts.len() { t.top = .Some(t.last_top()) }
         return
     }
-    let at = t.live.len()
+    let from = t.live.len()
+    let at = from
     if !first && t.cols > 0 && !t.live.ends_with("\r\n") {
         at = (t.starts.pop() ?? t.latest) - base
     }
     t.live.push(clean)
+    if bounded { highlight_preview(mut t.live_code, t.live, from) }
+    else if from - body <= PREVIEW_LIMIT { t.live_code = CodePreview {} }
     if t.cols > 0 {
         if first { t.wrap_live() } else { t.wrap_tail(at) }
     }

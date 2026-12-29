@@ -1,0 +1,132 @@
+namespace tui
+
+test "diff and patch fences color edits without treating file headers as changes" {
+    for lang in ["diff", "PATCH", "udiff"] {
+        let log = Transcript.new()
+        log.push_markdown("", "~~~$lang summary\n--- old\n+++ new\n@@ topic @@\n- 中文測試\n+ **ok**\n + context\n\n~~~\nend")
+        let wide = log.render(80, 12)
+        for header in ["--- old", "+++ new", "@@ topic @@"] {
+            assert wide.contains("$PANEL$MUTED$header\x1b[K$RESET")
+        }
+        assert wide.contains("$PANEL$ERROR- 中文測試\x1b[K$RESET\r\n$PANEL$SUCCESS+ **ok**\x1b[K$RESET")
+        assert wide.ends_with("$PANEL$COMMAND + context\x1b[K$RESET\r\n$PANEL\x1b[K$RESET\r\nend")
+        let narrow = log.render(6, 24)
+        assert narrow.contains("$PANEL$ERROR- 中文$RESET$PANEL${ERROR}測試\x1b[K$RESET")
+        assert narrow.contains("$PANEL$SUCCESS+ **ok$RESET$PANEL$SUCCESS**\x1b[K$RESET")
+        assert log.render(80, 12) == wide
+    }
+}
+
+test "fenced code uses the declared language, keeps controls inert and resets at the next fence" {
+    let log = Transcript.new()
+    log.push_markdown("", "```python\nif n == 42:\n    print(\"好\")\n# note\n```\n```unknown\nif n == 42:\n+ plain\n```\n```\n- plain\n```")
+    let page = log.render(80, 24)
+    assert page.contains("$PANEL\x1b[38;2;137;180;250mif$RESET") && page.contains("$PANEL\x1b[38;2;235;203;139m\"好\"$RESET")
+    assert page.contains("$PANEL$MUTED# note\x1b[K$RESET")
+    assert page.contains("$PANEL${COMMAND}if n == 42:\x1b[K$RESET") && page.contains("$PANEL$COMMAND+ plain\x1b[K$RESET")
+    assert page.ends_with("$PANEL$COMMAND- plain\x1b[K$RESET")
+    let src = "```diff\n-old\n+new\x1b[0m\u{9b}\u{202e}\n```"
+    log.push_markdown("", src)
+    assert log.render(80, 20).ends_with("$PANEL$ERROR-old\x1b[K$RESET\r\n$PANEL$SUCCESS+new␛[0m��\x1b[K$RESET")
+    assert !log.text.contains("\x1b") && markdown(src, MarkdownOptions {}, .Prompt).text == plain(src)
+}
+
+test "streaming code keeps lexer state across complete rows and revises only the unfinished row" {
+    let log = Transcript.new()
+    log.push("", "history")
+    log.append_preview(STAMP, "before\n```di")
+    log.append_preview(STAMP, "ff\n@@ -1 +1 @@\n--- old\n+")
+    assert log.render(80, 20).contains("$PANEL$ERROR--- old\x1b[K$RESET")
+    log.append_preview(STAMP, "++ new\n\n```\n- outside")
+    let wide = log.render(80, 20)
+    assert wide.contains("$PANEL$SUCCESS+++ new\x1b[K$RESET\r\n$PANEL\x1b[K$RESET")
+    assert wide.ends_with("$COMMAND- outside$RESET")
+    assert log.render(6, 20).contains("$PANEL$SUCCESS+++ ne$RESET\r\n$PANEL${SUCCESS}w\x1b[K$RESET")
+    assert log.render(80, 20) == wide && log.live_source.is_empty()
+    log.dismiss_preview()
+    assert log.render(80, 20) == "history"
+    log.append_preview(STAMP, "~~~diff\n-new中")
+    assert log.render(1, 5).starts_with("$PANEL$ERROR-$RESET\r\n")
+    assert log.render(1, 1) == "$COMMAND…$RESET"
+    assert log.render(80, 20).contains("$PANEL$ERROR-new中")
+    log.push_markdown(STAMP, "~~~diff\n-new\n+final\n~~~")
+    assert log.live_code.spans.is_empty() && log.render(80, 20).contains("$PANEL$SUCCESS+final")
+}
+
+test "code previews share the rich preview size limit and clear colors after a retry" {
+    let log = Transcript.new()
+    let prefix = "```diff\r\n+ "
+    let full = "$prefix${std.text.repeat("z", PREVIEW_LIMIT - prefix.len())}"
+    log.append_preview(STAMP, full)
+    assert log.render(40, 2).contains("$PANEL${SUCCESS}zzz")
+    log.append_preview(STAMP, "x")
+    assert log.live_code.spans.is_empty() && !log.render(40, 2).contains(PANEL)
+    log.push_markdown(STAMP, "${full}x\n- finished\n```")
+    assert log.render(40, 2).contains("$PANEL$ERROR- finished")
+    log.append_preview(STAMP, "```diff\n+ retry")
+    log.dismiss_preview()
+    log.append_preview(STAMP, "+ plain")
+    assert log.render(40, 8).ends_with("$COMMAND+ plain$RESET")
+}
+
+test "preview and reply share fence markers, indentation and multiline lexer state" {
+    let log = Transcript.new()
+    let prefix = "  ````Rust example\n/* start\n"
+    log.append_preview(STAMP, prefix)
+    for delta in ["inside", " comment", "\n```\n~~~\nend */", "\n```", "`\n- outside"] {
+        log.append_preview(STAMP, delta)
+    }
+    let src = "${prefix}inside comment\n```\n~~~\nend */\n````\n- outside"
+    let live = log.render(80, 16)
+    log.push_markdown(STAMP, src)
+    let done = log.render(80, 16)
+    for line in ["inside comment", "```", "~~~", "end */"] {
+        let colored = "$PANEL$MUTED$line\x1b[K$RESET"
+        assert live.contains(colored) && done.contains(colored)
+    }
+    assert live.ends_with("$COMMAND- outside$RESET") && done.ends_with("• outside")
+    let invalid = "````diff\n+ literal\n```"
+    assert markdown(invalid).text == plain(invalid)
+}
+
+test "partial strings do not advance the lexer twice and a new fence starts fresh" {
+    let log = Transcript.new()
+    log.append_preview(STAMP, "~~~python\n\"\"\"start")
+    log.append_preview(STAMP, " of string\nif True:\n~~~\n~~~python\nif True:")
+    let live = log.render(80, 12)
+    assert live.contains("$PANEL${code_color(.StringLit)}if True:\x1b[K$RESET")
+    assert live.contains("$PANEL${code_color(.Keyword)}if$RESET")
+}
+
+test "paging resumes code colors on a grapheme boundary" {
+    let log = Transcript.new()
+    log.push_markdown("", "```diff\n- 中e\u{301}👩‍💻a末\n```")
+    assert log.render(3, 1) == "$PANEL${ERROR}末\x1b[K$RESET"
+    log.page(true)
+    assert log.render(3, 1) == "$PANEL${ERROR}👩‍💻a$RESET"
+    log.page(true)
+    assert log.render(3, 1) == "$PANEL${ERROR}中e\u{301}$RESET"
+    log.follow()
+    log.push_markdown("", "```python\nif\u{301} x:\n```")
+    assert log.render(80, 1).contains("f\u{301}")
+}
+
+test "rich preview rebuilds reposition code spans and leave lists, prompts and tools literal" {
+    let log = Transcript.new()
+    log.append_preview(STAMP, "$$x^2$$\n```diff\n- first\n```\n")
+    assert log.render(80, 14).contains("$PANEL$ERROR- first")
+    log.append_preview(STAMP, "$SAMPLE_FLOW\n~~~patch\n+ last\n~~~\n- outside")
+    let live = log.render(80, 24)
+    assert live.contains("x²") && live.contains("───▶")
+    assert live.contains("$PANEL$ERROR- first") && live.contains("$PANEL$SUCCESS+ last")
+    assert live.ends_with("$COMMAND- outside$RESET")
+    log.dismiss_preview()
+    let diff = "```diff\n- first\n+ last\n```"
+    log.push_prompt(diff)
+    log.push_markdown("", "- first\n+ last")
+    log.push_tool("Read", diff)
+    log.toggle_tools()
+    let plain_rows = log.render(80, 24)
+    assert !plain_rows.contains(PANEL) && plain_rows.contains("• first\r\n• last")
+    assert plain_rows.ends_with(plain(diff))
+}

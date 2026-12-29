@@ -1,7 +1,7 @@
 namespace tui
 
 @derive(Copy, Eq)
-priv enum Style { Tag, Badge, Command, Error, Heading, Bold, Italic, Inline, Code, Language, Fence, Muted, Link, Node }
+priv enum Style { Tag, Badge, Command, Error, Heading, Bold, Italic, Inline, Code, Language, Fence(syntax.Tone), Muted, Link, Node }
 
 @derive(Copy, Eq)
 priv struct Span { start: u64, end: u64, style: Style }
@@ -184,34 +184,49 @@ priv fn fence_run(line: str) -> u64 {
     n
 }
 
+@derive(Copy)
+priv struct Fence { marker: u8, size: u64 }
+
+priv fn open_fence(raw: str) -> Option<(Fence, str)> {
+    let line = std.text.trim_start_view(raw)
+    let size = fence_run(line)
+    if size == 0 || raw.len() - line.len() > 3 { return .None }
+    let info = line[size..].trim()
+    if line.byte(0) == 96 && info.contains("`") { return .None }
+    .Some((Fence { marker: line.byte(0), size }, move info))
+}
+
+priv fn fence_lang(info: str) -> str {
+    info[0..info.find(" ") ?? info.len()].clone()
+}
+
+priv fn closes_fence(f: Fence, raw: str) -> bool {
+    let row = std.text.trim_start_view(raw)
+    let size = fence_run(row)
+    size >= f.size && row.byte(0) == f.marker && raw.len() - row.len() <= 3 && row[size..].trim().is_empty()
+}
+
 priv fn Markdown.fence(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u64 {
-    let line = std.text.trim_start_view(lines[start])
-    let n = fence_run(line)
-    if n == 0 || lines[start].len() - line.len() > 3 { return start }
-    let info = line[n..line.len()].trim()
-    if line.byte(0) == 96 && info.contains("`") { return start }
+    let .Some((mark, info)) = open_fence(lines[start]) else { return start }
     let end = start + 1
-    while end < lines.len() {
-        let row = std.text.trim_start_view(lines[end])
-        let size = fence_run(row)
-        if size >= n && row.byte(0) == line.byte(0) && lines[end].len() - row.len() <= 3 &&
-            row[size..row.len()].trim().is_empty() { break }
-        end += 1
-    }
+    while end < lines.len() && !closes_fence(mark, lines[end]) { end += 1 }
     let closed = end < lines.len()
     let next = if closed { end + 1 } else { end }
     let preview = doc.surface is .Preview
     let mode = doc.options.mermaid
-    let lang = info[0..info.find(" ") ?? info.len()].clone()
+    let lang = fence_lang(info)
     if (preview || closed) && !(mode is .Off) && (!preview || mode is .Streaming) &&
         std.text.ascii_lower_str(lang) == "mermaid" && render_diagram(mut doc, lines, start, end, next) { return next }
     if !closed || !(doc.surface is .Reply) { doc.text.push(join_rows(lines, start, next)); return next }
     if !info.is_empty() { styled(mut doc, info, .Language) }
     if start + 1 < end {
         if !info.is_empty() { doc.text.push("\r\n") }
-        let first = doc.text.len()
-        doc.text.push(join_rows(lines, start + 1, end))
-        doc.spans.push(Span { start: first, end: doc.text.len(), style: .Fence })
+        let code = Highlighter { lexer: syntax.start(lang) }
+        for i in start + 1..end {
+            if i > start + 1 { doc.text.push("\r\n") }
+            highlight_line(mut code, lines[i], doc.text.len(), mut doc.spans)
+            doc.text.push(lines[i])
+        }
     }
     next
 }
