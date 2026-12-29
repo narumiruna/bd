@@ -1,6 +1,6 @@
 # Development
 
-[`cmd/bd`](../cmd/bd/) installs runtime services and passes the command-line arguments to `coding_agent.run`. [`pkg/coding-agent`](../pkg/coding-agent/) is the application. Its directories share the `coding_agent` namespace:
+[`cmd/bd`](../cmd/bd/) installs runtime services, handles `bd update` and `bd --version`, and passes other arguments to `coding_agent.run`. [`pkg/coding-agent`](../pkg/coding-agent/) is the application. Its directories share the `coding_agent` namespace:
 
 - [`core/`](../pkg/coding-agent/core/) owns project tools, the MCP catalog and dispatch policy, prompts, skills, settings, trust, session storage and replay, teammate rules and worker scheduling. Pass it the data it needs, not the interactive state or terminal widgets.
 - [`modes/interactive/`](../pkg/coding-agent/modes/interactive/) owns `App` and `Chat`, the event loop, commands, tabs, pickers and terminal output. It maps application events to [TUI components](../pkg/tui/).
@@ -39,7 +39,7 @@ Run `bash scripts/build-bd.sh` before native host tests, including after changin
 
 The integration tests launch `./bin/codemode-worker` and `./bin/host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
 
-On Apple silicon Macs, build the binaries as above and run `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/coding-agent pkg/codemode/host pkg/mcp` instead of the full Linux suite. These tests check the configuration directory, project tools, MCP, CodeMode host, skills and session storage. On macOS, `bd` uses volume and file IDs to access open files and directories on APFS. It checks each ID before use. On Linux, it uses `/proc/self/fd`. Blood callers of `coding_agent.local_bash` must provide both `std.sys.Fs` and `std.sys.Process`.
+On Apple silicon Macs, build the binaries as above and run `BLOOD_NO_VERDICT_CACHE=1 blood test cmd/bd pkg/coding-agent pkg/codemode/host pkg/mcp` instead of the full Linux suite. These tests check self-updates, the configuration directory, project tools, MCP, CodeMode host, skills and session storage. On macOS, `bd` uses volume and file IDs to access open files and directories on APFS. It checks each ID before use. On Linux, it uses `/proc/self/fd`. Blood callers of `coding_agent.local_bash` must provide both `std.sys.Fs` and `std.sys.Process`.
 
 To run only the standalone interpreter tests, use `blood test pkg/codemode/*_tests.blood --engine vm`. This does not require either executable. `blood test pkg/codemode` also selects the native host tests.
 
@@ -69,7 +69,7 @@ At an authentication screen change, discard the remaining events from that read 
 
 Run `uv run --no-project scripts/test-bd-export-legacy.py` to check legacy export with synthetic data. Never test a downgrade on your own files.
 
-1. Build `bin/bd` and run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The terminal test uses a temporary home, isolated network and scripted curl replies. It checks that adding OpenAI keeps the Anthropic conversation, switching sends no request, and the next prompt carries earlier tool results to the selected provider. It also exercises logout, hidden input, ambiguous model IDs, shortcuts and restart.
+1. Build `bin/bd` and run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The test uses a temporary home, isolated network and scripted curl replies. `bd update` must reject a bad checksum and update the target of a symbolic link without starting chat. The test also checks that adding OpenAI keeps the Anthropic conversation, switching sends no request, and the next prompt carries earlier tool results to the selected provider. It also exercises logout, hidden input, ambiguous model IDs, shortcuts and restart.
 2. Use [`bd_debug`](#debug-the-bd-terminal-from-pi) for interactive checks. Open `/model`, search for `gpt-5.4`, cancel, then compare `/thinking` and `/session` at normal and narrow widths. Use the PTY test for key sequences the debug tool cannot send.
 3. Record the bd revision, Pi versions and enabled extensions, terminal dimensions, selected IDs and redacted settings changes. Never publish raw sign-in screens, credentials or callback URLs. The offline checks do not verify live sign-in, account access, billing, router operation or model downloads.
 
@@ -238,3 +238,5 @@ changenote status
 ```
 
 Commit the note instead of editing versions by hand. On pushes to `main`, the [release workflow](../.github/workflows/release.yml) manages a release PR. The [configuration](../.changenote/config.json) keeps the library and CLI at the same version and excludes the test host.
+
+The [packaging action](../.github/actions/package-bd/action.yml) copies the version from `pkg/codemode/package.blood` to `cmd/bd/version.blood` in the CI checkout. Keep `dev` in the source tree. CI checks `bin/bd --version` and saves the corresponding tag in `bd-tag` with the tested archive. The release job checks that tag against the Changenote release before upload. The updater verifies the archive against its `.sha256` file and installs only `bd`, not `CODEMODE-NOTICE`.

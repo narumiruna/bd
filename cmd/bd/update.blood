@@ -1,0 +1,142 @@
+namespace bd
+
+priv const RELEASES: str = "https://github.com/narumiruna/bd/releases"
+priv const UPDATE_USAGE: str = "Usage: bd update"
+
+priv struct UpdateError { message: str }
+
+priv fn release_archive(os: std.os.Os, arch: Option<std.os.CpuArch>) -> str fails { UpdateError } {
+    if os is .Linux && arch is .Some(.X86_64) { return "bd-linux-x86_64.tar.gz" }
+    if os is .MacOs && arch is .Some(.Aarch64) { return "bd-macos-arm64.tar.gz" }
+    fail UpdateError { message: "Releases are available only for Linux x86-64 and Apple silicon Macs." }
+}
+
+priv fn fetch(url: str, limit: u64, head: bool = false) -> Vec<u8> needs { std.sys.Process } fails { UpdateError } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.env = .Some([])
+    cmd.cwd = "/"
+    cmd.timeout_ns = 95_000_000_000
+    cmd.args = ["-q", "--fail", "--silent", "--proto", "=https", "--proto-redir", "=https",
+        "--connect-timeout", "10", "--max-time", "90", "--max-filesize", "$limit"]
+    if head {
+        for arg in ["--head", "--output", "/dev/null", "--write-out", "%{redirect_url}"] { cmd.args.push(arg.clone()) }
+    } else { cmd.args.push("--location") }
+    cmd.args.push(url.clone())
+    let result = std.sys.run_bytes(cmd, limit) ?? fail UpdateError { message: "Could not run /usr/bin/curl." }
+    if !(result.status is .Code(0)) || result.truncated || result.timed_out {
+        fail UpdateError { message: "Could not fetch $url. Check your connection and try again." }
+    }
+    move result.stdout
+}
+
+priv fn next_release(redirect: str, current: str) -> Option<str> fails { UpdateError } {
+    let invalid = UpdateError { message: "GitHub did not return a stable bd release." }
+    let tag = redirect.strip_prefix("$RELEASES/tag/v") ?? fail invalid
+    let latest = semver.Version.parse(tag) ?? fail invalid
+    if !latest.pre.is_empty() || !latest.build.is_empty() { fail invalid }
+    if current != "dev" {
+        let installed = semver.Version.parse(current) ?? fail UpdateError { message: "Invalid installed bd version." }
+        if latest <= installed { return .None }
+    }
+    .Some(tag.clone())
+}
+
+priv fn unpack(archive: [u8]) -> Option<std.bytes.Bytes> {
+    let reader = tar.Reader.new()
+    reader.push(std.compress.gzip.decompress(archive, 64 * 1024 * 1024) ?? return .None)
+    let binary = std.bytes.Bytes.new()
+    for name in ["bd", "CODEMODE-NOTICE"] {
+        let step = reader.next() ?? return .None
+        if name == "CODEMODE-NOTICE" && step is .End { break }
+        let .Entry(header) = step else { return .None }
+        if header.path != name || header.kind != .Regular || header.size == 0 { return .None }
+        loop {
+            match reader.next() ?? return .None {
+                .Data { at, len } => {
+                    if name == "bd" { binary.push_bytes(reader.buffer()[at..at + len]) }
+                }
+                .EntryEnd => break
+                _ => return .None
+            }
+        }
+    }
+    reader.expect_end() ?? return .None
+    .Some(move binary)
+}
+
+priv fn verified_binary(name: str, archive: [u8], checksum: [u8]) -> std.bytes.Bytes fails { UpdateError } {
+    let expected = std.text.from_utf8_slice(checksum) ?? fail UpdateError { message: "Invalid checksum file." }
+    if expected.trim() != "${std.enc.hex_32(std.crypto.sha256(archive))}  $name" {
+        fail UpdateError { message: "SHA-256 verification failed for $name." }
+    }
+    unpack(archive) ?? fail UpdateError { message: "Expected a single bd executable in $name." }
+}
+
+priv fn install(path: str, original: std.sys.Stat, binary: [u8], version: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { UpdateError, std.sys.IoError } {
+    let parent = std.path.parent(path) ?? fail UpdateError { message: "Cannot locate the installation directory." }
+    let dir = std.os.temp_dir(parent, "bd-update") ?? fail UpdateError { message: "Cannot stage the update. Check write access to the installation directory." }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let candidate = "$dir/bd"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate), .CreateNew, 0o600)?
+    try {
+        std.sys.Fs.write_all(fd, binary)?
+        std.os.fchmod(fd.borrow().raw_fd(), (original.mode & 0o755).to_u32()) ?? fail std.sys.io(.Denied, candidate)
+        std.sys.Fs.sync(fd, .Ordered)?
+    } catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e }
+    }
+    std.sys.Fs.close(move fd)?
+    let probe = std.sys.command(candidate)
+    probe.args = ["--version"]
+    probe.env = .Some([])
+    probe.cwd = "/"
+    probe.timeout_ns = 5_000_000_000
+    let invalid = UpdateError { message: "The downloaded executable did not report bd $version. Kept the current executable." }
+    let result = std.sys.Process.run(probe) ?? fail invalid
+    if result.stdout.trim() != "bd $version" { fail invalid }
+    let lock = std.sys.Fs.open(parent, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail UpdateError { message: "Another update is using this installation directory. Run bd update again." }
+        _ => ?
+    }
+    if std.sys.Fs.lstat(path)? != original {
+        fail UpdateError { message: "The installed executable changed during the update. Run bd update again." }
+    }
+    std.sys.Fs.rename(candidate, path)?
+}
+
+priv fn update() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { UpdateError, std.sys.IoError } {
+    let name = release_archive(std.os.target(), std.os.host_arch())?
+    let path = std.sys.Process.self_path()?
+    let original = std.sys.Fs.lstat(path)?
+    if original.kind != .File || original.nlink != 1 {
+        fail UpdateError { message: "Cannot replace a non-regular file or a hard-linked executable." }
+    }
+    let redirect = std.text.from_utf8(fetch("$RELEASES/latest", 4096, true)?) ?? fail UpdateError { message: "Invalid GitHub release redirect." }
+    let .Some(version) = next_release(redirect, VERSION)? else { return "bd $VERSION is already up to date." }
+    let url = "$RELEASES/download/v$version/$name"
+    let checksum = fetch("$url.sha256", 1024)?
+    let archive = fetch(url, 32 * 1024 * 1024)?
+    let binary = verified_binary(name, archive, checksum)?
+    install(path, original, binary, version)?
+    "Updated bd from $VERSION to $version."
+}
+
+priv fn update_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
+        std.sys.Stdio.write_out("$UPDATE_USAGE\n\nReplace this bd executable with the latest stable GitHub release after SHA-256 verification.\n") ?? return 1
+        return 0
+    }
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln(UPDATE_USAGE)
+        return 2
+    }
+    let message = update() catch {
+        UpdateError { message } => { std.sys.Stdio.eprintln("bd update: $message"); return 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bd update: Cannot replace bd. Check file permissions and free space."); return 1 }
+    }
+    std.sys.Stdio.write_out("$message\n") ?? return 1
+    0
+}

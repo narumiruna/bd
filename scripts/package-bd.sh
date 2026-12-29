@@ -10,6 +10,6 @@ esac
 archive="bd-$target.tar.gz"
 cp pkg/codemode/host/engine/NOTICE bin/CODEMODE-NOTICE
 cd bin
-tar -czf "$archive" bd CODEMODE-NOTICE
+COPYFILE_DISABLE=1 tar -czf "$archive" bd CODEMODE-NOTICE
 shasum -a 256 "$archive" > "$archive.sha256"
 wc -c bd blood-script.wasm "$archive"

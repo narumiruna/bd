@@ -10,7 +10,7 @@ The installer supports Linux x86-64 and macOS 15 or later on Apple silicon. `bd`
 
 **macOS:** Use APFS for your home and project directories. The v0.0.2 binary cannot start on macOS. If it is still the latest release, [build from source](#build-from-source) instead.
 
-To install or update `~/.local/bin/bd` to the latest release, run:
+To install the latest release in `~/.local/bin/bd`, run:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/narumiruna/bd/main/tools/install.sh | sh
@@ -21,6 +21,8 @@ The [installer](tools/install.sh) verifies the archive's SHA-256 checksum before
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+For future releases, run [`bd update`](docs/bd.md#update-bd) in your shell. Check the installed version with `bd --version`. If your copy does not recognize `update`, run the installer above again.
 
 > [!WARNING]
 > `bd` can edit files and run Bash commands without asking. Commands run with your permissions, even outside the project. Only use `bd` in projects you can share with your model provider. Read [what `bd` can access](docs/bd.md#what-bd-can-access) before signing in.
