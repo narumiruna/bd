@@ -14,7 +14,7 @@ Compiling each program gives Main full Blood semantics but requires a separately
 
 ## Decision outcome
 
-Build [the guest](../../cmd/blood-script/) once for `wasm32-wasip1`, with SIMD disabled. Link it and the [pinned Wasmi engine](../../pkg/codemode/host/engine/Cargo.toml) into the native binary. Wasmi 2.0.6 is available under MIT or Apache-2.0. Ship the dependency notices. Build on each native runner with Blood 0.0.25, Clang, wasm-ld and Rust with Cargo. Users need none of these to run CodeMode.
+Build [the guest](../../cmd/blood-script/) once for `wasm32-wasip1`, with SIMD disabled. Link it and the [pinned Wasmi engine](../../pkg/codemode/host/engine/Cargo.toml) into the native binary. Wasmi 2.0.6 is available under MIT or Apache-2.0. Ship the dependency notices. Build on each native runner with the [pinned Blood toolchain](../../workspace.blood), Clang, wasm-ld and Rust with Cargo. Users need none of these to run CodeMode.
 
 Use `language: "blood-script"` for Main by default. Await one tool at a time, use object arguments, handle rejections with `catch` and return a string. This is not full Blood or JavaScript. Keep the installed Linux compiler available only through `bd --codemode blood` with `language: "blood"`. Never try the other runtime on error. Keep the standalone worker and direct tools independent.
 

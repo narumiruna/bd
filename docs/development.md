@@ -142,7 +142,7 @@ The test serves local release files to the installer and uses a loopback mock pr
 To test `bd --codemode blood`, [install the optional Linux runtime](bd.md#install-the-optional-runtime). The installation under `/usr/local/lib/bd-codemode/` contains:
 
 - `venv/bin/python` with the `wasmtime` Python package at `51.0.0`.
-- `toolchain`, a symlink to the unpacked Blood 0.0.25 release at `/opt/blood`.
+- `toolchain`, a symlink to the unpacked Blood 0.0.26 release at `/opt/blood`.
 - Copies of `compiler.py`, `runner.py`, `guest.blood.txt`, `auto.blood.txt` and `yolo.blood.txt` from `pkg/codemode/runtime/`. Reinstall after changing these files. `bd` does not load scripts from the current project.
 
 At startup and on `/reload`, only `bd --codemode blood` runs the installed `runner.py --probe` with `venv/bin/python -I -B`, an empty environment and `/` as the working directory. It requires exit status zero and no output on either stream within three seconds. The probe checks Wasmtime, both sets of bindings, the isolated compiler version and a Wasm link. It does not run a model program. When MCP is configured and enabled, `--probe-v2` also checks [the five new guest operations](codemode.md#discover-and-call-registered-tools). An old runner that passes only `--probe` can still use the four project tools.
@@ -212,7 +212,7 @@ Cold check and first call each start a fresh worker and include compilation. Res
 
 ## Why does CodeMode use its own interpreter?
 
-The standalone worker and `bd` both use the interpreter. Only the worker exposes snapshots. `bd` runs the interpreter inside Wasm and discards its state after each program. Only `bd --codemode blood` compiles each program with Blood 0.0.25.
+The standalone worker and `bd` both use the interpreter. Only the worker exposes snapshots. `bd` runs the interpreter inside Wasm and discards its state after each program. Only `bd --codemode blood` compiles each program with Blood 0.0.26.
 
 Blood 0.0.23 does not expose a way to save a running script and resume it in another process. Its [compiler test path](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/check/try_catch_join_e2e_tests.blood#L212) checks and links source into Blood's intermediate representation. [`eval_run`](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/eval/interp.blood#L2314) returns an answer or a failure, while the [private execution loop](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/eval/interp.blood#L2772) owns the instruction position and stack. CodeMode keeps that state in its own `Run` so it can save it at a tool call.
 
