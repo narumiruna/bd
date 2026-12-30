@@ -1,3 +1,15 @@
+## 0.0.10
+
+### Patch Changes
+
+- Use bd_debug baseline and diff to compare changed rows, terminal size, cursor, status and pending replies against a fixed screen.
+
+- Simulate HTTP 429 and 500 replies in bd_debug to test retries and cancellation offline.
+
+- Set cols and rows on bd_debug start to test the first screen at a specific terminal size.
+
+- Use bd_debug waitFor conditions to check the actual bd status, visible text, cursor, pending mock replies and screen stability together.
+
 ## 0.0.9
 
 ### Patch Changes
