@@ -1,3 +1,11 @@
+## 0.0.11
+
+### Patch Changes
+
+- bd teams can now continue past 64 model requests without another user prompt. The limit of 32 messages between agents still applies, counting each recipient separately.
+
+- In bd, use Shift+Tab or /thinking while a task runs. The new level applies to the next model request without interrupting the current one.
+
 ## 0.0.10
 
 ### Patch Changes
