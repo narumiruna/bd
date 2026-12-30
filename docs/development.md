@@ -182,19 +182,54 @@ The tool runs the real local binary in a [temporary terminal](../scripts/bd-debu
 Each call controls the same terminal. For example, these are separate tool arguments, not shell commands:
 
 ```jsonl
+{"action":"start","cols":42,"rows":12}
+{"action":"send","text":"/help","keys":["Enter"],"waitFor":{"contains":"bd help","cursor":"hidden"}}
+{"action":"diff","waitFor":{"contains":"Esc back","stableMs":80}}
+{"action":"send","keys":["Esc"],"waitFor":{"absent":"bd help"}}
+{"action":"send","text":"你好 👩‍💻","waitFor":{"cursor":{"col":10,"row":11}}}
+{"action":"baseline"}
+{"action":"send","keys":["Left"]}
+{"action":"diff"}
+{"action":"stop"}
+```
+
+The first `diff` compares the help screen with the startup screen. Check that `↑↓ scroll` and `Esc back` share a row. The second compares the editor before and after **Left**. The cursor moves from column 10 to 8 on row 11, across the joined emoji. No text changes.
+
+- `start` sets the initial terminal size before launching bd. The defaults are 110 columns and 24 rows. To change the size later, supply both `cols` (1–240) and `rows` (1–100) to `resize`.
+- `send` types text, then presses the listed keys. Only add `Enter` to submit. `screen` reads the current screen without typing.
+- `baseline` saves the screen in memory and returns it. `diff` compares with this fixed reference or the startup screen. It returns JSON with `dimensions`, `status`, `cursor` and `pendingReplies` changes as `{before, after}`, or `null` when unchanged. Each entry in `changes` gives the 1-based `row` and text `before` and `after`. A missing row is `null`; a blank row is `""`. If `truncated` is true, some rows did not fit within 50 KiB. Use a smaller terminal.
+- `log` returns the last 20 debug events (up to 32 KiB).
+- `stop` discards the terminal, baseline and temporary files. Aborting a tool call, switching Pi branches or sessions, reloading Pi, or quitting Pi also closes it. After rebuilding bd, stop and start the tool to load the new binary.
+
+### Wait for a screen
+
+Screen actions and `diff` accept `waitFor` with a three-second timeout. A string searches the header and visible text. To avoid matching a word in your own prompt, use an object such as `{"status":"done","pendingReplies":0}`. All supplied conditions must match the same snapshot:
+
+| Field | Condition |
+|---|---|
+| `contains`, `absent` | The visible text, without the header, must contain or exclude the substring. |
+| `status` | Exact [OSC 7501 state](bd.md#activity-and-results): `idle`, `working`, `done`, `error` or `blocked:kind=auth`. |
+| `cursor` | A 1-based `{"col":3,"row":11}` position or `"hidden"`. |
+| `pendingReplies` | Number of pending mock requests (0–2). `reply` answers the foreground request first, then a summary request. |
+| `stableMs` | Visible text, size, cursor, state and pending count must stay unchanged for 1–2999 ms. Like `diff`, this ignores styling. |
+
+A timeout returns an error with the last screen. It leaves the terminal open and does not replace an existing baseline. Check the screen before resending input.
+
+### Simulate a retry
+
+Use `reply` with `text` for a normal reply. For an offline HTTP error, use `outcome: "http429"` or `"http500"` without `text`. During [retry backoff](bd.md#model-request-retries), bd is still `working` but has no request to answer. Wait for the next request or press **Esc** to stop it.
+
+```jsonl
 {"action":"start"}
-{"action":"send","text":"/help","keys":["Enter"]}
-{"action":"resize","cols":42,"rows":12}
-{"action":"send","keys":["Esc"]}
-{"action":"send","text":"Say hello","keys":["Enter"]}
-{"action":"reply","text":"Hello!","waitFor":"Hello!"}
+{"action":"send","text":"Try again","keys":["Enter"],"waitFor":{"pendingReplies":1}}
+{"action":"reply","outcome":"http429","waitFor":{"contains":"HTTP 429","status":"working","pendingReplies":0}}
+{"action":"screen","waitFor":{"pendingReplies":1}}
+{"action":"reply","text":"Recovered","waitFor":{"status":"done","contains":"Recovered"}}
 {"action":"log"}
 {"action":"stop"}
 ```
 
-- `send` types text, then presses the listed keys. Only add `Enter` to submit. A model request waits for a simulated `reply` or cancellation with `Esc`.
-- `screen` returns the current text, terminal size, [program status](bd.md#activity-and-results) and cursor position without typing. Joined emoji such as 👩‍💻 occupy one grapheme cluster, so you can check the text and alignment that follow them. Screen actions accept `waitFor` to wait up to three seconds for a substring. `log` returns the last 20 debug events (up to 32 KiB).
-- `stop` discards the terminal and temporary files. Aborting a tool call, switching Pi branches or sessions, reloading Pi, or quitting Pi also closes it. After rebuilding bd, stop and start the tool to load the new binary.
+Check the log for a failed `model.finish` with `status: 429` and `retry_after_ms: 2000`, then a successful attempt.
 
 Run the extension smoke test without a model:
 

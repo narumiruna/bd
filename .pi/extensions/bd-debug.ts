@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { type ExtensionAPI, truncateHead } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, type ExtensionAPI, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -15,6 +15,27 @@ const keys = {
 	"Ctrl+C": "\x03", "Ctrl+D": "\x04", "Ctrl+O": "\x0f", "Ctrl+U": "\x15",
 	"Alt+Enter": "\x1b\r", "Alt+Up": "\x1b[1;3A", "Shift+Enter": "\x1b[13;2u",
 };
+
+const column = Type.Integer({ minimum: 1, maximum: 240 });
+const row = Type.Integer({ minimum: 1, maximum: 100 });
+const needle = Type.String({ minLength: 1, maxLength: 256 });
+const waitFor = Type.Union([
+	Type.String({ maxLength: 256 }),
+	Type.Object({
+		contains: Type.Optional(needle),
+		absent: Type.Optional(needle),
+		status: Type.Optional(StringEnum(["idle", "working", "blocked:kind=auth", "done", "error"] as const)),
+		cursor: Type.Optional(Type.Union([
+			Type.Literal("hidden"),
+			Type.Object({ col: column, row }, { additionalProperties: false }),
+		])),
+		pendingReplies: Type.Optional(Type.Integer({ minimum: 0, maximum: 2 })),
+		stableMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 2999 })),
+	}, { minProperties: 1, additionalProperties: false }),
+], {
+	description: "Wait up to 3 seconds. Strings search the header and screen. All object conditions must match together. " +
+		"contains/absent search only visible text. Use pendingReplies: 1 before reply. stableMs requires an unchanged snapshot.",
+});
 
 function launch() {
 	if (!existsSync(`${root}bin/bd`)) throw new Error("Build bd first: bash scripts/build-bd.sh");
@@ -69,23 +90,28 @@ export default function (pi: ExtensionAPI) {
 		label: "Debug bd",
 		promptSnippet: "Drive the local bin/bd TUI in a disposable offline terminal",
 		description: "Start the real bin/bd with an empty project, dummy login and no network. " +
-			"Send input, inspect the screen, resize, supply a mock reply to a pending prompt, read the last 20 debug events or stop. " +
+			"Set cols and rows at start or resize. Send input, inspect the screen, reply to a pending prompt, read the last 20 debug events or stop. " +
+			"baseline saves a screen; diff returns changed rows and metadata as JSON since baseline or start. " +
 			"Screens show columns x rows, OSC 7501 state and 1-based cursor column,row. Results capped at 50 KiB. Never enter real secrets.",
 		executionMode: "sequential",
 		parameters: Type.Object({
-			action: StringEnum(["start", "screen", "send", "resize", "reply", "log", "stop"] as const),
+			action: StringEnum(["start", "screen", "send", "resize", "reply", "baseline", "diff", "log", "stop"] as const),
 			text: Type.Optional(Type.String({
 				maxLength: 8192,
 				description: "For send: type before keys, without automatic Enter. For reply: mock assistant text.",
 			})),
+			outcome: Type.Optional(StringEnum(["text", "http429", "http500"] as const, {
+				description: "For reply only. Use text (default) with assistant text, or simulate an HTTP error without text.",
+			})),
 			keys: Type.Optional(Type.Array(Type.Unsafe<keyof typeof keys>(StringEnum(Object.keys(keys))), { maxItems: 64 })),
-			cols: Type.Optional(Type.Integer({ minimum: 1, maximum: 240 })),
-			rows: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
-			waitFor: Type.Optional(Type.String({ maxLength: 256, description: "Wait up to 3 seconds for this substring on the resulting screen." })),
-		}),
+			cols: Type.Optional(column),
+			rows: Type.Optional(row),
+			waitFor: Type.Optional(waitFor),
+		}, { additionalProperties: false }),
 		async execute(_id, args, signal) {
 			if (pending) throw new Error("Wait for the previous bd_debug action to finish.");
-			const { action, cols, rows } = args;
+			const { action, cols, rows, outcome } = args;
+			if (outcome !== undefined && action !== "reply") throw new Error("outcome is only valid for reply.");
 			if (action === "stop") {
 				await stop();
 				return { content: [{ type: "text", text: "bd stopped." }], details: undefined };
@@ -98,13 +124,20 @@ export default function (pi: ExtensionAPI) {
 			if (action === "resize" && (!cols || !rows)) throw new Error("resize requires cols and rows.");
 			let text = args.text ?? "";
 			if (action === "send") text += (args.keys ?? []).map(key => keys[key]).join("");
-			if ((action === "send" || action === "reply") && !text) throw new Error(`Missing ${action} input.`);
+			if (action === "reply" && outcome !== undefined && outcome !== "text") {
+				if (args.text !== undefined) throw new Error("HTTP error replies do not accept text.");
+			} else if ((action === "send" || action === "reply") && !text) {
+				throw new Error(`Missing ${action} input.`);
+			}
 			pending = true;
 			try {
-				const result = await session.request({ action, text, cols, rows, waitFor: args.waitFor }, signal);
+				const result = await session.request({ action, text, outcome, cols, rows, waitFor: args.waitFor }, signal);
 				if (result.exited) await stop();
-				const output = truncateHead(result.text);
-				const content = output.content + (output.truncated ? "\n[Truncated. Resize to a smaller screen.]" : "");
+				let content = result.text;
+				if (Buffer.byteLength(content) > DEFAULT_MAX_BYTES) {
+					const notice = "\n[Truncated. Resize to a smaller screen.]";
+					content = truncateHead(content, { maxBytes: DEFAULT_MAX_BYTES - notice.length }).content + notice;
+				}
 				return { content: [{ type: "text", text: content }], details: undefined, isError: result.error };
 			} catch (error) {
 				await stop();
