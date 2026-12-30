@@ -20,7 +20,7 @@ test "Codex media refuses keys, missing accounts, unsafe headers and expired log
 
 test "Codex media never retries, refreshes or falls back on transport and HTTP errors" {
     let failures: Vec<Error> = [
-        .Http { status: 302 }, .Http { status: 401 }, .Http { status: 403 }, .Http { status: 429 },
+        .Http { status: 302 }, .Http { status: 401 }, .Http { status: 403 }, .Http { status: 417 }, .Http { status: 429 },
         .Http { status: 503 }, .Timeout, .TransportFailed, .ResponseTooLarge
     ]
     let wav = test_wav([0, 255])
@@ -35,6 +35,66 @@ test "Codex media never retries, refreshes or falls back on transport and HTTP e
     }
 }
 
+priv const MEDIA_417_SERVER: str = r#"
+use strict;
+use IO::Socket::INET;
+use IO::Select;
+$| = 1;
+alarm 15;
+my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 4) or die;
+print $server->sockport, "\n";
+my $watch = IO::Select->new($server, \*STDIN);
+my ($posts, $bytes) = (0, 0);
+while (my ($ready) = $watch->can_read) {
+    last if fileno($ready) == fileno(STDIN);
+    my $c = $server->accept or die;
+    $c->autoflush(1);
+    while (my $request = <$c>) {
+        die unless $request =~ m{^POST /transcribe HTTP/1\.1};
+        ++$posts;
+        my ($length, $expect) = (0, 0);
+        while (<$c>) {
+            last if /^\r?$/;
+            $length = $1 if /^Content-Length: (\d+)/i;
+            $expect = 1 if /^Expect:/i;
+        }
+        unless ($expect) {
+            my $body = '';
+            while (length($body) < $length) { read($c, $body, $length - length($body), length($body)) or die }
+            $bytes += length($body);
+        }
+        print $c "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+    }
+}
+print "$posts $bytes\n";
+"#
+
+test "a large Codex media upload sends one HTTP POST when a persistent server returns 417" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let server = std.sys.argv_command(["/usr/bin/perl", "-e", MEDIA_417_SERVER])
+        server.env = .Some([])
+        server.cwd = "/"
+        let child = std.sys.spawn_io(server, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let reply = std.bytes.Bytes.new()
+        let _ = child.read_stdout_within(mut reply, 5_000_000_000)?
+        let port = std.num.parse_u64(reply.to_str()?.trim()) ?? 0
+        assert port > 0
+        let req = media_request(oauth(), "/transcribe", "multipart/form-data; boundary=$WAV_BOUNDARY", CODEX_VOICE_JSON, 5)?
+        req.url = "http://127.0.0.1:$port/transcribe"
+        req.upload = codex_audio(test_wav(Vec.filled<u8>(40 * 48_000, 0)))?
+        let config = checked_config(req)?
+        let cmd = upload_command(req.timeout_s, config.len(), req.response_limit)
+        for arg in mut cmd.args { if arg == "=https" { arg = "=http" } }
+        let response = try read_curl_body(cmd, config, req.upload, req.response_limit) { _ => }
+        assert response is .Err(.Http { status: 417 })
+        child.close_stdin()
+        reply.clear()
+        let _ = child.read_stdout_within(mut reply, 5_000_000_000)?
+        assert reply.to_str()?.trim() == "1 ${req.upload.len()}"
+    }
+}
+
 priv fn check_upload(req: Request) needs { std.sys.Process } fails { Error } {
     let config = checked_config(req)?
     assert config.contains("Authorization: Bearer SECRET-ACCESS") && config.contains("ChatGPT-Account-Id: ACCOUNT")
@@ -45,6 +105,7 @@ priv fn check_upload(req: Request) needs { std.sys.Process } fails { Error } {
     assert cmd.args.contains("=https") && !cmd.args.contains("--location") && !cmd.args.contains("-L")
     assert cmd.args.contains("--config") && cmd.args.contains("/dev/fd/4") && cmd.args.contains("--data-binary")
     assert cmd.args.contains("@-") && cmd.args.contains("${req.response_limit}")
+    assert cmd.args.contains("Expect:")
     for arg in cmd.args {
         assert !arg.contains("SECRET") && !arg.contains("ACCOUNT") && !arg.contains("PRIVATE")
     }
