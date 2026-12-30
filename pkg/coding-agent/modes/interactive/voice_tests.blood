@@ -1,0 +1,64 @@
+namespace coding_agent
+
+test "dictation only starts from the idle chat, never from hidden input, a paste, a picker or a busy peer" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        let keyboard = tui.Keyboard.new()
+        let key = keyboard.feed("\x1b[19~")
+        assert key.len() == 1
+        for screen in [Screen.ApiKey, .Callback, .Settings, .Help, .Models, .Drafts, .Trust] {
+            app.chat.screen = screen
+            let action = bound_key(app, key[0])
+            on_key(mut app, action)
+            assert !app.dictate
+        }
+        app.chat.screen = .Chat
+        let action = bound_key(app, key[0])
+        on_key(mut app, .Paste("codex_voice"))
+        assert !app.dictate
+        app.chat.working = "Busy"
+        on_key(mut app, action)
+        assert !app.dictate
+        app.chat.working = ""
+        app.peers.push(Chat { id: 2, working: "Busy" })
+        on_key(mut app, action)
+        assert !app.dictate
+        app.peers.clear()
+        on_key(mut app, action)
+        assert app.dictate && app.chat.job.is_none() && !app.chat.session.busy()
+    }
+}
+
+test "a transcript is a single undoable edit and cannot execute local commands or address a peer" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        app.chat.editor.apply(.Text("左右"))
+        app.chat.editor.apply(.Left)
+        insert_transcript(mut app, "中文🧪\nmore")
+        assert app.chat.editor.text == "左中文🧪\nmore右" && app.chat.editor.position() == "左中文🧪\nmore".len()
+        assert app.chat.sent.is_empty() && app.chat.session.history.len() == 1 && app.chat.journal.unsaved.is_empty()
+        app.chat.editor.apply(.Undo)
+        assert app.chat.editor.text == "左右" && app.chat.editor.position() == "左".len()
+        let history = sample_app()
+        history.chat.sent.push("example")
+        history.chat.editor.apply(.Text("saved draft"))
+        recall(mut history, true)
+        history.chat.editor.apply(.Home)
+        insert_transcript(mut history, "!")
+        assert literal_input(history)
+        history.chat.editor.apply(.Undo)
+        assert !literal_input(history) && history.chat.editor.text == "example"
+        insert_transcript(mut history, "/")
+        recall(mut history, false)
+        assert !literal_input(history) && history.chat.editor.text == "saved draft"
+        for command in ["/exit", "  !echo not-a-command", "/skill:test", "!!true", "@Main nope"] {
+            let target = sample_app()
+            insert_transcript(mut target, command)
+            assert literal_input(target) && target.chat.editor.text == command && !target.chat.session.busy()
+            assert target.chat.journal.unsaved.is_empty() && target.local_shell.is_empty()
+            on_key(mut target, .Enter)
+            assert target.lifecycle is .Running && target.chat.screen is .Chat && target.local_shell.is_empty()
+            assert target.chat.session.history[1] is .Message(m) && m.content == command.trim()
+        }
+    }
+}

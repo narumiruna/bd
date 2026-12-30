@@ -1,0 +1,75 @@
+namespace ai
+
+test "Codex media refuses keys, missing accounts, unsafe headers and expired logins before I/O" {
+    let wav = test_wav([0, 0])
+    let invalid = Credential.OAuth { access: "ACCESS", refresh: "REFRESH", account_id: "", expires: 42 }
+    let unsafe = Credential.OAuth { access: "ACCESS\nurl=BAD", refresh: "REFRESH", account_id: "ID", expires: 42 }
+    provide { std.sys.Clock.Test, Endpoint(.Err(.TransportFailed)) } {
+        assert (try codex_image_with(key(), "make", [], false)) is .Err(.WrongCredential)
+        assert (try transcribe_with(key(), wav)) is .Err(.WrongCredential)
+        for credential in [invalid, unsafe, Credential.ApiKey { key: "" }] {
+            assert (try codex_image_with(credential, "make", [], false)) is .Err(.InvalidCredential)
+            assert (try transcribe_with(credential, wav)) is .Err(.InvalidCredential)
+        }
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2_000_000_000 })
+        assert (try codex_image_with(oauth(), "make", [], false)) is .Err(.Expired)
+        assert (try transcribe_with(oauth(), wav)) is .Err(.Expired)
+        assert Probe.requests().is_empty()
+    }
+}
+
+test "Codex media never retries, refreshes or falls back on transport and HTTP errors" {
+    let failures: Vec<Error> = [
+        .Http { status: 302 }, .Http { status: 401 }, .Http { status: 403 }, .Http { status: 429 },
+        .Http { status: 503 }, .Timeout, .TransportFailed, .ResponseTooLarge
+    ]
+    let wav = test_wav([0, 255])
+    let refs = [Image { format: .Jpeg, data: [255, 216, 255] }]
+    for failure in failures {
+        provide { std.sys.Clock.Fixed, Endpoint(.Err(failure)) } {
+            assert (try codex_image_with(oauth(), "PRIVATE", refs, true)) is .Err(e) && e == failure
+            assert Probe.requests().len() == 1
+            assert (try transcribe_with(oauth(), wav)) is .Err(e) && e == failure
+            assert Probe.requests().len() == 2
+        }
+    }
+}
+
+priv fn check_upload(req: Request) needs { std.sys.Process } fails { Error } {
+    let config = checked_config(req)?
+    assert config.contains("Authorization: Bearer SECRET-ACCESS") && config.contains("ChatGPT-Account-Id: ACCOUNT")
+    assert !config.contains("SECRET-REFRESH") && !config.contains("PRIVATE") && !config.contains("data-raw")
+    let cmd = upload_command(req.timeout_s, config.len(), req.response_limit)
+    assert cmd.program == "/bin/sh" && cmd.env is .Some(env) && env.is_empty()
+    assert cmd.args[3] == "${config.len()}" && cmd.args[4] == "/usr/bin/curl" && cmd.args[5] == "-q"
+    assert cmd.args.contains("=https") && !cmd.args.contains("--location") && !cmd.args.contains("-L")
+    assert cmd.args.contains("--config") && cmd.args.contains("/dev/fd/4") && cmd.args.contains("--data-binary")
+    assert cmd.args.contains("@-") && cmd.args.contains("${req.response_limit}")
+    for arg in cmd.args {
+        assert !arg.contains("SECRET") && !arg.contains("ACCOUNT") && !arg.contains("PRIVATE")
+    }
+    cmd.args.truncate(4)
+    cmd.args.push("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push("/bin/cat <&4; printf '\\0'; /bin/cat; printf 200")
+    let size = config.len() + 1 + req.upload.len()
+    let out = read_curl_body(cmd, config, req.upload, size) { _ => }?
+    assert out.len() == size && std.bytes.starts_with(out, config)
+    assert out.view_of()[config.len()] == 0
+    assert std.bytes.eq(out.view_of()[config.len() + 1..size], req.upload)
+}
+
+test "Codex upload separates config from binary or large JSON without increasing the chat budget" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let req = media_request(oauth(), "/transcribe", "multipart/form-data; boundary=$WAV_BOUNDARY", CODEX_VOICE_JSON, 120)?
+        req.upload = codex_audio(test_wav([0, 255, 0, 0]))?
+        check_upload(req)?
+        let bytes = Vec.filled<u8>(7 * 1024 * 1024, 255)
+        bytes[1] = 216
+        let refs = [Image { format: .Jpeg, data: move bytes }]
+        let edit = media_request(oauth(), "/codex/images/edits", "application/json", CODEX_IMAGE_JSON, 600)?
+        edit.upload = codex_image_input("PRIVATE", refs, false)?
+        assert edit.upload.len() > LIMIT && LIMIT == 8 * 1024 * 1024
+        check_upload(edit)?
+    }
+}

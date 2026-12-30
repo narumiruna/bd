@@ -1,0 +1,122 @@
+namespace ai
+
+priv const CODEX_PNG: str = r#"{"data":[{"b64_json":"iVBORw0KGgo="}]}"#
+
+test "Codex generates a single opaque image with no references or Responses headers" {
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(CODEX_PNG)) } {
+        let image = codex_image_with(oauth(), "雪 \"PRIVATE\"\nline", [], false)?
+        assert image.format == .Png && image.data == [137, 80, 78, 71, 13, 10, 26, 10]
+        let requests = Probe.requests()
+        assert requests.len() == 1
+        let req = requests[0]
+        assert req.url == "https://chatgpt.com/backend-api/codex/images/generations"
+        assert req.headers == [
+            "Content-Type: application/json", "Authorization: Bearer SECRET-ACCESS",
+            "ChatGPT-Account-Id: ACCOUNT", "originator: bd", "Accept: application/json"
+        ]
+        assert req.response_limit == 44 * 1024 * 1024 && req.timeout_s == 600
+        let body = std.json.Cursor.new(req.upload)
+        assert body.field("model")?.as_str()? == "gpt-image-2"
+        assert body.field("prompt")?.as_str()? == "雪 \"PRIVATE\"\nline"
+        assert body.field("quality")?.as_str()? == "auto" && body.field("size")?.as_str()? == "auto"
+        assert body.field("background")?.as_str()? == "opaque" && body.get_field("images")?.is_none()
+    }
+}
+
+test "Codex image edits preserve five references in order and infer output type from bytes" {
+    let refs: Vec<Image> = [
+        Image { format: .Png, data: [137, 80, 78, 71, 13, 10, 26, 10] },
+        Image { format: .Jpeg, data: [255, 216, 255] },
+        Image { format: .Webp, data: std.bytes.of_str("RIFF1234WEBP") },
+        Image { format: .Jpeg, data: [255, 216, 255, 1] },
+        Image { format: .Jpeg, data: [255, 216, 255, 2] }
+    ]
+    let answer = r#"{"data":[{"b64_json":"UklGRjEyMzRXRUJQ","media_type":"image/png"}]}"#
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(move answer)) } {
+        let out = codex_image_with(oauth(), "edit", refs, true)?
+        assert out.format == .Webp && std.bytes.eq(out.data, "RIFF1234WEBP")
+        refs.push(Image { format: .Jpeg, data: [255, 216, 255] })
+        assert (try codex_image_with(oauth(), "edit", refs, false)) is .Err(.InvalidImage)
+        let requests = Probe.requests()
+        assert requests.len() == 1
+        assert requests[0].url == "https://chatgpt.com/backend-api/codex/images/edits"
+        let body = std.json.Cursor.new(requests[0].upload)
+        assert body.field("background")?.as_str()? == "transparent"
+        let images = body.field("images")?
+        for url in [
+            "data:image/png;base64,iVBORw0KGgo=", "data:image/jpeg;base64,/9j/",
+            "data:image/webp;base64,UklGRjEyMzRXRUJQ", "data:image/jpeg;base64,/9j/AQ==",
+            "data:image/jpeg;base64,/9j/Ag=="
+        ] {
+            let .Some(ref) = images.next_elem()? else { assert false; return }
+            assert ref.field("image_url")?.as_str()? == url
+        }
+        assert images.next_elem()?.is_none()
+    }
+}
+
+test "Codex checks Unicode prompt length, blank prompts and image signatures before posting" {
+    let prompt = ""
+    for _ in 0..32000 { prompt.push("雪") }
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(CODEX_PNG)) } {
+        let _ = codex_image_with(oauth(), prompt, [], false)?
+        prompt.push("a")
+        assert (try codex_image_with(oauth(), prompt, [], false)) is .Err(.RequestTooLarge)
+        for blank in ["", " \n\t", "　"] {
+            assert (try codex_image_with(oauth(), blank, [], false)) is .Err(.InvalidImage)
+        }
+        for bad in [
+            Image { format: .Jpeg, data: [] }, Image { format: .Png, data: [255, 216, 255] },
+            Image { format: .Webp, data: std.bytes.of_str("RIFF1234WAVE") },
+            Image { format: .Gif, data: std.bytes.of_str("GIF89a") }
+        ] {
+            assert (try codex_image_with(oauth(), "make", [bad.clone()], false)) is .Err(.InvalidImage)
+        }
+        assert Probe.requests().len() == 1
+    }
+}
+
+test "Codex images reject malformed, non-inline, ambiguous and incomplete responses" {
+    for raw in [
+        "{}", r#"{"data":[]}"#, r#"{"data":[{"b64_json":""}]}"#,
+        r#"{"data":[{"b64_json":"/9j/"},{"b64_json":"/9j/"}]}"#,
+        r#"{"data":[{"url":"https://example.invalid/PRIVATE"}]}"#,
+        r#"{"data":[{"b64_json":"data:image/png;base64,iVBORw0KGgo="}]}"#,
+        r#"{"data":[{"b64_json":"!!!"}]}"#, r#"{"data":[{"b64_json":"R0lGODlh"}]}"#,
+        r#"{"data":[{"b64_json":"/9j/","b64_json":"PRIVATE"}]}"#,
+        r#"{"data":[{"b64_json":"/9j/"}]"#, "$CODEX_PNG{}"
+    ] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(raw.clone())) } {
+            assert (try codex_image_with(oauth(), "x", [], true)) is .Err(.InvalidResponse)
+            assert Probe.requests().len() == 1
+        }
+    }
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(r#"{"error":{"message":"PRIVATE"}}"#)) } {
+        assert (try codex_image_with(oauth(), "x", [], false)) is .Err(.ResponseFailed)
+    }
+}
+
+test "Codex checks the combined input and decoded output byte limits independently" {
+    let bytes = Vec.filled<u8>(CODEX_IMAGE_BYTES, 255)
+    bytes[1] = 216
+    let refs: Vec<Image> = [Image { format: .Jpeg, data: move bytes }]
+    let upload = codex_image_input("x", refs, false)?
+    assert upload.len() < CODEX_IMAGE_JSON
+    refs.push(Image { format: .Jpeg, data: [255, 216, 255] })
+    assert (try codex_image_input("x", refs, false)) is .Err(.RequestTooLarge)
+    let url = std.json.Cursor.new(upload).field("images")?.index(0)?.field("image_url")?.as_str_raw()?
+    let payload = url["data:image/jpeg;base64,".len()..url.len()]
+    let raw = std.bytes.Bytes.with_capacity(payload.len() + 64)
+    raw.push_str("{\"data\":[{\"b64_json\":\"")
+    raw.push_bytes(payload)
+    let end = raw.len()
+    raw.push_str("\"}]}")
+    let image = codex_image_output(std.json.Cursor.new(raw))?
+    assert image.format == .Jpeg && image.data.len() == CODEX_IMAGE_BYTES
+    raw.set(end - 1, 65)
+    let too_large = try {
+        let _ = codex_image_output(std.json.Cursor.new(raw))?
+        false
+    } catch { Error.ResponseTooLarge => true, _ => ? }
+    assert too_large
+}

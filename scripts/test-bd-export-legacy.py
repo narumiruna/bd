@@ -141,14 +141,35 @@ class LegacyExport(unittest.TestCase):
             self.export(destination=path)
             self.assertFalse((path / "settings.json").exists())
 
+    def test_exclude_codex_imagegen_and_voice_without_source_changes(self):
+        keys = self.src / "keybindings.json"
+        write(keys, {"codex_voice": "Ctrl+R"})
+        original_keys = keys.read_bytes()
+        for enabled in (False, True):
+            for legacy in ({}, {"debug": False, "approval": "auto"}):
+                write(self.settings, {**legacy, "codex_imagegen": enabled})
+                original = self.settings.read_bytes()
+                path = self.home / f"export-{next(self.attempt)}"
+                self.export(destination=path)
+                if legacy:
+                    self.assertEqual(json.loads((path / "settings.json").read_bytes()), legacy)
+                else:
+                    self.assertFalse((path / "settings.json").exists())
+                self.assertFalse((path / "keybindings.json").exists())
+                self.assertEqual(self.settings.read_bytes(), original)
+                self.assertEqual(keys.read_bytes(), original_keys)
+
     def test_reject_bad_settings_without_exposing_data(self):
         for prefs in ({}, {"debug": 1}, {"compaction_threshold": True}, {"approval": "invalid"}, {"thinking": "new"},
                       {"defaultProjectTrust": "sometimes"}, {"defaultProjectTrust": None},
+                      {"codex_imagegen": 1}, {"codex_imagegen": None}, {"debug": True, "codex_imagegen": "false"},
                       {"provider": "typesafe", "model": "x"}, {"debug": False, "token": "fake-secret"},
                       {"markdown": {"latex": "false"}}, b'{"approval":"auto","approval":"yolo"}', b'\xff'):
             with self.subTest(prefs=prefs):
                 write(self.settings, prefs)
+                original = self.settings.read_bytes()
                 self.assertIn("settings.json", self.export(fails=True))
+                self.assertEqual(self.settings.read_bytes(), original)
 
     def test_reject_bad_journals_without_source_changes(self):
         write(self.settings, {"approval": "auto"})

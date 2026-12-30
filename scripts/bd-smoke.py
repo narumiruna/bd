@@ -3,6 +3,7 @@
 import base64
 import fcntl
 import hashlib
+import io
 import json
 import os
 import pty
@@ -15,6 +16,7 @@ import tarfile
 import tempfile
 import termios
 import time
+import wave
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -24,18 +26,26 @@ from xml.etree import ElementTree
 # arrives when the driver below has inspected the request and advanced the UI.
 CURL = """#!/bin/bash
 set -eu
-printf x >> /mock/curl-count
-/usr/bin/cat > /mock/incoming-$$
-prefix=/mock/
-if /usr/bin/grep -Eq 'tool_choice.{1,6}none' /mock/incoming-$$; then
-    prefix=/mock/summary-
-elif /usr/bin/grep -q 'smoke-private-Bob' /mock/incoming-$$; then
-    prefix=/mock/bob-
-    echo $$ > ${prefix}pid
-elif peer=$(/usr/bin/grep -om1 'You are agent[123][.]' /mock/incoming-$$); then
-    peer=${peer#You are }
-    prefix=/mock/${peer%.}-
-    echo $$ > ${prefix}pid
+if [[ " $* " == *" --config /dev/fd/4 "* ]]; then
+    [[ " $* " == *" --data-binary @- "* ]]
+    printf m >> /mock/curl-count
+    prefix=/mock/media-
+    /usr/bin/cat <&4 > /mock/incoming-$$
+    /usr/bin/cat > /mock/media-body
+else
+    printf x >> /mock/curl-count
+    /usr/bin/cat > /mock/incoming-$$
+    prefix=/mock/
+    if /usr/bin/grep -Eq 'tool_choice.{1,6}none' /mock/incoming-$$; then
+        prefix=/mock/summary-
+    elif /usr/bin/grep -q 'smoke-private-Bob' /mock/incoming-$$; then
+        prefix=/mock/bob-
+        echo $$ > ${prefix}pid
+    elif peer=$(/usr/bin/grep -om1 'You are agent[123][.]' /mock/incoming-$$); then
+        peer=${peer#You are }
+        prefix=/mock/${peer%.}-
+        echo $$ > ${prefix}pid
+    fi
 fi
 if [[ -p ${prefix}waiting ]]; then
     /usr/bin/rm -f ${prefix}request ${prefix}reply
@@ -52,6 +62,27 @@ until [ -e ${prefix}reply ]; do
 done
 /usr/bin/cat ${prefix}reply
 /usr/bin/rm ${prefix}reply
+"""
+FFMPEG = r"""#!/bin/bash
+set -eu
+if [[ -v WSL_DISTRO_NAME ]]; then
+    [[ "$0" == */ffmpeg.exe && " $* " == *" -f dshow "* ]]
+    if [[ " $* " == *" -list_devices true "* ]]; then
+        printf '%s\n' '[dshow @ mock] "One" (audio)' '[dshow @ mock] "Two" (audio)' >&2
+        exit 1
+    fi
+    [[ " $* " == *" -i audio=Two "* ]]
+else
+    [[ ! -v WSL_INTEROP && " $* " == *" -f pulse "* ]]
+fi
+[[ " $* " == *" -f s16le "* ]]
+[[ " $* " == *" -ar 24000 "* && " $* " == *" -ac 1 "* ]]
+printf x >> /mock/recordings
+echo $$ > /mock/recorder-pid
+while :; do
+    printf 'synthetic-voice\0%.0s' {1..60}
+    /usr/bin/sleep .02
+done
 """
 WAT_RUNNER = """import json, sys
 from pathlib import Path
@@ -78,6 +109,7 @@ UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 FOLLOW, TAKE, DELETE = b"\x1b\r", b"\x1b[1;3A", b"\x1b[3~"
 CLEAR, CTRL_D, CTRL_Q, ALT_Q = b"\x03", b"\x04", b"\x11", b"\x1bq"
 SHIFT_ENTER, LEFT = b"\x1b[13;2u", b"\x1b[D"
+F8, CTRL_R = b"\x1b[19~", b"\x12"
 CTRL_L, CTRL_P, CTRL_S, SHIFT_TAB = b"\x0c", b"\x10", b"\x13", b"\x1b[Z"
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
 STATUS = re.compile(rb"\x1b\]7501;state=(idle|working|blocked:kind=auth|done|error):app=bd\x1b\\")
@@ -118,6 +150,11 @@ class Terminal:
         if cwd == "/mock/aliases":
             src = self.root / "aliases/src"
             mounts = ["--bind", src, cwd + "/mirror", "--bind", src / "file", cwd + "/single"]
+        recorder = self.root / "bin/ffmpeg"
+        if recorder.is_file():
+            mounts.extend(["--setenv", "PATH", "/mock/bin:/usr/bin:/bin"])
+            if Path("/usr/bin/ffmpeg").is_file():
+                mounts.extend(["--ro-bind", recorder, "/usr/bin/ffmpeg"])
         if (self.root / "mock-git").is_file():
             mounts.extend(["--ro-bind", self.root / "mock-git", "/usr/bin/git"])
         if (self.root / "home/.bd/mcp.json").is_file():
@@ -253,7 +290,7 @@ class Terminal:
 
     def respond(self, data, status=200, prefix=""):
         if isinstance(data, dict):
-            data = json.dumps(data) if prefix == "summary-" else event("completed", response=data).decode()
+            data = json.dumps(data) if prefix in ("summary-", "media-") else event("completed", response=data).decode()
         path = self.root / "outgoing"
         with path.open("x") as out:
             out.write(data + str(status))
@@ -299,14 +336,15 @@ def check_debug_log(path):
         assert type(row["ts_ms"]) is int and row["ts_ms"] > 0
         fields = {"ts_ms", "event"}
         if row["event"] not in ("startup", "debug.enabled"):
-            kind, phase = row["event"].split(".")
-            assert kind in ("login", "model", "tool", "compact", "capacity") and phase in ("start", "finish")
+            kind, phase = row["event"].rsplit(".", 1)
+            assert kind in ("login", "model", "tool", "compact", "capacity", "image.check", "dictation")
+            assert phase in ("start", "finish")
             if kind in ("model", "tool"):
                 fields.add("turn_id")
                 assert type(row["turn_id"]) is int and row["turn_id"] >= 0
             if kind == "tool":
                 fields.add("tool")
-                assert row["tool"] in ("read", "write", "edit", "bash", "codemode", "mcp", "tool_search", "agents", "unknown")
+                assert row["tool"] in ("read", "write", "edit", "bash", "codemode", "mcp", "tool_search", "agents", "codex_imagegen", "unknown")
             if phase == "finish":
                 fields.update(("result", "duration_ms"))
                 if kind == "model" and row["result"] == "ok":
@@ -1285,6 +1323,379 @@ def login_with_debug(t):
     save_model(t, "openai/gpt-5.4-mini")
     assert b"sk-dummy-private" not in t.transcript
     return log
+
+
+def login_codex(t, account="dummy"):
+    t.send("/login openai-codex\r")
+    t.expect("Paste redirect URL")
+    url = re.findall(rb"https://auth.openai.com/[^\r\n]+", t.transcript)[-1].decode()
+    state = parse_qs(urlsplit(url).query)["state"][0]
+    t.send(f"http://localhost:1455/auth/callback?code=dummy-code&state={state}\r")
+    raw, data = t.request()
+    assert "oauth/token" in raw and "code=dummy-code" in data
+    t.expect("Signing in…  ·  Ctrl+C cancel")
+    claims = json.dumps({"https://api.openai.com/auth": {"chatgpt_account_id": account}}).encode()
+    token = base64.urlsafe_b64encode(claims).decode().rstrip("=")
+    t.respond(json.dumps({"access_token": f"a.{token}.dummy", "refresh_token": "dummy-refresh", "expires_in": 3600}))
+    t.expect("Signed in with OpenAI")
+    return token
+
+
+def media_login(t):
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    login_codex(t, "dummy-media-account")
+    return log
+
+
+def media_request(t, endpoint):
+    raw, _ = t.request("media-", get=True)
+    credential = json.loads((t.root / "home/.bd/auth.json").read_text())["openai-codex"]
+    assert f'url = "https://chatgpt.com/backend-api/{endpoint}"' in raw
+    assert f'Authorization: Bearer {credential["access"]}' in raw
+    assert f'ChatGPT-Account-Id: {credential["accountId"]}' in raw
+    assert "originator: bd" in raw and "Accept: application/json" in raw
+    assert "sk-dummy-private" not in raw and "OpenAI-Beta" not in raw and "text/event-stream" not in raw
+    path = t.root / "media-body"
+    body = path.read_bytes()
+    path.unlink()
+    return raw, body
+
+
+def check_media_privacy(t, log):
+    check_debug_log(log)
+    debug = log.read_bytes()
+    records = [debug, *(p.read_bytes() for p in (log.parent / "sessions").glob("*.jsonl"))]
+    for marker in (b"dummy", b"private-media-error", b"iVBORw0K", b"synthetic-voice", b"UklGR"):
+        assert all(marker not in data for data in (t.transcript, *records))
+    for marker in (b"voice-private", b"leftdraft", b"rightdraft"):
+        assert all(marker not in data for data in records)
+    assert b"private-orbit" not in debug and b".png" not in debug
+
+
+def imagegen_round(t):
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPgyqv4DwADZgHws0G8gAAAAABJRU5ErkJggg=="
+    edited = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoOuHmAAAFMQHRrn7KOwAAAABJRU5ErkJggg=="
+    project = t.root / "project"
+    counts = t.root / "curl-count"
+    log = media_login(t)
+    settings = log.with_name("settings.json")
+
+    def chat(enabled):
+        raw, data = t.request()
+        assert 'url = "https://api.openai.com/v1/responses"' in raw and "Authorization: Bearer sk-dummy-private" in raw
+        for marker in ("ChatGPT-Account-Id", "dummy-media", "iVBORw0K", "input_image", "private-media-error"):
+            assert marker not in raw
+        request = json.loads(data)
+        assert request["model"] == "gpt-5.4-mini"
+        names = [tool["name"] for tool in request["tools"]]
+        assert names.count("codex_imagegen") == int(enabled)
+        assert [name for name in names if name != "codex_imagegen"] == MAIN_TOOLS
+        return request
+
+    def unavailable(label):
+        t.send(label + "\r")
+        request = chat(False)
+        if label == "Before enabling":
+            assert "codex_imagegen" not in json.dumps(request)
+        t.respond(result(message(label + " checked")))
+        t.chat_frame(label + " checked", "Ctrl+D exit")
+
+    def toggle(enable):
+        old, new = ("Off", "On") if enable else ("On", "Off")
+        t.send("/settings\r")
+        t.expect("Settings")
+        t.send("imagegen")
+        t.chat_frame("❯ imagegen", "→ Codex Imagegen  ·  " + old)
+        t.send(ENTER)
+        t.expect("→ " + old)
+        t.send((DOWN if enable else UP) + ENTER)
+        t.chat_frame("Codex Imagegen  " + new, "Ctrl+D exit")
+        assert json.loads(settings.read_text())["codex_imagegen"] is enable
+
+    def image(uid, *, refs=(), status=200):
+        path = uid + ".png"
+        prompt = "private-orbit " + uid
+        t.send(f"Please make {uid}\r")
+        chat(True)
+        before = counts.read_bytes().count(b"m")
+        item = call("codex_imagegen", uid, prompt=prompt, path=path, referenced_image_paths=refs, transparent_background=bool(refs))
+        t.respond(result(item))
+        review = t.expect("Send to OpenAI").decode()
+        for detail in ("Codex Imagegen", "OpenAI Codex", "quota", "→ Cancel", prompt, path, *refs):
+            assert detail in review, detail
+        assert counts.read_bytes().count(b"m") == before and not (project / path).exists()
+        if status is None:
+            t.send(ESC)
+        else:
+            t.send(DOWN + ENTER)
+            raw, body = media_request(t, "codex/images/edits" if refs else "codex/images/generations")
+            assert "Content-Type: application/json" in raw
+            expected = {"prompt": prompt, "model": "gpt-image-2", "size": "auto", "quality": "auto",
+                        "background": "transparent" if refs else "opaque"}
+            if refs:
+                expected["images"] = [{"image_url": "data:image/png;base64," + png}]
+            assert json.loads(body) == expected
+            assert not (project / path).exists()
+            reply = {"data": [{"b64_json": edited if refs else png}]} if status == 200 else {"error": "private-media-error"}
+            t.respond(reply, status, prefix="media-")
+        history = chat(True)["input"]
+        output, = [row["output"] for row in history if row.get("call_id") == uid and row["type"] == "function_call_output"]
+        assert counts.read_bytes().count(b"m") == before + int(status is not None)
+        if status == 200:
+            assert path in output and "image/png" in output and "1×1" in output
+            assert (project / path).read_bytes() == base64.b64decode(edited if refs else png)
+        else:
+            assert ("cancelled" if status is None else f"HTTP {status}") in output
+            assert not (project / path).exists()
+        t.respond(result(message(uid + " finished")))
+        t.chat_frame(uid + " finished", "Ctrl+D exit")
+
+    unavailable("Before enabling")
+    toggle(True)
+    before = counts.read_bytes()
+    t.send("/help\r")
+    t.expect("bd help")
+    t.expect("Esc back")
+    t.send(b"\x1b[F")
+    commands = t.expect("Esc back")
+    assert b"Commands when idle" in commands and b"Exit bd" in commands and b"/imagegen" not in commands
+    t.send(ESC)
+    t.chat_frame("Ctrl+D exit")
+    t.send("/imageg")
+    assert "/imagegen" not in t.chat_frame("❯ /imageg")
+    t.send("en\r")
+    t.chat_frame("Commands: type / to browse", "Ctrl+D exit")
+    assert counts.read_bytes() == before
+    image("generated")
+    t.close()
+    t.start()
+    t.chat_frame("openai · gpt-5.4-mini")
+    t.send("/reload\r")
+    t.chat_frame(RELOADED)
+    t.send("/resume\r")
+    t.expect("Resume   Current   All")
+    t.send(ENTER)
+    t.chat_frame("generated finished", "Ask bd to work")
+    assert counts.read_bytes().count(b"m") == 1
+    image("declined", status=None)
+    t.send("/logout\r")
+    t.highlight("openai-codex")
+    t.send(ENTER)
+    t.chat_frame("Signed out of openai-codex locally.", "openai · gpt-5.4-mini")
+    unavailable("After logout")
+    login_codex(t, "dummy-media-next")
+    image("edited", refs=["generated.png"])
+    image("denied", status=403)
+    toggle(False)
+    unavailable("After disabling")
+    t.close()
+    assert counts.read_bytes().count(b"m") == 3
+    assert (project / "generated.png").read_bytes() == base64.b64decode(png)
+    assert sorted(p.name for p in project.iterdir()) == ["edited.png", "generated.png"]
+    check_media_privacy(t, log)
+
+
+def media_refresh_round(t):
+    log = media_login(t)
+    auth = log.with_name("auth.json")
+    t.send("/settings\r")
+    t.expect("Settings")
+    t.send("imagegen\r")
+    t.expect("→ Off")
+    t.send(DOWN + ENTER)
+    t.chat_frame("Codex Imagegen  On")
+    t.send("/agent new Bob\r")
+    t.chat_frame("Bob · Same tools as Main")
+    t.send("smoke-private-Bob\r")
+    assert "codex_imagegen" in t.request("bob-")[1]
+    t.send(ESC + b"1")
+    t.chat_frame("● Bob", "openai · gpt-5.4-mini")
+    t.send("draw Main\r")
+    assert "codex_imagegen" in t.request()[1]
+
+    def picture(name):
+        return result(call("codex_imagegen", name, prompt="A tree", path=f"{name}.png",
+                           referenced_image_paths=[], transparent_background=False))
+
+    t.respond(picture("main"))
+    t.expect("Send to OpenAI")
+    records = json.loads(auth.read_text())
+    records["openai-codex"]["expires"] = 1
+    auth.write_text(json.dumps(records))
+    t.send(DOWN + ENTER)
+    raw, data = t.request()
+    assert "oauth/token" in raw and "refresh_token=dummy-refresh" in data
+    t.respond(picture("peer"), prefix="bob-")
+    t.send(ESC + b"2")
+    t.chat_frame("smoke-private-Bob")
+    t.respond(json.dumps({"access_token": records["openai-codex"]["access"], "refresh_token": "dummy-next", "expires_in": 3600}))
+    _, payload = media_request(t, "codex/images/generations")
+    assert json.loads(payload)["prompt"] == "A tree"
+    t.expect("Send to OpenAI")
+    t.respond({"error": "private-media-error"}, 401, prefix="media-")
+    assert "HTTP 401" in t.request()[1]
+    t.respond(result(message("Main done")))
+    t.send(DOWN + ENTER)
+    media_request(t, "codex/images/generations")
+    t.send(ESC)
+    t.chat_frame("Stopped.")
+    assert json.loads(auth.read_text())["openai-codex"]["refresh"] == "dummy-next"
+    assert (t.root / "curl-count").read_bytes() == b"xxxxmxm"
+    assert not list((t.root / "project").iterdir())
+    t.close()
+    check_media_privacy(t, log)
+
+
+def voice_round(t):
+    recorder = t.root / "bin/ffmpeg"
+    recorder.parent.mkdir()
+    (recorder.parent / "bd").symlink_to("../home/.local/bin/bd")
+    recorder.write_text(FFMPEG)
+    recorder.chmod(0o700)
+    starts = t.root / "recordings"
+    counts = t.root / "curl-count"
+    log = media_login(t)
+    keys = log.with_name("keybindings.json")
+    settings = log.with_name("settings.json").read_bytes()
+    assert not json.loads(settings)["codex_imagegen"]
+
+    def bind(restore=False):
+        t.send("/settings\r")
+        t.expect("Settings")
+        t.send("voice")
+        t.chat_frame("❯ voice", "→ Codex Voice Shortcut", "Ctrl+R" if restore else "F8")
+        t.send(ENTER)
+        t.expect("→ Set new shortcut")
+        t.expect("Restore F8")
+        if restore:
+            t.send(DOWN + ENTER)
+            t.chat_frame("Codex Voice Shortcut  F8")
+            assert "codex_voice" not in json.loads(keys.read_text())
+        else:
+            t.send(ENTER)
+            t.expect("Press a shortcut")
+            t.send(CTRL_R)
+            t.expect("Ctrl+R · Enter to confirm")
+            assert not keys.exists()
+            t.send(ENTER)
+            t.chat_frame("Codex Voice Shortcut  Ctrl+R")
+            assert json.loads(keys.read_text()) == {"codex_voice": "Ctrl+R"}
+        assert keys.stat().st_mode & 0o777 == 0o600
+        assert log.with_name("settings.json").read_bytes() == settings
+
+    def record(key):
+        t.send(key)
+        label = "F8" if key == F8 else "Ctrl+R"
+        t.expect(f"Recording · {label} / Enter sends to OpenAI Codex · Esc discards")
+
+    def reaped():
+        pid = (t.root / "recorder-pid").read_text().strip()
+        assert pid.isdigit() and not Path("/proc", pid).exists()
+
+    def upload(stop):
+        t.send(stop)
+        t.expect("Transcribing")
+        raw, body = media_request(t, "transcribe")
+        reaped()
+        boundary = re.search(r'Content-Type: multipart/form-data; boundary=([^"]+)"', raw)[1].encode()
+        header = (b'--' + boundary + b'\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
+                  b'Content-Type: audio/wav\r\n\r\n')
+        trailer = b"\r\n--" + boundary + b"--\r\n"
+        assert body.startswith(header) and body.endswith(trailer)
+        wav = body[len(header):-len(trailer)]
+        with wave.open(io.BytesIO(wav), "rb") as stream:
+            assert (stream.getnchannels(), stream.getframerate(), stream.getsampwidth()) == (1, 24000, 2)
+            samples = stream.readframes(stream.getnframes())
+        assert samples and len(wav) == 44 + len(samples)
+        assert samples == b"synthetic-voice\0" * (len(samples) // 16)
+
+    bind()
+    t.close()
+    t.start()
+    t.chat_frame("openai · gpt-5.4-mini")
+    t.send("/reload\r")
+    t.chat_frame(RELOADED)
+    t.send("/help\r")
+    t.expect("bd help")
+    assert re.search(rb"Ctrl\+R +Start or stop Codex dictation", t.expect("Esc back"))
+    t.send(ESC)
+    t.chat_frame("Ctrl+D exit")
+    t.send(F8 + b"leftdraftrightdraft" + LEFT * 10)
+    t.chat_frame("❯ leftdraftrightdraft")
+    assert not starts.exists() and counts.read_bytes() == b"x"
+    record(CTRL_R)
+    t.send(ESC)
+    t.chat_frame("Dictation cancelled.", "❯ leftdraftrightdraft")
+    reaped()
+    assert counts.read_bytes() == b"x"
+    record(CTRL_R)
+    upload(CTRL_R)
+    t.respond({"text": "voice-private界"}, prefix="media-")
+    t.chat_frame("❯ leftdraftvoice-private界rightdraft")
+    t.send(b"\x1f")
+    t.chat_frame("❯ leftdraftrightdraft")
+    t.send("!")
+    t.chat_frame("❯ leftdraft!rightdraft")
+    t.send(CLEAR)
+    t.chat_frame("Ctrl+D exit")
+    bind(restore=True)
+    t.send(CTRL_R + b"leftdraft")
+    t.chat_frame("❯ leftdraft")
+    assert starts.read_bytes() == b"xx"
+    record(F8)
+    upload(ENTER)
+    t.respond({"error": "private-media-error"}, 429, prefix="media-")
+    t.chat_frame("HTTP 429", "❯ leftdraft")
+    record(F8)
+    upload(F8)
+    t.send(ESC)
+    t.chat_frame("Dictation cancelled.", "❯ leftdraft")
+    t.respond({"text": "voice-private-late"}, prefix="media-")
+    t.send("!")
+    t.chat_frame("❯ leftdraft!")
+    t.send(CLEAR)
+    t.chat_frame("Ctrl+D exit")
+    t.send("/agent new Bob\r")
+    t.chat_frame("Bob · Same tools as Main")
+    record(F8)
+    t.send(ESC + b"1")
+    t.chat_frame("Main", "Ctrl+D exit")
+    reaped()
+    record(F8)
+    t.send(CLEAR)
+    t.chat_frame("Dictation cancelled.", "Ctrl+D exit")
+    reaped()
+    record(F8)
+    t.close()
+    reaped()
+    shutil.copy(recorder, recorder.with_suffix(".exe"))
+    t.start(wsl=True)
+    t.chat_frame("openai · gpt-5.4-mini")
+    t.send(F8)
+    t.expect("Select microphone")
+    t.send(ESC)
+    t.chat_frame("Dictation cancelled.", "Ctrl+D exit")
+    assert starts.read_bytes() == b"xxxxxxx"
+    t.send(F8)
+    t.expect("Select microphone")
+    t.send(DOWN + ENTER)
+    t.expect("Recording · F8")
+    t.send(ESC)
+    t.chat_frame("Dictation cancelled.", "Ctrl+D exit")
+    reaped()
+    t.send("/logout\r")
+    t.highlight("openai-codex")
+    t.send(ENTER)
+    t.chat_frame("Signed out of openai-codex locally.")
+    t.send(F8)
+    t.chat_frame("Use /login openai-codex", "openai · gpt-5.4-mini")
+    t.close()
+    assert b"voice-private-late" not in t.transcript
+    assert starts.read_bytes() == b"xxxxxxxx" and counts.read_bytes() == b"xmmm"
+    assert not list((t.root / "project").iterdir())
+    check_media_privacy(t, log)
 
 
 def model_controls_round(t):
@@ -2808,6 +3219,7 @@ def run(t):
         assert (home / file).stat().st_mode & 0o777 == 0o600
     assert json.loads((home / "settings.json").read_text()) == {
         "provider": "openai", "model": "gpt-5.4", "approval": "yolo", "debug": True, "compaction_threshold": 60,
+        "codex_imagegen": False,
     }
     assert not (t.root / "request").exists()
 
@@ -2822,11 +3234,12 @@ def run(t):
     assert t.proc.wait(timeout=4) == 1
     assert t.statuses() == []
     assert not (t.root / "request").exists()
-    settings.write_text(json.dumps({**saved, "debug": "true"}))
-    t.start()
-    t.expect("debug must be true or false")
-    assert t.proc.wait(timeout=4) == 1
-    assert t.statuses() == []
+    for field in ("debug", "codex_imagegen"):
+        settings.write_text(json.dumps({**saved, field: "true"}))
+        t.start()
+        t.expect("debug and codex_imagegen must be true or false")
+        assert t.proc.wait(timeout=4) == 1
+        assert t.statuses() == []
     assert log.read_bytes() == before_restart
     # Removing debug restores the previous format and must never enable logging.
     settings.write_text(json.dumps({k: v for k, v in saved.items() if k != "debug"}))
@@ -3040,18 +3453,7 @@ def run(t):
     t.expect("Invalid redirect URL")
     assert (home / "auth.json").read_bytes() == saved
     assert not (t.root / "request").exists()
-    t.send("/login openai-codex\r")
-    t.expect("Paste redirect URL")
-    url = re.findall(rb"https://auth.openai.com/[^\r\n]+", t.transcript)[-1].decode()
-    state = parse_qs(urlsplit(url).query)["state"][0]
-    t.send(f"http://localhost:1455/auth/callback?code=dummy-code&state={state}\r")
-    raw, data = t.request()
-    assert "oauth/token" in raw and "code=dummy-code" in data
-    t.expect("Signing in…  ·  Ctrl+C cancel")
-    claims = b'{"https://api.openai.com/auth":{"chatgpt_account_id":"dummy"}}'
-    token = base64.urlsafe_b64encode(claims).decode().rstrip("=")
-    t.respond(json.dumps({"access_token": f"a.{token}.dummy", "refresh_token": "dummy-refresh", "expires_in": 3600}))
-    t.expect("Signed in with OpenAI")
+    token = login_codex(t)
     assert t.statuses()[-6:] == [AUTH, "working", "error", AUTH, "working", "idle"]
     save_model(t, "openai-codex/gpt-6.3-astra")
     assert not (t.root / "request").exists()
@@ -4637,6 +5039,9 @@ def default_smoke():
     smoke(model_argument_round)
     smoke(llama_router_round)
     smoke(provider_round)
+    smoke(imagegen_round)
+    smoke(media_refresh_round)
+    smoke(voice_round)
     smoke(model_controls_round)
     smoke(lambda t: recovery_round(t, images=True))
     smoke(lambda t: recovery_round(t, images=False))
@@ -4669,7 +5074,7 @@ def default_smoke():
     smoke(mcp_reconnect_error)
     smoke(mcp_manage)
     smoke(mcp_round)
-    print("bd PTY: OSC 7501, login, settings, debug log, model, streaming, queues, agents, all tools, approvals, skills, session branches, resume and terminal restoration passed")
+    print("bd PTY: OSC 7501, login, settings, Codex Imagegen and dictation, debug log, model, streaming, queues, agents, all tools, approvals, skills, session branches, resume and terminal restoration passed")
 
 
 if __name__ == "__main__":

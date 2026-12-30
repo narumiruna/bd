@@ -1,0 +1,89 @@
+namespace coding_agent
+
+priv fn save_voice_shortcut(dir: str, wsl: bool, label: str) -> Keybindings needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = "${directory_path(lock)?}/keybindings.json"
+    let old = read_private(path)?
+    let json = old.clone() ?? "{}"
+    let current = parse_keys(json, wsl)?
+    let overrides = std.json.decode<Map<str, str>>(json) ?? fail .InvalidSettings
+    if label == "F8" {
+        if overrides.shift_remove("codex_voice").is_none() { return move current }
+    } else { overrides.insert("codex_voice", label.clone()) }
+    let next = std.json.encode(overrides)
+    let keys = parse_keys(next, wsl)?
+    write_preference_file(path, old, next)?
+    move keys
+}
+
+priv fn voice_shortcut_menu(mut app: App) {
+    let label = key_label(app, .Shortcut("codex_voice"))
+    choose(mut app, .VoiceShortcut, "Codex Voice Shortcut · $label", ["Set new shortcut", "Restore F8"], 0)
+}
+
+priv fn apply_voice_shortcut(mut app: App, label: str) needs { std.sys.Fs } {
+    let keys = save_voice_shortcut(app.dir, app.keys.wsl, label) catch {
+        e => {
+            let reason = if e is .InvalidSettings { "Invalid or conflicting bindings in ~/.bd/keybindings.json." } else { storage_message(e) }
+            return line(mut app, "  ! ", "Cannot save Codex Voice Shortcut. $reason")
+        }
+    }
+    app.keys = move keys
+    line(mut app, "  Codex Voice Shortcut  ", label)
+}
+
+priv fn select_voice_shortcut(mut app: App, index: u64) needs { std.sys.Fs } {
+    if index == 1 { return apply_voice_shortcut(mut app, "F8") }
+    app.voice_candidate = ""
+    app.chat.notice = ""
+    app.chat.screen = .VoiceCapture
+}
+
+priv fn voice_capture_key(mut app: App, key: tui.Key) needs { std.sys.Fs } {
+    app.chat.notice = ""
+    if key is .Escape | .Interrupt {
+        app.voice_candidate = ""
+        app.chat.screen = .Chat
+        return
+    }
+    if !app.voice_candidate.is_empty() {
+        if key is .Enter {
+            let label = std.mem.take(mut app.voice_candidate)
+            app.chat.screen = .Chat
+            apply_voice_shortcut(mut app, label)
+        }
+        return
+    }
+    if key is .Text(_) | .Paste(_) {
+        app.chat.notice = "Text and paste are not shortcuts."
+        return
+    }
+    if voice_reserved(key) {
+        app.chat.notice = "Reserved key. Choose another shortcut."
+        return
+    }
+    let .Shortcut(label) = key else { return }
+    if !((try physical_key(label)) is .Ok(physical) && physical == key) {
+        app.chat.notice = "Unsupported shortcut."
+        return
+    }
+    for entry in app.keys.entries {
+        if entry.physical == key && entry.name != "codex_voice" {
+            app.chat.notice = "$label is already bound to ${entry.name}."
+            return
+        }
+    }
+    app.voice_candidate = label.clone()
+}
+
+priv fn voice_capture_page(app: App, cols: u64, rows: u64) -> str {
+    let prompt = if app.voice_candidate.is_empty() { "Press a shortcut (e.g. Ctrl+R)" }
+        else { "${app.voice_candidate} · Enter to confirm" }
+    let cells = cols - 1
+    let out = "\x1b[H"
+    if rows >= 3 { out.push("$ACCENT${tui.label("Codex Voice Shortcut", cells)}$RESET\r\n") }
+    if !app.chat.notice.is_empty() && rows >= 2 { out.push("${tui.label(app.chat.notice, cells)}\r\n") }
+    out.push(tui.label("$prompt · Esc cancel", cells))
+    move out
+}

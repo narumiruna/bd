@@ -120,7 +120,7 @@ Call `ai.estimate_cost(provider.id(), model_id, usage)` **per completed chat req
 
 ## Generate images
 
-Use an image model from OpenRouter or Radius. For example:
+Use `ai.generate_images` with a catalog image model from OpenRouter or Radius. For [Codex images](#codex-images-and-transcription), use the separate OAuth function below. This example uses Radius:
 
 ```blood
 pub fn draw(credential: ai.Credential, prompt: str) -> Vec<ai.Image>
@@ -131,6 +131,31 @@ pub fn draw(credential: ai.Credential, prompt: str) -> Vec<ai.Image>
 ```
 
 The optional fourth argument, `ai.ImageOptions`, accepts `images` for reference files, `aspect_ratio` and `size`. For an image-only input model, pass an empty prompt and supply a reference. The function returns inline PNG, JPEG, WebP or GIF bytes. It does not download remote image URLs. A response with no inline images fails with `.InvalidResponse`.
+
+## Codex images and transcription
+
+**[Authorization for live use and release is unconfirmed](provider-login.md#codex-media-authorization).** These functions take a current [Codex OAuth](#codex-oauth) credential, not an OpenAI API key or catalog model. They operate on in-memory data. The caller handles consent, files, recording and credential refresh. The [bd controls](bd.md#codex-images-and-dictation) do not apply to direct library calls.
+
+```text
+ai.generate_codex_image(credential: Credential, prompt: str, images: [Image], transparent: bool) -> Image
+    needs { std.sys.Process, std.sys.Clock } fails { Error }
+ai.transcribe_codex(credential: Credential, wav: [u8]) -> str
+    needs { std.sys.Process, std.sys.Clock } fails { Error }
+```
+
+Each call makes at most one POST to `https://chatgpt.com/backend-api` without redirects, retries or provider fallback. Requests include the saved account ID and `originator: bd`, not the chat-only Responses header. These paths have no public compatibility guarantee.
+
+| Input | Path | Request |
+| --- | --- | --- |
+| `images: []` | `/codex/images/generations` | JSON without an `images` field. |
+| 1–5 images | `/codex/images/edits` | The same JSON plus ordered inline data URLs in `images[].image_url`. An invalid reference fails the edit. |
+| WAV bytes | `/transcribe` | `multipart/form-data` with one field, `file` (filename `audio.wav`, type `audio/wav`). |
+
+Image requests use `gpt-image-2`, automatic size and quality, and `background` set to `transparent` or `opaque`. Supply a nonblank prompt of 1–32,000 characters. The response must contain exactly one image in `data[0].b64_json`, not a remote URL. References together and the decoded output each have a 32 MiB limit. The encoded request and response bodies each have a 44 MiB limit. Chat limits stay at 8 MiB.
+
+The library checks PNG, JPEG and WebP signatures. Validate image contents before use. The [bd file tool](bd.md#codex-imagegen) also requires static images of at most 16 million pixels each.
+
+For transcription, supply a 44-byte WAV header followed by up to 120 seconds of nonempty mono 24 kHz, 16-bit little-endian PCM. The JSON response must fit in 64 KiB and contain nonblank UTF-8 `text`. Line feeds are allowed; tabs, carriage returns and terminal escape characters are not.
 
 ## Classify inputs
 

@@ -229,7 +229,7 @@ Switching models does not send a request or clear the conversation. **The next r
 
 Use `/model`, **Ctrl+L** or **/settings → Model** to browse chat models from configured providers, even after signing out of the current one. The picker replaces the chat input. Type words from the provider, model ID or display name in its search field. Use ←/→, Backspace and Delete to edit, or Ctrl+U to clear. Use ↑/↓ to browse and PgUp/PgDn to move a page.
 
-**→** and the model details follow the highlighted row. **✓** marks the model in use. **default** marks the startup model. Browsing does not change either one. The status line below the picker shows the active conversation. To select or save a model, use at least 12 columns and three rows, or 16 columns with two rows. If two shortened model IDs look identical, filter further or widen the terminal before selecting. Esc or Ctrl+C cancels and restores your draft and cursor. Image generation and classification are [library operations](ai.md#choose-a-model). You can save a TypeSafe key, but TypeSafe has no chat models.
+**→** and the model details follow the highlighted row. **✓** marks the model in use. **default** marks the startup model. Browsing does not change either one. The status line below the picker shows the active conversation. To select or save a model, use at least 12 columns and three rows, or 16 columns with two rows. If two shortened model IDs look identical, filter further or widen the terminal before selecting. Esc or Ctrl+C cancels and restores your draft and cursor. The picker excludes [catalog image and classifier models](ai.md#choose-a-model). [Codex Imagegen](#codex-imagegen) is a separate agent tool. You can save a TypeSafe key, but TypeSafe has no chat models.
 
 - **Enter** or a direct `/model` command changes only the current conversation. **Ctrl+S** in the picker also saves the startup model, not the thinking level. Esc cancels.
 - Use a full `provider/model` ID or a unique model ID. Full IDs take priority. An exact spelling wins over case-insensitive matches. Keep any slashes inside the ID, as in `/model openrouter/openai/gpt-oss-120b`. In `/model @cf/openai/gpt-oss-120b`, `@cf` is part of the ID, not a file search. An ambiguous or missing match opens the picker with your query. If a known full ID is unavailable, bd does not automatically select another provider with that ID as a model name.
@@ -272,6 +272,7 @@ bd uses the last reported model when recognized, the requested model only if the
 | Ctrl+P | Cycle to the next model. In `/scoped-models`, toggle the highlighted provider. |
 | Shift+Ctrl+P or Alt+P | Cycle to the previous model. Use Alt+P on WSL or when the terminal sends Ctrl+P for both directions. |
 | Shift+Tab | Cycle through supported thinking levels. |
+| F8 | Start [voice dictation](#voice-dictation) at an idle prompt. While recording, press the same shortcut or Enter to stop and upload, or Esc to cancel. |
 | Ctrl+S | Save the highlighted model or thinking level as a default, or save the scoped list in `/scoped-models`. |
 | Enter | Send text or a skill. While busy, steer the current task after all tool calls in the current response finish. Use Esc to stop work instead. |
 | Shift+Enter or Ctrl+J | Insert a line break. Soft wraps are for display only. |
@@ -313,10 +314,10 @@ Retrieved drafts stay in memory across `/reload`, not across `/new`, a session c
 Optional: save a JSON object in `~/.bd/keybindings.json` (mode `0600`, no symlinks). For example:
 
 ```json
-{"follow_up":"Ctrl+R","take_queue":"Alt+T","undo":"Alt+Z"}
+{"codex_voice":"Ctrl+R","take_queue":"Alt+T","undo":"Alt+Z"}
 ```
 
-Use these case-sensitive action names: `submit`, `newline`, `follow_up`, `take_queue`, `complete`, `toggle_tools`, `external`, `undo`, `word_left`, `word_right`, `delete_word`, `kill_start`, `kill_end`, `clear`, `select_model`, `cycle_model`, `cycle_model_back`, `cycle_thinking`. Use their default keys from the table (write arrows as `Up`, `Left` or `Right`), `Tab` for completion, Alt+A through Alt+Z or Ctrl+L/N/P/R/T/X/Y. Equivalent encodings move together, for example Ctrl+Q and Alt+Enter. An existing custom binding takes priority over a new model shortcut on that key. To swap keys, set both actions in the same file. Esc, Ctrl+D and picker Ctrl+S stay fixed. Chat bindings do not change menus or sign-in.
+Use these case-sensitive action names: `submit`, `newline`, `follow_up`, `take_queue`, `complete`, `toggle_tools`, `external`, `undo`, `word_left`, `word_right`, `delete_word`, `kill_start`, `kill_end`, `clear`, `select_model`, `cycle_model`, `cycle_model_back`, `cycle_thinking`, `codex_voice`. Use their default keys from the table (write arrows as `Up`, `Left` or `Right`), `Tab` for completion, Alt+A through Alt+Z or Ctrl+L/N/P/R/T/X/Y. For [dictation](#voice-dictation), use F8 or a spare shortcut, not Ctrl+X or another action's default. Equivalent encodings move together, for example Ctrl+Q and Alt+Enter. An existing custom binding takes priority over a new model shortcut on that key. To swap keys, set both actions in the same file. Esc, Ctrl+D and picker Ctrl+S stay fixed. Chat bindings do not change menus or sign-in.
 
 Run `/reload` to apply the whole file. A conflict, invalid key or unknown action cancels the reload and keeps the previous settings. To recover from a startup error, fix the file or move it aside and restart bd.
 
@@ -393,7 +394,7 @@ If the request ultimately fails or you cancel it, `bd` shows which queued prompt
 
 ## What bd can access
 
-**Bash calls from the model do not ask for your confirmation. They run without a sandbox in both modes.** The [chat shortcuts `!` and `!!`](#run-bash-from-chat) require confirmation. A command can read credentials, access the network, or change files outside the starting directory with your permissions. Project file changes also run automatically.
+**Bash calls from the model do not ask for your confirmation. They run without a sandbox in both modes.** The [chat shortcuts `!` and `!!`](#run-bash-from-chat) require confirmation. A command can read credentials, access the network, or change files outside the starting directory with your permissions. `write` and `edit` also run automatically. [Codex Imagegen](#codex-imagegen) always requires your confirmation.
 
 Files and command output can contain instructions that mislead the model, even if you decline [project trust](#project-trust). For untrusted work, run the entire `bd` process in an isolated container or virtual machine. Expose only the files, credentials and network services the task requires. Review changes before using them elsewhere.
 
@@ -410,6 +411,51 @@ bd runs up to four consecutive calls from one model response concurrently: reads
 - If the active model accepts only text, an image read returns a tool error instead of attaching the image. If earlier messages contain images, use `/model` to select a model that accepts them. Image reads ignore line ranges. bd accepts PNG, JPEG, WebP and static GIF files up to 8 MiB and 16 million pixels. Images that fit within 2,000 × 2,000 pixels and 4.5 MiB after base64 encoding keep their original bytes. bd resizes or recompresses larger images without upscaling or changing the source file. It reports an error if the image cannot be converted safely.
 - `write` creates or replaces a file, including missing parent directories. `edit` takes a nonempty `edits` array of `old_text`/`new_text` pairs for one UTF-8 file up to 8 MiB. Each nonempty `old_text` must match exactly once in the original file, without overlapping other matches. bd validates all edits and checks for file changes before publishing one replacement. Avoid editing the file from another process: the check and replacement are not one atomic operation. Writes and edits stay inside the starting directory. File tools reject links, `..`, and the bd configuration directory.
 - `bash` starts in the project directory. It has no interactive input and a 10-minute timeout. Results over 2,000 lines or 50 KiB show the beginning and end. Large output alone does not stop the command.
+
+## Codex images and dictation
+
+**Live use and public release are pending [OpenAI authorization](provider-login.md#codex-media-authorization).** Service access, hardware, charges and quota are unverified. `/session` does not estimate these operations. bd never automatically resends media. Stop on an access denial or uncertain result. Cancelling after upload cannot retract data or guarantee a quota refund.
+
+Both features use bd's `/login openai-codex`, even with a different chat provider. Neither changes your chat model or falls back to an `openai` API key. You can change either setting before sign-in. Saving applies it immediately and keeps it across `/reload` and restart. It does not sign you in, start recording or send a request.
+
+### Codex Imagegen
+
+1. Select **/settings → Codex Imagegen → On**. The default is **Off**, even after sign-in. Without a Codex login, **On** only saves the [preference](#settings-and-saved-conversations). Once signed in, [writers](#work-with-multiple-agents) get `codex_imagegen` on their next model request. It is not available to read-only agents, CodeMode or MCP. There is no `/imagegen` command.
+2. Ask a model that supports tools, for example: “Generate a blue paper kite on a transparent background. Save it as `kite.png`.” To edit it, ask: “Use `kite.png` as the only reference. Make the kite gold and save it as `gold-kite.png`.”
+3. For **each** call, check the destination, quota warning, prompt, upload list, transparency and output path. **Cancel** is selected by default. Press **Esc** to decline without uploading. Use **Next page** if shown. To approve on the last page, press **↓** to select **Send to OpenAI**, then **Enter**. The model cannot confirm for you, even in YOLO.
+
+The tool requires four arguments:
+
+| Argument | Rule |
+| --- | --- |
+| `prompt` | A nonblank string of 1–32,000 characters. |
+| `path` | A string naming a new file in an existing project directory. The tool never overwrites a file. |
+| `referenced_image_paths` | An array of project path strings. Use `[]` to generate or 1–5 paths in order to edit. No automatic attachments from chat. |
+| `transparent_background` | A boolean. `true` requests transparency; check the saved image for transparent pixels. |
+
+Use project-relative paths on the same mount, such as `art/kite.png` with `art/` already present. The output filesystem must support hard links for atomic publication without overwrite. Do not include `./`, `..` components, double quotes or backslashes. Links, `.git`, `.bd` and protected bd files are off limits.
+
+Use static PNG, JPEG or WebP, at most 16 million pixels per image. The references together and the single output each have a 32 MiB limit. bd checks file contents, not just extensions. It does not resize images or switch to generation if a reference fails. Select **Off** to remove the tool from subsequent requests.
+
+**Confirmation controls the image upload, not chat history.** Your request goes to the chat provider. Tool arguments, including the prompt and paths, remain in the [plaintext journal](#settings-and-saved-conversations) even if you decline. After confirmation, bd rechecks the setting, account and files before sending the prompt and original reference bytes to OpenAI. Check for sensitive image metadata first. The tool returns text such as the path, format and dimensions, not image bytes. A separate [`read`](#what-bd-can-access) can still share an image with a vision model and save it in the journal.
+
+### Voice dictation
+
+Dictation works with Imagegen **Off**. Only dictation needs microphone permission and FFmpeg. Install a trusted executable outside the project. bd searches only absolute directories on `PATH`.
+
+| Platform | Recorder and input |
+| --- | --- |
+| Native Linux | `ffmpeg` with the default PulseAudio input, including PipeWire's PulseAudio service. Change the default in your system settings. |
+| macOS | `ffmpeg` with AVFoundation. Choose a microphone if several are available. |
+| WSL2 | Windows `ffmpeg.exe` with DirectShow. Choose a microphone if several are available. |
+
+1. Place the cursor in an idle chat draft and close any suggestions. Press **F8** or your current shortcut. Wait for **Recording** before speaking. Dictation is not a model tool or a background listener.
+2. Press the same shortcut again or **Enter** to stop and send the recording to OpenAI for transcription. This does **not** submit the draft. bd keeps audio in memory and sends only the WAV file, not the draft, chat, working directory or device name. Stop before the 120-second limit or bd discards the whole recording without uploading it.
+3. Review the text inserted at the original cursor. You can undo it as one edit. If the draft now starts with `/`, `!` or `@`, bd treats it as text, not a command or address. Dictation does not run commands, queue a message, contact the chat model or save unsent text in the journal.
+
+Press **Esc** or **Ctrl+C** during recording or transcription to cancel. Switching tabs also cancels dictation. With an empty draft, **Ctrl+D** cancels dictation and requests exit. Cancelling before upload sends no audio. Cancellation or failure leaves the draft unchanged.
+
+To change the key, choose **/settings → Codex Voice Shortcut → Set new shortcut**. Press an unused shortcut such as **Ctrl+R**, check the displayed key, then press **Enter** to save or **Esc** to cancel. bd rejects plain text and reserved, unsupported or conflicting keys. It saves `codex_voice` only in [`~/.bd/keybindings.json`](#chat-keybindings). Choose **Restore F8** in the same menu to remove this override. Check `/help` for the active shortcut.
 
 ## MCP servers
 
@@ -620,7 +666,7 @@ After a successful handoff, new requests use the fixed instructions, one summary
 }
 ```
 
-The same file stores [`defaultProjectTrust`](#project-trust), `approval` (`"yolo"` or `"auto"`) and `debug` (`true` or `false`). Missing approval defaults to `"yolo"`. An invalid setting stops startup. You can set approval before signing in. If a save fails, check the error and retry before relying on the new default.
+The same file stores [`defaultProjectTrust`](#project-trust), `approval` (`"yolo"` or `"auto"`), `debug` (`true` or `false`) and [`codex_imagegen`](#codex-imagegen) (boolean, default `false`). Missing approval defaults to `"yolo"`. An invalid setting stops startup. You can set approval before signing in. If a save fails, check the error and retry before relying on the new default.
 
 The optional `markdown` object in `~/.bd/settings.json` controls [math and diagrams](#math-and-diagrams). Its defaults are `{"mermaid":"streaming","latex":true}`. `mermaid` accepts `"streaming"`, `"final"` or `"off"`. `latex` accepts `true` or `false`. Use `/reload` after editing the file.
 
@@ -663,13 +709,13 @@ legacy_home=$(mktemp -d "$HOME/bd-legacy.XXXXXXXX") &&
   uv run --no-project scripts/bd-export-legacy.py "$HOME/.bd" "$legacy_home/.bd"
 ```
 
-After a successful export, start the older binary with `HOME="$legacy_home" /path/to/older/bd`. Sign in again and check the model before resuming. The copy keeps compatible settings, branches and tool history, but omits credentials, trust decisions, `defaultProjectTrust`, keybindings, per-model defaults, model lists, unsupported thinking levels, the llama.cpp startup selection and new journal metadata, including the project path and MCP tool selections. It does not copy MCP configuration. In older versions with project filters, use **All** to find exported conversations. Treat the copy as private plaintext. The original files remain unchanged.
+After a successful export, start the older binary with `HOME="$legacy_home" /path/to/older/bd`. Sign in again and check the model before resuming. The copy keeps compatible settings, branches and tool history, but omits credentials, trust decisions, `defaultProjectTrust`, `codex_imagegen`, keybindings (including `codex_voice`), per-model defaults, model lists, unsupported thinking levels, the llama.cpp startup selection and new journal metadata, including the project path and MCP tool selections. It does not copy MCP configuration. In older versions with project filters, use **All** to find exported conversations. Treat the copy as private plaintext. The original files remain unchanged.
 
 ## Debug logging
 
 While idle, open **/settings → Debug mode**, select **On** and press Enter. You can do this before signing in. The change takes effect immediately without clearing the conversation. Esc cancels. A missing `debug` setting means **Off**. A non-boolean value prevents startup.
 
-`bd` appends one JSON object per line to `~/.bd/debug.log`, not to the project. Run `tail -f ~/.bd/debug.log` in another terminal to follow it. Entries record startup, activation, login attempts, model requests, background compaction, capacity waits and tool runs. Model and compaction entries include token counts and cached input tokens when reported by the provider. They include timestamps, tool types, results, elapsed milliseconds and error categories or HTTP status codes. They exclude credentials, URLs, conversation text, paths, commands and tool output.
+`bd` appends one JSON object per line to `~/.bd/debug.log`, not to the project. Run `tail -f ~/.bd/debug.log` in another terminal to follow it. Entries record startup, activation, login attempts, model requests, background compaction, capacity waits, image checks, dictation and tool runs. Model and compaction entries include token counts and cached input tokens when reported by the provider. They include timestamps, tool types, results, elapsed milliseconds and error categories or HTTP status codes. They exclude credentials, URLs, conversation text, paths, commands, tool output, image data and audio.
 
 Model and tool events share a local `turn_id` for each user turn. Each attempt has its own `model.start` and `model.finish`. On failure, `retry_after_ms` gives the scheduled delay, if any. For validation failures, `issue` identifies the check that failed. For example, `error: "invalid_response"` with `issue: "tool_call"` means `bd` could not verify a tool call. The log does not include the response body.
 
@@ -720,6 +766,6 @@ Choose **Off** to stop writing. Other running instances keep their current setti
 
 To operate a disposable bd session step by step, see [Debug the bd terminal from Pi](development.md#debug-the-bd-terminal-from-pi).
 
-After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, and scripted curl responses. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, Codex and API key sign-in, [provider switching and model controls](development.md#verify-provider-and-model-commands-offline), an Anthropic tool round trip, the queue, the four project tools, concurrent agents, starting, cancelling and closing teammates from model requests, single- and multi-recipient messages, stale agent IDs, read-only enforcement, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live provider access.
+After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` with Python 3.11+ and Bubblewrap on Linux with user namespaces enabled. This [PTY test](../scripts/bd-smoke.py) runs the binary with a temporary home, isolated network, scripted curl responses and a fake FFmpeg recorder. It checks [Codex images and dictation](#codex-images-and-dictation) without a real microphone or provider. It checks OSC 7501 reports and exercises delayed streaming, split UTF-8 and Markdown, disconnects, retries without tool replay, local recovery and restart after oversized image and text results, resizing, command completion, scrolling, Codex and API key sign-in, [provider switching and model controls](development.md#verify-provider-and-model-commands-offline), an Anthropic tool round trip, the queue, the four project tools, concurrent agents, starting, cancelling and closing teammates from model requests, single- and multi-recipient messages, stale agent IDs, read-only enforcement, both Bash modes, debug logging, [Agent Skills](#agent-skills), cancellation and terminal restoration. Run `uv run --no-project scripts/bd-editor-smoke.py` to verify foreground editor handoff, cancellation and terminal restoration. Neither test verifies live provider access.
 
 See [CodeMode checks](development.md#verify-bd-codemode) to test the bundled interpreter and the optional compiled runtime separately.

@@ -44,6 +44,8 @@ bd
 
 **[CodeMode](docs/bd.md#codemode) is built in.** Main and agents you add with `/agent new` can chain tool calls in one short `blood-script` program and return just the answer. For example, a script can read a filename from one file and check the next file for `TODO`. No extra installation is needed. **Bash still runs on the host with your permissions.**
 
+**[Codex images and dictation](docs/bd.md#codex-images-and-dictation) are experimental.** Codex Imagegen is off by default. The dictation shortcut defaults to **F8** and requires FFmpeg. Both use `/login openai-codex` without switching chat models. [Authorization for live requests and public release is unconfirmed](docs/provider-login.md#codex-media-authorization).
+
 ## Working with bd
 
 | Task | Action |

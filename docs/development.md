@@ -73,6 +73,35 @@ Run `uv run --no-project scripts/test-bd-export-legacy.py` to check legacy expor
 2. Use [`bd_debug`](#debug-the-bd-terminal-from-pi) for interactive checks. Open `/model`, search for `gpt-5.4`, cancel, then compare `/thinking` and `/session` at normal and narrow widths. Use the PTY test for key sequences the debug tool cannot send.
 3. Record the bd revision, Pi versions and enabled extensions, terminal dimensions, selected IDs and redacted settings changes. Never publish raw sign-in screens, credentials or callback URLs. The offline checks do not verify live sign-in, account access, billing, router operation or model downloads.
 
+## Verify Codex media offline
+
+Run the [workspace checks](#check-the-workspace) with Blood 0.0.26. On Apple silicon, use the native macOS build and test selection above, plus `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/ai/codex*_tests.blood pkg/tui/input_tests.blood`. On Linux, run both [offline terminal checks](bd.md#offline-terminal-check) and `uv run --no-project scripts/test-bd-export-legacy.py`. Use only temporary homes, dummy logins, scripted provider and recorder responses and synthetic media. Never use personal settings or a real microphone in these tests.
+
+- **Transport:** Check the [three contracts](ai.md#codex-images-and-transcription) separately. The [upload command](../pkg/ai/transport.blood) uses `/bin/sh` and `/bin/dd` to feed curl's configuration through `/dev/fd/4` and the binary body through stdin. On Linux and macOS, use dummy headers and an isolated loopback receiver. Compare the received bytes with a WAV containing NUL bytes and image JSON over 8 MiB. Check that secrets stay out of arguments, environment and files, audio stays in memory, and cancellation releases processes and descriptors. Do not raise chat limits.
+- **Imagegen:** With another chat provider, check that login alone does not offer the tool. Enable it, decline a call, generate, edit, then disable it. Expect one media request per approved operation only, no image bytes in the chat result and no replay after restart. Check that legacy export drops `codex_imagegen` and keybindings without changing the originals.
+- **Dictation:** With Imagegen off, check F8, rebind to Ctrl+R, then restore F8. Check the old key is inactive after each change. Cancel while recording and expect no upload. Cancel during transcription and check that a late response cannot change the draft. A successful stop inserts one undoable edit without submitting it.
+
+Check account changes, failed requests and cancellation for both features. Compare request counts and inspect the synthetic journals and debug logs. Tool arguments belong in chat history, not debug logs. Keep separate offline results by version and platform. Passing these checks does not verify service access, charges or hardware.
+
+## Codex media handoff
+
+**External checks are unverified.** Maintainers must obtain [OpenAI confirmation](provider-login.md#codex-media-authorization) for each operation and its public release. Before a live test, require passing offline checks for that operation and the account holder's consent to the upload and possible quota use. Use bd's own `/login openai-codex` in an isolated project. Keep another chat model selected and verify it stays selected throughout.
+
+For image tests, enable **/settings → Codex Imagegen → On** first and [review each call](bd.md#codex-imagegen) before approving it. For voice tests, platform testers need a terminal, microphone permission and the [platform recorder](bd.md#voice-dictation). Test cancellation **before** any voice upload on each platform. A local device check does not authorize a live test.
+
+| Check | Action | Expected | Actual version / platform | Actual result / redacted error class |
+| --- | --- | --- | --- | --- |
+| Generate | Ask the agent for one image with a transparent background at a new path. | One new file with actual transparent pixels. | | |
+| Edit | Name one non-sensitive image you own and a new output path. Ask the agent to change a detail. | One edited file. Original unchanged. | | |
+| Recorder: macOS, native Linux, WSL2 | Repeat per platform. Check device selection and recording indicator. Start with F8, cancel with Esc. Repeat with Ctrl+R and after **Restore F8**. | Only the active key starts recording. FFmpeg exits. No upload or draft change. | | |
+| Transcribe | With Imagegen off, dictate a brief non-sensitive phrase. Stop with the current shortcut or Enter. | Editable text at the cursor. No chat submission. | | |
+
+Record only the details in the two result columns. Never include credentials, account identifiers, paths, prompts, transcripts, audio, images or raw logs. Leave untested results blank. Do not claim support for an unverified operation or platform.
+
+**Stop** if permission is withdrawn, access is denied, the protocol changes or the outcome is unclear. Do not repeat the request or switch credentials. Set Imagegen to **Off** or stop using dictation as applicable. Before downgrading, [export a compatible copy](bd.md#export-for-an-older-bd). Preserve saved logins, journals and published images. A rollback cannot recall uploads or guarantee a quota refund.
+
+To revert one feature, remove its controls and tool declarations before its worker and API. Keep shared login handling. Check public API compatibility and rerun offline tests for old journals, chat, token refresh and the remaining feature.
+
 ## Verify steering in bd
 
 [`agent.Session`](../pkg/agent/) returns pending tools before queued input. `peek_steer()` borrows the next eligible message without removing it. `bd` uses that message to check the request size, then calls `next_named` to record it only after the worker accepts the request. A retry reuses the original input.

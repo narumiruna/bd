@@ -78,6 +78,7 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
         let provider = app.settings.provider.clone()
         let binding = app.binding
         chat_key(mut app, pins, key)
+        if app.dictate { return .None }
         if app.pending_stop.take() is .Some(id) { let _ = cancel_agent(mut app, id, lanes)? }
         let mcp_transition = if previous is .Mcp { mcp_ui(mut app, mut terminal)? } else { app.chat.screen is .Mcp }
         // Render any new trust choices before accepting another key.
@@ -152,7 +153,12 @@ priv fn advance(mut app: App, lanes: [Lane], project: std.os.Fd, summaries: std.
     }
     app.chat.compact.now = std.sys.Clock.now()
     let was_busy = chat_busy(app.chat)
-    if was_busy && app.chat.writer { mcp_restrict(mut app) }
+    if was_busy && app.chat.writer {
+        mcp_restrict(mut app)
+        if app.settings.codex_imagegen && app.chat.job.is_none() && app.chat.session.pending_call(0).is_none() {
+            refresh_image_access(mut app)
+        }
+    }
     schedule(mut app)
     if app.chat.session.busy() && app.chat.turn_start.is_none() { start_turn(mut app) }
     if app.chat.compact.waiting && app.chat.compact.wait_trace.is_none() {
@@ -230,6 +236,12 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
                     break
                 }
             }
+            if app.dictate {
+                app.dictate = false
+                run_voice(mut app, mut terminal, gate)?
+                if app.lifecycle is .Quit { break }
+                redraw = true
+            }
             if !app.local_shell.is_empty() {
                 run_shell(mut app, mut terminal, project)?
                 redraw = true
@@ -246,6 +258,10 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
                     else { focus_agent(mut app, MAIN_ID); dismiss_completion(mut app) }
                 }
                 if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
+            }
+            if app.chat.image_review.is_some() && app.chat.screen is .Chat {
+                open_image_review(mut app, 0)
+                redraw = true
             }
             report_status(mut app)
             let busy = polling(app)
@@ -311,6 +327,7 @@ priv fn event_loop(mut app: App, prompt: str) needs {
             let _ = input(mut app, mut pins, mut terminal, mut scan, false, inactive.view_linear())?
             continue
         }
+        refresh_image_access(mut app)
         let gate = login_gate()
         defer std.sync.Channel.release(move gate)
         let lanes = new_lanes()
@@ -518,7 +535,7 @@ Examples:
             1
         }
         StorageError.InvalidSettings => {
-            std.sys.Stdio.eprintln("Invalid ~/.bd/settings.json. Check the provider and model. If set, approval must be 'yolo' or 'auto' and debug must be true or false. compaction_threshold must be an integer from 0 to 100. Optional thinking levels: off, minimal, low, medium, high, xhigh, max.")
+            std.sys.Stdio.eprintln("Invalid ~/.bd/settings.json. Check the provider and model. If set, approval must be 'yolo' or 'auto' and debug and codex_imagegen must be true or false. compaction_threshold must be an integer from 0 to 100. Optional thinking levels: off, minimal, low, medium, high, xhigh, max.")
             std.sys.Stdio.eprintln("If set, defaultProjectTrust must be 'ask', 'always' or 'never'.")
             std.sys.Stdio.eprintln("If set, markdown.mermaid must be 'streaming', 'final' or 'off' and markdown.latex must be true or false.")
             1

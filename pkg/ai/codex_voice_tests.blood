@@ -1,0 +1,83 @@
+namespace ai
+
+priv fn test_wav(samples: [u8]) -> Vec<u8> {
+    let wav = std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le((samples.len() + 36).to_u32())
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(1)
+    wav.push_u32_le(24000)
+    wav.push_u32_le(48000)
+    wav.push_u16_le(2)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(samples.len().to_u32())
+    wav.push_bytes(samples)
+    std.bytes.Bytes.into_vec(move wav)
+}
+
+test "Codex dictation posts only a single WAV part and preserves multiline Unicode" {
+    let wav = test_wav([255, 0, 0, 1])
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(r#"{"text":"/你好🙂\n!draft "}"#)) } {
+        assert transcribe_with(oauth(), wav)? == "/你好🙂\n!draft "
+        let requests = Probe.requests()
+        assert requests.len() == 1
+        let req = requests[0]
+        assert req.url == "https://chatgpt.com/backend-api/transcribe"
+        assert req.headers == [
+            "Content-Type: multipart/form-data; boundary=$WAV_BOUNDARY", "Authorization: Bearer SECRET-ACCESS",
+            "ChatGPT-Account-Id: ACCOUNT", "originator: bd", "Accept: application/json"
+        ]
+        assert req.response_limit == 65536 && req.timeout_s == 120
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("--$WAV_BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+        expected.push_bytes(wav)
+        expected.push_str("\r\n--$WAV_BOUNDARY--\r\n")
+        assert std.bytes.eq(req.upload, expected)
+    }
+}
+
+test "Codex rejects empty, malformed, boundary-conflicting and oversized recordings locally" {
+    provide { std.sys.Clock.Fixed, Endpoint(.Err(.TransportFailed)) } {
+        let wrong_rate = test_wav([0, 0])
+        wrong_rate[24] = 0
+        for data in [test_wav(""), test_wav([0]), wrong_rate, test_wav("--$WAV_BOUNDARY\r\n ")] {
+            assert (try transcribe_with(oauth(), data)) is .Err(.InvalidResponse)
+        }
+        let max = test_wav(Vec.filled<u8>(120 * 48000, 0))
+        assert codex_audio(max)?.len() > max.len()
+        max.push(0)
+        assert (try transcribe_with(oauth(), max)) is .Err(.RequestTooLarge)
+        assert Probe.requests().is_empty()
+    }
+}
+
+test "Codex rejects non-text, terminal controls, invalid Unicode and ambiguous dictation replies" {
+    let wav = test_wav([0, 0])
+    for reply in [
+        "{}", r#"{"text":null}"#, r#"{"text":123}"#, r#"{"text":""}"#, r#"{"text":" 　\n"}"#,
+        r#"{"text":"a\u0000b"}"#, r#"{"text":"a\u001b[31m"}"#, r#"{"text":"a\u009b"}"#,
+        r#"{"text":"a\t"}"#, r#"{"text":"a\r"}"#, r#"{"text":"a\u202eb"}"#, r#"{"text":"a\ud800"}"#,
+        r#"{"text":"a","text":"b"}"#, r#"{"text":"a"}{}"#, r#"{"text":"PRIVATE""#
+    ] {
+        provide { std.sys.Clock.Fixed, Endpoint(.Ok(reply.clone())) } {
+            assert (try transcribe_with(oauth(), wav)) is .Err(.InvalidResponse)
+            assert Probe.requests().len() == 1
+        }
+    }
+}
+
+test "Codex dictation bounds the complete JSON response at 64 KiB" {
+    let wav = test_wav([0, 0])
+    let text = std.text.from_utf8(Vec.filled<u8>(65536 - 11, 97))?
+    let reply = "{\"text\":\"$text\"}"
+    assert reply.len() == 65536
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok(reply.clone())) } {
+        assert transcribe_with(oauth(), wav)? == text
+    }
+    provide { std.sys.Clock.Fixed, Endpoint(.Ok("$reply ")) } {
+        assert (try transcribe_with(oauth(), wav)) is .Err(.ResponseTooLarge)
+    }
+}

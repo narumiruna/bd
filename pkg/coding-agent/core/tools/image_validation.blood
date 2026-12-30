@@ -1,0 +1,68 @@
+namespace coding_agent
+
+priv fn static_png(data: [u8]) -> bool {
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let kind = data[at + 4..at + 8]
+        if kind == b"acTL" || kind == b"fcTL" || kind == b"fdAT" { return false }
+        let end = at + 8 + std.bytes.load_u32_be(data, at).to_u64()
+        if end + 4 > data.len() || std.hash.crc32(data[at + 4..end]) != std.bytes.load_u32_be(data, end) { return false }
+        if kind == b"IEND" { return end == at + 8 && end + 4 == data.len() }
+        at = end + 4
+    }
+    false
+}
+
+priv fn static_webp(data: [u8]) -> bool {
+    if data.len() < 12 || std.bytes.load_u32_le(data, 4).to_u64() + 8 != data.len() { return false }
+    let at: u64 = 12
+    let found = false
+    while at + 8 <= data.len() {
+        let kind = data[at..at + 4]
+        let len = std.bytes.load_u32_le(data, at + 4).to_u64()
+        at += 8
+        if at + len > data.len() || kind == b"ANIM" || kind == b"ANMF" { return false }
+        if len & 1 != 0 && (at + len == data.len() || data[at + len] != 0) { return false }
+        if kind == b"VP8X" && (at != 20 || len != 10 || data[at] & 2 != 0) { return false }
+        if kind == b"VP8 " || kind == b"VP8L" {
+            if found { return false }
+            found = true
+        }
+        at += len + (len & 1)
+    }
+    found && at == data.len()
+}
+
+priv fn static_jpeg(data: [u8]) -> bool {
+    let at: u64 = 2
+    while at < data.len() {
+        at = std.bytes.find_byte(data, at, data.len(), 255)
+        while at < data.len() && data[at] == 255 { at += 1 }
+        if at == data.len() { return false }
+        let marker = data[at]
+        at += 1
+        if marker == 0xd9 { return at == data.len() }
+        if marker <= 1 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        if marker == 0xd8 || at + 2 > data.len() { return false }
+        let len = std.bytes.load_u16_be(data, at).to_u64()
+        if len < 2 { return false }
+        at += len
+    }
+    false
+}
+
+priv fn validate_image_file(data: [u8], format: ai.ImageFormat) -> (u32, u32) fails { ImageFileError } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if data.len() > IMAGE_FILE_LIMIT { fail .Limit }
+    if image_format(data) != .Some(format) { fail .Invalid }
+    let single = match format {
+        .Png => static_png(data)
+        .Jpeg => static_jpeg(data)
+        .Webp => static_webp(data)
+        .Gif => false
+    }
+    if !single { fail .Invalid }
+    let decoded = image.decode(data, image.Caps { max_pixels: 16_000_000 }) ?? fail .Invalid
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    (decoded.w, decoded.h)
+}

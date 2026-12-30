@@ -53,7 +53,7 @@ test "approval is available before login and survives a restart, model change an
         select_model(mut app, "openai-codex/gpt-6.3-astra", true)
         assert load_settings(dir)?.provider == "openai-codex" && load_settings(dir)?.approval == .Auto
         submit(mut app, "/settings", false)
-        for _ in 0..4 { on_key(mut app, .Up) }
+        for _ in 0..5 { on_key(mut app, .Down) }
         on_key(mut app, .Enter)
         assert app.chat.screen is .Approval && app.menu.index == 1
         on_key(mut app, .Up)
@@ -62,6 +62,74 @@ test "approval is available before login and survives a restart, model change an
         select_approval(mut app, .Yolo)
         assert load_settings(dir)?.approval is .Yolo
         assert load_settings(dir)? == account_settings() && app.settings.approval == .Yolo
+    }
+}
+
+test "Codex Imagegen selects the filtered row before and after login, with no change on cancel or failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        for connected in [false, true] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let dir = open_dir(home.path())?
+            let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings {} }
+            if connected {
+                signed_in(mut app, fake_key())
+                sign_in_codex(mut app)
+            }
+            let original = app.settings.clone()
+            for action in [tui.Key.Escape, .Enter] {
+                submit(mut app, "/settings", false)
+                on_key(mut app, .Text("IMAGEGEN"))
+                assert app.menu.labels == ["Codex Imagegen  ·  Off"]
+                assert plain_screen(frame(mut app, 80, 24)).contains("Codex Imagegen")
+                on_key(mut app, .Enter)
+                assert app.chat.screen is .CodexImagegen && app.menu.labels == ["Off", "On"] && app.menu.index == 0
+                on_key(mut app, .Down)
+                on_key(mut app, action)
+                assert app.chat.screen is .Chat && app.chat.job.is_none()
+                assert app.settings.codex_imagegen == (action is .Enter)
+                assert load_settings(dir)?.codex_imagegen == app.settings.codex_imagegen
+            }
+            assert app.image_binding.is_some() == connected
+            assert app.chat.transcript.contains("/login openai-codex") != connected
+            assert app.settings.provider == original.provider && app.settings.model == original.model
+            assert std.sys.Fs.exists("$dir/auth.json")? == connected
+            assert !std.sys.Fs.exists("$dir/keybindings.json")?
+            provide { FailDirectorySync } { select_imagegen(mut app, false) }
+            assert app.chat.transcript.contains("Cannot save Codex Imagegen")
+            assert app.settings.codex_imagegen && load_settings(dir)?.codex_imagegen
+            assert app.image_binding.is_some() == connected
+            submit(mut app, "/settings", false)
+            on_key(mut app, .Text("codex"))
+            assert app.menu.labels[0] == "Codex Imagegen  ·  On"
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .CodexImagegen && app.menu.index == 1
+            on_key(mut app, .Up)
+            on_key(mut app, .Enter)
+            assert app.settings == original && app.image_binding.is_none()
+            assert !load_settings(open_dir(home.path())?)?.codex_imagegen
+        }
+    }
+}
+
+test "reload applies Codex Imagegen and the voice shortcut independently without a login" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let app = bootstrap(dir, home.path(), Settings {}, .None)
+        let pins = SkillPins.new()
+        defer pins.close()
+        for (enabled, shortcut) in [(true, "Ctrl+R"), (false, "Ctrl+R"), (false, "F8")] {
+            save_preference(dir, .CodexImagegen(enabled))?
+            let _ = save_voice_shortcut(dir, false, shortcut)?
+            submit(mut app, "/reload", false)
+            assert app.lifecycle is .Reload { .. }
+            rebuild(mut app, mut pins, home.path().clone(), false)
+            assert app.settings.codex_imagegen == enabled
+            assert key_label(app, .Shortcut("codex_voice")) == shortcut
+            assert app.binding.is_none() && app.chat.job.is_none() && app.chat.sent.is_empty()
+        }
     }
 }
 

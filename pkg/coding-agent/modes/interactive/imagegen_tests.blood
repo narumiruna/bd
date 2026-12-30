@@ -1,0 +1,142 @@
+namespace coding_agent
+
+priv fn picture_call() -> ai.Call {
+    ai.Call {
+        call_id: "draw1", name: "codex_imagegen"
+        arguments: r#"{"prompt":"draw a tree","path":"out.png","referenced_image_paths":[],"transparent_background":true}"#
+    }
+}
+
+priv fn picture_app(home: str) -> App needs { std.sys.Fs } fails { StorageError } {
+    let app = picker_app(home)?
+    save_login(app.dir, account_settings(), rotated_account(), .None, false)?
+    app.settings = save_preference(app.dir, .CodexImagegen(true))?
+    refresh_image_access(mut app)
+    move app
+}
+
+test "Codex Imagegen is opt-in, scoped to the declared account and unavailable to read-only agents and guest tools" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        let before = ai.tool_tokens(available_tools(app))
+        app.settings.codex_imagegen = true
+        refresh_image_access(mut app)
+        assert image_access(app).is_none() && ai.tool_tokens(available_tools(app)) == before
+        save_login(app.dir, account_settings(), rotated_account(), .None, false)?
+        app.settings.codex_imagegen = false
+        refresh_image_access(mut app)
+        assert image_access(app).is_none()
+        assert (try ai.validate_call(available_tools(app), picture_call())).is_err()
+        assert (try ai.validate_call(tools(.Yolo), picture_call())).is_err()
+        submit(mut app, "draw", false)
+        schedule(mut app)
+        let _ = take_model(mut app)
+        assert app.chat.image_offer.is_none()
+        app.settings = save_preference(app.dir, .CodexImagegen(true))?
+        refresh_image_access(mut app)
+        assert image_access(app) == .Some(identity(rotated_account()))
+        assert image_access(app) != app.binding && app.settings.provider == "openai"
+        assert ai.tool_tokens(available_tools(app)) > before
+        let args = ai.validate_call(available_tools(app), picture_call())?
+        assert args.get_view("transparent_background") == .Some("true")
+        assert args.get_view("referenced_image_paths") == .Some("[]")
+        let bad = picture_call()
+        bad.arguments = bad.arguments.replace("true", "\"true\"")
+        assert (try ai.validate_call(available_tools(app), bad)).is_err()
+        app.chat.writer = false
+        assert (try ai.validate_call(available_tools(app), picture_call())).is_err()
+        app.chat.writer = true
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [picture_call()] }))
+        schedule(mut app)
+        assert app.chat.job is .Some(.CheckImage { access, .. }) && access.binding.is_none()
+        assert app.binding == .Some(identity(fake_key()))
+        app.settings.codex_imagegen = false
+        refresh_image_access(mut app)
+        assert ai.tool_tokens(available_tools(app)) == before
+    }
+}
+
+test "image review needs explicit approval after displaying all details and a refusal skips later actions" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-picture") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let app = picture_app(root)?
+            submit(mut app, "test", false)
+            schedule(mut app)
+            let _ = take_model(mut app)
+            let other = ai.Call { call_id: "second", name: "write", arguments: r#"{"path":"never","content":"x"}"# }
+            receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [picture_call(), other] }))
+            schedule(mut app)
+            let .Some(job) = app.chat.job.take() else { assert false; return }
+            let group = dispatch(app.chat.session, move job, project)
+            assert group.len() == 1
+            let .CheckImage { access, call } = group[0] else { assert false; return }
+            assert access.binding == .Some(identity(rotated_account()))
+            let gate = login_gate()
+            defer std.sync.Channel.release(move gate)
+            let reply = inspect_image_call(project, app.dir, access, call, gate)
+            assert reply is .ReviewImage(_)
+            receive(mut app, move reply)
+            schedule(mut app)
+            assert app.chat.job.is_none() && app.chat.session.pending_call(0).is_some()
+            open_image_review(mut app, 0)
+            assert image_label("一棵樹🌲") == "\"一棵樹🌲\""
+            assert !image_label("test\u{202e}").contains("\u{202e}")
+            assert plain_screen(frame(mut app, 100, 15)).contains("draw a tree")
+            assert app.menu.index == 0 && app.menu.labels.get_view(1) == .Some("Send to OpenAI")
+            on_key(mut app, .Down)
+            assert app.menu.index == 1
+            let small = plain_screen(frame(mut app, 24, 6))
+            assert !small.contains("Send to OpenAI") && app.menu.index == 0
+            let _ = frame(mut app, 43, 6)
+            assert app.menu.labels.get_view(1) == .Some("Next page")
+            on_key(mut app, .Down)
+            on_key(mut app, .Enter)
+            assert app.chat.image_offset > 0 && app.chat.job.is_none() && app.menu.index == 0
+            let _ = frame(mut app, 100, 15)
+            on_key(mut app, .Escape)
+            assert app.chat.image_review.is_none() && app.chat.action_failed && app.chat.screen is .Chat
+            schedule(mut app)
+            let input = take_model(mut app)
+            assert input[4] is .Output { call_id: "draw1", output, .. } && output.contains("Image request cancelled")
+            assert input[5] is .Output { output, .. } && output == agent.SKIP_FAILED
+            assert !std.sys.Fs.exists("$root/out.png")? && !std.sys.Fs.exists("$root/never")?
+        }?
+    }
+}
+
+test "account changes, changed references or disabling Imagegen invalidate approved work before upload" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let project = std.sys.Fs.open(root.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        let app = picture_app(root.path())?
+        let access = ImageAccess { binding: app.image_binding, config: app.config_path.clone() }
+        let call = picture_call()
+        call.arguments = call.arguments.replace("[]", "[\"ref.png\"]")
+        let path = root.join("ref.png")?
+        std.sys.Fs.write(path, image.png_encode(image_pixel())?)?
+        let .ReviewImage(review) = inspect_image_call(project, app.dir, access, call, gate) else { assert false; return }
+        assert review.files.images.is_empty()
+        std.sys.Fs.write(path, image.png_encode(image_pixel(1))?)?
+        let result = create_image(project, app.dir, review, gate)
+        assert result.status == .Error && result.output.contains("changed")
+        let _ = save_preference(app.dir, .CodexImagegen(false))?
+        assert !can_generate(gate, app.dir, access)
+        assert create_image(project, app.dir, review, gate).status == .Error
+        let _ = save_preference(app.dir, .CodexImagegen(true))?
+        remove_login(app.dir, .OpenAICodex, identity(rotated_account()))?
+        assert !can_generate(gate, app.dir, access)
+        let changed = ai.Credential.OAuth { access: "NEW", refresh: "rotated", expires: 999999, account_id: "B" }
+        save_login(app.dir, account_settings(), changed, .None, false)?
+        assert create_image(project, app.dir, review, gate).status == .Error
+        assert saved_identity(app.dir, "openai")? == app.binding
+        assert !std.sys.Fs.exists(root.join("out.png")?)?
+    }
+}

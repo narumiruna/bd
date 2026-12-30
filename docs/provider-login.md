@@ -10,7 +10,7 @@
 | `kimi-coding` | Kimi Code API key | Device code, token refresh; Kimi Code membership models | **Blocked.** [Kimi Code](https://www.kimi.com/code/docs/en/) documents an API key for third-party tools. Confirm a device client for `bd` with Kimi. |
 | `meta` | Model API key | Device code; exchange identity for a short-lived model key. Sign in again when the identity expires. | **Blocked.** The [Meta Model API](https://dev.meta.ai/docs/overview) documents keys. Confirm a device client and permission to issue Muse model keys with Meta. |
 | `openai` | OpenAI API key | ChatGPT browser loopback callback, issued client ID and refresh token; no decision models under that grant | **Not implemented.** [Open-source sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) uses dynamic registration. `bd` still needs a stable installation UUID, a loopback listener, verified OpenID Connect identity and scopes, and [separate account registrations and token revocation](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions). A local-only logout is insufficient. |
-| `openai-codex` | Existing browser sign-in | Browser callback and rotating refresh token; [Codex plan limits](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan) | Existing Codex client and redirect only. This does not authorize `openai` API requests. |
+| `openai-codex` | Existing browser sign-in | Browser callback and rotating refresh token; [Codex plan limits](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan) | Existing Codex client and redirect only. This does not authorize `openai` API requests or establish [media permissions](#codex-media-authorization). |
 | `openrouter` | Browser sign-in or API key | Browser callback yields an API key. No refresh token. Key restrictions apply. | [OpenRouter OAuth](https://openrouter.ai/docs/guides/overview/auth/oauth) supports a localhost callback with proof of key ownership (PKCE, S256). No pre-registered client required. |
 | `radius` | API key, no account shortcut | Browser callback or device code, token refresh; gateway-specific organization catalog and recommended model | **Blocked.** Ask the [Radius](https://docs.earendil.com/radius/latest) administrator to approve a `bd` gateway client and its redirect or device flow. |
 | `xai` | xAI API key | Device code and token refresh; SuperGrok or X Premium plan limits | **Blocked.** The [Grok API](https://docs.grok.com/developers/quickstart) documents keys. Confirm third-party plan access and a device client with xAI. |
@@ -22,6 +22,18 @@
 3. Use `/model` to change the destination. A stored credential or listed model does not prove access. `bd` uses its [local catalog](ai-models.md), not Pi's per-key OpenRouter `/models/user` limits, pricing or filtering.
 
 Both OpenRouter methods store one API key for `openrouter`. If the key expires or is revoked, sign in again. Replace manually supplied tokens yourself. Codex refresh must return the same account ID. If rotation fails, sign in again instead of retrying a possibly spent refresh token. `/logout` removes a local record only. Revoke access at the provider.
+
+## Codex media authorization
+
+**Do not send live requests or publicly release a feature until OpenAI confirms permission for that operation.** A working chat login does not establish permission for image generation, image editing or transcription. The [public Sign in with ChatGPT flow](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) does not support these operations through `/v1`. That restriction does not determine permission for the separate Codex backend. Published client code is not proof of permission. The software comes [without warranty](../LICENSE).
+
+Maintainers must confirm bd's application identity and actual [OAuth flow](../pkg/ai/oauth.blood) with OpenAI. Obtain a written answer or citable documentation covering use and distribution for each operation before [external verification](development.md#codex-media-handoff). Access, plan limits and billing are unverified.
+
+[Imagegen and dictation](bd.md#codex-images-and-dictation) use the saved `openai-codex` account and its normal refresh process, not the active chat provider's key, Pi or Codex CLI credentials. Changing accounts or signing out invalidates pending work under the old login. There is no fallback to another account or paid API.
+
+- **401:** Sign in again with `/login openai-codex` if authorized. This does not replay the operation.
+- **403:** Access denied. Stop and confirm permission. Do not switch credentials to retry.
+- **429:** Check quota and rate limits. Do not assume the operation is free or that a failed upload consumed no quota.
 
 ## Verification and handoff
 
