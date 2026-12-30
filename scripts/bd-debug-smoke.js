@@ -78,6 +78,21 @@ async function checkRetries(call) {
 	}
 }
 
+async function checkSummaryCancellation(call) {
+	const ask = text => call("send", { text, keys: ["Enter"], waitFor: { pendingReplies: 1 } });
+	await ask("First turn");
+	await call("reply", { text: "First answer", waitFor: { status: "done" } });
+	await ask("/compact");
+	await call("send", { text: "/new", keys: ["Enter"], waitFor: { status: "idle", pendingReplies: 0 } });
+	await assert.rejects(call("reply", { outcome: "http429" }), /No mock request/);
+	await ask("Second turn");
+	await call("reply", { text: "Second answer", waitFor: { status: "done" } });
+	await ask("/compact");
+	await call("send", { text: "Foreground", keys: ["Enter"], waitFor: { pendingReplies: 2 } });
+	await call("reply", { text: "New answer", waitFor: { pendingReplies: 1, contains: "New answer" } });
+	await call("reply", { text: "Summary", waitFor: { pendingReplies: 0, contains: "Context compacted" } });
+}
+
 async function checkLargeDiff(call, diff) {
 	await call("resize", { cols: 240, rows: 100 });
 	for (const tile of ["🟧", "🟦"]) {
@@ -121,7 +136,8 @@ export default function (pi) {
 				const diff = async args => JSON.parse(await call("diff", args));
 				await checkSnapshots(call, diff);
 				assert.match(await call("send", { text: "/help", keys: ["Enter"] }), /bd help/);
-				assert.match(await call("resize", narrow), /^bd 42x12/);
+				const resizedHelp = await call("resize", { ...narrow, waitFor: { status: "idle", cursor: "hidden" } });
+				assert.match(resizedHelp, /^bd 42x12 .*\nbd help/);
 				assert.match(await call("screen"), /↑↓ scroll .*Esc back/);
 				const resized = await diff();
 				assert.deepEqual(resized.dimensions, { before: { cols: 110, rows: 24 }, after: narrow });
@@ -142,6 +158,7 @@ export default function (pi) {
 				await call("stop");
 				assert.doesNotMatch(await call("start"), /你好/);
 				await checkRetries(call);
+				await checkSummaryCancellation(call);
 				await checkLargeDiff(call, diff);
 				const abort = new AbortController();
 				const waiting = call("screen", { waitFor: "never here" }, abort.signal);

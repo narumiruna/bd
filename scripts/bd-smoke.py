@@ -37,6 +37,10 @@ elif peer=$(/usr/bin/grep -om1 'You are agent[123][.]' /mock/incoming-$$); then
     prefix=/mock/${peer%.}-
     echo $$ > ${prefix}pid
 fi
+if [[ -p ${prefix}waiting ]]; then
+    /usr/bin/rm -f ${prefix}request ${prefix}reply
+    exec 3>${prefix}waiting
+fi
 /usr/bin/mv /mock/incoming-$$ ${prefix}request
 until [ -e ${prefix}reply ]; do
     [[ -e /mock/curl-count && $SECONDS -lt 120 ]] || exit 1
@@ -44,7 +48,7 @@ until [ -e ${prefix}reply ]; do
         /usr/bin/cat ${prefix}chunk
         /usr/bin/rm ${prefix}chunk
     fi
-    /usr/bin/sleep .02
+    /usr/bin/sleep .02 3>&-
 done
 /usr/bin/cat ${prefix}reply
 /usr/bin/rm ${prefix}reply

@@ -11,6 +11,7 @@ import select
 import sys
 import termios
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import zip_longest
 from pathlib import Path
@@ -108,8 +109,9 @@ class Frame:
 
 
 class Display:
-    def __init__(self, terminal):
+    def __init__(self, terminal, waiters):
         self.terminal = terminal
+        self.waiters = waiters
         self.baseline = None
         rows, cols = termios.tcgetwinsize(terminal.slave)
         self.screen = GraphemeScreen(cols, rows)
@@ -125,11 +127,14 @@ class Display:
         consumed = 0
         for match in smoke["STATUS"].finditer(raw):
             consumed = match.end()
-            previous, self.state = self.state, match[1].decode()
-            if previous == "working" and self.state != "working":
-                # Esc can cancel curl before the driver answers it.
-                (self.terminal.root / "request").unlink(missing_ok=True)
+            self.state = match[1].decode()
         self.partial = raw[consumed:][-64:]
+
+    def pending_requests(self):
+        return [
+            prefix for prefix, pipe in self.waiters.items()
+            if pipe.read(1) is None and os.path.lexists(self.terminal.root / (prefix + "request"))
+        ]
 
     def snapshot(self):
         screen = self.screen
@@ -138,7 +143,7 @@ class Display:
             dimensions={"cols": screen.columns, "rows": screen.lines},
             status=self.state,
             cursor=None if cursor.hidden else {"col": cursor.x + 1, "row": cursor.y + 1},
-            pending=sum(os.path.lexists(self.terminal.root / (prefix + "request")) for prefix in REQUEST_PREFIXES),
+            pending=len(self.pending_requests()),
             text="\n".join(row.rstrip() for row in screen.display),
         )
 
@@ -151,7 +156,7 @@ class Display:
         previous = None
         if action in ("screen", "baseline", "diff"):
             wake = 0
-        elif conditions and action != "start":
+        elif conditions and action in ("send", "reply"):
             wake = time.monotonic() + 0.06
         else:
             wake = deadline
@@ -171,7 +176,8 @@ class Display:
                 message = f"bd exited ({code})" + ("\n" + frame.render() if code else "")
                 return {"text": message, "exited": True, "error": code != 0}
             now = time.monotonic()
-            if frame.matches(expected):
+            redrawn = action != "resize" or len(self.screen.dirty) >= self.screen.lines
+            if redrawn and frame.matches(expected):
                 if previous != frame:
                     previous = frame
                     stable_at = now + stable
@@ -201,7 +207,10 @@ class Display:
         if action in ("start", "resize"):
             rows = command.get("rows", self.screen.lines)
             cols = command.get("cols", self.screen.columns)
+            if action == "resize" and (rows, cols) == (self.screen.lines, self.screen.columns):
+                return self.capture("screen", command.get("waitFor"))
             self.screen.resize(rows, cols)
+            self.screen.dirty.clear()
             termios.tcsetwinsize(t.slave, (rows, cols))
         if action == "start":
             t.start(private=True)
@@ -217,7 +226,7 @@ class Display:
                 if writable:
                     data = data[os.write(t.master, data[:1024]):]
         elif action == "reply":
-            for prefix in REQUEST_PREFIXES:
+            for prefix in self.pending_requests():
                 try:
                     (t.root / (prefix + "request")).unlink()
                 except FileNotFoundError:
@@ -246,8 +255,14 @@ def run(t):
     # Keep the original descriptor. Never follow paths changed by a shell command.
     log = config / "debug.log"
     log.touch(mode=0o600)
-    with log.open("rb") as events:
-        display = Display(t)
+    with log.open("rb") as events, ExitStack() as stack:
+        waiters = {}
+        for prefix in REQUEST_PREFIXES:
+            path = t.root / (prefix + "waiting")
+            os.mkfifo(path, 0o600)
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            waiters[prefix] = stack.enter_context(os.fdopen(fd, "rb", buffering=0))
+        display = Display(t, waiters)
         while True:
             ready = select.select([sys.stdin, t.master], [], [])[0]
             if t.master in ready:

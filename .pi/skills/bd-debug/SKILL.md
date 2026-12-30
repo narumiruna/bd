@@ -48,7 +48,7 @@ Respect explicit read-only instructions.
 | `start` | Open a fresh terminal and set the first screen as the baseline. Optional `cols` and `rows` default to 110 and 24. |
 | `screen` | Read the current screen without sending input. |
 | `send` | Type `text` first, then press `keys` in order. Include `Enter` to submit. |
-| `resize` | Set both `cols` (1–240) and `rows` (1–100) after `start`. |
+| `resize` | Set both `cols` (1–240) and `rows` (1–100) after `start`. If the size changes, the tool waits for bd to redraw before it checks `waitFor`. |
 | `reply` | Supply assistant `text` or set `outcome` to `http429` or `http500` without text. This cannot simulate a tool call. |
 | `baseline` | Save the current screen in memory as the new reference and return it. |
 | `diff` | Return JSON with changed rows, size, cursor, status and pending reply count since the baseline. The baseline stays fixed. |
@@ -66,7 +66,8 @@ All fields in an object must match at the same time.
 - `status` matches the OSC state exactly: `idle`, `working`, `done`, `error` or `blocked:kind=auth`.
 - `cursor` is `"hidden"` or a 1-based position such as `{"col":3,"row":11}`.
 - `pendingReplies` counts mock requests that `reply` can answer.
-  Wait for `{"pendingReplies":1}` before a normal reply.
+  Wait for `{"pendingReplies":1}` before a normal reply. If two requests are pending, `reply` answers the foreground request first.
+  To check cancellation during `/compact`, send `/new` with `Enter` and wait for `{"status":"idle","pendingReplies":0}`.
   During retry backoff, `status` can be `working` with no pending request.
 - `stableMs` (1–2999) requires the same visible text, size, cursor, status and pending count for that many milliseconds.
   A running timer can change the text.

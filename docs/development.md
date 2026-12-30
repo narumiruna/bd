@@ -195,7 +195,7 @@ Each call controls the same terminal. For example, these are separate tool argum
 
 The first `diff` compares the help screen with the startup screen. Check that `↑↓ scroll` and `Esc back` share a row. The second compares the editor before and after **Left**. The cursor moves from column 10 to 8 on row 11, across the joined emoji. No text changes.
 
-- `start` sets the initial terminal size before launching bd. The defaults are 110 columns and 24 rows. To change the size later, supply both `cols` (1–240) and `rows` (1–100) to `resize`.
+- `start` sets the initial terminal size before launching bd. The defaults are 110 columns and 24 rows. To change the size later, supply both `cols` (1–240) and `rows` (1–100) to `resize`. If the size changes, `resize` waits for bd to redraw before it checks `waitFor`.
 - `send` types text, then presses the listed keys. Only add `Enter` to submit. `screen` reads the current screen without typing.
 - `baseline` saves the screen in memory and returns it. `diff` compares with this fixed reference or the startup screen. It returns JSON with `dimensions`, `status`, `cursor` and `pendingReplies` changes as `{before, after}`, or `null` when unchanged. Each entry in `changes` gives the 1-based `row` and text `before` and `after`. A missing row is `null`; a blank row is `""`. If `truncated` is true, some rows did not fit within 50 KiB. Use a smaller terminal.
 - `log` returns the last 20 debug events (up to 32 KiB).
@@ -210,7 +210,7 @@ Screen actions and `diff` accept `waitFor` with a three-second timeout. A string
 | `contains`, `absent` | The visible text, without the header, must contain or exclude the substring. |
 | `status` | Exact [OSC 7501 state](bd.md#activity-and-results): `idle`, `working`, `done`, `error` or `blocked:kind=auth`. |
 | `cursor` | A 1-based `{"col":3,"row":11}` position or `"hidden"`. |
-| `pendingReplies` | Number of pending mock requests (0–2). `reply` answers the foreground request first, then a summary request. |
+| `pendingReplies` | Number of live mock requests (0–2). Cancelled requests do not count. `reply` answers the foreground request first, then a summary request. |
 | `stableMs` | Visible text, size, cursor, state and pending count must stay unchanged for 1–2999 ms. Like `diff`, this ignores styling. |
 
 A timeout returns an error with the last screen. It leaves the terminal open and does not replace an existing baseline. Check the screen before resending input.
