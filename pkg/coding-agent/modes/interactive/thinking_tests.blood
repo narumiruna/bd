@@ -59,6 +59,82 @@ test "thinking arguments, cycling and Enter stay local, Ctrl+S saves only the gl
     }
 }
 
+test "Shift+Tab changes thinking for the next request without disturbing the running task" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.settings.thinking = .Some(.Medium)
+        submit(mut app, "work", false)
+        schedule(mut app)
+        submit(mut app, "later", true)
+        on_key(mut app, .Text("draft"))
+        on_key(mut app, .Left)
+        on_key(mut app, .Shortcut("cycle_model"))
+        assert app.chat.notice == BUSY_COMMAND
+        let cycle = bound_key(app, .Shortcut("Shift+Tab"))
+        on_key(mut app, cycle)
+        assert app.chat.notice.is_empty() && app.settings.thinking == .Some(.High)
+        assert app.chat.editor.text == "draft" && app.chat.editor.position() == 4
+        assert app.chat.session.queued() == 1 && program_status(app) == .Working
+        assert app.chat.job.take() is .Some(.Model { effort: .Some(.Medium), .. })
+        let call = ai.Call { name: "read", call_id: "check", arguments: "{}" }
+        receive(mut app, .Model(ai.Completion { text: "", calls: [call], usage: .None }))
+        schedule(mut app)
+        assert app.chat.job.take() is .Some(.Tool { .. })
+        receive(mut app, .Tool(ToolResult { output: "file" }))
+        schedule(mut app)
+        assert app.chat.job.take() is .Some(.Model { effort: .Some(.High), .. })
+        assert app.chat.session.queued() == 1 && app.chat.sent == ["work", "later"]
+    }
+}
+
+test "busy thinking commands run locally and the picker lets the response finish" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        submit(mut app, "task", false)
+        schedule(mut app)
+        let _ = app.chat.job.take()
+        preview_reply(mut app, "partial")
+        on_key(mut app, .Text("/THINKING low"))
+        let view = plain_screen(frame(mut app, 110, 24))
+        assert view.contains("Enter run") && !view.contains("Enter steer") && !view.contains(BUSY_COMMAND)
+        on_key(mut app, .Enter)
+        assert app.settings.thinking == .Some(.Low) && app.chat.transcript.contains("partial")
+        assert app.chat.editor.text.is_empty() && app.chat.session.queued() == 0
+        on_key(mut app, .Text("/thi"))
+        assert footer(app, 42).contains("Enter runs")
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Thinking && app.picker.levels[app.menu.index] == .Some(.Low)
+        on_key(mut app, .Escape)
+        assert app.chat.screen is .Chat && program_status(app) == .Working
+        on_key(mut app, .Text("/thinking"))
+        on_key(mut app, .Enter)
+        on_key(mut app, .Text("medium"))
+        receive(mut app, .Model(ai.Completion { text: "partial answer", usage: .None }))
+        schedule(mut app)
+        assert app.chat.screen is .Thinking && program_status(app) == .Done
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.settings.thinking == .Some(.Medium)
+        assert app.chat.sent == ["task"] && app.chat.transcript.contains("partial answer")
+        assert load_settings(app.dir)?.thinking.is_none()
+    }
+}
+
+test "changing thinking during a capacity wait preserves the active summary" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = at_capacity(260000)
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        submit(mut app, "/thinking high", false)
+        assert app.chat.compact.waiting && app.settings.thinking == .Some(.High)
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        schedule(mut app)
+        assert app.chat.session.generation() == 1 && !app.chat.compact.waiting
+        assert app.chat.job.take() is .Some(.Model { effort: .Some(.High), .. })
+    }
+}
+
 test "per-model thinking overrides save and remove independently of the global level and model" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let home = std.r#test.TempDir.new()?
