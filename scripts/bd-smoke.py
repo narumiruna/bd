@@ -521,6 +521,8 @@ def stream_round(t):
     t.send(b"\x1b[5~")
     t.expect("↑ History")
     t.expect("row 16")
+    t.send(SHIFT_TAB)
+    t.chat_frame("↑ History", "row 16", "row 20", "Thinking: high · next request")
     termios.tcsetwinsize(t.slave, (18, 80))
     t.expect("↑ History")
     t.expect("row 16")
@@ -1903,7 +1905,7 @@ def action_hints_round(t):
         t.start()
         t.chat_frame("Ask bd to work", "/help", "Ctrl+D exit")
         t.send("Review tests\r")
-        t.request()
+        assert json.loads(t.request()[1])["reasoning"]["effort"] == "medium"
         busy = t.chat_frame("Thinking ·", "Enter steer", "Alt+Enter queue", "Esc stop")
         assert "Working…" not in busy and "Ready" not in busy and "Ctrl+D exit" not in busy
         if cols == 110:
@@ -1914,8 +1916,11 @@ def action_hints_round(t):
         t.chat_frame("Check docs", "Enter steer", "Alt+Enter queue", "Esc stop")
         t.send(FOLLOW)
         t.chat_frame("Follow-up  Check docs", "1 queued", "retrieve", "Alt+Enter queue", "Esc stop")
+        t.send(SHIFT_TAB)
+        t.chat_frame("high · next request", "1 queued", "Esc stop")
         t.respond(result(message("Tests pass.")))
         follow_up = json.loads(t.request()[1])
+        assert follow_up["reasoning"]["effort"] == "high"
         assert follow_up["input"][-1]["content"][0]["text"] == "Check docs"
         t.send("/re")
         menu = ("→ /reload", "Tab complete", "↑↓", "Esc cancel")

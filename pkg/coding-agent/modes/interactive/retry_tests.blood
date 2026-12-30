@@ -1,6 +1,6 @@
 namespace coding_agent
 
-test "retry reuses the accepted steer without taking the next one or bypassing the team limit" {
+test "retries reuse the accepted steer and leave the next one undelivered on failure" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
@@ -16,11 +16,10 @@ test "retry reuses the accepted steer without taking the next one or bypassing t
         assert communicate(mut app, direct(MAIN_ID, "first")).status == .Ok
         assert communicate(mut app, direct(MAIN_ID, "second")).status == .Ok
         focus_agent(mut app, MAIN_ID)
-        app.requests = MAX_REQUESTS - 2
         let slots = lanes.view_linear()
         let lane: view Lane = slots[0]
         let original: Vec<str> = []
-        for attempt in 0..2 {
+        for attempt in 0..=MAX_RETRIES {
             assert advance(mut app, slots, project, summaries, mut current)?
             let .Ok(batch) = lane.start.try_recv() else { assert false; return }
             let .Model { input, .. } = batch.jobs[0] else { assert false; return }
@@ -33,11 +32,10 @@ test "retry reuses the accepted steer without taking the next one or bypassing t
             assert app.chat.session.history.len() == 2 && queued_letter(app.chat)?.message == "second"
             reply_on_lane(lane, move batch, request_error(.Timeout))
             assert poll_job(mut app, lane, false)? && lane.finish.try_recv() is .Ok(true)
-            std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 8_000_000_000 })
         }
-        assert advance(mut app, slots, project, summaries, mut current)?
-        assert app.chat.flight.is_none() && lane.start.try_recv().is_err() && app.requests == MAX_REQUESTS
-        assert app.chat.journal.received.len() == 1 && app.chat.transcript.contains("Team request limit")
+        assert app.chat.flight.is_none() && lane.start.try_recv().is_err() && app.chat.paused
+        assert app.chat.journal.received.len() == 1 && app.chat.transcript.contains("Stopped after $MAX_RETRIES retries")
         assert app.chat.transcript.contains("not delivered · Bob  second") && !app.chat.transcript.contains("not delivered · Bob  first")
     }
 }
