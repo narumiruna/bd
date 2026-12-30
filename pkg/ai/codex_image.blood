@@ -1,0 +1,82 @@
+namespace ai
+
+priv const CODEX_IMAGE_BYTES: u64 = 32 * 1024 * 1024
+priv const CODEX_IMAGE_JSON: u64 = 44 * 1024 * 1024
+
+@derive(std.Json)
+priv struct CodexReference { image_url: str }
+
+@derive(std.Json)
+priv struct CodexImageRequest {
+    prompt: str
+    model: str = "gpt-image-2"
+    size: str = "auto"
+    quality: str = "auto"
+    background: str
+    @std.Json(omit_empty)
+    images: Vec<CodexReference>
+}
+
+priv fn codex_image_format(data: [u8]) -> Option<ImageFormat> {
+    if std.bytes.starts_with(data, [137, 80, 78, 71, 13, 10, 26, 10]) { return .Some(.Png) }
+    if std.bytes.starts_with(data, [255, 216, 255]) { return .Some(.Jpeg) }
+    if data.len() >= 12 && std.bytes.starts_with(data, "RIFF") && std.bytes.eq(data[8..12], "WEBP") {
+        return .Some(.Webp)
+    }
+    .None
+}
+
+priv fn codex_image_input(prompt: str, images: [Image], transparent: bool) -> Vec<u8> fails { Error } {
+    let length: u64 = 0
+    let blank = true
+    for c in prompt.chars() {
+        length += 1
+        if length > 32000 { fail .RequestTooLarge }
+        if !std.text.is_whitespace(c) { blank = false }
+    }
+    if blank || images.len() > 5 { fail .InvalidImage }
+    let remaining = CODEX_IMAGE_BYTES
+    for image in images {
+        if image.data.len() > remaining { fail .RequestTooLarge }
+        remaining -= image.data.len()
+        if codex_image_format(image.data) != .Some(image.format) { fail .InvalidImage }
+    }
+    let refs: Vec<CodexReference> = []
+    for image in images { refs.push(CodexReference { image_url: image_url(image) }) }
+    let json = std.json.encode(CodexImageRequest {
+        prompt: prompt.clone()
+        background: if transparent { "transparent" } else { "opaque" }
+        images: move refs
+    })
+    if json.len() > CODEX_IMAGE_JSON { fail .RequestTooLarge }
+    std.bytes.Bytes.into_vec(std.text.into_bytes(move json))
+}
+
+priv fn codex_image_output(doc: std.json.Cursor) -> Image fails { Error, std.json.Bad } {
+    let data = media_field(doc, "data")?
+    let .Some(item) = data.next_elem()? else { fail .InvalidResponse }
+    if data.next_elem()?.is_some() || item.opt_field("url")?.is_some() { fail .InvalidResponse }
+    let payload = media_field(item, "b64_json")?.as_str()?
+    if payload.len() > std.enc.base64_encoded_len(CODEX_IMAGE_BYTES, .Standard) { fail .ResponseTooLarge }
+    let bytes = std.enc.base64_decode_vec(payload, .Standard) ?? fail .InvalidResponse
+    if bytes.len() > CODEX_IMAGE_BYTES { fail .ResponseTooLarge }
+    let format = codex_image_format(bytes) ?? fail .InvalidResponse
+    Image { format, data: move bytes }
+}
+
+priv fn codex_image_with(credential: Credential, prompt: str, images: [Image], transparent: bool) -> Image
+    needs { Transport, std.sys.Clock } fails { Error } {
+    let path = if images.is_empty() { "/codex/images/generations" } else { "/codex/images/edits" }
+    let req = media_request(credential, path, "application/json", CODEX_IMAGE_JSON, 600)?
+    req.upload = codex_image_input(prompt, images, transparent)?
+    let raw = post_media(req)?
+    try { codex_image_output(std.json.Cursor.new(raw))? } catch {
+        std.json.Bad { .. } => fail .InvalidResponse
+        _ => ?
+    }
+}
+
+pub fn generate_codex_image(credential: Credential, prompt: str, images: [Image], transparent: bool) -> Image
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    provide { Curl } { codex_image_with(credential, prompt, images, transparent)? }
+}

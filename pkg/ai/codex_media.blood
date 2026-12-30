@@ -1,0 +1,40 @@
+namespace ai
+
+priv fn media_request(credential: Credential, path: str, mime: str, limit: u64, timeout_s: u64)
+    -> Request needs { std.sys.Clock } fails { Error } {
+    let headers = codex_headers(credential, mime, false)?
+    if credential.expired() { fail .Expired }
+    headers.push("Accept: application/json")
+    Request {
+        url: "https://chatgpt.com/backend-api$path"
+        headers
+        body: ""
+        response_limit: limit
+        timeout_s
+    }
+}
+
+priv fn post_media(req: Request) -> str needs { Transport } fails { Error } {
+    let _ = checked_config(req)?
+    if std.tasks.scope_cancelled() { fail .TransportFailed }
+    let raw = post_text(req)?
+    if raw.len() > req.response_limit { fail .ResponseTooLarge }
+    let parser = std.json.Pull.with_surrogates(raw, .Reject)
+    parser.skip_value() ?? fail .InvalidResponse
+    if !parser.at_end() { fail .InvalidResponse }
+    raw
+}
+
+priv fn media_field(doc: std.json.Cursor, key: str) -> std.json.Cursor from { doc } fails { Error, std.json.Bad } {
+    let fields = doc
+    let found = false
+    while fields.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        if name == "error" && field.value.kind()? != .Null { fail .ResponseFailed }
+        if name == key {
+            if found { fail .InvalidResponse }
+            found = true
+        }
+    }
+    doc.field(key)?
+}

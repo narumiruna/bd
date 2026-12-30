@@ -1,0 +1,225 @@
+namespace coding_agent
+
+priv fn image_pixel(value: u8 = 255) -> image.Image {
+    image.Image { w: 2, h: 1, pixels: [value, 1, 2, 255, 3, 4, 5, 255] }
+}
+
+test "image references are decoded by content in order and approval drops bytes only" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-image-snapshot") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = "$root/.bd"
+            let pixel = image_pixel()
+            let png = image.png_encode(pixel)?
+            let jpeg = image.jpeg_encode(pixel, 90)?
+            let webp = image.webp_encode(pixel)?
+            std.sys.Fs.write("$root/noextension", png)?
+            std.sys.Fs.write("$root/wrong.png", jpeg)?
+            std.sys.Fs.write("$root/copy", webp)?
+            let names = ["copy", "wrong.png", "noextension"]
+            let files = inspect_image_files(project, dir, "result", names)?
+            assert files.images.len() == 3
+            assert files.images[0].format == .Webp && files.images[0].data == webp
+            assert files.images[1].format == .Jpeg && files.images[1].data == jpeg
+            assert files.images[2].format == .Png && files.images[2].data == png
+            forget_image_bytes(mut files)
+            assert files.images.is_empty()
+            let fresh = inspect_image_files(project, dir, "result", names)?
+            assert same_image_files(files, fresh)
+            let reordered = inspect_image_files(project, dir, "result", ["wrong.png", "copy", "noextension"])?
+            assert !same_image_files(files, reordered)
+            assert !same_image_files(files, inspect_image_files(project, dir, "other", names)?)
+            std.sys.Fs.rename("$root/noextension", "$root/old")?
+            std.sys.Fs.write("$root/noextension", png)?
+            assert !same_image_files(files, inspect_image_files(project, dir, "result", names)?)
+            std.sys.Fs.write("$root/noextension", image.png_encode(image_pixel(0))?)?
+            let changed = inspect_image_files(project, dir, "result", names)?
+            changed.references[2].stat = files.references[2].stat
+            assert !same_image_files(files, changed)
+            assert !std.sys.Fs.exists("$root/result")?
+        }?
+    }
+}
+
+test "image paths reject aliases, protected directories, unsafe names and non-files before generation" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-image-paths") { base =>
+            let root = "$base/project"
+            let config = "$root/private"
+            let png = image.png_encode(image_pixel())?
+            std.sys.Fs.make_dir_all(config)?
+            std.sys.Fs.write("$config/auth.json", png)?
+            std.sys.Fs.write("$base/outside", png)?
+            std.sys.Fs.write("$root/existing", png)?
+            std.sys.Fs.symlink(base, "$root/alias")?
+            std.sys.Fs.symlink("existing", "$root/link")?
+            std.sys.Fs.symlink("absent", "$root/dangling")?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$base/outside"), std.path.OsPath.from_str("$root/hard"))?
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            for path in [
+                "", ".", "./existing", "../outside", "$root/existing", "alias/outside", "private/auth.json",
+                "link", "dangling", "hard", "private", "existing/", "not\u{0}safe", "bad\nname", "bad\u{202e}name"
+            ] {
+                assert (try inspect_image_files(project, config, path, [])) is .Err(_)
+                assert (try inspect_image_files(project, config, "result", [path.clone()])) is .Err(_)
+            }
+            for path in [
+                "$root/absolute", ".git/picture", ".BD/picture", "private/secret", "alias/new", "missing/file",
+                "private//file", "existing/child", "bad\\name", " result", "bad\x1bname", "bad\u{85}name"
+            ] {
+                assert (try inspect_image_files(project, config, path, [])) is .Err(_)
+            }
+            assert (try inspect_image_files(project, config, "existing", [])) is .Err(.Exists)
+            assert (try inspect_image_files(project, config, "dangling", [])) is .Err(.Exists)
+            assert !std.sys.Fs.exists("$root/missing")? && !std.sys.Fs.exists("$base/new")?
+            assert std.sys.Fs.read("$config/auth.json")? == png && std.sys.Fs.read("$base/outside")? == png
+        }?
+    }
+}
+
+test "image input and output bounds fail closed without publishing bad data" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-image-limit") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = "$root/.bd"
+            let files = inspect_image_files(project, dir, "new.png", [])?
+            let png = image.png_encode(image_pixel())?
+            std.sys.Fs.write("$root/ref", png)?
+            let large = std.sys.Fs.open("$root/large", .CreateNew)?
+            defer std.sys.Fs.close_quiet(move large)
+            std.sys.Fs.truncate(large, IMAGE_FILE_LIMIT)?
+            assert (try inspect_image_files(project, dir, "new.png", ["ref", "large"])) is .Err(.Limit)
+            assert inspect_image_files(project, dir, "new.png", ["ref", "ref", "ref", "ref", "ref"])?.images.len() == 5
+            assert (try inspect_image_files(project, dir, "new.png", ["ref", "ref", "ref", "ref", "ref", "ref"])) is .Err(.Limit)
+            let invalid = ai.Image { format: .Png, data: png.slice(0, 33) }
+            std.sys.Fs.write("$root/bad.png", invalid.data)?
+            assert (try inspect_image_files(project, dir, "new.png", ["ref", "bad.png"])) is .Err(.Invalid)
+            assert (try publish_image_file(project, dir, "new.png", files, invalid)) is .Err(.Invalid)
+            invalid.data = Vec.filled(IMAGE_FILE_LIMIT + 1, 0)
+            assert (try publish_image_file(project, dir, "new.png", files, invalid)) is .Err(.Limit)
+            assert !std.sys.Fs.exists("$root/new.png")?
+            assert std.sys.Fs.list(root)?.len() == 3
+        }?
+    }
+}
+
+test "image validation rejects animation, excess pixels, format mismatches and trailing frames" {
+    let pixel = image_pixel()
+    let png = image.png_encode(pixel)?
+    let animated = std.bytes.Bytes.new()
+    animated.push_bytes(png[..33])
+    animated.push_u32_be(8)
+    animated.push_bytes(b"acTL\x00\x00\x00\x02\x00\x00\x00\x00")
+    animated.push_u32_be(std.hash.crc32(animated.view_of()[37..]))
+    animated.push_bytes(png[33..])
+    assert image.decode(animated, image.Caps {})?.w == 2
+    assert (try validate_image_file(animated, .Png)) is .Err(.Invalid)
+    let trailing = png.clone()
+    trailing.push_bytes(png[png.len() - 12..])
+    assert (try validate_image_file(trailing, .Png)) is .Err(.Invalid)
+    let big = std.bytes.Bytes.from_vec(move png)
+    big.put_u32_be(16, 4001)
+    big.put_u32_be(20, 4000)
+    big.put_u32_be(29, std.hash.crc32(big.view_of()[12..29]))
+    assert image.probe(big, image.Caps { max_pixels: 16_004_000 }).is_some()
+    assert (try validate_image_file(big, .Png)) is .Err(.Invalid)
+    let webp = image.webp_encode(pixel)?
+    let frames = std.bytes.Bytes.new()
+    frames.push_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x00\x00")
+    frames.push_bytes(b"ANIM\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00ANMF")
+    frames.push_u32_le((webp.len() + 4).to_u32())
+    frames.push_bytes(b"\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00")
+    frames.push_bytes(webp[12..])
+    frames.put_u32_le(4, (frames.len() - 8).to_u32())
+    assert image.decode(frames, image.Caps {})?.w == 2
+    assert (try validate_image_file(frames, .Webp)) is .Err(.Invalid)
+    assert (try validate_image_file(webp, .Png)) is .Err(.Invalid)
+    let jpeg = image.jpeg_encode(pixel, 90)?
+    let pair = jpeg.clone()
+    pair.push_bytes(jpeg)
+    assert (try validate_image_file(pair, .Jpeg)) is .Err(.Invalid)
+    assert (try validate_image_file(b"GIF89a", .Gif)) is .Err(.Invalid)
+}
+
+test "image publication binds the approved output path and parent and preserves the encoded bytes" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-image-save") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = "$root/.bd"
+            let path = "art/星.png"
+            std.sys.Fs.create_dir("$root/art")?
+            let files = inspect_image_files(project, dir, path, [])?
+            let pic = ai.Image { format: .Png, data: image.png_encode(image_pixel())? }
+            assert (try publish_image_file(project, dir, "art/other.png", files, pic)) is .Err(.Changed)
+            std.sys.Fs.rename("$root/art", "$root/old")?
+            std.sys.Fs.symlink("old", "$root/art")?
+            assert (try publish_image_file(project, dir, path, files, pic)) is .Err(_)
+            std.sys.Fs.remove("$root/art")?
+            std.sys.Fs.create_dir("$root/art")?
+            let new = inspect_image_files(project, dir, path, [])?
+            assert !same_image_files(files, new)
+            assert (try publish_image_file(project, dir, path, files, pic)) is .Err(.Changed)
+            assert std.sys.Fs.list("$root/art")?.is_empty() && std.sys.Fs.list("$root/old")?.is_empty()
+            assert publish_image_file(project, dir, path, new, pic)? == "Saved image file art/星.png [image/png] (2×1)"
+            assert std.sys.Fs.read("$root/$path")? == pic.data && std.sys.Fs.lstat("$root/$path")?.nlink == 1
+            assert (try publish_image_file(project, dir, path, new, pic)) is .Err(.Exists)
+            assert std.sys.Fs.list("$root/art")?.len() == 1
+        }?
+    }
+}
+
+priv fn race_image_creation(from: std.path.OsPath, to: std.path.OsPath) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(to.to_str() ?? fail std.sys.io(.Invalid, ""), "other writer")?
+        std.sys.Fs.link_os(from, to)?
+    }
+}
+
+priv fn partial_image_write(fd: std.os.Fd, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    (try std.sys.Fs.write_all(fd, bytes[..bytes.len() / 2]))?
+    .Err(std.sys.io(.Denied, "untrusted error text"))
+}
+
+priv fn pause_image_flush(fd: std.os.Fd, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs, std.tasks.Tasks } {
+    (try std.sys.Fs.write_all(fd, bytes))?
+    let _ = try std.tasks.sleep(std.time.Duration { ns: 5_000_000_000 })
+    .Ok(())
+}
+
+test "image publication discards failures and cancellation and never replaces a competing file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let project = std.sys.Fs.open(root, .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let dir = "$root/.bd"
+        let files = inspect_image_files(project, dir, "new", [])?
+        let pic = ai.Image { format: .Png, data: image.png_encode(image_pixel())? }
+        assert std.sys.allows_native_watch()
+        let result = try publish_image_with(project, dir, "new", files, pic, partial_image_write, link_image_stage)
+        assert result is .Err(.Write)
+        assert !image_file_message(.Write).contains("untrusted")
+        assert std.sys.Fs.list(root)?.is_empty()
+        scope {
+            let worker = fork { try publish_image_with(project, dir, "new", files, pic, pause_image_flush, link_image_stage) }
+            errdefer worker.cancel()
+            let stop = std.tasks.scope_token()
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            while std.sys.Fs.list(root)?.is_empty() {
+                assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
+            }
+            stop.cancel()
+            assert worker.join_ok() is .Err(.Cancelled)
+        }
+        assert std.sys.Fs.list(root)?.is_empty()
+        let raced = try publish_image_with(project, dir, "new", files, pic, write_image_stage, race_image_creation)
+        assert raced is .Err(.Exists)
+        assert std.sys.Fs.read_text("$root/new")? == "other writer"
+        assert std.sys.Fs.list(root)?.len() == 1
+    }
+}

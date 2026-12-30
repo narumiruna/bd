@@ -17,6 +17,7 @@ pub struct Keyboard {
     priv paste: bool = false
     priv late_escape: bool = false
     priv after_cr: bool = false
+    priv released: str = ""
 }
 
 pub fn Keyboard.new() -> Keyboard { Keyboard {} }
@@ -81,7 +82,7 @@ priv fn alt_key(b: u8) -> Option<Key> {
 }
 
 // Kitty encodes modifiers as 1 + flags, optionally followed by an event type.
-priv fn extended_key(code: str) -> Option<Key> {
+priv fn extended_key(code: str, release: bool = false) -> Option<Key> {
     if !code.starts_with("\x1b[") || code.len() < 4 { return .None }
     let final = code[code.len()-1..code.len()]
     let fields = code[2..code.len()-1].clone().split(";")
@@ -91,7 +92,9 @@ priv fn extended_key(code: str) -> Option<Key> {
     let params = if fields.len() >= 2 { fields[1].clone() } else { "1" }
     let modifiers = params.split(":")
     if modifiers.len() > 2 { return .None }
-    let event = if modifiers.len() == 2 { modifiers[1] } else { "1" }
+    let kind = if modifiers.len() == 2 { modifiers[1] } else { "1" }
+    if release != (kind == "3") { return .None }
+    let event = if release { "1" } else { kind }
     if event != "1" && event != "2" { return .None }
     // Ignore Caps Lock and Num Lock, but not other modifiers.
     let flags = std.num.parse_u64(modifiers[0]) ?? return .None
@@ -119,6 +122,8 @@ priv fn extended_key(code: str) -> Option<Key> {
             "3" => if event == "2" { .Some(.RepeatDelete) } else { .Some(.Delete) }
             "5" => .Some(.PageUp)
             "6" => .Some(.PageDown)
+            "19" if event == "1" => .Some(.Shortcut("F8"))
+            "20" if event == "1" => .Some(.Shortcut("F9"))
             _ => .None
         }
     }
@@ -126,6 +131,8 @@ priv fn extended_key(code: str) -> Option<Key> {
     let point = if modify { fields[2].clone() } else { key.split(":")[0].clone() }
     let n = std.num.parse_u64(point) ?? return .None
     if mod_key == 0 {
+        if event == "1" && n == 57371 { return .Some(.Shortcut("F8")) }
+        if event == "1" && n == 57372 { return .Some(.Shortcut("F9")) }
         if event == "1" && n == 27 { return .Some(.Escape) }
         if event == "1" && n == 13 { return .Some(.Enter) }
         if event == "1" && n == 10 { return .Some(.ShiftEnter) }
@@ -171,7 +178,7 @@ priv fn Keyboard.consume_escape(mut k: Keyboard, b: u8, mut keys: Vec<Key>) -> b
             return false
         }
         // A prefixed letter or digit is one Alt chord, never Esc followed by text.
-        if alt_key(b) is .Some(key) { keys.push(move key) }
+        if alt_key(b) is .Some(key) { k.released = ""; keys.push(move key) }
         return b < 128
     }
     // Consume unsupported sequences through their final byte, not as editable text.
@@ -182,7 +189,14 @@ priv fn Keyboard.consume_escape(mut k: Keyboard, b: u8, mut keys: Vec<Key>) -> b
     if k.escape.len() < 32 { std.text.push_byte(mut k.escape, b) }
     if b >= 64 {
         if k.escape == "\x1b[200~" { k.paste = true }
-        else if sequence(k.escape) is .Some(key) { keys.push(move key) }
+        else if sequence(k.escape) is .Some(key) { k.released = ""; keys.push(move key) }
+        else if k.escape.contains(":3") {
+            match extended_key(k.escape, true) {
+                .Some(.Shortcut(name)) => k.released = name.clone()
+                .Some(.Enter) => k.released = "Enter"
+                _ => {}
+            }
+        }
         k.escape = ""
     }
     true
@@ -204,6 +218,7 @@ priv fn Keyboard.flush_text(mut k: Keyboard, mut keys: Vec<Key>, partial: bool) 
 
 /// Pass an empty slice after the Esc timeout. Paste is a single event, never keystrokes.
 pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
+    k.released = ""
     let keys: Vec<Key> = []
     if bytes.is_empty() && k.pending_escape() {
         k.escape = ""
@@ -253,10 +268,10 @@ pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
         match b {
             8 | 127 => keys.push(.Backspace)
             9 => keys.push(.Tab)
-            13 => keys.push(.Enter)
+            13 => { k.released = ""; keys.push(.Enter) }
             27 => k.escape = "\x1b"
             31 => keys.push(.Undo)
-            _ => if b >= 1 && b <= 26 && ctrl_letter(b + 96) is .Some(key) { keys.push(move key) }
+            _ => if b >= 1 && b <= 26 && ctrl_letter(b + 96) is .Some(key) { k.released = ""; keys.push(move key) }
         }
     }
     if !k.paste && !k.late_escape { k.flush_text(mut keys, true) }

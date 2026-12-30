@@ -1,0 +1,102 @@
+namespace coding_agent
+
+priv fn set_image_access(mut app: App, binding: Option<[u8; 32]>) {
+    if binding == app.image_binding { return }
+    app.image_binding = binding
+    app.chat.compact.measured = 0
+    for peer in mut app.peers {
+        peer.compact.measured = 0
+        peer.compact.percent = 0
+    }
+    update_percent(mut app)
+}
+
+priv fn saved_image_binding(app: App) -> Option<[u8; 32]> needs { std.sys.Fs } fails { StorageError } {
+    if !app.settings.codex_imagegen || !load_settings(app.dir)?.codex_imagegen { return .None }
+    saved_identity(app.dir, "openai-codex")?
+}
+
+priv fn image_access_ready(mut app: App) -> bool needs { std.sys.Fs } {
+    let binding: Option<[u8; 32]> = match try saved_image_binding(app) {
+        .Ok(value) => value
+        .Err(.StorageBusy) => return false
+        .Err(_) => .None
+    }
+    set_image_access(mut app, binding)
+    true
+}
+
+priv fn refresh_image_access(mut app: App) needs { std.sys.Fs } {
+    if !image_access_ready(mut app) { set_image_access(mut app, .None) }
+}
+
+priv fn image_access(app: App) -> Option<[u8; 32]> {
+    if app.chat.writer && app.settings.codex_imagegen { app.image_binding } else { .None }
+}
+
+priv fn open_image_review(mut app: App, offset: u64) {
+    app.chat.image_offset = offset
+    app.chat.image_next = 0
+    choose(mut app, .ConfirmImage, "Codex Imagegen · ${app.chat.name}", ["Cancel"], 0)
+}
+
+priv fn image_label(value: str) -> str {
+    let quoted = std.json.encode(value)
+    if tui.single_line(quoted) != quoted { return shell_literal(value) }
+    quoted
+}
+
+priv fn image_details(review: ImageReview) -> str {
+    let details = "Upload prompt: ${image_label(review.prompt)}"
+    for path in review.references { details.push("\nUpload file: ${image_label(path)}") }
+    details.push("\nTransparent: ${review.transparent}\nSave to: ${image_label(review.path)}")
+    details
+}
+
+priv fn image_page(mut app: App, cols: u64, rows: u64) -> str {
+    app.chat.image_next = 0
+    if cols < 42 || rows < 6 || app.cols == 0 || app.rows == 0 || app.chat.image_review.is_none() {
+        app.menu.labels = ["Cancel"]
+        app.menu.index = 0
+        return "\x1b[H${tui.label("Resize to review · Esc cancels", cols - 1)}"
+    }
+    let .Some(review) = app.chat.image_review else { return "" }
+    let text = image_details(review)
+    let details: Vec<str> = ["OpenAI Codex · May use account quota"]
+    let offset = app.chat.image_offset
+    while offset < text.len() && details.len() < rows - 3 {
+        let start = offset
+        let cells = cols - 1
+        while offset < text.len() && text.byte(offset) != '\n' {
+            let cluster = std.text.cluster_in(text, offset, text.len())
+            if cluster.width > cells { break }
+            cells -= cluster.width
+            offset = cluster.end
+        }
+        details.push(text[start..offset].clone())
+        if offset < text.len() && text.byte(offset) == '\n' { offset += 1 }
+    }
+    if offset < text.len() {
+        app.chat.image_next = offset
+        app.menu.labels = ["Cancel", "Next page"]
+    } else { app.menu.labels = ["Cancel", "Send to OpenAI"] }
+    "\x1b[H${app.menu.render_with_details(cols, rows, details)}"
+}
+
+priv fn decide_image(mut app: App, index: u64) needs { std.sys.Fs } {
+    app.chat.screen = .Chat
+    if index == 1 && app.menu.labels.len() == 2 && app.chat.image_next > 0 {
+        let next = app.chat.image_next
+        return open_image_review(mut app, next)
+    }
+    let .Some(review) = app.chat.image_review.take() else { return }
+    if index != 1 || app.menu.labels.get_view(1) != .Some("Send to OpenAI") {
+        let _ = receive(mut app, .Tool(message_error("Image request cancelled. Do not retry.")))
+        return
+    }
+    if image_access(app).is_none() || review.access.binding != image_access(app) {
+        let _ = receive(mut app, .Tool(message_error(IMAGE_DISABLED)))
+        return
+    }
+    app.chat.job = .Some(.GenerateImage(move review))
+}

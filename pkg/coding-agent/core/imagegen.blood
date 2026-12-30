@@ -1,0 +1,75 @@
+namespace coding_agent
+
+priv const IMAGE_DISABLED: str = "Codex Imagegen is not available for this request."
+
+priv fn imagegen_tool() -> ai.Tool {
+    let tool = ai.Tool {
+        name: "codex_imagegen"
+        description: "Generate one image with OpenAI Codex, or edit 1–5 explicit PNG, JPEG or WebP references in order. Supply prompt, a new project-relative output path in an existing directory, referenced_image_paths ([] for generation) and transparent_background. No links or overwrite. Requires user confirmation. Do not retry after refusal or failure."
+        parameters: ["prompt", "path", "referenced_image_paths", "transparent_background"]
+    }
+    tool.types.insert("referenced_image_paths", .StringArray)
+    tool.types.insert("transparent_background", .Boolean)
+    tool
+}
+
+priv struct ImageAccess {
+    binding: Option<[u8; 32]>
+    config: str
+}
+
+priv struct ImageReview {
+    access: ImageAccess
+    prompt: str
+    path: str
+    references: Vec<str>
+    transparent: bool
+    files: ImageFiles
+}
+
+priv fn can_generate(gate: std.sync.Channel<bool>, dir: str, access: ImageAccess) -> bool needs { std.sys.Fs } {
+    if access.binding.is_none() || std.tasks.scope_cancelled() { return false }
+    let _ = gate.recv() ?? return false
+    defer { let _ = gate.try_send(true) }
+    media_current(dir, access.config, access.binding) && (load_settings(dir) ?? return false).codex_imagegen
+}
+
+priv fn inspect_image_call(project: std.os.Fd, dir: str, access: ImageAccess, call: ai.Call, gate: std.sync.Channel<bool>)
+    -> Reply needs { std.sys.Fs } {
+    if !can_generate(gate, dir, access) { return .Tool(message_error(IMAGE_DISABLED)) }
+    let args = ai.validate_call([imagegen_tool()], call) ?? return .Tool(failed(INVALID.clone()))
+    let prompt = args.remove("prompt") ?? return .Tool(failed(INVALID.clone()))
+    let path = args.remove("path") ?? return .Tool(failed(INVALID.clone()))
+    let raw = args.get_view("referenced_image_paths") ?? return .Tool(failed(INVALID.clone()))
+    let references = std.json.decode<Vec<str>>(raw) ?? return .Tool(failed(INVALID.clone()))
+    let transparent = args.get_view("transparent_background") == .Some("true")
+    if references.len() > 5 || prompt.trim().is_empty() || std.text.char_count(prompt) > 32000 {
+        return .Tool(message_error("Use a prompt of 1–32000 characters and at most five reference images."))
+    }
+    let files = inspect_image_files(project, dir, path, references) catch {
+        e => return .Tool(message_error(image_file_message(e)))
+    }
+    forget_image_bytes(mut files)
+    .ReviewImage(ImageReview { access: access.clone(), prompt, path, references, transparent, files })
+}
+
+priv fn create_image(project: std.os.Fd, dir: str, review: ImageReview, gate: std.sync.Channel<bool>) -> ToolResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !can_generate(gate, dir, review.access) { return message_error(IMAGE_DISABLED) }
+    let credential = model_login(gate, dir, .OpenAICodex, review.access.binding, true) catch {
+        e => return message_error(media_login_error(e))
+    }
+    let files = inspect_image_files(project, dir, review.path, review.references) catch {
+        e => return message_error(image_file_message(e))
+    }
+    if !same_image_files(review.files, files) { return message_error("Image files changed. Request cancelled.") }
+    if !can_generate(gate, dir, review.access) { return message_error(IMAGE_DISABLED) }
+    let pic = ai.generate_codex_image(credential, review.prompt, files.images, review.transparent) catch {
+        e => return message_error(media_error(e))
+    }
+    if !can_generate(gate, dir, review.access) { return message_error("Codex access changed. Image not saved.") }
+    let output = publish_image_file(project, dir, review.path, files, pic) catch {
+        e => return message_error(image_file_message(e))
+    }
+    ToolResult { output }
+}

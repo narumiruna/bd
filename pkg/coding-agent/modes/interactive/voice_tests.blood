@@ -1,0 +1,120 @@
+namespace coding_agent
+
+test "dictation only starts from the idle chat, never from hidden input, a paste, a picker or a busy peer" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        let keyboard = tui.Keyboard.new()
+        let key = keyboard.feed("\x1b[19~")
+        assert key.len() == 1
+        for screen in [Screen.ApiKey, .Callback, .Settings, .Help, .Models, .Drafts, .Trust] {
+            app.chat.screen = screen
+            let action = bound_key(app, key[0])
+            on_key(mut app, action)
+            assert !app.dictate
+        }
+        app.chat.screen = .Chat
+        let action = bound_key(app, key[0])
+        on_key(mut app, .Paste("codex_voice"))
+        assert !app.dictate
+        app.chat.working = "Busy"
+        on_key(mut app, action)
+        assert !app.dictate
+        app.chat.working = ""
+        app.peers.push(Chat { id: 2, working: "Busy" })
+        on_key(mut app, action)
+        assert !app.dictate
+        app.peers.clear()
+        on_key(mut app, action)
+        assert app.dictate && app.chat.job.is_none() && !app.chat.session.busy()
+    }
+}
+
+test "cancellation and exit in the starting batch prevent dictation and keep the original draft" {
+    for key in [tui.Key.Interrupt, .Escape, .Eof, .CtrlD] {
+        let app = sample_app()
+        if !(key is .CtrlD) { app.chat.editor.apply(.Text("draft")) }
+        request_voice(mut app)
+        assert app.dictate
+        cancel_voice_start(mut app, [key.clone()])
+        assert !app.dictate
+        assert (app.lifecycle is .Quit) == (key is .CtrlD | .Eof)
+        if !(key is .CtrlD) { assert app.chat.editor.text == "draft" }
+    }
+}
+
+test "dictation consumes held Enter through the release batch but accepts a deliberate submission" {
+    let app = sample_app()
+    let keyboard = tui.Keyboard.new()
+    for unlock in ["\x1b[13;1:3u", "\x1b[D", "x"] {
+        app.voice_enter = true
+        let repeated = keyboard.feed("\r\r\x1b[13;1:2u\r")
+        assert after_dictation(mut app, move repeated, "").is_empty() && app.voice_enter
+        assert after_dictation(mut app, [.WheelUp, .Enter], "") == [tui.Key.WheelUp] && app.voice_enter
+        let batch = keyboard.feed("\r$unlock")
+        let released = if unlock == "\x1b[13;1:3u" { "Enter" } else { "" }
+        let ready = after_dictation(mut app, move batch, released)
+        assert !app.voice_enter && !ready.contains(.Enter)
+        assert after_dictation(mut app, [.Enter], "") == [tui.Key.Enter]
+    }
+    request_voice(mut app)
+    cancel_voice_start(mut app, [.Enter])
+    assert app.voice_enter && !app.dictate
+    assert after_dictation(mut app, [.Enter, .Left, .Enter], "") == [tui.Key.Left, .Enter]
+}
+
+test "Down preserves the active dictated draft and clearing restores command handling without losing undo" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        app.chat.editor.apply(.Text("original"))
+        app.chat.editor.apply(.Home)
+        insert_transcript(mut app, "!")
+        on_key(mut app, .Down)
+        assert literal_input(app) && app.chat.editor.text == "!original"
+        assert !plain_screen(frame(mut app, 100, 16)).contains("↓ return to draft")
+        on_key(mut app, .Interrupt)
+        assert !literal_input(app) && app.chat.editor.text.is_empty()
+        on_key(mut app, .Undo)
+        assert literal_input(app) && app.chat.editor.text == "!original"
+        on_key(mut app, .Undo)
+        assert !literal_input(app) && app.chat.editor.text == "original"
+        insert_transcript(mut app, "/")
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Text("!!pwd"))
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .ConfirmShell && app.chat.sent.is_empty()
+    }
+}
+
+test "a transcript is a single undoable edit and cannot execute local commands or address a peer" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        app.chat.editor.apply(.Text("左右"))
+        app.chat.editor.apply(.Left)
+        insert_transcript(mut app, "中文🧪\nmore")
+        assert app.chat.editor.text == "左中文🧪\nmore右" && app.chat.editor.position() == "左中文🧪\nmore".len()
+        assert app.chat.sent.is_empty() && app.chat.session.history.len() == 1 && app.chat.journal.unsaved.is_empty()
+        app.chat.editor.apply(.Undo)
+        assert app.chat.editor.text == "左右" && app.chat.editor.position() == "左".len()
+        let history = sample_app()
+        history.chat.sent.push("example")
+        history.chat.editor.apply(.Text("saved draft"))
+        recall(mut history, true)
+        history.chat.editor.apply(.Home)
+        insert_transcript(mut history, "!")
+        assert literal_input(history)
+        history.chat.editor.apply(.Undo)
+        assert !literal_input(history) && history.chat.editor.text == "example"
+        insert_transcript(mut history, "/")
+        recall(mut history, false)
+        assert !literal_input(history) && history.chat.editor.text == "saved draft"
+        for command in ["/exit", "  !echo not-a-command", "/skill:test", "!!true", "@Main nope"] {
+            let target = sample_app()
+            insert_transcript(mut target, command)
+            assert literal_input(target) && target.chat.editor.text == command && !target.chat.session.busy()
+            assert target.chat.journal.unsaved.is_empty() && target.local_shell.is_empty()
+            on_key(mut target, .Enter)
+            assert target.lifecycle is .Running && target.chat.screen is .Chat && target.local_shell.is_empty()
+            assert target.chat.session.history[1] is .Message(m) && m.content == command.trim()
+        }
+    }
+}

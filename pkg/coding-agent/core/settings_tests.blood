@@ -97,6 +97,39 @@ test "debug is optional, strictly boolean and available without a provider" {
     }
 }
 
+test "Codex Imagegen is opt-in, independent of login and strictly boolean before sign-in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let path = "$dir/settings.json"
+        assert !load_settings(dir)?.codex_imagegen
+        write_private(path, r#"{"debug":true}"#)?
+        save_login(dir, account_settings(), fake_account())?
+        assert load_settings(dir)?.debug && !load_settings(dir)?.codex_imagegen
+        for enabled in [false, true] {
+            let json = "{\"codex_imagegen\":$enabled}"
+            write_private(path, json)?
+            assert load_settings(dir)?.codex_imagegen == enabled
+            provide { FailDirectorySync } {
+                assert (try save_preference(dir, .CodexImagegen(!enabled))).is_err()
+            }
+            assert std.sys.Fs.read_text(path)? == json
+            save_preference(dir, .Debug(true))?
+            save_preference(dir, .CodexImagegen(!enabled))?
+            let saved = load_settings(dir)?
+            assert saved.debug && saved.codex_imagegen != enabled
+        }
+        for value in ["null", "0", "1", r#""true""#, "[]", "{}", r#"true,"codex_imagegen":false"#] {
+            let json = "{\"codex_imagegen\":$value}"
+            write_private(path, json)?
+            assert (try load_settings(dir)) is .Err(.InvalidSettings)
+            assert (try save_preference(dir, .CodexImagegen(false))) is .Err(.InvalidSettings)
+            assert std.sys.Fs.read_text(path)? == json
+        }
+    }
+}
+
 test "old model IDs remain editable but invalid settings and failed logins never replace data" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let home = std.r#test.TempDir.new()?

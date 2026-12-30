@@ -32,6 +32,12 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0, loaded: Vec<s
             stop(mut app, reason)
             .Provider(failure.error)
         }
+        .ReviewImage(review) => {
+            app.chat.active = move active
+            app.chat.image_review = .Some(move review)
+            app.chat.working = "Image confirmation"
+            .Ok
+        }
         .Router(result) => llama_receive(mut app, move result)
         .Login { target, result: .Ok(credential) } => publish_login(mut app, target, credential)
         .Login { target, result: .Err(e) } => {
@@ -110,7 +116,7 @@ priv fn next_step(mut app: App) -> agent.Step {
 }
 
 priv fn schedule(mut app: App) {
-    if app.chat.job.is_some() || app.chat.flight.is_some() || !chat_busy(app.chat) { return }
+    if app.chat.job.is_some() || app.chat.flight.is_some() || app.chat.image_review.is_some() || !chat_busy(app.chat) { return }
     if !(app.chat.screen is .Chat | .Drafts | .Help | .Thinking) || !mcp_ready(app, app.chat.compact.now) { return }
     let before = app.chat.session.history.len()
     if app.chat.compact.waiting && app.chat.compact.active.is_some() { return }
@@ -141,7 +147,11 @@ priv fn schedule(mut app: App) {
             let approval = app.settings.approval
             app.chat.active = .Some(activity(call, approval, app.peers))
             preview_tools(mut app)
-            app.chat.job = .Some(.Tool { call, approval })
+            if call.name == "codex_imagegen" {
+                let access = ImageAccess { binding: app.chat.image_offer, config: app.config_path.clone() }
+                if access.binding != image_access(app) { access.binding = .None }
+                app.chat.job = .Some(.CheckImage { call, access })
+            } else { app.chat.job = .Some(.Tool { call, approval }) }
         }
     }
 }

@@ -1,0 +1,93 @@
+namespace coding_agent
+
+test "voice recorder selects audio devices and never passes shell code or asks FFmpeg to write files" {
+    let mac = device_list("avfoundation", "[AVFoundation indev @ 0] AVFoundation video devices:\n[AVFoundation indev @ 0] [0] Camera\n[AVFoundation indev @ 0] AVFoundation audio devices:\n[AVFoundation indev @ 0] [0] Built-in Microphone\n[AVFoundation indev @ 0] [2] USB audio")
+    assert mac.len() == 2 && mac[1].input == ":2" && mac[1].label == "2: USB audio"
+    let windows = device_list("dshow", "[dshow @ 0] \"Camera\" (video)\n[dshow @ 0] \"USB & Mic\" (audio)\r\n[dshow @ 0] Alternative name \"@device\"\n")
+    assert windows.len() == 1 && windows[0].input == "audio=USB & Mic"
+    let twins = device_list("dshow", "\"USB\" (audio)\n\"Other\" (audio)\n\"USB\" (audio)")
+    assert twins[0].label == "1: USB" && twins[2].label == "2: USB" && twins[2].number == 1
+    let dshow = Microphone { program: "ffmpeg.exe", backend: "dshow" }
+    let args = audio_command(dshow, twins[2].input, false, twins[2].number).args
+    assert args[6] == "-audio_device_number" && args[7] == "1" && args[8] == "-i" && args[9] == "audio=USB"
+    assert device_list("dshow", "no audio device").is_empty()
+    assert device_list("avfoundation", "[AVFoundation indev @ 0] [0] Camera").is_empty()
+    for (backend, input) in [("pulse", "default"), ("avfoundation", ":2"), ("dshow", "audio=USB & Mic")] {
+        let program = if backend == "dshow" { "/bin/ffmpeg.exe" } else { "/bin/ffmpeg" }
+        let mic = Microphone { program: program.clone(), backend: backend.clone() }
+        let command = audio_command(mic, input, false)
+        assert command.program == program && command.args == [
+            "-nostdin", "-hide_banner", "-loglevel", "error", "-f", backend.clone(), "-i", input.clone(),
+            "-vn", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"
+        ]
+        let list = audio_command(mic, "", true)
+        assert list.args.contains("-list_devices") && !list.args.contains("pipe:1")
+    }
+}
+
+test "dictation WAV stores exactly the captured mono samples up to two minutes" {
+    assert voice_wav([]).is_none() && voice_wav([0]).is_none()
+    assert voice_wav(Vec.filled<u8>(PCM_LIMIT + 2, 0)).is_none()
+    let .Some(maximum) = voice_wav(Vec.filled<u8>(PCM_LIMIT, 0)) else { assert false; return }
+    assert maximum.len() == 44 + PCM_LIMIT
+    let .Some(wav) = voice_wav([0, 1, 2, 0]) else { assert false; return }
+    assert wav.len() == 48 && std.bytes.starts_with(wav, "RIFF")
+    assert std.bytes.eq(wav[8..16], "WAVEfmt ") && std.bytes.eq(wav[36..40], "data")
+    assert std.bytes.load_u32_le(wav, 4) == 40 && std.bytes.load_u32_le(wav, 40) == 4
+    assert std.bytes.load_u32_le(wav, 24) == 24000 && std.bytes.load_u32_le(wav, 28) == 48000
+    assert std.bytes.load_u16_le(wav, 22) == 1 && std.bytes.load_u16_le(wav, 34) == 16
+    assert std.bytes.eq(wav[44..], [0, 1, 2, 0])
+}
+
+test "recorder refuses unavailable, denied, incomplete or oversized synthetic input" {
+    provide { std.sys.Host } {
+        let events = std.sync.Channel.new<VoiceEvent>(1)
+        defer std.sync.Channel.release(move events)
+        let control = std.sync.Channel.new<VoiceAction>(1)
+        defer std.sync.Channel.release(move control)
+        let missing = std.sys.command("/no-such-dir-bd-test/ffmpeg")
+        assert voice_devices(Microphone { program: "/bin/false", backend: "dshow" }).is_empty()
+        let idle = std.sys.argv_command(["/bin/sleep", "30"])
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.set_step(std.time.nanos(5_000_000_000))
+            assert record_voice(idle, events, control) is .Err("Microphone startup timed out.")
+        }
+        assert record_voice(missing, events, control) is .Err("Cannot start FFmpeg.")
+        for script in ["echo denied >&2; exit 1", "printf x", "printf xy; exit 1"] {
+            let cmd = std.sys.argv_command(["/bin/sh", "-c", script.clone()])
+            assert record_voice(cmd, events, control) is .Err(message) && message.contains("permissions")
+        }
+        let cmd = std.sys.argv_command(["/bin/dd", "if=/dev/zero", "bs=65536", "count=90"])
+        assert record_voice(cmd, events, control) is .Err(message) && message.contains("120 s")
+    }
+}
+
+test "cancelling an idle recording does not produce a WAV or wait for the recorder to exit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let events = std.sync.Channel.new<VoiceEvent>(1)
+        defer std.sync.Channel.release(move events)
+        let control = std.sync.Channel.new<VoiceAction>(1)
+        defer std.sync.Channel.release(move control)
+        let cmd = std.sys.argv_command(["/bin/sh", "-c", "printf xy; exec /bin/sleep 30"])
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        scope {
+            let worker = fork { record_voice(cmd, events, control) }
+            errdefer worker.cancel()
+            let stop = std.tasks.scope_token()
+            while events.try_recv().is_err() {
+                assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
+            }
+            stop.cancel()
+            assert worker.join_ok().is_err()
+        }
+        assert std.sys.Clock.now() < deadline
+    }
+}
+
+test "media failures are actionable without sending raw provider content to the screen" {
+    assert media_error(.Http { status: 401 }).contains("/login openai-codex")
+    assert media_error(.Http { status: 403 }).contains("access denied")
+    assert media_error(.Http { status: 429 }).contains("rate limit")
+    assert media_error(.Timeout).contains("unknown")
+    assert media_error(.Incomplete) == media_error(.TransportFailed)
+}

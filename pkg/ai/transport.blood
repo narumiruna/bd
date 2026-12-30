@@ -4,6 +4,8 @@ priv struct Request {
     url: str
     headers: Vec<str>
     body: str
+    upload: Vec<u8> = []
+    response_limit: u64 = LIMIT
     timeout_s: u64 = 120
     api: str = ""
     local: bool = false
@@ -23,7 +25,12 @@ priv const LIMIT: u64 = 8 * 1024 * 1024
 
 priv layer Curl: Transport needs { std.sys.Process } {
     fn post_bytes(request: Request) -> std.bytes.Bytes fails { Error } {
-        read_curl(request_command(request)?, checked_config(request)?, LIMIT) { _ => }?
+        let config = checked_config(request)?
+        if request.upload.is_empty() {
+            return read_curl(request_command(request)?, config, LIMIT) { _ => }?
+        }
+        let cmd = upload_command(request.timeout_s, config.len(), request.response_limit)
+        read_curl_body(cmd, config, request.upload, request.response_limit) { _ => }?
     }
 }
 
@@ -37,15 +44,31 @@ priv fn request_command(request: Request) -> std.sys.Command fails { Error } {
     curl_command(request.timeout_s, http)
 }
 
-priv fn curl_command(timeout_s: u64, http: bool = false) -> std.sys.Command {
+priv fn curl_command(timeout_s: u64, http: bool = false, limit: u64 = LIMIT, config: str = "-") -> std.sys.Command {
     // -q must be first. Do not inherit proxy, CA bundle or TLS key log settings.
     let cmd = std.sys.argv_command([
         "/usr/bin/curl", "-q", "--silent", "--no-buffer", "--proto", if http { "=http" } else { "=https" }, "--globoff",
-        "--connect-timeout", "120", "--max-time", "$timeout_s", "--max-filesize", "$LIMIT",
-        "--write-out", "%{http_code}", "--config", "-"
+        "--connect-timeout", "120", "--max-time", "$timeout_s", "--max-filesize", "$limit",
+        "--write-out", "%{http_code}", "--config", config.clone()
     ])
     cmd.env = .Some([])
     cmd.timeout_ns = (timeout_s + 5) * 1_000_000_000
+    cmd
+}
+
+priv fn upload_command(timeout_s: u64, config_len: u64, limit: u64) -> std.sys.Command {
+    let curl = curl_command(timeout_s, false, limit, "/dev/fd/4")
+    let split = r#"exec 3<&0; bytes=$1; shift; /bin/dd bs=1 count="$bytes" 2>/dev/null | "$@" 4<&0 0<&3 3<&-"#
+    let cmd = std.sys.argv_command(["/bin/sh", "-c", split, "bd-media", "$config_len", curl.program.clone()])
+    for arg in curl.args { cmd.args.push(arg.clone()) }
+    cmd.args.push("--http1.1")
+    cmd.args.push("--header")
+    cmd.args.push("Expect:")
+    cmd.args.push("--data-binary")
+    cmd.args.push("@-")
+    cmd.env = .Some([])
+    cmd.cwd = "/"
+    cmd.timeout_ns = curl.timeout_ns
     cmd
 }
 
@@ -58,13 +81,13 @@ priv fn curl_config(request: Request) -> str {
     for header in request.headers {
         input.push("header = \"${quote(header)}\"\n")
     }
-    if !request.get { input.push("data-raw = \"${quote(request.body)}\"\n") }
+    if !request.get && request.upload.is_empty() { input.push("data-raw = \"${quote(request.body)}\"\n") }
     input
 }
 
 priv fn checked_config(request: Request) -> str fails { Error } {
     let input = curl_config(request)
-    if input.len() > LIMIT { fail .RequestTooLarge }
+    if input.len() > LIMIT || (!request.upload.is_empty() && input.len() > 64 * 1024) { fail .RequestTooLarge }
     input
 }
 
@@ -81,12 +104,18 @@ priv fn run_curl(cmd: std.sys.Command, input: str, limit: u64) -> str needs { st
 // partial UTF-8 character, event, or the beginning of curl's status suffix.
 priv fn read_curl(cmd: std.sys.Command, input: str, limit: u64, progress: [u8] -> ()) -> std.bytes.Bytes
     needs { std.sys.Process } fails { Error } {
+    read_curl_body(cmd, input, "", limit, progress)?
+}
+
+priv fn read_curl_body(cmd: std.sys.Command, input: str, payload: [u8], limit: u64, progress: [u8] -> ()) -> std.bytes.Bytes
+    needs { std.sys.Process } fails { Error } {
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Null
     let child = try { std.sys.spawn_io(cmd, options)? } catch { e => fail io_error(e.kind) }
     let out = std.bytes.Bytes.new()
     try {
         child.write_all(input)?
+        child.write_all(payload)?
         child.close_stdin()
         while child.read_stdout_some(mut out)? > 0 {
             if out.len() > limit + 3 {

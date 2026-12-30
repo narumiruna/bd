@@ -1,0 +1,57 @@
+namespace ai
+
+priv const CODEX_WAV_BYTES: u64 = 44 + 120 * 24000 * 2
+priv const CODEX_VOICE_JSON: u64 = 64 * 1024
+priv const WAV_BOUNDARY: str = "bd-codex-voice-24khz-mono-pcm"
+
+priv fn codex_audio(wav: [u8]) -> Vec<u8> fails { Error } {
+    if wav.len() > CODEX_WAV_BYTES { fail .RequestTooLarge }
+    if wav.len() <= 44 || wav.len() % 2 != 0 || !std.bytes.starts_with(wav, "RIFF") ||
+        std.bytes.load_u32_le(wav, 4).to_u64() != wav.len() - 8 ||
+        !std.bytes.eq(wav[8..16], "WAVEfmt ") || std.bytes.load_u32_le(wav, 16) != 16 ||
+        std.bytes.load_u16_le(wav, 20) != 1 || std.bytes.load_u16_le(wav, 22) != 1 ||
+        std.bytes.load_u32_le(wav, 24) != 24000 || std.bytes.load_u32_le(wav, 28) != 48000 ||
+        std.bytes.load_u16_le(wav, 32) != 2 || std.bytes.load_u16_le(wav, 34) != 16 ||
+        !std.bytes.eq(wav[36..40], "data") ||
+        std.bytes.load_u32_le(wav, 40).to_u64() != wav.len() - 44 ||
+        std.bytes.find(wav, 0, wav.len(), WAV_BOUNDARY) != wav.len() {
+        fail .InvalidResponse
+    }
+    let body = std.bytes.Bytes.with_capacity(wav.len() + 256)
+    body.push_str("--$WAV_BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")
+    body.push_str("Content-Type: audio/wav\r\n\r\n")
+    body.push_bytes(wav)
+    body.push_str("\r\n--$WAV_BOUNDARY--\r\n")
+    std.bytes.Bytes.into_vec(move body)
+}
+
+priv fn transcription(doc: std.json.Cursor) -> str fails { Error, std.json.Bad } {
+    let text = media_field(doc, "text")?.as_str()?
+    let blank = true
+    for c in text.chars() {
+        if (c < 32 && c != 10) || (c >= 127 && c <= 159) || c == 0x061c ||
+            c == 0x200e || c == 0x200f || (c >= 0x2028 && c <= 0x202e) ||
+            (c >= 0x2066 && c <= 0x2069) {
+            fail .InvalidResponse
+        }
+        if !std.text.is_whitespace(c) { blank = false }
+    }
+    if blank { fail .InvalidResponse }
+    text
+}
+
+priv fn transcribe_with(credential: Credential, wav: [u8]) -> str
+    needs { Transport, std.sys.Clock } fails { Error } {
+    let req = media_request(credential, "/transcribe", "multipart/form-data; boundary=$WAV_BOUNDARY", CODEX_VOICE_JSON, 120)?
+    req.upload = codex_audio(wav)?
+    let raw = post_media(req)?
+    try { transcription(std.json.Cursor.new(raw))? } catch {
+        std.json.Bad { .. } => fail .InvalidResponse
+        _ => ?
+    }
+}
+
+pub fn transcribe_codex(credential: Credential, wav: [u8]) -> str
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    provide { Curl } { transcribe_with(credential, wav)? }
+}

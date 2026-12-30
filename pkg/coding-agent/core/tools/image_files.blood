@@ -1,0 +1,203 @@
+namespace coding_agent
+
+priv const IMAGE_FILE_LIMIT: u64 = 32 * 1024 * 1024
+
+@derive(Copy, Eq)
+priv enum ImageFileError { Path, Exists, Limit, Invalid, Changed, Write, Cancelled }
+
+priv fn image_file_message(e: ImageFileError) -> str {
+    match e {
+        .Path => "Use project-relative image paths with existing directories, no links and no protected files."
+        .Exists => "The output already exists. Choose a new image path."
+        .Limit => "Use at most five references. References combined and the output each have a 32 MiB limit."
+        .Invalid => "Expected a valid static PNG, JPEG or WebP of at most 16,000,000 pixels."
+        .Changed => "An image file or its directory changed. The operation was cancelled."
+        .Write => "Could not save the image. Check directory permissions and available space."
+        .Cancelled => "Interrupted."
+    }
+}
+
+@derive(Eq)
+priv struct ImageLocation {
+    full: str
+    mount: u64
+    parents: Vec<std.sys.FileId> = []
+}
+
+@derive(Eq)
+priv struct ImageReference {
+    location: ImageLocation
+    stat: std.sys.Stat
+    digest: [u8; 32]
+}
+
+priv struct ImageFiles {
+    images: Vec<ai.Image> = []
+    output: ImageLocation
+    references: Vec<ImageReference> = []
+}
+
+priv fn forget_image_bytes(mut files: ImageFiles) { files.images.clear() }
+
+priv fn same_image_files(a: ImageFiles, b: ImageFiles) -> bool {
+    a.output == b.output && a.references == b.references
+}
+
+priv struct ImageProject {
+    root: str
+    config: str
+    ids: Vec<std.sys.FileId>
+    mount: u64
+}
+
+priv fn image_project(project: std.os.Fd, dir: str) -> ImageProject needs { std.sys.Fs } fails { ImageFileError } {
+    let root = project_location(project)
+    if root.is_empty() { fail .Path }
+    ImageProject {
+        root
+        config: config_location(dir) ?? fail .Path
+        ids: protected_ids(dir) ?? fail .Path
+        mount: skill_mount(project) ?? fail .Path
+    }
+}
+
+priv fn image_parent(project: std.os.Fd, base: ImageProject, path: str) -> (ImageLocation, std.os.Fd)
+    needs { std.sys.Fs } fails { ImageFileError } {
+    if path.is_empty() || path.len() >= 4096 { fail .Path }
+    let parts = path.split_views("/")
+    for part in parts {
+        if !path_component(part) || part.len() > 255 || part.trim() != part { fail .Path }
+        for c in part.chars() {
+            if c == 0x61c || (c >= 0x200e && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) ||
+                (c >= 0x2066 && c <= 0x2069) { fail .Path }
+        }
+    }
+    let full = std.path.join(base.root, path)
+    if full == base.config || std.path.is_under_in(.Posix, full, base.config) { fail .Path }
+    let location = ImageLocation { full, mount: base.mount }
+    let anchor = fd_path(project) ?? fail .Path
+    let parent = std.sys.Fs.open("$anchor/.", .ReadNonBlockNoFollow) ?? fail .Path
+    errdefer std.sys.Fs.close_quiet(move parent)
+    for i in 0..parts.len() {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let stat = std.sys.Fs.stat_fd(parent) ?? fail .Path
+        if stat.kind != .Dir || protected(stat, base.ids) || skill_mount(parent) != .Some(base.mount) { fail .Path }
+        location.parents.push(stat.file_id() ?? fail .Path)
+        if i + 1 == parts.len() { break }
+        let next = "${fd_path(parent) ?? fail .Path}/${parts[i]}"
+        if (std.sys.Fs.lstat(next) ?? fail .Path).kind != .Dir { fail .Path }
+        let child = std.sys.Fs.open(next, .ReadNonBlockNoFollow) ?? fail .Path
+        std.sys.Fs.close_quiet(std.mem.replace(mut parent, move child))
+    }
+    if !image_parent_matches(parent, location) { fail .Changed }
+    (move location, move parent)
+}
+
+priv fn image_parent_matches(parent: std.os.Fd, location: ImageLocation) -> bool needs { std.sys.Fs } {
+    let actual = anchor_location(fd_path(parent) ?? return false) ?? return false
+    actual == (std.path.parent(location.full) ?? return false)
+}
+
+priv fn image_leaf(parent: std.os.Fd, location: ImageLocation) -> str needs { std.sys.Fs } fails { ImageFileError } {
+    "${fd_path(parent) ?? fail .Path}/${std.path.file_name(location.full) ?? fail .Path}"
+}
+
+priv fn image_output(project: std.os.Fd, base: ImageProject, path: str) -> (ImageLocation, std.os.Fd)
+    needs { std.sys.Fs } fails { ImageFileError } {
+    let (location, parent) = image_parent(project, base, path)?
+    errdefer std.sys.Fs.close_quiet(move parent)
+    require_new_image(parent, location)?
+    (move location, move parent)
+}
+
+priv fn require_new_image(parent: std.os.Fd, location: ImageLocation) needs { std.sys.Fs } fails { ImageFileError } {
+    let file = image_leaf(parent, location)?
+    match try std.sys.Fs.lstat(file) {
+        .Ok(_) => fail .Exists
+        .Err(e) => if e.kind != .NotFound { fail .Path }
+    }
+}
+
+priv fn inspect_image_files(project: std.os.Fd, dir: str, path: str, references: [str]) -> ImageFiles
+    needs { std.sys.Fs } fails { ImageFileError } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if references.len() > 5 { fail .Limit }
+    let base = image_project(project, dir)?
+    let (output, folder) = image_output(project, base, path)?
+    defer std.sys.Fs.close_quiet(move folder)
+    let files = ImageFiles { output }
+    let remaining = IMAGE_FILE_LIMIT
+    for source in references {
+        let (location, parent) = image_parent(project, base, source)?
+        defer std.sys.Fs.close_quiet(move parent)
+        let file = image_leaf(parent, location)?
+        let stat = std.sys.Fs.lstat(file) ?? fail .Path
+        if stat.kind != .File || stat.nlink != 1 || protected(stat, base.ids) { fail .Path }
+        if stat.len > remaining { fail .Limit }
+        let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) ?? fail .Path
+        defer std.sys.Fs.close_quiet(move fd)
+        if skill_mount(fd) != .Some(base.mount) || (std.sys.Fs.stat_fd(fd) ?? fail .Path) != stat { fail .Changed }
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, stat.len) ?? fail .Changed
+        if bytes.len() != stat.len { fail .Changed }
+        remaining -= bytes.len()
+        let format = image_format(bytes) ?? fail .Invalid
+        let _ = validate_image_file(bytes, format)?
+        let digest = std.hash.blake3(bytes)
+        if (std.sys.Fs.stat_fd(fd) ?? fail .Changed) != stat || (std.sys.Fs.lstat(file) ?? fail .Changed) != stat ||
+            !image_parent_matches(parent, location) { fail .Changed }
+        files.references.push(ImageReference { location, stat, digest })
+        files.images.push(ai.Image { format, data: std.bytes.Bytes.into_vec(move bytes) })
+    }
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if !references.is_empty() {
+        if !image_parent_matches(folder, files.output) { fail .Changed }
+        require_new_image(folder, files.output)?
+    }
+    move files
+}
+
+priv fn discard_image_stage(tmp: std.path.OsPath, move fd: std.os.Fd) needs { std.sys.Fs } {
+    defer std.sys.Fs.close_quiet(move fd)
+    let id = (std.sys.Fs.stat_fd(fd) ?? return).file_id() ?? return
+    if (std.sys.Fs.stat_os(tmp) ?? return).file_id() == .Some(id) { std.sys.Fs.remove_os(tmp) ?? return }
+}
+
+priv fn write_image_stage(fd: std.os.Fd, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+}
+
+priv fn link_image_stage(from: std.path.OsPath, to: std.path.OsPath) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try std.sys.Fs.link_os(from, to)
+}
+
+priv fn publish_image_file(project: std.os.Fd, dir: str, path: str, files: ImageFiles, pic: ai.Image) -> str
+    needs { std.sys.Fs } fails { ImageFileError } {
+    publish_image_with(project, dir, path, files, pic, write_image_stage, link_image_stage)?
+}
+
+priv fn publish_image_with(project: std.os.Fd, dir: str, path: str, files: ImageFiles, pic: ai.Image,
+    write: (std.os.Fd, [u8]) -> Result<(), std.sys.IoError>,
+    link: (std.path.OsPath, std.path.OsPath) -> Result<(), std.sys.IoError>) -> str
+    needs { std.sys.Fs } fails { ImageFileError } {
+    let (w, h) = validate_image_file(pic.data, pic.format)?
+    let base = image_project(project, dir)?
+    let (target, parent) = image_output(project, base, path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    if target != files.output { fail .Changed }
+    let file = image_leaf(parent, target)?
+    let staged = std.sys.AtomicFile.create(file, 0o600) ?? fail .Write
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    defer discard_image_stage(tmp, move fd)
+    if write(fd, pic.data).is_err() { fail .Write }
+    let ready = std.sys.Fs.stat_fd(fd) ?? fail .Write
+    if ready.kind != .File || ready.len != pic.data.len() || ready.nlink != 1 ||
+        !image_parent_matches(parent, target) || (std.sys.Fs.stat_os(tmp) ?? fail .Changed) != ready { fail .Changed }
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if link(tmp, std.path.OsPath.from_str(file)) is .Err(e) {
+        if e.kind == .Exists { fail .Exists } else { fail .Write }
+    }
+    "Saved image file $path [${pic.format.mime()}] ($w×$h)"
+}

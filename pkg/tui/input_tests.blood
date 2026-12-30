@@ -177,6 +177,35 @@ test "queue aliases consume Alt prefixes across reads without emitting Escape" {
     assert k.feed("\x1b!\x1b?\x1b[1;8A").is_empty()
 }
 
+test "F8 is a single press across split CSI and Kitty input, never a paste, repeat or release" {
+    let k = Keyboard.new()
+    for chord in ["\x1b[19~", "\x1b[19;1:1~", "\x1b[19;193:1~", "\x1b[57371u", "\x1b[57371;65:1u"] {
+        split_key(chord, .Shortcut("F8"))
+        assert k.feed("\x1b[200~$chord\x1b[201~") == [Key.Paste(chord.clone())]
+    }
+    assert k.feed("a\x1b[19~\x1b[19;1:2~\x1b[19;1:3~b") == [Key.Text("a"), .Shortcut("F8"), .Text("b")]
+    assert k.feed("\x1b[19;2~\x1b[19;5~\x1b[57371;1:2u\x1b[57371;1:3u\x1b[57371;3u").is_empty()
+}
+
+test "F9 reaches shortcut capture on press but not on repeat or release" {
+    for input in ["\x1b[20~", "\x1b[20;1:1~", "\x1b[57372u"] { split_key(input, .Shortcut("F9")) }
+    let k = Keyboard.new()
+    assert k.feed("\x1b[20;1:2~\x1b[20;1:3~\x1b[57372;1:2u\x1b[57372;1:3u").is_empty()
+}
+
+test "a shortcut release belongs to the last press and never becomes a new key" {
+    let k = Keyboard.new()
+    assert k.feed("\x1b[19~\x1b[19;1:3~") == [Key.Shortcut("F8")] && k.released == "F8"
+    assert k.feed("\x1b[19~") == [Key.Shortcut("F8")] && k.released.is_empty()
+    assert k.feed("\x1b[19;1:2~").is_empty() && k.released.is_empty()
+    assert k.feed("\r\x1b[13;1:3u") == [Key.Enter] && k.released == "Enter"
+    assert k.feed("\x1b[13;1:3u\r") == [Key.Enter] && k.released.is_empty()
+    assert k.feed("\x1b[114;5:").is_empty() && k.released.is_empty()
+    assert k.feed("3u").is_empty() && k.released == "Ctrl+R"
+    assert k.feed("\x1b[114;5:3u\x12") == [Key.Shortcut("Ctrl+R")] && k.released.is_empty()
+    assert k.feed("\x1b[200~\x1b[19;1:3~\x1b[201~").len() == 1 && k.released.is_empty()
+}
+
 test "model shortcuts keep their physical labels in legacy, Kitty and modifyOtherKeys input" {
     let k = Keyboard.new()
     let inputs: Vec<(str, u64, str)> = [
