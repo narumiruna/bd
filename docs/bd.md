@@ -272,7 +272,7 @@ bd uses the last reported model when recognized, the requested model only if the
 | Ctrl+P | Cycle to the next model. In `/scoped-models`, toggle the highlighted provider. |
 | Shift+Ctrl+P or Alt+P | Cycle to the previous model. Use Alt+P on WSL or when the terminal sends Ctrl+P for both directions. |
 | Shift+Tab | Cycle through supported thinking levels. |
-| F8 | Start [voice dictation](#voice-dictation) at an idle prompt. While recording, press the same shortcut or Enter to stop and upload, or Esc to cancel. |
+| F8 | Start [voice dictation](#voice-dictation) at an idle prompt. Press the same shortcut to stop, Enter to stop and upload, or Esc to cancel. |
 | Ctrl+S | Save the highlighted model or thinking level as a default, or save the scoped list in `/scoped-models`. |
 | Enter | Send text or a skill. While busy, steer the current task after all tool calls in the current response finish. Use Esc to stop work instead. |
 | Shift+Enter or Ctrl+J | Insert a line break. Soft wraps are for display only. |
@@ -447,10 +447,10 @@ Dictation works with Imagegen **Off**. Only dictation needs microphone permissio
 | --- | --- |
 | Native Linux | `ffmpeg` with the default PulseAudio input, including PipeWire's PulseAudio service. Change the default in your system settings. |
 | macOS | `ffmpeg` with AVFoundation. Choose a microphone if several are available. |
-| WSL2 | Windows `ffmpeg.exe` with DirectShow. Choose a microphone if several are available. |
+| WSL2 | Windows `ffmpeg.exe` with DirectShow. Choose a microphone if several are available. The number distinguishes devices with the same name. |
 
 1. Place the cursor in an idle chat draft and close any suggestions. Press **F8** or your current shortcut. Wait for **Recording** before speaking. Dictation is not a model tool or a background listener.
-2. Press the same shortcut again or **Enter** to stop and send the recording to OpenAI for transcription. This does **not** submit the draft. bd keeps audio in memory and sends only the WAV file, not the draft, chat, working directory or device name. Stop before the 120-second limit or bd discards the whole recording without uploading it.
+2. Press **Enter** to stop and send the recording to OpenAI for transcription. You can also press the same shortcut again. If the terminal reported the first key release, this stops and sends the recording. Otherwise bd stops recording and waits for **Enter** before uploading, so a held shortcut cannot send audio. This does **not** submit the draft. bd keeps audio in memory and sends only the WAV file, not the draft, chat, working directory or device name. Stop before the 120-second limit or bd discards the whole recording without uploading it.
 3. Review the text inserted at the original cursor. You can undo it as one edit. If the draft now starts with `/`, `!` or `@`, bd treats it as text, not a command or address. Dictation does not run commands, queue a message, contact the chat model or save unsent text in the journal.
 
 Press **Esc** or **Ctrl+C** during recording or transcription to cancel. Switching tabs also cancels dictation. With an empty draft, **Ctrl+D** cancels dictation and requests exit. Cancelling before upload sends no audio. Cancellation or failure leaves the draft unchanged.

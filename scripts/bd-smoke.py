@@ -68,10 +68,10 @@ set -eu
 if [[ -v WSL_DISTRO_NAME ]]; then
     [[ "$0" == */ffmpeg.exe && " $* " == *" -f dshow "* ]]
     if [[ " $* " == *" -list_devices true "* ]]; then
-        printf '%s\n' '[dshow @ mock] "One" (audio)' '[dshow @ mock] "Two" (audio)' >&2
+        printf '%s\n' '[dshow @ mock] "USB" (audio)' '[dshow @ mock] "USB" (audio)' >&2
         exit 1
     fi
-    [[ " $* " == *" -i audio=Two "* ]]
+    [[ " $* " == *" -audio_device_number 1 -i audio=USB "* ]]
 else
     [[ ! -v WSL_INTEROP && " $* " == *" -f pulse "* ]]
 fi
@@ -1417,12 +1417,21 @@ def imagegen_round(t):
     def image(uid, *, refs=(), status=200):
         path = uid + ".png"
         prompt = "private-orbit " + uid
+        if refs:
+            termios.tcsetwinsize(t.slave, (14, 80))
+            prompt = prompt.ljust(500, "t")
         t.send(f"Please make {uid}\r")
         chat(True)
         before = counts.read_bytes().count(b"m")
         item = call("codex_imagegen", uid, prompt=prompt, path=path, referenced_image_paths=refs, transparent_background=bool(refs))
         t.respond(result(item))
-        review = t.expect("Send to OpenAI").decode()
+        review = t.expect("Send to OpenAI").decode().replace("\r\n", "")
+        if refs:
+            start = len(t.transcript)
+            deadline = time.monotonic() + 1.1
+            while time.monotonic() < deadline:
+                t.read(0.1)
+            assert b"\x1b7" not in t.transcript[start:]
         for detail in ("Codex Imagegen", "OpenAI Codex", "quota", "→ Cancel", prompt, path, *refs):
             assert detail in review, detail
         assert counts.read_bytes().count(b"m") == before and not (project / path).exists()
@@ -1440,6 +1449,8 @@ def imagegen_round(t):
             assert not (project / path).exists()
             reply = {"data": [{"b64_json": edited if refs else png}]} if status == 200 else {"error": "private-media-error"}
             t.respond(reply, status, prefix="media-")
+        if refs:
+            termios.tcsetwinsize(t.slave, (24, 110))
         history = chat(True)["input"]
         output, = [row["output"] for row in history if row.get("call_id") == uid and row["type"] == "function_call_output"]
         assert counts.read_bytes().count(b"m") == before + int(status is not None)
@@ -1506,6 +1517,8 @@ def media_refresh_round(t):
     t.expect("→ Off")
     t.send(DOWN + ENTER)
     t.chat_frame("Codex Imagegen  On")
+    t.send("/agent new agent1\r")
+    t.chat_frame("agent1 · Same tools as Main")
     t.send("/agent new Bob\r")
     t.chat_frame("Bob · Same tools as Main")
     t.send("smoke-private-Bob\r")
@@ -1529,10 +1542,16 @@ def media_refresh_round(t):
     assert "oauth/token" in raw and "refresh_token=dummy-refresh" in data
     t.respond(picture("peer"), prefix="bob-")
     t.send(ESC + b"2")
+    t.chat_frame("agent1 · Same tools as Main")
+    t.send("during rotation\r")
+    t.chat_frame("during rotation")
+    t.send(ESC + b"3")
     t.chat_frame("smoke-private-Bob")
     t.respond(json.dumps({"access_token": records["openai-codex"]["access"], "refresh_token": "dummy-next", "expires_in": 3600}))
     _, payload = media_request(t, "codex/images/generations")
     assert json.loads(payload)["prompt"] == "A tree"
+    assert "codex_imagegen" in t.request("agent1-")[1]
+    t.respond(result(message("agent1 done")), prefix="agent1-")
     t.expect("Send to OpenAI")
     t.respond({"error": "private-media-error"}, 401, prefix="media-")
     assert "HTTP 401" in t.request()[1]
@@ -1542,7 +1561,8 @@ def media_refresh_round(t):
     t.send(ESC)
     t.chat_frame("Stopped.")
     assert json.loads(auth.read_text())["openai-codex"]["refresh"] == "dummy-next"
-    assert (t.root / "curl-count").read_bytes() == b"xxxxmxm"
+    sent = (t.root / "curl-count").read_bytes()
+    assert sent.count(b"x") == 6 and sent.count(b"m") == 2
     assert not list((t.root / "project").iterdir())
     t.close()
     check_media_privacy(t, log)
@@ -1585,10 +1605,12 @@ def voice_round(t):
         assert keys.stat().st_mode & 0o777 == 0o600
         assert log.with_name("settings.json").read_bytes() == settings
 
-    def record(key):
-        t.send(key)
+    def record(key, *, released=True):
+        release = b"\x1b[19;1:3~" if key == F8 else b"\x1b[114;5:3u"
+        t.send(key + (release if released else b""))
         label = "F8" if key == F8 else "Ctrl+R"
-        t.expect(f"Recording · {label} / Enter sends to OpenAI Codex · Esc discards")
+        stop = f"{label} / Enter" if released else f"{label} stops · Enter"
+        t.expect(f"Recording · {stop} sends to OpenAI Codex · Esc discards")
 
     def reaped():
         pid = (t.root / "recorder-pid").read_text().strip()
@@ -1625,8 +1647,11 @@ def voice_round(t):
     t.send(F8 + b"leftdraftrightdraft" + LEFT * 10)
     t.chat_frame("❯ leftdraftrightdraft")
     assert not starts.exists() and counts.read_bytes() == b"x"
-    record(CTRL_R)
-    t.send(ESC)
+    record(CTRL_R, released=False)
+    t.send(CTRL_R * 3)
+    t.expect("Stopped · Enter sends to OpenAI Codex · Esc discards")
+    reaped()
+    t.send(CTRL_R * 3 + ESC)
     t.chat_frame("Dictation cancelled.", "❯ leftdraftrightdraft")
     reaped()
     assert counts.read_bytes() == b"x"
@@ -1644,7 +1669,11 @@ def voice_round(t):
     t.send(CTRL_R + b"leftdraft")
     t.chat_frame("❯ leftdraft")
     assert starts.read_bytes() == b"xx"
-    record(F8)
+    record(F8, released=False)
+    t.send(F8 * 3)
+    t.expect("Stopped · Enter sends to OpenAI Codex · Esc discards")
+    reaped()
+    assert counts.read_bytes() == b"xm"
     upload(ENTER)
     t.respond({"error": "private-media-error"}, 429, prefix="media-")
     t.chat_frame("HTTP 429", "❯ leftdraft")
@@ -1680,6 +1709,7 @@ def voice_round(t):
     assert starts.read_bytes() == b"xxxxxxx"
     t.send(F8)
     t.expect("Select microphone")
+    t.expect("2: USB")
     t.send(DOWN + ENTER)
     t.expect("Recording · F8")
     t.send(ESC)

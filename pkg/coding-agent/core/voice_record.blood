@@ -8,16 +8,22 @@ priv struct Microphone {
     backend: str
 }
 
-priv struct VoiceDevice { input: str, label: str }
+priv struct VoiceDevice { input: str, label: str, number: u64 = 0 }
 
-priv enum VoiceEvent { Devices(Vec<str>), Recording, Text(str), Failure(str) }
+@derive(Copy)
+priv enum VoiceAction { Pick(u64), Stop, Send }
 
-priv fn audio_command(mic: Microphone, input: str, listing: bool) -> std.sys.Command {
+priv enum VoiceEvent { Devices(Vec<str>), Recording, Confirm, Text(str), Failure(str) }
+
+priv fn audio_command(mic: Microphone, input: str, listing: bool, number: u64 = 0) -> std.sys.Command {
     let cmd = std.sys.command(mic.program)
     cmd.args = ["-nostdin", "-hide_banner", "-loglevel", if listing { "info" } else { "error" }, "-f", mic.backend.clone()]
     if listing {
         cmd.args.push("-list_devices")
         cmd.args.push("true")
+    } else if mic.backend == "dshow" && number > 0 {
+        cmd.args.push("-audio_device_number")
+        cmd.args.push("$number")
     }
     cmd.args.push("-i")
     cmd.args.push(input.clone())
@@ -40,7 +46,10 @@ priv fn device_list(backend: str, listing: str) -> Vec<VoiceDevice> {
             let end = line.find_from("\" (audio)", start) ?? continue
             let name = line[start..end].clone()
             if name.is_empty() || name.contains(":") || name.contains("\u{0}") { continue }
-            devices.push(VoiceDevice { input: "audio=$name", label: move name })
+            let input = "audio=$name"
+            let number: u64 = 0
+            for device in devices { if device.input == input { number += 1 } }
+            devices.push(VoiceDevice { input, label: "${number + 1}: $name", number })
         } else {
             if line.contains("AVFoundation audio devices:") { audio = true; continue }
             if !audio { continue }
@@ -88,8 +97,8 @@ priv fn voice_wav(pcm: [u8]) -> Option<Vec<u8>> {
     .Some(std.bytes.Bytes.into_vec(move out))
 }
 
-priv fn record_voice(cmd: std.sys.Command, events: std.sync.Channel<VoiceEvent>, control: std.sync.Channel<u64>)
-    -> Result<Vec<u8>, str> needs { std.sys.Process, std.sys.Clock } {
+priv fn record_voice(cmd: std.sys.Command, events: std.sync.Channel<VoiceEvent>, control: std.sync.Channel<VoiceAction>)
+    -> Result<(Vec<u8>, bool), str> needs { std.sys.Process, std.sys.Clock } {
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Null
     let child = std.sys.spawn_io(cmd, options) ?? return .Err("Cannot start FFmpeg.")
@@ -103,8 +112,9 @@ priv fn record_voice(cmd: std.sys.Command, events: std.sync.Channel<VoiceEvent>,
         let now = std.sys.Clock.now()
         if first is .Some(at) {
             if now - at >= RECORD_NS || pcm.len() > PCM_LIMIT { return .Err("Recording limit reached (120 s). Audio discarded.") }
-            if control.try_recv() is .Ok(_) {
-                return .Ok(voice_wav(pcm) ?? return .Err("Incomplete microphone input."))
+            if control.try_recv() is .Ok(action) {
+                let audio = voice_wav(pcm) ?? return .Err("Incomplete microphone input.")
+                return .Ok((move audio, action is .Send))
             }
         } else if now - start >= 8_000_000_000 { return .Err("Microphone startup timed out.") }
         let read = child.read_stdout_within(mut pcm, 40_000_000) catch {
@@ -122,19 +132,24 @@ priv fn record_voice(cmd: std.sys.Command, events: std.sync.Channel<VoiceEvent>,
 }
 
 priv fn dictate(mic: Microphone, dir: str, config: str, binding: Option<[u8; 32]>, gate: std.sync.Channel<bool>,
-    events: std.sync.Channel<VoiceEvent>, control: std.sync.Channel<u64>) -> VoiceEvent
+    events: std.sync.Channel<VoiceEvent>, control: std.sync.Channel<VoiceAction>) -> VoiceEvent
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let devices = voice_devices(mic)
     if devices.is_empty() { return .Failure("No audio input found. Check FFmpeg and device permissions.") }
     let index = if devices.len() == 1 { 0 } else {
         let _ = events.try_send(.Devices([device.label.clone() for device in devices]))
-        control.recv() ?? return .Failure("Dictation cancelled.")
+        let .Ok(.Pick(chosen)) = try control.recv() else { return .Failure("Dictation cancelled.") }
+        chosen
     }
     let device = devices.get_view(index) ?? return .Failure("Invalid audio device.")
     if !media_current(dir, config, binding) { return .Failure(CODEX_LOGIN.clone()) }
-    let wav = match record_voice(audio_command(mic, device.input, false), events, control) {
-        .Ok(bytes) => move bytes
+    let (wav, confirmed) = match record_voice(audio_command(mic, device.input, false, device.number), events, control) {
+        .Ok(result) => move result
         .Err(message) => return .Failure(move message)
+    }
+    if !confirmed {
+        let _ = events.try_send(.Confirm)
+        if !((try control.recv()) is .Ok(.Send)) { return .Failure("Dictation cancelled.") }
     }
     if std.tasks.scope_cancelled() || !media_current(dir, config, binding) { return .Failure(CODEX_LOGIN.clone()) }
     let credential = model_login(gate, dir, .OpenAICodex, binding, true) catch {

@@ -16,6 +16,9 @@ priv fn insert_transcript(mut app: App, text: str) {
     }
 }
 
+@derive(Copy)
+priv enum VoicePhase { Preparing, Picking, Recording, Confirm, Transcribing }
+
 priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Channel<bool>)
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks }
     fails { std.sys.IoError, StorageError } {
@@ -36,7 +39,7 @@ priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Chann
     let trace = start_trace(mut app, .Dictation)
     let events = std.sync.Channel.new<VoiceEvent>(4)
     defer std.sync.Channel.release(move events)
-    let control = std.sync.Channel.new<u64>(1)
+    let control = std.sync.Channel.new<VoiceAction>(1)
     defer std.sync.Channel.release(move control)
     let dir = app.dir.clone()
     let config = app.config_path.clone()
@@ -45,8 +48,8 @@ priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Chann
     let message = "Dictation cancelled."
     let focus = app.chat.id
     let exit = false
-    let picking = false
-    let recording = false
+    let released = terminal.released_shortcut() == shortcut
+    let phase = VoicePhase.Preparing
     app.chat.working = "Preparing microphone"
     app.chat.notice = "Preparing microphone · OpenAI Codex · Esc cancels"
     report_status(mut app)
@@ -65,31 +68,42 @@ priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Chann
             let redraw = terminal.size() != (app.cols, app.rows)
             for key in keys {
                 if tab_target(app, key) is .Some(id) && id != app.chat.id { focus = id; break }
-                if picking {
+                if phase is .Picking {
                     if key is .Enter {
-                        let _ = control.try_send(app.menu.index)
-                        picking = false
+                        let _ = control.try_send(.Pick(app.menu.index))
+                        phase = .Preparing
                     } else { app.menu.apply(key) }
                     redraw = true
-                } else if recording && (key is .Enter || voice_key(app, key)) {
-                    let _ = control.try_send(0)
-                    recording = false
+                } else if phase is .Recording && voice_key(app, key) && !released {
+                    let _ = control.try_send(.Stop)
+                    phase = .Preparing
+                    app.chat.working = "Stopping"
+                    app.chat.notice = "Stopping · Esc discards"
+                    redraw = true
+                } else if (phase is .Recording && voice_key(app, key)) || (phase is .Recording | .Confirm && key is .Enter) {
+                    let _ = control.try_send(.Send)
+                    phase = .Transcribing
                     app.chat.working = "Transcribing"
                     app.chat.notice = "Transcribing · OpenAI Codex · Esc cancels"
                     redraw = true
                 }
             }
+            if !released && terminal.released_shortcut() == shortcut { released = true; redraw = true }
             if focus != app.chat.id { break }
             if events.try_recv() is .Ok(event) {
                 match move event {
                     .Devices(names) => {
                         app.menu = tui.Menu { title: "Select microphone", labels: move names }
-                        picking = true
+                        phase = .Picking
                     }
                     .Recording => {
                         app.chat.working = "Recording"
-                        app.chat.notice = "Recording · $shortcut / Enter sends to OpenAI Codex · Esc discards"
-                        recording = true
+                        phase = .Recording
+                    }
+                    .Confirm => {
+                        app.chat.working = "Stopped"
+                        app.chat.notice = "Stopped · Enter sends to OpenAI Codex · Esc discards"
+                        phase = .Confirm
                     }
                     .Failure(reason) => { message = move reason; outcome = .ToolError; break }
                     .Text(text) => {
@@ -103,7 +117,11 @@ priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Chann
                 redraw = true
             }
             if redraw {
-                if picking {
+                if phase is .Recording {
+                    let stop = if released { "$shortcut / Enter" } else { "$shortcut stops · Enter" }
+                    app.chat.notice = "Recording · $stop sends to OpenAI Codex · Esc discards"
+                }
+                if phase is .Picking {
                     let (cols, rows) = terminal.size()
                     std.sys.Stdio.write_out("\x1b[H${app.menu.render(cols, rows)}")?
                 } else { render(mut app, terminal)? }
