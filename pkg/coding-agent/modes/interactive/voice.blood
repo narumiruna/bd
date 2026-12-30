@@ -10,12 +10,42 @@ priv fn cancel_voice_start(mut app: App, pending: [tui.Key]) {
     app.dictate = false
     app.chat.notice = "Dictation cancelled."
     for key in pending {
+        if key is .Enter { app.voice_enter = true }
         if key is .Eof { app.lifecycle = .Quit; return }
         if key is .CtrlD && app.chat.editor.text.is_empty() { return request_exit(mut app) }
     }
     for key in pending {
         if tab_target(app, key) is .Some(id) && id != app.chat.id { return focus_agent(mut app, id) }
     }
+}
+
+priv fn check_voice_start(mut app: App, mut terminal: tui.Terminal, pending: [tui.Key])
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if !pending.is_empty() { return cancel_voice_start(mut app, pending) }
+    if !terminal.incomplete_input() { return }
+    let start = std.sys.Clock.now()
+    while terminal.incomplete_input() && std.sys.Clock.now() - start < 150_000_000 {
+        let more = terminal.read(true)?
+        if !more.is_empty() { return cancel_voice_start(mut app, more) }
+    }
+    if terminal.incomplete_input() || terminal.released_shortcut() != key_label(app, .Shortcut("codex_voice")) {
+        cancel_voice_start(mut app, [])
+    }
+}
+
+priv fn after_dictation(mut app: App, move keys: Vec<tui.Key>, released: str) -> Vec<tui.Key> {
+    let ready: Vec<tui.Key> = []
+    for key in move keys {
+        if app.voice_enter {
+            if key is .Enter { continue }
+            if !(key is .WheelUp | .WheelDown | .Click { .. } | .RepeatDelete | .RepeatWordLeft | .RepeatWordRight) {
+                app.voice_enter = false
+            }
+        }
+        ready.push(move key)
+    }
+    if released == "Enter" { app.voice_enter = false }
+    ready
 }
 
 priv fn insert_transcript(mut app: App, text: str) {
@@ -75,6 +105,9 @@ priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Chann
         defer worker.cancel()
         loop {
             let keys = terminal.read(true)?
+            let up = terminal.released_shortcut()
+            if keys.contains(.Enter) { app.voice_enter = true }
+            if up == "Enter" { app.voice_enter = false }
             if keys.contains(.Eof) { app.lifecycle = .Quit; break }
             if keys.contains(.Escape) || keys.contains(.Interrupt) { break }
             if keys.contains(.CtrlD) && app.chat.editor.text.is_empty() { exit = true; break }
@@ -103,7 +136,6 @@ priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Chann
                     redraw = true
                 }
             }
-            let up = terminal.released_shortcut()
             if !released && up == shortcut { released = true; redraw = true }
             if enter_held && up == "Enter" && !(phase is .Confirm) { enter_held = false; redraw = true }
             if focus != app.chat.id { break }

@@ -1580,15 +1580,54 @@ def media_refresh_round(t):
     check_media_privacy(t, log)
 
 
-def voice_round(t):
+def voice_login(t):
     recorder = t.root / "bin/ffmpeg"
     recorder.parent.mkdir()
     (recorder.parent / "bd").symlink_to("../home/.local/bin/bd")
     recorder.write_text(FFMPEG)
     recorder.chmod(0o700)
+    return media_login(t), recorder
+
+
+def voice_submit_round(t):
+    log, _ = voice_login(t)
+    counts = t.root / "curl-count"
+    for unlock in (LEFT, b"\x1b[13;1:3u"):
+        before = counts.read_bytes()
+        t.send("synthetic draft ")
+        t.chat_frame("❯ synthetic draft")
+        t.send(F8)
+        t.expect("Recording · F8")
+        t.send(ENTER)
+        t.expect("Transcribing")
+        media_request(t, "transcribe")
+        t.send(ENTER * 4)
+        t.respond({"text": "synthetic-marker"}, prefix="media-")
+        draft = "❯ synthetic draft synthetic-marker"
+        frame = t.chat_frame(draft, "Move the cursor or edit before sending")
+        assert "Enter send" not in frame
+        for _ in range(5):
+            t.send(ENTER)
+            t.read(0.04)
+        time.sleep(0.1)
+        assert counts.read_bytes() == before + b"m", "held Enter submitted the dictated draft"
+        assert not (t.root / "request").exists()
+        t.send(unlock)
+        t.chat_frame(draft, "Enter send")
+        t.send(ENTER)
+        _, body = t.request()
+        assert "synthetic draft synthetic-marker" in body
+        t.respond(result(message("submitted deliberately")))
+        t.chat_frame("submitted deliberately", "Ctrl+D exit")
+        assert counts.read_bytes() == before + b"mx"
+    t.close()
+    check_media_privacy(t, log)
+
+
+def voice_round(t):
     starts = t.root / "recordings"
     counts = t.root / "curl-count"
-    log = media_login(t)
+    log, recorder = voice_login(t)
     keys = log.with_name("keybindings.json")
     settings = log.with_name("settings.json").read_bytes()
     assert not json.loads(settings)["codex_imagegen"]
@@ -1608,6 +1647,9 @@ def voice_round(t):
         else:
             t.send(ENTER)
             t.expect("Press a shortcut")
+            t.send(b"\x1b[20~")
+            t.expect("Unsupported shortcut.")
+            assert not keys.exists()
             t.send(CTRL_R)
             t.expect("Ctrl+R · Enter to confirm")
             assert not keys.exists()
@@ -1661,6 +1703,10 @@ def voice_round(t):
     for cancel in (CLEAR, b"\x1b[27;1u"):
         t.send(CTRL_R + cancel)
         t.chat_frame("Dictation cancelled.", "❯ leftdraftrightdraft")
+    t.send(CTRL_R + b"\x1b[27;")
+    t.read(0.03)
+    t.send(b"1u")
+    t.chat_frame("Dictation cancelled.", "❯ leftdraftrightdraft")
     assert not starts.exists() and counts.read_bytes() == b"x"
     record(CTRL_R, released=False)
     t.send(CTRL_R * 3)
@@ -1670,7 +1716,10 @@ def voice_round(t):
     t.chat_frame("Dictation cancelled.", "❯ leftdraftrightdraft")
     reaped()
     assert counts.read_bytes() == b"x"
-    record(CTRL_R)
+    t.send(CTRL_R + b"\x1b[114;5:")
+    t.read(0.03)
+    t.send(b"3u")
+    t.expect("Recording · Ctrl+R / Enter sends to OpenAI Codex")
     upload(CTRL_R)
     t.respond({"text": "voice-private界"}, prefix="media-")
     t.chat_frame("❯ leftdraftvoice-private界rightdraft")
@@ -1691,7 +1740,8 @@ def voice_round(t):
     assert counts.read_bytes() == b"xm"
     upload(ENTER)
     t.respond({"error": "private-media-error"}, 429, prefix="media-")
-    t.chat_frame("HTTP 429", "❯ leftdraft")
+    t.chat_frame("HTTP 429", "❯ leftdraft", "Move the cursor or edit before sending")
+    t.send(ENTER * 4)
     record(F8)
     upload(F8)
     t.send(ESC)
@@ -5099,6 +5149,7 @@ def default_smoke():
     smoke(imagegen_round)
     smoke(media_refresh_round)
     smoke(voice_round)
+    smoke(voice_submit_round)
     smoke(model_controls_round)
     smoke(lambda t: recovery_round(t, images=True))
     smoke(lambda t: recovery_round(t, images=False))
