@@ -1558,6 +1558,18 @@ def media_refresh_round(t):
     t.respond(result(message("Main done")))
     t.send(DOWN + ENTER)
     media_request(t, "codex/images/generations")
+    t.send(ESC + b"1")
+    t.chat_frame("Main done", "● Bob")
+    current = auth.read_bytes()
+    t.send("/logout\r")
+    t.highlight("openai-codex")
+    t.send(ENTER)
+    t.chat_frame("Run when idle", "● Bob")
+    t.send("/login openai-codex\r")
+    t.chat_frame("Run when idle", "● Bob")
+    assert auth.read_bytes() == current
+    t.send(ESC + b"3")
+    t.chat_frame("smoke-private-Bob", "Esc stop")
     t.send(ESC)
     t.chat_frame("Stopped.")
     assert json.loads(auth.read_text())["openai-codex"]["refresh"] == "dummy-next"
@@ -1646,6 +1658,9 @@ def voice_round(t):
     t.chat_frame("Ctrl+D exit")
     t.send(F8 + b"leftdraftrightdraft" + LEFT * 10)
     t.chat_frame("❯ leftdraftrightdraft")
+    for cancel in (CLEAR, b"\x1b[27;1u"):
+        t.send(CTRL_R + cancel)
+        t.chat_frame("Dictation cancelled.", "❯ leftdraftrightdraft")
     assert not starts.exists() and counts.read_bytes() == b"x"
     record(CTRL_R, released=False)
     t.send(CTRL_R * 3)
@@ -1699,6 +1714,7 @@ def voice_round(t):
     record(F8)
     t.close()
     reaped()
+    (t.root / "media-reply").unlink(missing_ok=True)
     shutil.copy(recorder, recorder.with_suffix(".exe"))
     t.start(wsl=True)
     t.chat_frame("openai · gpt-5.4-mini")
@@ -1711,10 +1727,21 @@ def voice_round(t):
     t.expect("Select microphone")
     t.expect("2: USB")
     t.send(DOWN + ENTER)
-    t.expect("Recording · F8")
-    t.send(ESC)
-    t.chat_frame("Dictation cancelled.", "Ctrl+D exit")
+    t.expect("Recording · OpenAI Codex · F8 / Enter stops")
+    t.send(ENTER * 4)
+    t.expect("Stopped · Space sends to OpenAI Codex · Esc discards")
     reaped()
+    t.send(ENTER * 4)
+    t.read(0.15)
+    assert counts.read_bytes() == b"xmmm"
+    upload(b" ")
+    t.respond({"text": "voice-private-selected"}, prefix="media-")
+    t.chat_frame("❯ voice-private-selected")
+    t.send(CLEAR)
+    t.chat_frame("Ctrl+D exit")
+    t.close(key=F8 + CTRL_D)
+    t.start()
+    t.chat_frame("openai · gpt-5.4-mini")
     t.send("/logout\r")
     t.highlight("openai-codex")
     t.send(ENTER)
@@ -1723,7 +1750,7 @@ def voice_round(t):
     t.chat_frame("Use /login openai-codex", "openai · gpt-5.4-mini")
     t.close()
     assert b"voice-private-late" not in t.transcript
-    assert starts.read_bytes() == b"xxxxxxxx" and counts.read_bytes() == b"xmmm"
+    assert starts.read_bytes() == b"xxxxxxxx" and counts.read_bytes() == b"xmmmm"
     assert not list((t.root / "project").iterdir())
     check_media_privacy(t, log)
 

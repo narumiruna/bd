@@ -29,7 +29,7 @@ Both OpenRouter methods store one API key for `openrouter`. If the key expires o
 
 Maintainers must confirm bd's application identity and actual [OAuth flow](../pkg/ai/oauth.blood) with OpenAI. Obtain a written answer or citable documentation covering use and distribution for each operation before [external verification](development.md#codex-media-handoff). Access, plan limits and billing are unverified.
 
-[Imagegen and dictation](bd.md#codex-images-and-dictation) use the saved `openai-codex` account and its normal refresh process, not the active chat provider's key, Pi or Codex CLI credentials. Changing accounts or signing out invalidates pending work under the old login. There is no fallback to another account or paid API.
+[Imagegen and dictation](bd.md#codex-images-and-dictation) use the saved `openai-codex` account and its normal refresh process, not the active chat provider's key, Pi or Codex CLI credentials. Changing accounts or signing out invalidates pending work under the old login. While a tab has an active turn with the image tool, bd blocks Codex sign-out and login replacement in other tabs. Finish or cancel that turn first. There is no fallback to another account or paid API.
 
 - **401:** Sign in again with `/login openai-codex` if authorized. This does not replay the operation.
 - **403:** Access denied. Stop and confirm permission. Do not switch credentials to retry.

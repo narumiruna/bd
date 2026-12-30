@@ -6,6 +6,18 @@ priv fn request_voice(mut app: App) {
     app.dictate = true
 }
 
+priv fn cancel_voice_start(mut app: App, pending: [tui.Key]) {
+    app.dictate = false
+    app.chat.notice = "Dictation cancelled."
+    for key in pending {
+        if key is .Eof { app.lifecycle = .Quit; return }
+        if key is .CtrlD && app.chat.editor.text.is_empty() { return request_exit(mut app) }
+    }
+    for key in pending {
+        if tab_target(app, key) is .Some(id) && id != app.chat.id { return focus_agent(mut app, id) }
+    }
+}
+
 priv fn insert_transcript(mut app: App, text: str) {
     let pos = app.chat.editor.position()
     app.chat.editor.replace_range(pos, pos, text)
@@ -49,6 +61,7 @@ priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Chann
     let focus = app.chat.id
     let exit = false
     let released = terminal.released_shortcut() == shortcut
+    let enter_held = false
     let phase = VoicePhase.Preparing
     app.chat.working = "Preparing microphone"
     app.chat.notice = "Preparing microphone · OpenAI Codex · Esc cancels"
@@ -68,19 +81,21 @@ priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Chann
             let redraw = terminal.size() != (app.cols, app.rows)
             for key in keys {
                 if tab_target(app, key) is .Some(id) && id != app.chat.id { focus = id; break }
+                if phase is .Preparing | .Picking && key is .Enter { enter_held = true }
                 if phase is .Picking {
                     if key is .Enter {
                         let _ = control.try_send(.Pick(app.menu.index))
                         phase = .Preparing
                     } else { app.menu.apply(key) }
                     redraw = true
-                } else if phase is .Recording && voice_key(app, key) && !released {
+                } else if phase is .Recording && ((voice_key(app, key) && !released) || (key is .Enter && enter_held)) {
                     let _ = control.try_send(.Stop)
                     phase = .Preparing
                     app.chat.working = "Stopping"
                     app.chat.notice = "Stopping · Esc discards"
                     redraw = true
-                } else if (phase is .Recording && voice_key(app, key)) || (phase is .Recording | .Confirm && key is .Enter) {
+                } else if (phase is .Recording && (voice_key(app, key) || key is .Enter)) ||
+                    (phase is .Confirm && if enter_held { key is .Text(" ") } else { key is .Enter }) {
                     let _ = control.try_send(.Send)
                     phase = .Transcribing
                     app.chat.working = "Transcribing"
@@ -88,7 +103,9 @@ priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Chann
                     redraw = true
                 }
             }
-            if !released && terminal.released_shortcut() == shortcut { released = true; redraw = true }
+            let up = terminal.released_shortcut()
+            if !released && up == shortcut { released = true; redraw = true }
+            if enter_held && up == "Enter" && !(phase is .Confirm) { enter_held = false; redraw = true }
             if focus != app.chat.id { break }
             if events.try_recv() is .Ok(event) {
                 match move event {
@@ -102,7 +119,8 @@ priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Chann
                     }
                     .Confirm => {
                         app.chat.working = "Stopped"
-                        app.chat.notice = "Stopped · Enter sends to OpenAI Codex · Esc discards"
+                        let confirm = if enter_held { "Space" } else { "Enter" }
+                        app.chat.notice = "Stopped · $confirm sends to OpenAI Codex · Esc discards"
                         phase = .Confirm
                     }
                     .Failure(reason) => { message = move reason; outcome = .ToolError; break }
@@ -118,8 +136,13 @@ priv fn run_voice(mut app: App, mut terminal: tui.Terminal, gate: std.sync.Chann
             }
             if redraw {
                 if phase is .Recording {
-                    let stop = if released { "$shortcut / Enter" } else { "$shortcut stops · Enter" }
-                    app.chat.notice = "Recording · $stop sends to OpenAI Codex · Esc discards"
+                    app.chat.notice = if enter_held {
+                        let stop = if released { "$shortcut sends · Enter stops" } else { "$shortcut / Enter stops" }
+                        "Recording · OpenAI Codex · $stop · Esc discards"
+                    } else {
+                        let stop = if released { "$shortcut / Enter" } else { "$shortcut stops · Enter" }
+                        "Recording · $stop sends to OpenAI Codex · Esc discards"
+                    }
                 }
                 if phase is .Picking {
                     let (cols, rows) = terminal.size()
