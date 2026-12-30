@@ -272,7 +272,7 @@ bd uses the last reported model when recognized, the requested model only if the
 | Ctrl+L | Open the model picker while idle. |
 | Ctrl+P | Cycle to the next model. In `/scoped-models`, toggle the highlighted provider. |
 | Shift+Ctrl+P or Alt+P | Cycle to the previous model. Use Alt+P on WSL or when the terminal sends Ctrl+P for both directions. |
-| Shift+Tab | Cycle through supported thinking levels. |
+| Shift+Tab | Cycle through supported thinking levels. If you scroll up during a reply, the footer shows the new level without moving your place. |
 | Ctrl+S | Save the highlighted model or thinking level as a default, or save the scoped list in `/scoped-models`. |
 | Enter | Send text or a skill. While busy, steer the current task after all tool calls in the current response finish. Use Esc to stop work instead. |
 | Shift+Enter or Ctrl+J | Insert a line break. Soft wraps are for display only. |

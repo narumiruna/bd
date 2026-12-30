@@ -483,6 +483,8 @@ def stream_round(t):
     t.send(b"\x1b[5~")
     t.expect("↑ History")
     t.expect("row 16")
+    t.send(SHIFT_TAB)
+    t.chat_frame("↑ History", "row 16", "row 20", "Thinking: high · next request")
     termios.tcsetwinsize(t.slave, (18, 80))
     t.expect("↑ History")
     t.expect("row 16")
