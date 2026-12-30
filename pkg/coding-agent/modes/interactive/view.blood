@@ -45,13 +45,14 @@ priv fn suggestion_footer(app: App, info: str, queue: str, cells: u64) -> str {
     let arrows = if queue.is_empty() { "↑↓" } else { "$queue  ↑↓" }
     let enter = key_label(app, .Enter)
     let esc = key_label(app, .Escape)
+    let skill = !app.file_menu && skill_input(app)
     let action = if app.file_menu { "$enter inserts" }
         else if agent_input(app) { "$enter runs as typed" }
         else if fills_command(app) { "$enter fills" }
-        else if !app.chat.session.busy() { "$enter runs" }
+        else if !app.chat.session.busy() || !skill { "$enter runs" }
         else if app.chat.editing_follow == .Some(true) { "$enter queue" }
         else { "$enter steer" }
-    let keys = if app.chat.session.busy() && !app.file_menu && skill_input(app) && app.chat.editing_follow != .Some(true) {
+    let keys = if app.chat.session.busy() && skill && app.chat.editing_follow != .Some(true) {
         let follow = "${key_label(app, .AltEnter)} queue"
         let full = action_bar(info, arrows, ["$action · $follow · $esc cancel", "$action $follow $esc close"], cells)
         if !full.is_empty() { return full }
@@ -71,7 +72,7 @@ priv const EXIT_HINT: str = "Ctrl+D exit"
 // the prompt, frame and three-cell gap would crowd it out.
 priv fn inline_steer(app: App, cells: u64) -> bool {
     if !app.chat.session.busy() || app.chat.editing_follow == .Some(true) || !app.chat.notice.is_empty() ||
-        app.file_menu || suggesting(app) || agent_input(app) || blocked_command(app, app.chat.editor.text) { return false }
+        app.file_menu || suggesting(app) || (!literal_input(app) && local_command(app.chat.editor.text)) { return false }
     if app.chat.editor.text.len() > cells || app.chat.editor.text.contains("\n") { return false }
     let width = if app.chat.editor.text.is_empty() { std.text.str_width(STEER_PROMPT) }
         else { std.text.str_width(tui.single_line(app.chat.editor.text)) }
@@ -128,7 +129,8 @@ priv fn footer(app: App, cells: u64, progress_visible: bool = true, queue_visibl
 priv fn chat_footer(app: App, cells: u64, progress_visible: bool, info: str, queue: str, cancel: str) -> str {
     if suggesting(app) { return suggestion_footer(app, info, queue, cells) }
     if app.file_menu { return bar("File search", cancel, cells) }
-    if app.chat.editing_follow.is_some() && !literal_input(app) && local_command(app.chat.editor.text) { return bar(DRAFT_COMMAND, cancel, cells) }
+    let local = !literal_input(app) && local_command(app.chat.editor.text)
+    if app.chat.editing_follow.is_some() && local { return bar(DRAFT_COMMAND, cancel, cells) }
     let toggle_key = key_label(app, .ToggleTools)
     let toggle = if app.chat.transcript.details() { "$toggle_key collapse" } else { "$toggle_key details" }
     let n = app.chat.transcript.pending()
@@ -139,10 +141,9 @@ priv fn chat_footer(app: App, cells: u64, progress_visible: bool, info: str, que
         let context = if app.chat.transcript.scrolled() { latest.clone() } else { info.clone() }
         let follow = "${key_label(app, .AltEnter)} queue"
         let enter = key_label(app, .Enter)
-        let keys = if agent_input(app) {
-            action_bar(context, left, ["$enter run · $cancel", "$enter run $cancel"], cells)
-        } else if !skill_input(app) && blocked_command(app, app.chat.editor.text) {
-            action_bar(context, left, ["$BUSY_COMMAND · $cancel", "$BUSY_COMMAND $cancel"], cells)
+        let keys = if local {
+            let action = if blocked_command(app, app.chat.editor.text) { BUSY_COMMAND.clone() } else { "$enter run" }
+            action_bar(context, left, ["$action · $cancel", "$action $cancel"], cells)
         } else if app.chat.editing_follow == .Some(true) {
             action_bar(context, left, ["$enter queue · $cancel", "$enter queue $cancel"], cells)
         } else if inline_steer(app, cells) {
@@ -312,7 +313,7 @@ priv fn command_description(app: App, command: str) -> str {
         "/help" => "Show commands and shortcuts"
         "/exit" => "Exit bd"
         "/model" => "Choose model"
-        "/thinking" => "Choose thinking level"
+        "/thinking" => "Choose thinking level, even while busy"
         "/settings" => "View settings"
         "/login" => "Sign in [provider]"
         "/logout" => "Remove a saved login"
