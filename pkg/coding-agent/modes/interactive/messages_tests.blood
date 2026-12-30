@@ -510,9 +510,9 @@ priv fn reply_on_lane(lane: Lane, move batch: Batch, move reply: Reply) {
     assert lane.joined.try_send(move batch).is_ok()
 }
 
-test "only accepted foreground requests consume peer steers and record delivery at the team cap" {
+test "only accepted foreground requests consume peer steers and record delivery before a worker closes" {
     provide { std.sys.Host, std.os.Libc } {
-        for remaining in 0..3 {
+        for accepted in 0..3 {
             let home = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close_quiet(move home)
             let app = compaction_app(home.path())?
@@ -532,13 +532,13 @@ test "only accepted foreground requests consume peer steers and record delivery 
                 schedule(mut app)
             }
             focus_agent(mut app, MAIN_ID)
-            app.requests = MAX_REQUESTS - remaining
             let slots = lanes.view_linear()
             let lane: view Lane = slots[0]
-            for i in 0..=remaining {
+            for i in 0..=accepted {
+                if i == accepted { std.sync.Channel.close(lane.start) }
                 assert advance(mut app, slots, project, summaries, mut current)?
                 if i > 0 { assert lane.finish.try_recv() is .Ok(true) }
-                if i == remaining { break }
+                if i == accepted { break }
                 let .Ok(batch) = lane.start.try_recv() else { assert false; return }
                 let .Model { input, .. } = batch.jobs[0] else { assert false; return }
                 assert input.len() == i * 2 + 2 && input[i * 2 + 1] is .Message(m) && decode_letter(m.content)?.sender == names[i]
@@ -546,24 +546,24 @@ test "only accepted foreground requests consume peer steers and record delivery 
                 assert app.chat.journal.received.len() == i + 1 && app.chat.journal.saved == app.chat.session.history.len()
                 reply_on_lane(lane, move batch, .Model(ai.Completion { text: "received", usage: .None }))
             }
-            assert app.requests == MAX_REQUESTS && lane.start.try_recv().is_err() && app.chat.flight.is_none()
-            assert app.chat.transcript.contains("Team request limit") && app.chat.session.queued() == 0
-            assert app.chat.journal.received.len() == remaining && app.chat.journal.name.is_empty() == (remaining == 0)
+            assert lane.start.try_recv().is_err() && app.chat.flight.is_none()
+            assert app.chat.transcript.contains("Cannot start worker") && app.chat.session.queued() == 0
+            assert app.chat.journal.received.len() == accepted && app.chat.journal.name.is_empty() == (accepted == 0)
             for i in 0..3 {
                 let name = names[i]
                 let .Some(peer) = agent_by_id(app, i + 2) else { assert false; return }
-                assert tab_status(peer).icon == (if i < remaining { "↙" } else { "✓" })
-                assert app.chat.transcript.contains("not delivered · $name  from $name") == (i >= remaining)
+                assert tab_status(peer).icon == (if i < accepted { "↙" } else { "✓" })
+                assert app.chat.transcript.contains("not delivered · $name  from $name") == (i >= accepted)
             }
-            if remaining > 0 {
+            if accepted > 0 {
                 let restored = reopen(app.dir)
-                assert restored.chat.journal.received.len() == remaining && restored.chat.session.next() is .Idle
+                assert restored.chat.journal.received.len() == accepted && restored.chat.session.next() is .Idle
             }
         }
     }
 }
 
-test "a rejected worker handoff never charges a request or acknowledges the queued message" {
+test "a rejected worker handoff never acknowledges the queued message" {
     provide { std.sys.Host, std.os.Libc } {
         for closed in [false, true] {
             let home = std.r#test.TempDir.new()?
@@ -584,7 +584,7 @@ test "a rejected worker handoff never charges a request or acknowledges the queu
             assert communicate(mut app, direct(MAIN_ID, "hello")).status == .Ok
             focus_agent(mut app, MAIN_ID)
             assert advance(mut app, slots, project, summaries, mut current)?
-            assert app.requests == 0 && app.chat.flight.is_none() && !app.chat.session.busy()
+            assert app.chat.flight.is_none() && !app.chat.session.busy()
             assert app.chat.journal.name.is_empty() && app.chat.session.history.len() == 1
             assert app.chat.transcript.contains("not delivered · Bob  hello") && !app.chat.transcript.contains("↙ Bob")
             assert app.chat.paused && app.chat.transcript.contains("Cannot start worker")
@@ -592,34 +592,52 @@ test "a rejected worker handoff never charges a request or acknowledges the queu
     }
 }
 
-test "team limits reject a multi-recipient message as a unit and stop a request without starting a worker" {
+test "a team can send a message and continue past 64 model requests without another prompt" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)
-        let app = sample_app()
-        app.dir = open_dir(home.path())?
-        app.config_path = app.dir.clone()
+        let app = compaction_app(home.path())?
         let project = std.sys.Fs.open(home.path(), .Read)?
         defer std.sys.Fs.close_quiet(move project)
         let lanes = new_lanes()
         defer release_lanes(move lanes)
         let summaries = std.sync.Channel.new<Snapshot>(1)
         defer std.sync.Channel.release(move summaries)
+        let current: Option<Ticket> = .None
+        add_agent(mut app, "Bob")
+        submit(mut app, "review", false)
+        let slots = lanes.view_linear()
+        let lane: view Lane = slots[app.chat.lane]
+        for i in 1..=64 {
+            assert advance(mut app, slots, project, summaries, mut current)?
+            let .Ok(batch) = lane.start.try_recv() else { assert false; return }
+            assert batch.jobs[0] is .Model { .. }
+            let call = if i == 64 { direct(MAIN_ID, "reviewed") }
+                else { ai.Call { name: "agent_list", call_id: "list$i", arguments: "{}" } }
+            reply_on_lane(lane, move batch, .Model(ai.Completion { text: "", calls: [call], usage: .None }))
+            assert advance(mut app, slots, project, summaries, mut current)?
+            assert lane.finish.try_recv() is .Ok(true)
+        }
+        assert advance(mut app, slots, project, summaries, mut current)?
+        let .Ok(batch) = lane.start.try_recv() else { assert false; return }
+        assert batch.jobs[0] is .Model { .. } && queued_letter(app.peers[0])?.message == "reviewed"
+        reply_on_lane(lane, move batch, .Model(ai.Completion { text: "done", usage: .None }))
+        assert advance(mut app, slots, project, summaries, mut current)?
+        assert app.chat.journal.usage.total.requests == 65 && !chat_busy(app.chat) && !app.chat.paused
+    }
+}
+
+test "the message limit rejects a multi-recipient send as a unit until the next prompt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.os.Libc } {
+        let app = sample_app()
         add_agent(mut app, "Bob")
         add_agent(mut app, "Amy")
-        submit(mut app, "test", false)
         app.messages = MAX_MESSAGES - 1
         assert communicate(mut app, send_to([MAIN_ID, 2], "again")).status == .Error && !peers_busy(app)
         assert communicate(mut app, direct(2, "last")).status == .Ok
         assert communicate(mut app, direct(2, "too many")).status == .Error
-        app.requests = MAX_REQUESTS - 1
-        assert reserve_request(mut app) && app.requests == MAX_REQUESTS
-        let current: Option<Ticket> = .None
-        assert advance(mut app, lanes.view_linear(), project, summaries, mut current)?
-        assert app.chat.job.is_none() && app.chat.flight.is_none() && !app.chat.session.busy()
-        assert app.chat.transcript.contains("Team request limit") && app.chat.paused
         submit(mut app, "continue", false)
-        assert app.requests == 0 && app.messages == 0 && !app.chat.paused
+        assert app.messages == 0 && communicate(mut app, send_to([MAIN_ID, 2], "again")).status == .Ok
     }
 }
 
