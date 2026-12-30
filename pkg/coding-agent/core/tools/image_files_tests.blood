@@ -172,27 +172,22 @@ test "image publication binds the approved output path and parent and preserves 
     }
 }
 
-priv layer RaceImageCreation: std.sys.Fs needs { std.sys.Fs } {
-    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+priv fn race_image_creation(from: std.path.OsPath, to: std.path.OsPath) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try {
         std.sys.write_text(to.to_str() ?? fail std.sys.io(.Invalid, ""), "other writer")?
         std.sys.Fs.link_os(from, to)?
     }
-    ..
 }
 
-priv layer PartialImageWrite: std.sys.Fs needs { std.sys.Fs } {
-    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        std.sys.Fs.write_all(fd, bytes[..bytes.len() / 2])?
-        fail std.sys.io(.Denied, "untrusted error text")
-    }
-    ..
+priv fn partial_image_write(fd: std.os.Fd, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    (try std.sys.Fs.write_all(fd, bytes[..bytes.len() / 2]))?
+    .Err(std.sys.io(.Denied, "untrusted error text"))
 }
 
-priv layer PauseImageFlush: std.sys.Fs needs { std.sys.Fs, std.tasks.Tasks } {
-    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
-        let _ = try std.tasks.sleep(std.time.Duration { ns: 5_000_000_000 })
-    }
-    ..
+priv fn pause_image_flush(fd: std.os.Fd, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs, std.tasks.Tasks } {
+    (try std.sys.Fs.write_all(fd, bytes))?
+    let _ = try std.tasks.sleep(std.time.Duration { ns: 5_000_000_000 })
+    .Ok(())
 }
 
 test "image publication discards failures and cancellation and never replaces a competing file" {
@@ -205,29 +200,25 @@ test "image publication discards failures and cancellation and never replaces a 
         let dir = "$root/.bd"
         let files = inspect_image_files(project, dir, "new", [])?
         let pic = ai.Image { format: .Png, data: image.png_encode(image_pixel())? }
-        provide { PartialImageWrite } {
-            let result = try publish_image_file(project, dir, "new", files, pic)
-            assert result is .Err(.Write)
-            assert !image_file_message(.Write).contains("untrusted")
-        }
+        assert std.sys.allows_native_watch()
+        let result = try publish_image_with(project, dir, "new", files, pic, partial_image_write, link_image_stage)
+        assert result is .Err(.Write)
+        assert !image_file_message(.Write).contains("untrusted")
         assert std.sys.Fs.list(root)?.is_empty()
-        provide { PauseImageFlush } {
-            scope {
-                let worker = fork { try publish_image_file(project, dir, "new", files, pic) }
-                errdefer worker.cancel()
-                let stop = std.tasks.scope_token()
-                let deadline = std.sys.Clock.now() + 5_000_000_000
-                while std.sys.Fs.list(root)?.is_empty() {
-                    assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
-                }
-                stop.cancel()
-                assert worker.join_ok() is .Err(.Cancelled)
+        scope {
+            let worker = fork { try publish_image_with(project, dir, "new", files, pic, pause_image_flush, link_image_stage) }
+            errdefer worker.cancel()
+            let stop = std.tasks.scope_token()
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            while std.sys.Fs.list(root)?.is_empty() {
+                assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
             }
+            stop.cancel()
+            assert worker.join_ok() is .Err(.Cancelled)
         }
         assert std.sys.Fs.list(root)?.is_empty()
-        provide { RaceImageCreation } {
-            assert (try publish_image_file(project, dir, "new", files, pic)) is .Err(.Exists)
-        }
+        let raced = try publish_image_with(project, dir, "new", files, pic, write_image_stage, race_image_creation)
+        assert raced is .Err(.Exists)
         assert std.sys.Fs.read_text("$root/new")? == "other writer"
         assert std.sys.Fs.list(root)?.len() == 1
     }

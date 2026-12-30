@@ -162,7 +162,25 @@ priv fn discard_image_stage(tmp: std.path.OsPath, move fd: std.os.Fd) needs { st
     if (std.sys.Fs.stat_os(tmp) ?? return).file_id() == .Some(id) { std.sys.Fs.remove_os(tmp) ?? return }
 }
 
+priv fn write_image_stage(fd: std.os.Fd, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+}
+
+priv fn link_image_stage(from: std.path.OsPath, to: std.path.OsPath) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try std.sys.Fs.link_os(from, to)
+}
+
 priv fn publish_image_file(project: std.os.Fd, dir: str, path: str, files: ImageFiles, pic: ai.Image) -> str
+    needs { std.sys.Fs } fails { ImageFileError } {
+    publish_image_with(project, dir, path, files, pic, write_image_stage, link_image_stage)?
+}
+
+priv fn publish_image_with(project: std.os.Fd, dir: str, path: str, files: ImageFiles, pic: ai.Image,
+    write: (std.os.Fd, [u8]) -> Result<(), std.sys.IoError>,
+    link: (std.path.OsPath, std.path.OsPath) -> Result<(), std.sys.IoError>) -> str
     needs { std.sys.Fs } fails { ImageFileError } {
     let (w, h) = validate_image_file(pic.data, pic.format)?
     let base = image_project(project, dir)?
@@ -173,14 +191,13 @@ priv fn publish_image_file(project: std.os.Fd, dir: str, path: str, files: Image
     let staged = std.sys.AtomicFile.create(file, 0o600) ?? fail .Write
     let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
     defer discard_image_stage(tmp, move fd)
-    std.sys.Fs.write_all(fd, pic.data) ?? fail .Write
-    std.sys.Fs.sync(fd, .Ordered) ?? fail .Write
+    if write(fd, pic.data).is_err() { fail .Write }
     let ready = std.sys.Fs.stat_fd(fd) ?? fail .Write
     if ready.kind != .File || ready.len != pic.data.len() || ready.nlink != 1 ||
         !image_parent_matches(parent, target) || (std.sys.Fs.stat_os(tmp) ?? fail .Changed) != ready { fail .Changed }
     if std.tasks.scope_cancelled() { fail .Cancelled }
-    std.sys.Fs.link_os(tmp, std.path.OsPath.from_str(file)) catch {
-        e => if e.kind == .Exists { fail .Exists } else { fail .Write }
+    if link(tmp, std.path.OsPath.from_str(file)) is .Err(e) {
+        if e.kind == .Exists { fail .Exists } else { fail .Write }
     }
     "Saved image file $path [${pic.format.mime()}] ($w×$h)"
 }
