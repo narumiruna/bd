@@ -16,6 +16,7 @@ pub struct Keyboard {
     priv escape: str = ""
     priv paste: bool = false
     priv late_escape: bool = false
+    priv stale_click: bool = false
     priv after_cr: bool = false
     priv released: str = ""
 }
@@ -28,6 +29,10 @@ pub fn Keyboard.pending_escape(k: Keyboard) -> bool { k.escape == "\x1b" }
 /// A terminal handoff would lose a paste, escape sequence or partial UTF-8 scalar.
 pub fn Keyboard.incomplete(k: Keyboard) -> bool {
     k.paste || !k.escape.is_empty() || !k.buffer.is_empty()
+}
+
+priv fn discard_keyboard_click(mut k: Keyboard) {
+    k.stale_click = !k.escape.is_empty()
 }
 
 priv fn discard_keyboard_paste(mut k: Keyboard) {
@@ -189,8 +194,12 @@ priv fn Keyboard.consume_escape(mut k: Keyboard, b: u8, mut keys: Vec<Key>) -> b
     if k.escape.len() < 32 { std.text.push_byte(mut k.escape, b) }
     if b >= 64 {
         if k.escape == "\x1b[200~" { k.paste = true }
-        else if sequence(k.escape) is .Some(key) { k.released = ""; keys.push(move key) }
-        else if k.escape.contains(":3") {
+        else if sequence(k.escape) is .Some(key) {
+            if !k.stale_click || !(key is .Click { .. }) {
+                k.released = ""
+                keys.push(move key)
+            }
+        } else if k.escape.contains(":3") {
             match extended_key(k.escape, true) {
                 .Some(.Shortcut(name)) => k.released = name.clone()
                 .Some(.Enter) => k.released = "Enter"
@@ -269,7 +278,7 @@ pub fn Keyboard.feed(mut k: Keyboard, bytes: [u8]) -> Vec<Key> {
             8 | 127 => keys.push(.Backspace)
             9 => keys.push(.Tab)
             13 => { k.released = ""; keys.push(.Enter) }
-            27 => k.escape = "\x1b"
+            27 => { k.stale_click = false; k.escape = "\x1b" }
             31 => keys.push(.Undo)
             _ => if b >= 1 && b <= 26 && ctrl_letter(b + 96) is .Some(key) { k.released = ""; keys.push(move key) }
         }

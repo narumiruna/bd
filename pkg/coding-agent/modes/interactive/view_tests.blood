@@ -347,7 +347,7 @@ test "busy actions fit the footer without displacing the draft or the queue coun
         assert narrow.contains("Enter steer") && narrow.contains("Alt+Enter queue") && narrow.contains("Esc stop")
         assert !narrow.contains("Working…") && !narrow.contains("Ctrl+O")
         let wide = plain_screen(frame(mut app, 110, 24))
-        assert wide.contains("gpt-5.4  ·  Thinking: default") && wide.contains("Ctrl+O details")
+        assert wide.contains("gpt-5.4  ·  Thinking: default") && wide.contains("Ctrl+O expand")
         assert wide.contains("Alt+Enter queue") && wide.contains("Esc stop") && !wide.contains("Working…")
         on_key(mut app, .Text(std.text.repeat("草稿", 30)))
         let draft = plain_screen(frame(mut app, 42, 6))
@@ -468,7 +468,7 @@ test "available actions follow the visible selection and current keybindings" {
     app.chat.editor = tui.Editor.new()
     app.chat.editor.text = "/skill:review work"
     let full = plain_screen(frame(mut app, 110, 24))
-    assert full.contains("Ctrl+N steer") && full.contains("Ctrl+Q queue") && full.contains("Alt+M details")
+    assert full.contains("Ctrl+N steer") && full.contains("Ctrl+Q queue") && full.contains("Alt+M expand")
     assert full.contains("Esc stop") && !full.contains("Run when idle")
 }
 
@@ -733,7 +733,7 @@ test "Ctrl+O toggles tool results without editing the draft or model history" {
         receive(mut app, .Tool(ToolResult { output: "first\nsecond" }))
         app.chat.editor.apply(.Text("draft"))
         let folded = frame(mut app, 100, 24)
-        assert plain_screen(folded).contains("Ctrl+O details") && folded.contains("${tui.SUCCESS}✓ Tool · Bash")
+        assert plain_screen(folded).contains("Ctrl+O expand") && folded.contains("${tui.SUCCESS}✓ Tool · Bash")
         assert plain_screen(folded).contains("▎   echo") && !folded.contains("hello") && !folded.contains("second")
         on_key(mut app, .ToggleTools)
         assert plain_screen(frame(mut app, 100, 24)).contains("Ctrl+O collapse")
@@ -743,6 +743,67 @@ test "Ctrl+O toggles tool results without editing the draft or model history" {
         assert frame(mut app, 100, 24) == folded
         assert app.chat.editor.text == "draft"
         assert app.chat.session.history[3] is .Output { output, .. } && output == "first\nsecond"
+    }
+}
+
+test "a resize rejects clicks from the previous layout without losing keyboard input" {
+    let app = sample_app()
+    let keyboard = tui.Keyboard.new()
+    let keys = keyboard.feed("\x1b[<0;6;5M\x1b[<0;6;5mdraft\x1b[D")
+    assert after_resize(app, move keys) == .Some([tui.Key.Text("draft"), .Left])
+    app.chat.screen = .Mcp
+    assert after_resize(app, [.Enter]).is_none()
+}
+
+test "opening a long result switches to history before the first frame and batched navigation" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        for nav in [tui.Key.WheelUp, .PageUp, .WheelDown] {
+            let app = sample_app()
+            submit(mut app, "probe", false)
+            let row = tui.ToolRow { tool: "Read", label: "Read", target: "a.txt", action: "Read" }
+            let body = "first\n${std.text.repeat("line\n", 300)}last"
+            app.chat.transcript.push_activity(move row, "Read   a.txt", body)
+            let before = plain_screen(frame(mut app, 50, 14))
+            assert before.contains("a.txt") && app.progress_row > 0
+            on_key(mut app, .Click { col: 6, row: app.transcript_row + 1 })
+            assert app.chat.transcript.scrolled()
+            if nav is .WheelDown {
+                let first = plain_screen(frame(mut app, 50, 14))
+                assert first.contains("↑ History") && first.contains("✓ Tool · Read") && first.contains("first")
+                assert app.progress_row == 0 && first == plain_screen(frame(mut app, 50, 14))
+            }
+            on_key(mut app, nav)
+            let page = plain_screen(frame(mut app, 50, 14))
+            assert page.contains("line") && !page.contains("last") && page.contains("↑ History")
+            if nav is .WheelUp | .PageUp { assert page.contains("first") }
+            on_key(mut app, .End)
+            assert frame(mut app, 50, 14).contains("last")
+        }
+    }
+}
+
+test "clicking a tool during a request does not change the tab default, the draft or the queue" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "probe", false)
+        submit(mut app, "later", true)
+        for name in ["a", "b", "c"] {
+            app.chat.transcript.push_activity(tui.ToolRow { tool: "Read", label: "Read", target: "$name.txt", action: "Read" }, "Read   $name.txt", "result-$name")
+        }
+        app.chat.editor.apply(.Text("draft"))
+        app.chat.editor.apply(.Left)
+        let before = plain_screen(frame(mut app, 100, 24))
+        assert before.contains("a.txt") && before.contains("b.txt") && before.contains("c.txt")
+        let row = app.transcript_row + 4
+        let history = app.chat.session.history.len()
+        on_key(mut app, .Click { col: 3, row })
+        let opened = plain_screen(frame(mut app, 100, 24))
+        assert opened.contains("result-b") && !opened.contains("result-a") && !opened.contains("result-c")
+        assert opened.contains("Ctrl+O expand") && app.chat.session.busy()
+        assert app.chat.editor.text == "draft" && app.chat.editor.position() == 4
+        assert app.chat.session.history.len() == history && app.chat.session.queued() == 1
+        on_key(mut app, .Click { col: 3, row: row + 2 })
+        assert plain_screen(frame(mut app, 100, 24)) == before
     }
 }
 
@@ -878,12 +939,16 @@ priv fn replay_theme(light: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Cl
         for i in 0..widths.len() {
             let folded = frame(mut app, widths[i], heights[i])
             let visible = plain_screen(folded)
-            assert visible.contains("8 Bash calls") && visible.contains("ls && pwd") && visible.contains("cat: Error: exit status: 1")
+            assert visible.contains("ls && pwd") && visible.contains("cat: Error: exit status: 1")
+            if widths[i] == 120 {
+                assert visible.split("✓ Tool · Bash").len() == 10
+                assert visible.contains("▎   grep") && visible.contains("▎   rg") && visible.contains("▎   ls")
+            }
             assert visible.contains("Searching for test") && !visible.contains("missing")
             if i == 0 { assert visible.contains("▎ ! Bash") && visible.contains("▎ … Bash") }
             else { assert visible.contains("▎ ! Tool · Bash") && visible.contains("▎ … Tool · Bash") }
             assert visible.contains("Alt+Enter queue") && visible.contains("Esc stop")
-            assert visible.contains("Ctrl+O details") == (widths[i] >= 60)
+            assert visible.contains("Ctrl+O expand") == (widths[i] >= 60)
             on_key(mut app, .ToggleTools)
             let details = plain_screen(frame(mut app, widths[i], heights[i]))
             assert details.contains("rg -n test pkg") && details.contains("Error: exit status: 1")
@@ -965,7 +1030,7 @@ test "turn clock survives job transitions, respects motion preference and leaves
         let first = frame(mut app, 60, 16)
         let visible = plain_screen(first)
         assert visible.contains("Thinking · 0s") && visible.contains("▌ 第一行") && !visible.contains("0 queued")
-        assert visible.contains("▌ review") && visible.contains("Ctrl+O details")
+        assert visible.contains("▌ review") && visible.contains("Ctrl+O expand")
         std.sys.Clock.Test.advance(std.time.Duration { ns: 100_000_000 })
         assert !tick(mut app)
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })

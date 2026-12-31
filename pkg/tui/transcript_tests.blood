@@ -249,38 +249,98 @@ test "folded tools keep literal output and anchor a page inside the body on coll
     assert log.render_scrollable(24, 2) == folded
 }
 
-test "inspection ranges extend in place, never include previews, and split at every boundary" {
+test "each inspection keeps its own target, time and literal result" {
     let log = Transcript.new()
-    log.push_prompt("review")
     for i in 0..8 {
         let action = if i < 4 { "Read" } else if i < 7 { "Search" } else { "List" }
         log.preview_activity(ToolRow { label: "Bash", action: action.clone(), bash: true }, "preview")
         assert log.render(60, 5).contains("…$PRIMARY Bash")
-        log.dismiss_preview()
-        log.push_activity(ToolRow { action, label: "Bash", bash: true }, "Bash command $i", "result $i\x1b[2J")
+        log.push_activity(ToolRow { action, label: "Bash", bash: true, duration_ms: i + 1 }, "Bash command $i", "result $i\x1b[2J")
     }
-    let folded = log.render(60, 8)
-    assert folded.contains("8 Bash calls · 4 reads, 3 searches, 1 listing") && log.starts.len() == 3
+    let folded = log.render(60, 20)
+    assert log.starts.len() == 8 && !folded.contains("result") && !folded.contains("preview")
+    for i in 0..8 { assert folded.split("\r\n")[i].contains("${i + 1}ms") }
+    log.toggle_detail(4, 0)
+    let one = log.render(60, 20)
+    assert one.contains("command 4") && one.contains("result 4␛[2J") && one.split("result ").len() == 2
     log.toggle_tools()
     let details = log.render(60, 20)
     assert details.contains("command 7") && details.contains("result 0␛[2J") && !details.contains("preview")
     log.toggle_tools()
-    assert log.render(60, 8) == folded
-    for status in [ToolStatus.Failed, .Warning, .Interrupted, .Skipped, .Running] {
-        log.push_activity(ToolRow { status, action: "Read", label: "boundary" }, "bad", "")
-        log.push_activity(ToolRow { action: "Read", label: "Read" }, "one", "")
-        log.push_activity(ToolRow { action: "List", bash: true, label: "Bash" }, "two", "")
-        let rows = log.render(60, 2)
-        assert rows.contains("boundary") && rows.contains("2 inspections")
+    assert log.render(60, 20) == folded
+}
+
+test "long inspections anchor the chosen heading across live updates, scrolling and compact reflow" {
+    let log = Transcript.new()
+    for i in 0..400 {
+        let row = ToolRow { tool: "Read", label: "Read", target: "same.txt", action: "Read" }
+        let body = if i == 395 { "head-395\n${std.text.repeat("👩‍💻界", 400)}" } else { "hidden-$i" }
+        log.push_activity(move row, "Read   same.txt", body)
     }
-    for action in ["Write", "Edit", ""] {
-        log.push_activity(ToolRow { action: action.clone(), label: "boundary" }, "other", "")
-        log.push_activity(ToolRow { action: "Read", label: "Read" }, "one", "")
-        assert log.render(60, 2).contains("boundary") && log.render(60, 1).contains("✓${PRIMARY} Read")
+    let page = log.render_scrollable(40, 10)
+    assert page.split("same.txt").len() == 6 && !log.scrolled()
+    log.toggle_detail(0, 39)
+    log.toggle_detail(10, 1)
+    assert log.render_scrollable(40, 10) == page
+    log.toggle_detail(1, 2)
+    let open = log.render_scrollable(40, 10)
+    assert log.scrolled() && open.contains("✓ Tool · Read") && open.contains("head-395")
+    assert !open.contains("hidden-") && log.overrides.len() == 1
+    log.preview_activity(ToolRow { label: "Next" }, "Next")
+    let narrow = log.render_scrollable(18, 6)
+    assert narrow.contains("head-395") && narrow.contains("👩‍💻")
+    log.scroll(false, 24)
+    let inside = log.render_scrollable(18, 6)
+    assert inside.contains("👩‍💻") && !inside.contains("head-395")
+    log.toggle_detail(2, 0)
+    let closed = log.render_scrollable(40, 10)
+    assert closed.contains("same.txt") && !closed.contains("👩‍💻") && log.overrides.is_empty()
+    log.scroll(false, 1000)
+    assert !log.scrolled()
+    log.push_activity(ToolRow { label: "Next" }, "Next", "last output")
+    let latest = log.render_scrollable(40, 10)
+    assert latest.contains("Next") && !latest.contains("last output") && log.starts.len() == 801
+}
+
+test "selecting an earlier result after a long fold anchors the visible page on append" {
+    let log = Transcript.new()
+    for name in ["a", "b", "c", "d", "e"] {
+        let row = ToolRow { tool: "Read", label: "Read", target: name.clone(), action: "Read" }
+        let body = if name == "d" { std.text.repeat("long\n", 300) } else { "item-$name" }
+        log.push_activity(move row, "Read   $name", body)
     }
-    log.push("  ! ", "notice")
-    log.push_activity(ToolRow { action: "Read", label: "Read" }, "one", "")
-    assert log.render(60, 2).contains("notice") && log.render(60, 1).contains("✓${PRIMARY} Read")
+    let closed = log.render_scrollable(40, 10)
+    log.toggle_detail(6, 2)
+    assert log.render_scrollable(40, 10).contains("long") && log.scrolled()
+    log.toggle_detail(0, 2)
+    assert log.render_scrollable(40, 10) == closed
+    log.toggle_detail(2, 2)
+    assert log.render_scrollable(40, 10).contains("item-b")
+    log.append_preview("  bd  ", std.text.repeat("incoming\n", 20))
+    let page = log.render_scrollable(40, 10)
+    assert page.contains("item-b") && !page.contains("incoming") && log.scrolled()
+    log.dismiss_preview()
+    log.push("  bd  ", std.text.repeat("added\n", 20))
+    assert log.render_scrollable(40, 10).contains("item-b")
+}
+
+test "only committed rows of the displayed frame accept clicks" {
+    let log = Transcript.new()
+    log.push_markdown("", "prose")
+    log.push_activity(ToolRow { tool: "Read", label: "Read", target: "a" }, "Read   a", "first\n\nlast")
+    log.preview_activity(ToolRow { tool: "Read", label: "Read", target: "b" }, "Read   b")
+    let pending = log.render(32, 10)
+    for row in [0u64, 1, 4, 5, 6] { log.toggle_detail(row, 0) }
+    assert log.render(32, 10) == pending
+    log.dismiss_preview()
+    log.push_activity(ToolRow { label: "Replacement" }, "Replacement", "private")
+    log.toggle_detail(4, 0)
+    assert !log.render(32, 10).contains("private")
+    log.toggle_detail(2, 0)
+    let opened = log.render(32, 10)
+    assert opened.contains("first") && opened.contains("last") && !opened.contains("private") && !log.scrolled()
+    log.toggle_detail(5, 0)
+    assert !log.render(32, 10).contains("first")
 }
 
 test "streaming follows incremental rows, preserves scroll anchors and finalizes in place" {
@@ -329,10 +389,9 @@ test "live tails reuse the index and expanded results do not add blank rows" {
     assert log.text.len() == size && log.contains("… Read a")
     log.push_activity(ToolRow { label: "Read", action: "Read" }, "Read a", "first\n")
     assert log.full_width_rows > 8 && log.anchor == anchor && !log.contains("… Read a")
-    log.end_group()
     log.push_activity(ToolRow { label: "Read", action: "Read" }, "Read b", "second\r\n")
     log.follow()
-    assert !log.render(40, 2).contains("inspections")
+    assert log.render(40, 2).split("$FRAME▎").len() == 3
     log.toggle_tools()
     let details = log.render(40, 4)
     assert details.split("$FRAME▎").len() == 5 && details.contains("Read a") && details.contains("Read b")
@@ -348,20 +407,20 @@ test "failed paths retain the filename and searches drop flags before targets" {
     assert compact(search, 60).ends_with("term in pkg/ai -n -i")
 }
 
-test "middle clipping preserves graphemes and folding maps a large body to its group" {
+test "middle clipping preserves graphemes and folding maps a large body to its own row" {
     let log = Transcript.new()
     let path = "src/${std.text.repeat("界", 45)}/👩‍💻e\u{301}.blood"
     log.push_activity(ToolRow { action: "Read", label: "Read", target: path.clone() }, path, "first")
     let row = log.render(40, 1)
     assert row.contains("…") && row.contains("👩‍💻e\u{301}.blood")
-    log.push_activity(ToolRow { action: "Read", label: "Read" }, "second", std.text.repeat("界", 32000))
+    log.push_activity(ToolRow { action: "Read", label: "Read", target: "second" }, "second", std.text.repeat("界", 32000))
     log.push("", "after\nlast")
     log.toggle_tools()
     let _ = log.render(31, 2)
     log.scroll(true, 10)
     assert log.render(50, 2).contains("界")
     log.toggle_tools()
-    assert log.render(50, 2).contains("2 inspections") && log.scrolled()
+    assert log.render(50, 2).contains("second") && log.scrolled()
     log.push_prompt("another")
-    assert log.render(40, 2).contains("2 inspections")
+    assert log.render(40, 2).contains("second")
 }
