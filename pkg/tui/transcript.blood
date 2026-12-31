@@ -15,7 +15,7 @@ pub struct Transcript {
     priv math: Map<u64, u64> = Map.new()
     priv narrow: Map<u64, str> = Map.new()
     priv tools: Map<u64, u64> = Map.new()
-    priv summaries: Map<u64, str> = Map.new()
+    priv summaries: Map<u64, DisclosureSummary> = Map.new()
     priv activities: Map<u64, ToolBlock> = Map.new()
     priv groups: Map<u64, Group> = Map.new()
     priv group_head: u64 = 0
@@ -231,7 +231,7 @@ priv fn Transcript.tag(mut t: Transcript, tag: str) {
     t.text.push(visible(tag, true))
     if tag.starts_with(AGENT) {
         t.spans.push(Span { start, end: start + AGENT.len(), style: .Badge })
-        t.spans.push(Span { start: start + AGENT.len(), end: t.text.len(), style: .Bold })
+        if tag.len() > AGENT.len() { t.spans.push(Span { start: start + AGENT.len(), end: t.text.len(), style: .Bold }) }
         return
     }
     let style: Style = if tag == STAMP { .Badge } else if tag == "  ! " { .Error } else { .Tag }
@@ -271,7 +271,8 @@ pub fn Transcript.push_prompt(mut t: Transcript, text: str, tag: str = "", optio
     t.message_end = t.text.len()
 }
 
-pub struct Disclosure { pub summary: str, pub details: str }
+pub enum DisclosureSummary { Text(str), ToggleHint(str) }
+pub struct Disclosure { pub summary: DisclosureSummary, pub details: str }
 
 pub fn Transcript.push(mut t: Transcript, tag: str, text: str, disclosure: Option<Disclosure> = .None) {
     if !t.live.is_empty() { t.dismiss_preview() }
@@ -283,7 +284,7 @@ pub fn Transcript.push(mut t: Transcript, tag: str, text: str, disclosure: Optio
     if disclosure is .Some(fold) {
         t.text.push("\r\n")
         let at = t.text.len()
-        t.summaries.insert(at, single_line(fold.summary))
+        t.summaries.insert(at, fold.summary.clone())
         t.text.push(plain(fold.details))
         t.tools.insert(at, t.text.len() + 2)
     }
@@ -559,25 +560,25 @@ pub fn Transcript.render(mut t: Transcript, cols: u64, height: u64) -> str {
     t.viewport(cols, height, false)
 }
 
-pub fn Transcript.render_scrollable(mut t: Transcript, cols: u64, height: u64) -> str {
+pub fn Transcript.render_scrollable(mut t: Transcript, cols: u64, height: u64, toggle_key: str = "") -> str {
     if t.tight != (height < 8) {
         t.tight = height < 8
         if cols > 0 && (!t.gaps.is_empty() || !t.activities.is_empty()) { t.reindex(cols) }
     }
-    if cols < 3 || height < 2 || t.is_empty() { return t.render(cols, height) }
+    if cols < 3 || height < 2 || t.is_empty() { return t.viewport(cols, height, false, toggle_key) }
     // Appends can only increase the full-width row count. Reuse that lower
     // bound so we don't rewrap the entire history twice on every frame.
     if t.cols != cols - 1 || t.full_width_rows <= height {
         t.reflow(cols)
-        if t.starts.len() <= height { return t.render(cols, height) }
+        if t.starts.len() <= height { return t.viewport(cols, height, false, toggle_key) }
         let rows = t.starts.len()
         t.reflow(cols - 1)
         t.full_width_rows = rows
     }
-    t.viewport(cols - 1, height, true)
+    t.viewport(cols - 1, height, true, toggle_key)
 }
 
-priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: bool) -> str {
+priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: bool, toggle_key: str = "") -> str {
     t.height = height
     if cols == 0 || height == 0 || t.is_empty() { return "" }
     t.reflow(cols)
@@ -620,7 +621,13 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: b
             out.push(RESET)
         } else if narrow is .Some(raw) { out.push("$COMMAND${label(raw, cols)}$RESET") }
         else if !t.expanded && t.summaries.get_view(start) is .Some(summary) {
-            out.push("${label(summary, cols)}")
+            match summary {
+                .Text(text) => out.push(label(text, cols))
+                .ToggleHint(hint) => {
+                    let key = if toggle_key.is_empty() { "" } else { " · $toggle_key" }
+                    out.push(label("$hint$key", cols))
+                }
+            }
         } else if !t.expanded && t.tools.contains(start) {
             let entry = t.text[start..limit]
             let line = entry[0..entry.find("\r") ?? entry.len()]

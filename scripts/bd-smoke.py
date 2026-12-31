@@ -3816,7 +3816,7 @@ return "no"''')
             outputs.append((item["call_id"], expected))
     t.respond(result(message("Report checked")))
     frame = t.chat_frame("Report checked", "▎ ✓ Tool · CodeMode")
-    parts = re.findall(r"▎ (✓|!|skip) Tool · (Read|Write|Edit|Bash)[^\r\n]*\r\n▎   (?:\$ )?([^\r\n]+)", frame)
+    parts = re.findall(r"▎ (✓|!|skip) Tool · (Read|Write|Edit|Bash)[^\r\n]*\r\n▎   (?:\$ )?([^\r\n]+?)[│┃]?\r\n", frame)
     assert [(f"{status} {name}", detail) for status, name, detail in parts] == steps, frame
     t.send(b"\x0f")
     t.chat_frame("Report checked", "1 file updated")
@@ -5005,7 +5005,7 @@ return "no"'''
         assert output == {"role": "tool", "tool_call_id": uid, "content": expected}, output
         frame = t.chat_frame(f"Checked {uid}", "✓ Tool · CodeMode", "▎   blood-script", target)
         steps.extend(["index.txt", target])
-        assert re.findall(r"▎ ✓ Tool · Read[^\r\n]*\r\n▎   ([^\r\n]+)", frame) == steps, frame
+        assert re.findall(r"▎ ✓ Tool · Read[^\r\n]*\r\n▎   ([^\r\n]+?)[│┃]?\r\n", frame) == steps, frame
         journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
         assert "cm-private-" not in journal.read_text()
         elapsed = (time.monotonic() - start) * 1000

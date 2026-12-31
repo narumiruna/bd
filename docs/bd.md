@@ -381,7 +381,7 @@ Edit summaries count removed and added lines in the replacement fragments, not t
 
 `BD_THEME=auto` (default) uses the background index in `COLORFGBG` at startup, falling back to dark if unavailable. If your terminal does not advertise its background, start with `BD_THEME=light bd` or `BD_THEME=dark bd`. The dark theme uses the Blood website’s red accents on a near-black background inside `bd`. This does not change your terminal settings. Run `uv run --no-project scripts/bd-contrast.py` to check text contrast on both reference themes.
 
-`◆ Agent` and the agent name mark a reply. A red line runs down the left of each tool call and its output, including wrapped lines. When there is room, a heading such as `✓ Tool · Bash` appears above the command. `…` marks a running operation. `!` marks a failure or warning.
+`◆ Agent` and the agent name mark a new reply. Restored replies show `◆ Agent` without a name because the journal does not store the original author. A red line runs down the left of each tool call and its output, including wrapped lines. When there is room, a heading such as `✓ Tool · Bash` appears above the command. `…` marks a running operation. `!` marks a failure or warning.
 
 The collapsed view shows command names for completed Bash calls, for example `git status ; gh pr view 37`. If `bd` cannot summarize a command, it shows `…`. Two or more consecutive successful inspections fold into one group. Counts are calls, not unique files: native Read and simple Bash `cat`, `rg`/`grep` and `ls` qualify. Messages, turn boundaries, writes, edits, other Bash commands, warnings, failures, skips and interruptions split groups.
 
