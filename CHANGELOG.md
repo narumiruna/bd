@@ -1,3 +1,9 @@
+## 0.0.13
+
+### Patch Changes
+
+- Build bd and the CodeMode tools with Blood 0.0.28 and its matching packages. The optional Linux runtime for `bd --codemode blood` no longer accepts Blood 0.0.26. Install Blood 0.0.28 at `/opt/blood` and reinstall the runtime. The bundled interpreter needs no extra setup.
+
 ## 0.0.12
 
 ### Patch Changes
