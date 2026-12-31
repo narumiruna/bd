@@ -35,7 +35,7 @@ test "MCP accepts only an unambiguous pending JSON-RPC reply and consumes it onc
     provide { std.sys.Clock.Fixed } {
         let protocol = Protocol {}
         let request = Exchange { method: "tools/list" }
-        let _ = rpc_begin(mut protocol, mut request, "")?
+        let frame = rpc_begin(mut protocol, mut request, "")?
         let invalid: Vec<str> = [
             r#"{"jsonrpc":"2.0","id":"1","result":{}}"#,
             r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
@@ -46,10 +46,12 @@ test "MCP accepts only an unambiguous pending JSON-RPC reply and consumes it onc
             r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
         ]
         for message in invalid { assert (try rpc_receive(mut protocol, mut request, message)) is .Err(.Protocol) }
-        let valid = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#
-        let _ = rpc_receive(mut protocol, mut request, valid)?
-        assert !request.reply.is_empty()
-        assert (try rpc_receive(mut protocol, mut request, valid)) is .Err(.Protocol)
+        let server = blood_session()?
+        let (event, replies) = mcp.testing.feed_one(mut server, frame)
+        assert event.is_none() && replies.len() == 1
+        let _ = rpc_receive(mut protocol, mut request, replies[0])?
+        assert std.json.Cursor.new(request.reply).field("result")?.field("tools")?.kind()? == .Array
+        assert (try rpc_receive(mut protocol, mut request, replies[0])) is .Err(.Protocol)
     }
 }
 
@@ -88,6 +90,8 @@ test "MCP preserves every structured result type without rounding and rejects in
         let result = call_result(doc)?
         assert !result.is_error && result.structured_content == .Some(data.clone())
     }
+    let absent = std.json.Doc.parse(r#"{"result":{"content":[]}}"#)?
+    assert call_result(absent)?.structured_content.is_none()
     let input = std.json.Doc.parse(r#"{"result":{"resultType":"input_required","content":[]}}"#)?
     let unknown = std.json.Doc.parse(r#"{"result":{"resultType":"future","content":[]}}"#)?
     assert (try rpc_result(input, "tools/call", true)) is .Err(.Remote)
@@ -131,7 +135,16 @@ test "MCP stdio correlates only acknowledged subscriptions and stops listening a
         let _ = rpc_receive(mut protocol, mut idle, change)?
         assert !protocol.changed
         let _ = rpc_receive(mut protocol, mut idle, ack)?
-        let _ = rpc_receive(mut protocol, mut idle, change.replace(":1", ":2"))?
+        let wrong = change.replace(":1", ":2")
+        let config = mcp.client.Client.Config.new("bd", "1")
+        config.mode = .Modern
+        let reference = mcp.client.Client.new(move config)?
+        let call = reference.listen_subscriptions(mcp.SubscriptionFilter { tools_list_changed: true })?
+        assert call.wire_id() == listen.id && reference.take_outbound().len() == 1
+        assert reference.feed(ack) is .Some(.Notification { method: "notifications/subscriptions/acknowledged", .. })
+        assert reference.feed(wrong) is .Some(.ListChanged { kind: .Tools })
+        assert reference.feed(change) is .Some(.ListChanged { kind: .Tools })
+        let _ = rpc_receive(mut protocol, mut idle, wrong)?
         assert !protocol.changed
         let _ = rpc_receive(mut protocol, mut idle, change)?
         assert protocol.changed

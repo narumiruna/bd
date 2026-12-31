@@ -103,19 +103,37 @@ test "read and edit reject directories and invalid UTF-8; only edits reject over
     }
 }
 
-test "read identifies image signatures and rejects oversized images without truncating" {
+test "read identifies complete image signatures before decoding" {
+    assert image_format(b"\x89PNG\r\n\x1a\n") is .Some(.Png)
     assert image_format([255, 216, 255]) is .Some(.Jpeg)
     assert image_format("RIFF0000WEBP") is .Some(.Webp)
     assert image_format("GIF87a") is .Some(.Gif)
     assert image_format("GIF89a") is .Some(.Gif)
-    assert image_format("RIFF0000WAVE").is_none()
+    assert image_format(b"\x89PNG\r\n\x1a").is_none()
+    assert image_format(b"\xff\xd8").is_none()
+    for other in ["", "RIFF0000WEB", "RIFF0000WAVE", "GIF89", "BM", "<svg/>"] {
+        assert image_format(other).is_none()
+    }
+}
+
+test "read ignores the extension and rejects animated or oversized images" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bd-image-limit") { root =>
             let args = r#"{"path":"file.png"}"#
             std.sys.write_text("$root/file.png", "text")?
             assert run_tool_case(root, "read", args) == "text"
+            let gif = std.enc.base64_decode_vec("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", .Standard)?
+            std.sys.Fs.write("$root/file.png", gif)?
+            let ranged = r#"{"path":"file.png","offset":1,"limit":2}"#
+            assert run_tool_case(root, "read", ranged) == "Read image file file.png [image/gif]"
+            let animated = gif.slice(0, gif.len() - 1)
+            animated.push_bytes(gif[19..])
+            std.sys.Fs.write("$root/file.png", animated)?
+            assert run_tool_case(root, "read", args) == "Error: expected a valid static GIF."
             std.sys.write_text("$root/file.png", "GIF89a${std.text.repeat("a", 4 * 1024 * 1024)}")?
             assert run_tool_case(root, "read", args).starts_with("Error: ")
+            std.sys.write_text("$root/file.png", "GIF89a${std.text.repeat("a", FILE_LIMIT - 5)}")?
+            assert run_tool_case(root, "read", args) == "Error: image exceeds 8 MiB input limit."
         }?
     }
 }
@@ -138,8 +156,6 @@ test "read ranges preserve UTF-8, empty lines and original endings" {
                 assert run_tool_case(root, "read", "{\"path\":\"f\",\"limit\":$bad}") == INVALID
             }
             assert run_tool_case(root, "read", r#"{"path":"f","offset":null,"offset":1}"#) == INVALID
-            std.sys.Fs.write("$root/f", std.enc.base64_decode_vec("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", .Standard)?)?
-            assert run_tool_case(root, "read", r#"{"path":"f","offset":1,"limit":2}"#) == "Read image file f [image/gif]"
         }?
     }
 }

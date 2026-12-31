@@ -12,6 +12,20 @@ test "MCP HTTP accepts HTTPS or an unambiguous loopback HTTP authority only" {
     ] { assert !valid_url(url) }
 }
 
+test "MCP HTTP token syntax agrees with Blood but header projection requires bd checks" {
+    for i in 0..128 {
+        let c = std.text.from_utf8_slice([i.to_u8()])?
+        assert http_token(c) == mcp.client.is_http_token(c)
+    }
+    for invalid in ["", "a:b", "x y", "雪"] {
+        assert !http_token(invalid) && !mcp.client.is_http_token(invalid)
+    }
+    let schema = mcp.JsonObject.parse(r#"{"properties":{"n":{"type":"integer","x-mcp-header":"N"}}}"#)?
+    let args = mcp.JsonObject.parse(r#"{"n":9007199254740992}"#)?
+    assert mcp.client.extract_mcp_headers(schema, args)? == [("Mcp-Param-N", "9007199254740992")]
+    assert (try http_integer(std.json.Cursor.new("9007199254740992"))) is .Err(.Protocol)
+}
+
 test "MCP curl never inherits config or places the URL, headers or body in argv" {
     let cmd = http_command(true, 30)
     assert cmd.program == "/usr/bin/curl" && cmd.args[0] == "-q" && cmd.env == .Some([])
@@ -41,6 +55,7 @@ test "MCP curl never inherits config or places the URL, headers or body in argv"
 
 test "MCP modern HTTP filters invalid tool header annotations and mirrors only statically reachable parameters" {
     let schema = r#"{"type":"object","properties":{"opts":{"type":"object","properties":{"page":{"type":"integer","x-mcp-header":"Page"},"flag":{"type":"boolean","x-mcp-header":"Flag"}}},"title":{"type":"string","x-mcp-header":"Title"},"skip":{"type":"string","x-mcp-header":"Skip"},"absent":{"type":"string","x-mcp-header":"Missing"}}}"#
+    assert mcp.client.validate_mcp_headers(mcp.JsonObject.parse(schema)?)?.len() == 3
     let tools: Vec<Tool> = [Tool { name: "get_page", input_schema: schema }]
     for bad in [
         r#"{"x-mcp-header":"Top","type":"string"}"#

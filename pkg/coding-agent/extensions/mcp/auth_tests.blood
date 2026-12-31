@@ -36,7 +36,7 @@ while (my $c = $listener->accept) {
     while (length($body) < $size) { read($c, $body, $size - length($body), length($body)) or die }
     if (@ARGV) {
         open my $log, '>>', $ARGV[0] or die;
-        print $log "$path\n";
+        print $log "$method $path\n";
         close $log;
         if ($path eq $ARGV[1]) {
             print "pending\n";
@@ -61,22 +61,32 @@ while (my $c = $listener->accept) {
         close $c;
         next;
     }
-    if ($path =~ m{^/(docs|fallback|root|wrong|plain|missing|cross|mismatch|misplaced)$}) {
+    my $no_hint = $path =~ m{^/(?:path/*|fallback|stop|trim/)?$};
+    if ($no_hint || $path =~ m{^/(docs|root|wrong|plain|missing|cross|mismatch|misplaced|foreign|gone|broken)$}) {
         die unless $method eq 'POST' && decode_json($body)->{method} eq 'server/discover';
         $status = 401;
-        $header = qq{WWW-Authenticate: Bearer resource_metadata="$base/meta$path", scope="docs:read"\r\n} unless $path eq '/fallback';
+        $header = qq{WWW-Authenticate: Bearer resource_metadata="$base/meta$path", scope="docs:read"\r\n} unless $no_hint;
+        $header =~ s/127\.0\.0\.1/localhost/ if $path eq '/foreign';
         $header = qq{WWW-Authenticate: Bearer resource_metadata="$base/.well-known/oauth-protected-resource"\r\n} if $path eq '/root';
+    } elsif ($path eq '/meta/gone' || $path eq '/.well-known/oauth-authorization-server/tenant') {
+        $status = 405;
+    } elsif ($path eq '/.well-known/oauth-protected-resource/stop' || $path eq '/.well-known/oauth-authorization-server/issuer/broken') {
+        $status = 500;
+    } elsif ($path =~ m{^/\.well-known/oauth-protected-resource(/path/*|/trim/)$}) {
+        $reply = {resource => "$base$1", authorization_servers => ["$base/issuer/path//"]};
+        $reply->{resource} = "$base/trim" if $1 eq '/trim/';
     } elsif ($path =~ m{^/meta(/\w+)$}) {
         $reply = {resource => "$base$1", authorization_servers => ["$base/issuer$1"], scopes_supported => ['admin']};
         $reply->{resource} = "$base/unrelated" if $1 eq '/mismatch';
         $reply->{resource} = $base if $1 eq '/misplaced';
     } elsif ($path eq '/.well-known/oauth-protected-resource') {
         $reply = {resource => $base, authorization_servers => ["$base/tenant"], scopes_supported => ['read', 'list']};
-    } elsif ($path =~ m{^/\.well-known/oauth-authorization-server/issuer/(\w+)$} || $path eq '/tenant/.well-known/openid-configuration') {
+    } elsif ($path =~ m{^/\.well-known/oauth-authorization-server/issuer/(\w+|path/)$} || $path eq '/tenant/.well-known/openid-configuration') {
         my $which = $1 || '';
         $reply = {issuer => $which ? "$base/issuer/$which" : "$base/tenant", authorization_endpoint => "$base/authorize",
             token_endpoint => "$base/token", code_challenge_methods_supported => ['S256'], registration_endpoint => "$base/register",
             authorization_response_iss_parameter_supported => $which ? JSON::PP::true : JSON::PP::false};
+        $reply->{issuer} = "$base/issuer/path//" if $which eq 'path/';
         $reply->{issuer} = "$base/wrong" if $which eq 'wrong';
         $reply->{code_challenge_methods_supported} = ['plain'] if $which eq 'plain';
         delete $reply->{code_challenge_methods_supported} if $which eq 'missing';
@@ -209,6 +219,47 @@ test "MCP OAuth loopback discovers metadata, validates issuer and PKCE, register
     }
 }
 
+test "MCP OAuth requests exact metadata paths and falls back only on absent well-known documents" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer home.close_quiet()
+        let log = home.join("requests")?
+        let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", MCP_AUTH_FIXTURE, log.clone(), ""])
+        cmd.env = .Some([])
+        cmd.cwd = "/"
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let base = link_line(mut child)?
+        let resource = "/.well-known/oauth-protected-resource"
+        let oauth = "/.well-known/oauth-authorization-server"
+        let oidc = "/.well-known/openid-configuration"
+        let root = "GET $resource\nGET $oauth/tenant\nGET $oidc/tenant\nGET /tenant$oidc\n"
+        for (path, bound, expected) in [
+            ("/", "", root.clone()), ("/root", "", root.clone()), ("/fallback", "", "GET $resource/fallback\n$root"),
+            ("/docs", "/docs", "GET /meta/docs\nGET $oauth/issuer/docs\n"),
+            ("/path", "/path", "GET $resource/path\nGET $oauth/issuer/path/\n"),
+            ("/path/", "/path/", "GET $resource/path/\nGET $oauth/issuer/path/\n"),
+            ("/path//", "/path//", "GET $resource/path//\nGET $oauth/issuer/path/\n")
+        ] {
+            std.sys.write_text(log, "")?
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            let login = mcp_client.begin_login("docs", "$base$path", "registered", deadline)?
+            assert login.client().resource == "$base$bound"
+            assert (try login.finish("", deadline)) is .Err(.Cancelled)
+            assert std.sys.Fs.read_text(log)? == "POST $path\n$expected"
+        }
+        for (path, expected) in [
+            ("/foreign", ""), ("/gone", "GET /meta/gone\n"), ("/stop", "GET $resource/stop\n"),
+            ("/trim/", "GET $resource/trim/\n"), ("/broken", "GET /meta/broken\nGET $oauth/issuer/broken\n")
+        ] {
+            std.sys.write_text(log, "")?
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            assert (try mcp_client.begin_login("docs", "$base$path", "registered", deadline)) is .Err(.Unauthorized)
+            assert std.sys.Fs.read_text(log)? == "POST $path\n$expected"
+        }
+    }
+}
+
 test "MCP OAuth continues to metadata discovery without EOF on a public SSE endpoint" {
     provide { std.sys.Host } {
         let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", MCP_AUTH_FIXTURE])
@@ -321,6 +372,11 @@ test "MCP private OAuth records fail closed on tampering, unsafe permissions, an
         let path = "$dir/mcp-auth.json"
         let raw = read_private(path)? ?? ""
         assert raw.contains("FAKE-access") && mcp_logged_in(dir, server)
+        let legacy = "[{\"client\":${std.json.encode(token.client)},\"access\":\"FAKE-access\",\"refresh\":\"\",\"expires_ms\":1000}]"
+        write_private(path, legacy)?
+        let (_, identity) = mcp_access(dir, server, 1)?
+        assert identity == mcp_digest(token.access)
+        write_private(path, raw)?
         assert (try mcp_authorize(dir, server, 0)) is .Err(.Timeout)
         let fixed = server.clone()
         fixed.config.headers.insert("auTHORization", "FAKE-static")

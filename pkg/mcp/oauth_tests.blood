@@ -11,18 +11,29 @@ priv fn oauth_sample() -> Login {
 test "OAuth honors Bearer metadata and scope without trusting quoted or unrelated challenges" {
     let challenge = oauth_challenge(r#"Basic realm="other, scope=admin", bEaReR realm="docs, v2", resource_metadata = "https://docs.example/meta", scope="read list""#)?
     assert challenge.metadata == "https://docs.example/meta" && challenge.scope == "read list"
+    assert oauth_challenge("")?.metadata.is_empty()
     assert oauth_challenge("Bearer")?.scope.is_empty()
+    assert oauth_challenge("Bearer realm=a, realm=b, scope=read")?.scope == "read"
+    assert oauth_challenge("Bearer realm=${std.text.repeat("x", 16384)}, scope=read")?.scope == "read"
     assert oauth_challenge("Basic resource_metadata=bogus")?.metadata.is_empty()
-    for bad in ["Bearer scope=one, scope=two", "Bearer resource_metadata=https://a, RESOURCE_METADATA=https://b", "Bearer scope=\"unterminated"] {
+    for bad in ["Bearer scope=one, scope=two", "Bearer scope=one, Bearer scope=two", "Bearer scope=", "Bearer scope=\"\"",
+        "Bearer resource_metadata=https://a, RESOURCE_METADATA=https://b", "Bearer scope=\"unterminated"] {
         assert (try oauth_challenge(bad)) is .Err(.Protocol)
     }
 }
 
 test "OAuth discovers OAuth and OIDC well-known locations and rejects unsafe or ambiguous endpoints" {
     let base = "https://auth.example"
-    assert oauth_metadata_urls(base)? == ["$base/.well-known/oauth-authorization-server", "$base/.well-known/openid-configuration"]
-    assert oauth_metadata_urls("$base/tenant/")? == ["$base/.well-known/oauth-authorization-server/tenant",
-        "$base/.well-known/openid-configuration/tenant", "$base/tenant/.well-known/openid-configuration"]
+    let oauth = "$base/.well-known/oauth-authorization-server"
+    let oidc = "$base/.well-known/openid-configuration"
+    for root in [base.clone(), "$base/"] {
+        assert oauth_metadata_urls(root)? == [oauth.clone(), oidc.clone()]
+    }
+    for path in ["/tenant", "/tenant/"] {
+        assert oauth_metadata_urls("$base$path")? == ["$oauth/tenant", "$oidc/tenant", "$base/tenant/.well-known/openid-configuration"]
+    }
+    assert oauth_metadata_urls("$base/tenant//")? == ["$oauth/tenant/", "$oidc/tenant/", "$base/tenant//.well-known/openid-configuration"]
+    assert oauth_metadata_urls("http://127.0.0.2:8080")?[0] == "http://127.0.0.2:8080/.well-known/oauth-authorization-server"
     for url in ["http://auth.example", "$base#redirect", "$base/authorize?state=bad", "$base/../token", "https://name@auth.example", "$base\\trick", "$base\n"] {
         assert (try oauth_origin(url)).is_err()
     }
@@ -47,9 +58,14 @@ test "OAuth callbacks bind exact issuer, redirect and state before handling erro
         "$OAUTH_REDIRECT?state=other&code=abc$issuer", "$OAUTH_REDIRECT?code=abc$issuer", "http://127.0.0.1:8765/other?state=fresh&code=abc$issuer"] {
         assert (try oauth_code(login, bad)) is .Err(.Unauthorized)
     }
+    assert (try oauth_code(login, "state=fresh&code=abc$issuer")) is .Err(.Unauthorized)
+    let padded = "$callback$issuer&extra=${std.text.repeat("x", 8192)}"
+    assert oauth_code(login, padded)? == "abc+/="
+    assert (try oauth_code(login, "$padded${std.text.repeat("x", 8192)}")) is .Err(.Unauthorized)
     let denied = "$OAUTH_REDIRECT?state=fresh&error=access_denied"
     assert (try oauth_code(login, denied)) is .Err(.Unauthorized)
     assert (try oauth_code(login, "$denied$issuer")) is .Err(.Cancelled)
+    assert (try oauth_code(login, "$denied$issuer&code=abc")) is .Err(.Cancelled)
     assert (try oauth_code(login, "")) is .Err(.Cancelled)
     login.require_issuer = false
     assert oauth_code(login, callback)? == "abc+/="
