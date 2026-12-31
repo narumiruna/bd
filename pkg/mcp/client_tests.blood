@@ -76,6 +76,29 @@ test "MCP refuses a partial list, cursor cycles, oversize frames, unsolicited an
     }
 }
 
+test "MCP tool lists stop at the page, tool and byte limits without an extra request" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mcp")?
+        defer temp.close_quiet()
+        for (mode, pages, count, failure) in [
+            ("pages-129", 128u64, 0u64, Option.Some(Error.TooLarge)), ("pages-128", 128, 0, .None),
+            ("tools-1024", 2, 1024, .None), ("tools-1025", 2, 0, .Some(.TooLarge)),
+            ("bytes-limit", 3, 0, .None), ("bytes-over", 3, 0, .Some(.TooLarge)),
+            ("empty-cursor", 2, 1, .None), ("long-cursor", 2, 1, .None), ("cycle", 2, 0, .Some(.Protocol))
+        ] {
+            let path = temp.join(mode)?
+            let deadline = stdio_deadline()
+            let client = connect(stdio_config(mode, path), deadline)?
+            let result = try client.list_tools(deadline)
+            client.close()
+            if failure is .Some(expected) { assert result is .Err(error) && error == expected }
+            else { assert result is .Ok(tools) && tools.len() == count }
+            let lists = std.text.repeat("tools/list\n", pages)
+            assert std.sys.Fs.read_text(path)? == "start\nserver/discover\n${lists}stop\n"
+        }
+    }
+}
+
 test "MCP never resends a tool call after a lost, timed out or malformed response and reaps the process" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.with_prefix("mcp")?
