@@ -51,22 +51,25 @@ priv fn local_command(text: str) -> bool {
 }
 
 priv fn blocked_command(app: App, text: str) -> bool {
-    if literal_input(app) || !local_command(text) || agent_command(text) { return false }
+    if literal_input(app) || !local_command(text) { return false }
     let input = std.text.trim_start_view(text)
     let name = std.text.lower(input[..command_end(input)])
-    if name == "/thinking" { return modal_job(app.chat) }
-    if chat_busy(app.chat) { return true }
-    if name == "/login" || name == "/logout" || name == "/model" || name == "/scoped-models" || name == "/session" { return false }
-    peers_busy(app) && text != "/help" && text != "/new" && text != "/compact" && text != "/resume" &&
-        text != "/tree" && text != "/fork" && text != "/exit"
+    let policy = for (command, access) in BUILTINS {
+        if command == name { break access }
+    } else { CommandAccess.IdleTeam }
+    match policy {
+        .DuringTask(_) => modal_job(app.chat)
+        .IdleChat => chat_busy(app.chat)
+        .IdleTeam => chat_busy(app.chat) || peers_busy(app)
+    }
 }
 
 priv fn fills_command(app: App) -> bool {
     if app.file_menu || skill_input(app) { return false }
     // Don't quit just because /exit is the first match for a partial name.
-    let selected = app.chat.suggestions.labels.get_view(app.chat.suggestions.index)
-    app.chat.editing_follow.is_some() || (app.chat.session.busy() && selected != .Some("/thinking")) ||
-        (selected == .Some("/exit") && app.chat.editor.text != "/exit")
+    let selected = app.chat.suggestions.labels.get_view(app.chat.suggestions.index) ?? return false
+    app.chat.editing_follow.is_some() || blocked_command(app, selected) ||
+        (selected == "/exit" && app.chat.editor.text != "/exit")
 }
 
 priv fn exit_blocker(app: App) -> str {

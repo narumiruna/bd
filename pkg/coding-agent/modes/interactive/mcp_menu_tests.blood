@@ -1,6 +1,6 @@
 namespace coding_agent
 
-test "/mcp is local to idle main, discoverable without login, and inert when disabled" {
+test "/mcp stays local to main and respects disabled MCP and foreground sign-in" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         app.binding = .None
@@ -22,7 +22,7 @@ test "/mcp is local to idle main, discoverable without login, and inert when dis
         submit(mut app, "/mcp", false)
         assert app.chat.screen is .Chat && app.chat.notice.contains("main only")
         app.chat.id = MAIN_ID
-        app.chat.working = "Thinking"
+        app.chat.working = "Signing in"
         submit(mut app, "/mcp", false)
         assert app.chat.screen is .Chat && app.chat.notice == BUSY_COMMAND
         app.chat.working = ""
@@ -31,6 +31,41 @@ test "/mcp is local to idle main, discoverable without login, and inert when dis
         on_key(mut app, .Escape)
         assert app.chat.screen is .Chat && app.chat.job.is_none() && app.chat.sent.is_empty()
         assert app.chat.session.history.len() == 1 && app.chat.transcript.is_empty()
+    }
+}
+
+test "/mcp allows tool inspection but not changes while main or a teammate works" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
+        for peer in [false, true] {
+            let app = sample_app()
+            app.mcp.settings.servers.push(McpServer { name: "docs", identity: "docs", config: mcp_client.Config { url: "https://docs.example/mcp" } })
+            if peer { add_agent(mut app, "Bob") }
+            submit(mut app, "work", false)
+            app.chat.working = "Thinking"
+            if peer { focus_agent(mut app, MAIN_ID) }
+            on_key(mut app, .Text("/mc"))
+            assert footer(app, 80).contains("Enter runs")
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .Mcp && frame(mut app, 80, 16).contains("Read-only while busy")
+            assert !stops_work(app, .Escape)
+            on_key(mut app, .Escape)
+            assert app.chat.screen is .Chat && program_status(app) == .Working
+            on_key(mut app, .Text(" /MCP "))
+            on_key(mut app, .Enter)
+            on_key(mut app, .Enter)
+            assert app.mcp_menu.page is .Actions && app.menu.labels == ["Registered tools"]
+            on_key(mut app, .End)
+            on_key(mut app, .Enter)
+            assert app.mcp_menu.page is .Tools && app.mcp_menu.edit.is_none() && app.lifecycle is .Running
+            on_key(mut app, .Escape)
+            if peer { swap_chat(mut app, 0) }
+            assert app.chat.sent == ["work"] && app.chat.session.queued() == 0
+            receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+            schedule(mut app)
+            if peer { swap_chat(mut app, 0) }
+            let idle = frame(mut app, 80, 16)
+            assert app.chat.screen is .Mcp && !idle.contains("Read-only") && idle.contains("Disable server") && idle.contains("Sign in")
+        }
     }
 }
 
