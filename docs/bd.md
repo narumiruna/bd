@@ -613,16 +613,16 @@ Use Ubuntu 24.04 and run `bd` as a **non-root** user. In addition to the [usual 
 
 - A working, non-setuid `/usr/bin/bwrap` (Bubblewrap) that supports `--disable-userns`. Your system must allow unprivileged user namespaces for Bubblewrap.
 - Clang 18 at `/usr/bin/clang`, LLVM's `wasm-ld` 18 at `/usr/bin/wasm-ld`, `/usr/bin/prlimit` from util-linux and Python 3.12 at `/usr/bin/python3`.
-- [uv](https://docs.astral.sh/uv/) and the unpacked [official Blood 0.0.26 Linux release](https://github.com/anomalyco/blood/releases/tag/v0.0.26) for your architecture. Use the actual release directory at `/opt/blood`, with `blood` and `std-store/` directly inside it, not a launcher on `PATH`.
+- [uv](https://docs.astral.sh/uv/) and the unpacked [official Blood 0.0.28 Linux release](https://github.com/anomalyco/blood/releases/tag/v0.0.28) for your architecture. Use the actual release directory at `/opt/blood`, with `blood` and `std-store/` directly inside it, not a launcher on `PATH`.
 
 If you are upgrading, move the previous `/opt/blood` and `/usr/local/lib/bd-codemode/` directories aside first. Install the matching compiler and runtime together.
 
-For example, if the unpacked release is in `$HOME/.blood/toolchains/v0.0.26` and `/opt/blood` does not exist, prepare the system with:
+For example, if the unpacked release is in `$HOME/.blood/toolchains/v0.0.28` and `/opt/blood` does not exist, prepare the system with:
 
 ```sh
 sudo apt-get update
 sudo apt-get install -y bubblewrap clang lld util-linux python3
-sudo cp -R "$HOME/.blood/toolchains/v0.0.26" /opt/blood
+sudo cp -R "$HOME/.blood/toolchains/v0.0.28" /opt/blood
 ```
 
 From the repository root, use the command below to run the [installer](../pkg/codemode/runtime/install.sh). Use only a trusted checkout and `uv` executable: the script and `uv` run as root. The installer does not overwrite an existing runtime.

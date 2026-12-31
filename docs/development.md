@@ -75,7 +75,7 @@ Run `uv run --no-project scripts/test-bd-export-legacy.py` to check legacy expor
 
 ## Verify Codex media offline
 
-Run the [workspace checks](#check-the-workspace) with Blood 0.0.26. On Apple silicon, use the native macOS build and test selection above, plus `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/ai/codex*_tests.blood pkg/tui/input_tests.blood`. On Linux, run both [offline terminal checks](bd.md#offline-terminal-check) and `uv run --no-project scripts/test-bd-export-legacy.py`. Use only temporary homes, dummy logins, scripted provider and recorder responses and synthetic media. Never use personal settings or a real microphone in these tests.
+Run the [workspace checks](#check-the-workspace) with Blood 0.0.28. On Apple silicon, use the native macOS build and test selection above, plus `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/ai/codex*_tests.blood pkg/tui/input_tests.blood`. On Linux, run both [offline terminal checks](bd.md#offline-terminal-check) and `uv run --no-project scripts/test-bd-export-legacy.py`. Use only temporary homes, dummy logins, scripted provider and recorder responses and synthetic media. Never use personal settings or a real microphone in these tests.
 
 - **Transport:** Check the [three contracts](ai.md#codex-images-and-transcription) separately. The [upload command](../pkg/ai/transport.blood) uses `/bin/sh` and `/bin/dd` to feed curl's configuration through `/dev/fd/4` and the binary body through stdin. Media uploads require HTTP/1.1 over TLS and suppress curl's `Expect: 100-continue` header. These settings prevent automatic retries after an HTTP/2 `REFUSED_STREAM` or HTTP 417. Chat keeps its existing protocol negotiation. `blood test pkg/ai/codex_media_tests.blood` uses the system Perl interpreter and curl to verify that a persistent HTTP/1.1 loopback server receives only one POST. On Linux and macOS, use dummy headers and an isolated loopback receiver. Compare the received bytes with a WAV containing NUL bytes and image JSON over 8 MiB. Check that secrets stay out of arguments, environment and files, audio stays in memory, and cancellation releases processes and descriptors. Do not raise chat limits.
 - **Imagegen:** With another chat provider, check that login alone does not offer the tool. Enable it, decline a call, generate, edit, then disable it. Expect one media request per approved operation only, no image bytes in the chat result and no replay after restart. Check that legacy export drops `codex_imagegen` and keybindings without changing the originals.
@@ -176,7 +176,7 @@ The test serves local release files to the installer and uses a loopback mock pr
 To test `bd --codemode blood`, [install the optional Linux runtime](bd.md#install-the-optional-runtime). The installation under `/usr/local/lib/bd-codemode/` contains:
 
 - `venv/bin/python` with the `wasmtime` Python package at `51.0.0`.
-- `toolchain`, a symlink to the unpacked Blood 0.0.26 release at `/opt/blood`.
+- `toolchain`, a symlink to the unpacked Blood 0.0.28 release at `/opt/blood`.
 - Copies of `compiler.py`, `runner.py`, `guest.blood.txt`, `auto.blood.txt` and `yolo.blood.txt` from `pkg/codemode/runtime/`. Reinstall after changing these files. `bd` does not load scripts from the current project.
 
 At startup and on `/reload`, only `bd --codemode blood` runs the installed `runner.py --probe` with `venv/bin/python -I -B`, an empty environment and `/` as the working directory. It requires exit status zero and no output on either stream within three seconds. The probe checks Wasmtime, both sets of bindings, the isolated compiler version and a Wasm link. It does not run a model program. When MCP is configured and enabled, `--probe-v2` also checks [the five new guest operations](codemode.md#discover-and-call-registered-tools). An old runner that passes only `--probe` can still use the four project tools.
@@ -281,7 +281,7 @@ Cold check and first call each start a fresh worker and include compilation. Res
 
 ## Why does CodeMode use its own interpreter?
 
-The standalone worker and `bd` both use the interpreter. Only the worker exposes snapshots. `bd` runs the interpreter inside Wasm and discards its state after each program. Only `bd --codemode blood` compiles each program with Blood 0.0.26.
+The standalone worker and `bd` both use the interpreter. Only the worker exposes snapshots. `bd` runs the interpreter inside Wasm and discards its state after each program. Only `bd --codemode blood` compiles each program with Blood 0.0.28.
 
 Blood 0.0.23 does not expose a way to save a running script and resume it in another process. Its [compiler test path](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/check/try_catch_join_e2e_tests.blood#L212) checks and links source into Blood's intermediate representation. [`eval_run`](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/eval/interp.blood#L2314) returns an answer or a failure, while the [private execution loop](https://github.com/anomalyco/blood/blob/v0.0.23/compiler/eval/interp.blood#L2772) owns the instruction position and stack. CodeMode keeps that state in its own `Run` so it can save it at a tool call.
 
