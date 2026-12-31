@@ -135,6 +135,58 @@ test "/tool lists directly available tools before the first call without startin
     }
 }
 
+test "/tool under a settings lock does not revoke a teammate's pending image call" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picture_app(home.path())?
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        submit(mut app, "draw", false)
+        schedule(mut app)
+        let _ = take_model(mut app)
+        let offered = app.chat.image_offer
+        assert offered.is_some()
+        focus_agent(mut app, MAIN_ID)
+        let lock = lock_dir(app.dir, .ExclusiveNonBlocking)?
+        submit(mut app, "/tool", false)
+        std.sys.Fs.close_quiet(move lock)
+        assert app.chat.transcript.contains(BUSY_MESSAGE) && image_access(app) == offered
+        focus_agent(mut app, bob)
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [picture_call()] }))
+        schedule(mut app)
+        assert app.chat.job is .Some(.CheckImage { access, .. }) && access.binding == offered
+    }
+}
+
+test "/tool shows a new Codex login only on the next request" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        app.settings = save_preference(app.dir, .CodexImagegen(true))?
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        submit(mut app, "first", false)
+        schedule(mut app)
+        assert app.chat.image_offer.is_none()
+        focus_agent(mut app, MAIN_ID)
+        save_login(app.dir, account_settings(), rotated_account(), .None, false)?
+        refresh_image_access(mut app)
+        focus_agent(mut app, bob)
+        assert image_access(app).is_some()
+        submit(mut app, "/tool", false)
+        assert app.chat.transcript.contains("Session Tools") && !app.chat.transcript.contains("codex_imagegen")
+        let _ = take_model(mut app)
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        submit(mut app, "next", false)
+        schedule(mut app)
+        submit(mut app, "/tool", false)
+        assert app.chat.image_offer.is_some() && app.chat.transcript.contains("codex_imagegen")
+    }
+}
+
 test "legacy peer delivery followed by parallel calls counts one unknown model request" {
     let app = sample_app()
     let letter = Letter { id: 1, sender: "Bob", sender_id: .Some(2), message: "question" }
