@@ -1,0 +1,75 @@
+namespace tui
+
+test "tool rails cover literal output and blank rows but stop before the following reply" {
+    let log = Transcript.new()
+    log.push_markdown("${AGENT}main", "Checking")
+    let row = ToolRow { tool: "Bash", bash: true, label: "Bash   gh pr create", duration_ms: 8 }
+    log.push_activity(move row, "Bash   gh pr create --title private", "first\n\n**literal**\x1b[2J\n")
+    log.push_markdown("${AGENT}main", "Done")
+    let folded = log.render(64, 20)
+    let rail = "$TOOL_BG\x1b[K$FRAME▎ "
+    assert folded.split(rail).len() == 3 && folded.contains("✓ Tool · Bash") && folded.contains("8ms")
+    assert folded.contains("gh pr create") && !folded.contains("private") && !folded.contains("first")
+    log.toggle_tools()
+    let lines = log.render(64, 20).split("\r\n")
+    assert lines.len() == 11 && lines[2].is_empty() && lines[8].is_empty()
+    for i in 0..lines.len() {
+        let tool = i >= 3 && i < 8
+        assert lines[i].starts_with(rail) == tool && log.detail_at(i) == tool
+        if tool { assert lines[i].ends_with(RESET) }
+    }
+    assert lines[4].contains("$ gh pr create --title private") && lines[5].contains("${OUTPUT}first")
+    assert lines[7].contains("**literal**␛[2J") && lines[9].contains(AGENT) && lines[10] == "Done"
+    log.toggle_tools()
+    assert log.render(64, 20) == folded
+}
+
+test "wrapping and scrolling into tool output keep the rail and do not split graphemes" {
+    let log = Transcript.new()
+    let body = std.text.repeat("👩‍💻中文e\u{301}", 100)
+    log.push_activity(ToolRow { tool: "Read", label: "Read", target: "a" }, "Read   a", body)
+    log.toggle_tools()
+    for width in 1..50 {
+        let frame = log.render_scrollable(width, 8)
+        for line in frame.split_views("\r\n") {
+            if width > 1 { assert line.starts_with("$TOOL_BG\x1b[K$FRAME▎") }
+            assert !line.contains("👩") || line.contains("👩‍💻")
+            assert !line.contains("e") || line.contains("e\u{301}")
+        }
+    }
+    log.page(true)
+    let page = log.render_scrollable(28, 8)
+    assert !page.contains("Tool ·") && page.split("$FRAME▎").len() == 9 && page.contains("👩‍💻")
+    for i in 0..8 { assert log.detail_at(i) }
+    assert !log.detail_at(8)
+    log.toggle_tools()
+    assert log.render_scrollable(28, 6).contains("$FRAME▎")
+    assert log.render_scrollable(28, 12).contains("✓ Tool · Read")
+}
+
+test "narrow expanded interruptions keep the complete operation when the heading would clip it" {
+    for (name, gap) in [("Write", "  "), ("Edit", "   ")] {
+        let log = Transcript.new()
+        log.push_activity(ToolRow { tool: name.clone(), label: name.clone(), status: .Interrupted }, "$name${gap}file", "stopped")
+        log.toggle_tools()
+        let slim = log.render_scrollable(20, 10)
+        let unwrapped = slim.replace("$RESET\r\n$TOOL_BG\x1b[K$FRAME▎ \x1b[1m$PRIMARY", "")
+        assert unwrapped.contains("! Interrupted $name${gap}file") && slim.contains("stopped")
+        assert slim.split("$FRAME▎").len() == 4 && !slim.contains("…")
+        assert log.render_scrollable(40, 10).contains("! Interrupted Tool · $name")
+    }
+}
+
+test "a tool without arguments has no extra command row and can be replaced while live" {
+    let log = Transcript.new()
+    log.push_markdown("${AGENT}main", "Checking")
+    log.preview_activity(ToolRow { tool: "List agents", label: "List agents" }, "List agents")
+    let live = log.render(40, 10)
+    assert live.contains("… Tool · List agents") && live.split("$FRAME▎").len() == 2
+    assert !log.detail_at(2) && log.detail_at(3)
+    log.toggle_tools()
+    assert log.render(40, 10) == live
+    log.push_activity(ToolRow { tool: "List agents", label: "List agents" }, "List agents", "one")
+    let done = log.render(40, 10)
+    assert done.contains("✓ Tool · List agents") && done.split("$FRAME▎").len() == 3 && done.ends_with("one$RESET")
+}

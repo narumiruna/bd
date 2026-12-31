@@ -44,26 +44,26 @@ Local builds report `bd dev`. Running `bd update` on a local build replaces it w
 
 You can run up to nine agents in one `bd` terminal. They share the project, saved logins, startup defaults and skill catalog. A new teammate starts with the creating tab's model, thinking level and model list. Each tab can then change these independently. Agents see changes to the same files, but they do not inherit each other's conversations.
 
-- **Writers:** Main and agents you add with `/agent new` have the same tools. They can edit files, run Bash, use CodeMode and call enabled MCP tools. Give writers separate files to avoid conflicting edits.
+- **Writers:** `main` and agents you add with `/agent new` have the same tools. They can edit files, run Bash, use CodeMode and call enabled MCP tools. Give writers separate files to avoid conflicting edits.
 - **Read-only agents:** Agents created by the `agent_spawn` tool can only read files, list agents and send messages.
 
-After signing in, you can ask Main directly: `Start three agents named agent1, agent2 and agent3. Ask each to send you a greeting and show me their replies.` Main can start all three without switching your tab.
+After signing in, you can ask `main` directly: `Start three agents named agent1, agent2 and agent3. Ask each to send you a greeting and show me their replies.` `main` can start all three without switching your tab.
 
 | Command | Result |
 | --- | --- |
-| `/agent` | List agents, IDs, permissions, status and commands. |
+| `/agent` | List agent IDs, names, permissions and status. When only `main` is open, the hint shows `/agent new [name]`. With teammates, click `▸ /agent commands` or press **Ctrl+O** to show the full command list. Repeating the command does not duplicate an unchanged list. |
 | `/agent new` | Open a tab with an unused, random lowercase name. |
-| `/agent new Bob` | Open a tab named Bob. The new agent has Main's tools, even if you run the command from a read-only tab. |
-| `/agent rename Bob` | Rename the selected agent without changing its ID or conversation. You cannot rename Main. |
+| `/agent new Bob` | Open a tab named Bob. The new agent has the same tools as `main`, even if you run the command from a read-only tab. |
+| `/agent rename Bob` | Rename the selected agent without changing its ID or conversation. You cannot rename `main`. |
 | `/agent use Bob` | Switch to Bob. You can also click a tab or press **Alt+1–9**. |
 | `/agent stop Bob` | Stop Bob's work without switching tabs. Keep the conversation and retrieve queued user input as drafts. |
-| `/agent close Bob` | Close Bob's tab. Omit the name to close the selected tab and return to Main. Finish or stop work and resolve drafts first. Main stays open. |
+| `/agent close Bob` | Close Bob's tab. Omit the name to close the selected tab and return to `main`. Finish or stop work and resolve drafts first. `main` stays open. |
 
 After `use`, `stop` or `close`, type a space and part of a name. Use **↑/↓** to select a match and **Tab** to complete it. **Enter** runs the command as typed. The older `/agent list`, `/agent add [name]` and `/agent switch <name>` forms still work.
 
-For example, enter `/agent new Bob`, then `@Main Read the parser and ask Bob to check edge cases. Compare his reply with your findings.` Opening the tab does not send a model request. You can keep typing in Bob's tab while Main works. Main and Bob can exchange messages directly.
+For example, enter `/agent new Bob`, then `@main Read the parser and ask Bob to check edge cases. Compare his reply with your findings.` Opening the tab does not send a model request. You can keep typing in Bob's tab while `main` works. `main` and Bob can exchange messages directly.
 
-The purple underline marks the selected tab. The top right shows its status. Switching preserves each draft, cursor, input history and scroll position. Background replies do not change the selection. The tab row disappears when only Main remains. Use `/new` to start a fresh conversation in the selected tab, not to add an agent.
+The selected tab has a red background behind both the status icon and the name. The top right shows its status. Switching preserves each draft, cursor, input history and scroll position. Background replies do not change the selection. The tab row disappears when only `main` remains. Use `/new` to start a fresh conversation in the selected tab, not to add an agent.
 
 **Tab symbols.** Each tab shows the state of its current or most recent turn.
 
@@ -71,12 +71,12 @@ The purple underline marks the selected tab. The top right shows its status. Swi
 | --- | --- | --- |
 | ○ | Idle | The agent is ready for work. |
 | ● | Working | The agent has work in progress. |
-| ✓ | Answered here | The answer is in this tab. For a teammate, Main has not received a message from this turn. |
-| ↙ | Delivered to Main | Main received a message the teammate sent with `agent_send` this turn. This does not forward the final answer. |
+| ✓ | Answered here | The answer is in this tab. For a teammate, `main` has not received a message from this turn. |
+| ↙ | Delivered to `main` | `main` received a message the teammate sent with `agent_send` this turn. This does not forward the final answer. |
 | ■ | Stopped | The agent waits for a new user prompt. |
 | ! | Failed | The task ended with an error. |
 
-Delivery means `bd` has started a model request for Main that includes the message. It does not guarantee a reply. If a teammate sends several messages in one turn, the first delivery counts. The tab shows `●` while the sender works and `↙` when it finishes normally. A queued message or a late delivery from an earlier turn does not change the current turn’s status.
+Delivery means `bd` has started a model request for `main` that includes the message. It does not guarantee a reply. If a teammate sends several messages in one turn, the first delivery counts. The tab shows `●` while the sender works and `↙` when it finishes normally. A queued message or a late delivery from an earlier turn does not change the current turn’s status.
 
 Use unique names of up to 24 display columns and 64 UTF-8 bytes. Letters, digits, `-` and `_` are allowed. Names are case-insensitive; `all` is reserved.
 
@@ -90,13 +90,13 @@ Use unique names of up to 24 display columns and 64 UTF-8 bytes. Letters, digits
 | `agent_spawn(name, message)` | Writers | Open a read-only teammate in the background and send its first message. Example result: `{"agent_id":2,"name":"Bob","message_id":1,"status":"queued"}`. |
 | `agent_send(to, message)` | All agents | Send the same message to one or more agents. To reply, use the incoming `sender_id`, not the message `id`. |
 | `agent_cancel(to)` | Writers | Stop current work but keep the tabs, conversations and drafts. Idle agents are unchanged. A new message can start work again. |
-| `agent_close(to)` | Writers | Close teammates with no active work, open menus or drafts. Cancel active work first. If the selected tab closes, focus returns to Main. |
+| `agent_close(to)` | Writers | Close teammates with no active work, open menus or drafts. Cancel active work first. If the selected tab closes, focus returns to `main`. |
 
 Tools use numeric agent IDs, not names. Set `to` to an array of one to eight distinct IDs, such as `[2]` or `[2, 4]`. If any ID is unknown, repeated or belongs to the caller, the entire call fails. Sending to a stopped agent or closing a busy agent also fails for the whole group.
 
-`agent_cancel` and `agent_close` cannot target Main (ID `1`). IDs belong to the current `bd` run, not to a saved session or a tab position. They survive `/new` and `/reload`. Reopening a name after closing it gives the new agent a new ID. After restarting `bd`, call `agent_list()` again.
+`agent_cancel` and `agent_close` cannot target `main` (ID `1`). IDs belong to the current `bd` run, not to a saved session or a tab position. They survive `/new` and `/reload`. Reopening a name after closing it gives the new agent a new ID. After restarting `bd`, call `agent_list()` again.
 
-Each message must contain non-whitespace text and fit in 8,192 UTF-8 bytes. A queue confirmation means bd added the message to the recipient’s steering queue. It does not mean the recipient has read the message or finished the work. Look for `↗ Bob` when sending and `↙ Main` when receiving. A normal final answer stays in its own tab. Agents use `agent_send` for both requests and replies.
+Each message must contain non-whitespace text and fit in 8,192 UTF-8 bytes. A queue confirmation means bd added the message to the recipient’s steering queue. It does not mean the recipient has read the message or finished the work. Look for `↗ Bob` when sending and `◆ Agent ↙ main` when receiving. The collapsed view shows the first sentence or line of each incoming message. Click the preview or press **Ctrl+O** to read the rest. The recipient gets the full message. A normal final answer stays in its own tab. Agents use `agent_send` for both requests and replies.
 
 Changing providers or login identities in a tab with history stops automatic wake-ups. Restoring a conversation with history also pauses these wake-ups, even when the saved model matches the startup default. Send a prompt to that tab to allow agent messages again. If any addressed tab has no active login, bd rejects the whole delivery.
 
@@ -291,7 +291,7 @@ bd uses the last reported model when recognized, the requested model only if the
 | PgUp / PgDn or mouse wheel | Navigate the open picker or suggestions; otherwise scroll the conversation. |
 | Ctrl+C | Clear the current chat input without stopping or exiting. After clearing a recalled message, ↓ still returns to your unfinished draft. In sign-in or a picker, cancel. Cancelling a sign-in or a llama.cpp request does not stop the conversation or discard queued teammate messages. |
 | Esc | Close suggestions or a picker first. In chat, stop the current task and retrieve pending inputs. Completed actions are not undone. |
-| Ctrl+O | Toggle all tool details, including commands in the active group and previous text results. |
+| Ctrl+O | Expand or collapse tool calls and results, received agent messages and the `/agent` command list in the selected tab. |
 | Ctrl+D | Delete the character under the cursor. Exit only at an empty, idle chat prompt with no pending drafts or shell output. Terminal disconnection still interrupts work. |
 
 **Moving from earlier versions:** use Esc instead of Ctrl+C to stop work and Ctrl+D or `/exit` to quit. Enter must send CR or a distinct Enter sequence. A CRLF pair submits once. A terminal that sends only LF for Enter cannot distinguish it from Ctrl+J; configure it to send CR or bind `submit` to a spare key. Shift+Enter also requires a distinct terminal sequence. On WSL the hints prefer Ctrl+Q, Alt+Q and Alt+Z. Ctrl+Q only acts as Alt+Enter in chat. If a shortcut does not reach bd, check the host terminal's keybindings.
@@ -373,15 +373,19 @@ In `/settings`, select **LaTeX** → **On** or **Off**, or **Mermaid** → **Str
 
 In terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), such as Rex, you can check `bd` from another tab. `bd` automatically sends OSC 7501 when its status changes. It stays `working` while any agent is running, including retries, tools, steering and queued follow-ups. When the team is idle, the selected tab determines the status. MCP sign-in reports `working` during server requests. Waiting for sign-in input, including an MCP redirect URL, is `blocked` with `kind=auth`. Completion reports `done`, failure that stops the task reports `error`, and cancellation returns to `idle`. A manual `/compact` reports its own result unless you start other work. Background auto compaction does not replace the task status. Reports contain only `app=bd`, the state and, when blocked, the kind. They never include prompts, commands or credentials. Terminals without support should ignore them.
 
-The progress row above the input (the header in compact windows or when scrolling) counts whole seconds from the start of the current turn, including model requests, tools, waits and steering. A queued follow-up starts a new clock. Completion, cancellation and errors clear it. A moving pulse indicates activity, not a completion percentage. It shrinks to a spinner when space is limited. Set `BD_REDUCED_MOTION=1` to use a static marker without hiding elapsed time. On narrow screens the phase takes priority over the timer.
+The progress row above the input (the header in compact windows or when scrolling) counts whole seconds from the start of the current turn, including model requests, tools, waits and steering. When several tools run together, a separate line shows the tool count and the shortcut for details if space permits. A queued follow-up starts a new clock. Completion, cancellation and errors clear it. A moving pulse indicates activity, not a completion percentage. It shrinks to a spinner when space is limited. Set `BD_REDUCED_MOTION=1` to use a static marker without hiding elapsed time. On narrow screens the phase takes priority over the timer.
 
-`BD_DENSITY=compact` keeps the single-line input style and hides the context meter. `BD_DENSITY=detailed` starts with tool results expanded. By default, bd uses a framed input when there is room. `BD_THEME=mint` switches the header and frame accent to mint. `BD_FILE_LINKS=1` enables OSC 8 file links for successful native file operations with visible relative paths in supported terminals. These link to the machine running bd, so leave this off for remote sessions.
+`BD_DENSITY=compact` keeps the single-line input style and hides the context meter. `BD_DENSITY=detailed` starts with tool results, incoming agent messages and the `/agent` command list expanded. By default, bd uses a framed input when there is room. `BD_THEME=mint` switches the header and frame accent to mint. `BD_FILE_LINKS=1` enables OSC 8 file links for successful native file operations with visible relative paths in supported terminals. These link to the machine running bd, so leave this off for remote sessions.
 
 Edit summaries count removed and added lines in the replacement fragments, not the project's Git diff. Ctrl+O shows up to 12 changed lines per edit, clipped to 160 columns each. The completion count covers distinct successful native Edit and Write paths, not changes made through Bash.
 
-`BD_THEME=auto` (default) uses the background index in `COLORFGBG` at startup, falling back to dark if unavailable. If your terminal does not advertise its background, start with `BD_THEME=light bd` or `BD_THEME=dark bd`. This changes bd's palette, not the terminal background. Run `uv run --no-project scripts/bd-contrast.py` to check text contrast on both reference themes.
+`BD_THEME=auto` (default) uses the background index in `COLORFGBG` at startup, falling back to dark if unavailable. If your terminal does not advertise its background, start with `BD_THEME=light bd` or `BD_THEME=dark bd`. The dark theme uses the Blood website’s red accents on a near-black background inside `bd`. This does not change your terminal settings. Run `uv run --no-project scripts/bd-contrast.py` to check text contrast on both reference themes.
 
-In the transcript, `…` marks the current operation. Compact rows align tool names and targets. A failed operation starts with `!` and highlights the reason when there is room. Two or more consecutive successful inspections fold into one `✓` row. Counts are calls, not unique files: native Read and simple Bash `cat`, `rg`/`grep` and `ls` qualify. A single call stays on its own row. Messages, turn boundaries, writes, edits, other Bash commands, warnings, failures, skips and interruptions split groups. Ctrl+O shows the original commands and results with terminal controls made visible. It does not rerun tools or change the draft or model history.
+`◆ Agent` and the agent name mark a new reply. Restored replies show `◆ Agent` without a name because the journal does not store the original author. A red line runs down the left of each tool call and its output, including wrapped lines. When there is room, a heading such as `✓ Tool · Bash` appears above the command. `…` marks a running operation. `!` marks a failure or warning.
+
+The collapsed view shows command names for completed Bash calls, for example `git status ; gh pr view 37`. If `bd` cannot summarize a command, it shows `…`. Two or more consecutive successful inspections fold into one group. Counts are calls, not unique files: native Read and simple Bash `cat`, `rg`/`grep` and `ls` qualify. Messages, turn boundaries, writes, edits, other Bash commands, warnings, failures, skips and interruptions split groups.
+
+Press **Ctrl+O** or click a tool block to expand or collapse details in the selected tab. This also toggles received agent messages and the `/agent` command list. The expanded view shows the original commands and text results with terminal controls made visible. It does not rerun tools or change the draft or model history.
 
 Slash commands are not sent as chat prompts. Skills send messages, `/compact` can request a model summary, and account sign-in and `/llama` can make network requests. If another `bd` is updating `~/.bd/`, retry after it finishes. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing.
 
@@ -462,7 +466,7 @@ To change the key, choose **/settings → Codex Voice Shortcut → Set new short
 
 ## MCP servers
 
-Use the Model Context Protocol (MCP) to give [writers](#work-with-multiple-agents) tools from other programs or HTTP services. Manage the servers from Main. No servers are configured by default. Start `bd --no-mcp` to skip all MCP settings and connections, including on `/reload`. This does not disable the built-in tools.
+Use the Model Context Protocol (MCP) to give [writers](#work-with-multiple-agents) tools from other programs or HTTP services. Manage the servers from `main`. No servers are configured by default. Start `bd --no-mcp` to skip all MCP settings and connections, including on `/reload`. This does not disable the built-in tools.
 
 **Only add servers you trust.** A local server runs with your permissions, not in the CodeMode sandbox. A remote server receives the requests sent to it. Enabled servers can start before the first prompt, even if all tools are hidden. MCP actions do not ask for confirmation. The Bash approval setting is not an MCP policy.
 
@@ -480,7 +484,7 @@ Use `--env KEY=VALUE` for a local server and `--header KEY=VALUE` for HTTP. Repe
 
 - `add` and `bd mcp remove docs` edit only `~/.bd/mcp.json`. They do not start a server. Remove an existing entry before adding it again.
 - `bd mcp list` starts enabled servers and lists tools without calling them. It waits up to 10 seconds per server, 60 seconds in total, including graceful shutdown. The configured idle timeout applies separately to each request. An invalid entry or a failed connection returns status 1. `--json` reports `servers` (name, source, enabled, exposure, status, `tools`, `unsupported` and problem) and `warning`. `tools` counts non-hidden tools. `unsupported` counts how many of them `bd` cannot register. When this count is positive, `rejected` lists one `name` and `reason` per skipped tool. [Check skipped tools](#check-skipped-tools) before changing the exposure.
-- In an idle Main chat, use `/mcp` to see connection status, registered tools and the number of unsupported tools. In a narrow terminal, a long name shows the server's list number and the end of its name. Widen the terminal to see the full name. Select a server to change its default exposure, enable or disable it, reconnect, or manage HTTP sign-in. Press **Esc** to go back. Changes reload the configuration. Use `/reload` after external edits. An invalid reload keeps the previous settings, but changed files block calls under the old configuration.
+- In an idle `main` chat, use `/mcp` to see connection status, registered tools and the number of unsupported tools. In a narrow terminal, a long name shows the server's list number and the end of its name. Widen the terminal to see the full name. Select a server to change its default exposure, enable or disable it, reconnect, or manage HTTP sign-in. Press **Esc** to go back. Changes reload the configuration. Use `/reload` after external edits. An invalid reload keeps the previous settings, but changed files block calls under the old configuration.
 
 ### Configuration and trust
 
@@ -572,7 +576,7 @@ Each agent runs calls one at a time, apart from project tool groups. A tool erro
 
 ## CodeMode
 
-Main and agents you add with `/agent new` can call `codemode(language, code)` at startup and after `/reload`. This is a model tool, not a slash command. For example, ask Main:
+`main` and agents you add with `/agent new` can call `codemode(language, code)` at startup and after `/reload`. This is a model tool, not a slash command. For example, ask `main`:
 
 > Use CodeMode to read a filename from index.txt. Read that file and return only yes or no depending on whether it contains TODO.
 

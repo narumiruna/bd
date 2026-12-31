@@ -63,6 +63,7 @@ priv fn focus_agent(mut app: App, id: u64) {
     let i = peer_index(app, id) ?? return
     dismiss_completion(mut app)
     swap_chat(mut app, i)
+    app.transcript_row = 0
     app.chat.repeat_delete = false
     if app.chat.compact.percent == 0 { update_percent(mut app) }
 }
@@ -84,7 +85,7 @@ priv fn agent_name_error(app: App, name: str, current: u64 = 0) -> Option<str> {
 }
 
 priv fn rename_agent(mut app: App, name: str) {
-    if app.chat.id == MAIN_ID { return line(mut app, "  ! ", "Cannot rename Main.") }
+    if app.chat.id == MAIN_ID { return line(mut app, "  ! ", "Cannot rename $MAIN_NAME.") }
     if agent_name_error(app, name, app.chat.id) is .Some(reason) { return line(mut app, "  ! ", reason) }
     let previous = std.mem.replace(mut app.chat.name, name.clone())
     line(mut app, "  bd  ", "Renamed $previous to $name.")
@@ -110,7 +111,7 @@ priv fn add_agent(mut app: App, name: str) {
         .Err(reason) => return line(mut app, "  ! ", reason)
     }
     focus_agent(mut app, id)
-    line(mut app, "  bd  ", "$name · Same tools as Main · Alt+1–9 switch · @Main or @all to send")
+    line(mut app, "  bd  ", "$name · Same tools as $MAIN_NAME\n      Switch Alt+1–9 · Send @$MAIN_NAME or @all")
 }
 
 // Unlike the foreground indicator, agent controls also cover background summaries.
@@ -133,7 +134,7 @@ priv fn remove_peer(mut app: App, id: u64) needs { std.sys.Fs } {
 
 priv fn close_agent(mut app: App, target: Option<u64> = .None) needs { std.sys.Fs } {
     let id = target ?? app.chat.id
-    if id == MAIN_ID { return line(mut app, "  ! ", "Cannot close Main.") }
+    if id == MAIN_ID { return line(mut app, "  ! ", "Cannot close $MAIN_NAME.") }
     let chat = agent_by_id(app, id) ?? return
     let reason = close_blocker(chat)
     if !reason.is_empty() {
@@ -182,7 +183,7 @@ priv fn control_agents(mut app: App, call: ai.Call, lanes: [Lane]) -> ToolResult
         .Ok(ids) => move ids
         .Err(reason) => return message_error(reason)
     }
-    if ids.contains(MAIN_ID) { return message_error("Cannot cancel or close Main.") }
+    if ids.contains(MAIN_ID) { return message_error("Cannot cancel or close $MAIN_NAME.") }
     if call.name == "agent_close" {
         for id in ids {
             let peer = agent_by_id(app, id) ?? return message_error("Unknown agent ID $id.")
@@ -242,13 +243,24 @@ priv fn random_agent_name(app: App) -> Option<str> needs { std.sys.Random } {
     names.get_cloned(index)
 }
 
-priv const AGENT_USAGE: str = "/agent new [name] · /agent rename <name> · /agent use <name>\n/agent stop <name> · /agent close [name]"
+priv const AGENT_USAGE: str = "/agent new [name] · close [name]\n/agent use|rename|stop <name>"
 
 priv fn manage_agents(mut app: App, text: str) needs { std.sys.Fs, std.sys.Random } {
     let args = text[6..].trim()
     if args.is_empty() || args == "list" {
-        let list = agent_list(app)
-        line(mut app, "  bd  ", "$list\n$AGENT_USAGE\nAlt+1–9 or click a tab · @name or @all to send")
+        let rows = agent_list(app).replace("\n", "\n      ")
+        if app.peers.is_empty() {
+            rows.push("\n      /agent new [name]")
+            if !app.chat.transcript.last_is("  bd  ", rows) { line(mut app, "  bd  ", rows) }
+            return
+        }
+        rows.push("\n      Alt+1–9 or click · @name or @all")
+        let details = "      ▾ /agent commands\n      /agent new [name]\n      /agent rename <name>\n      /agent use <name>\n      /agent stop <name>\n      /agent close [name]"
+        if !app.chat.transcript.last_is("  bd  ", "$rows\n$details") {
+            let guide = tui.Disclosure { summary: .ToggleHint("      ▸ /agent commands"), details }
+            app.chat.transcript.push("  bd  ", rows, .Some(move guide))
+            restore_preview(mut app)
+        }
         return
     }
     let end = command_end(args)
@@ -261,7 +273,7 @@ priv fn manage_agents(mut app: App, text: str) needs { std.sys.Fs, std.sys.Rando
     }
     if action == "close" && name.is_empty() { return close_agent(mut app) }
     if name.is_empty() || !(action is "rename" | "use" | "switch" | "close" | "stop") {
-        return line(mut app, "  ! ", AGENT_USAGE)
+        return line(mut app, "  ! ", AGENT_USAGE.replace("\n", "\n    "))
     }
     if action == "rename" { return rename_agent(mut app, name) }
     let id = named_agent(app, name) ?? return line(mut app, "  ! ", "Unknown agent. Use /agent to list agents.")
