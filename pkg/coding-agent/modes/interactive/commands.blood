@@ -50,14 +50,17 @@ priv fn local_command(text: str) -> bool {
     (start.starts_with("/") && !start.starts_with(SKILL_PREFIX)) || shell_input(text)
 }
 
+priv fn command_access(name: str) -> CommandAccess {
+    for (command, access) in BUILTINS {
+        if command == name { return access }
+    }
+    .IdleTeam
+}
+
 priv fn blocked_command(app: App, text: str) -> bool {
     if literal_input(app) || !local_command(text) { return false }
     let input = std.text.trim_start_view(text)
-    let name = std.text.lower(input[..command_end(input)])
-    let policy = for (command, access) in BUILTINS {
-        if command == name { break access }
-    } else { CommandAccess.IdleTeam }
-    match policy {
+    match command_access(std.text.lower(input[..command_end(input)])) {
         .DuringTask(_) => modal_job(app.chat)
         .IdleChat => chat_busy(app.chat)
         .IdleTeam => chat_busy(app.chat) || peers_busy(app)
@@ -333,10 +336,12 @@ priv fn send_chat(mut app: App, follow: bool) needs { std.sys.Fs, std.sys.Random
     dismiss_completion(mut app)
     if app.chat.editing_follow.is_none() {
         let _ = app.chat.editor.take()
-        if app.chat.history_offset > 0 && (prompt == "/reload" || prompt == "/help" || prompt == "/mcp" || prompt == "/exit" ||
-            prompt == "/tree" || prompt == "/fork" || agent_command(prompt)) {
+        let recalled = app.chat.history_offset > 0 && prompt.starts_with("/")
+        let name = if recalled { std.text.lower(prompt[..command_end(prompt)]) } else { "" }
+        if recalled && (command_access(name) is .DuringTask(_) || name is "/reload" | "/exit" | "/tree" | "/fork") {
             app.chat.editor = std.mem.replace(mut app.chat.draft, tui.Editor.new())
             app.chat.history_offset = 0
+            if name is "/session" | "/tool" { complete(mut app) }
         } else { reset_recall(mut app) }
     }
     let before = app.chat.sent.len()

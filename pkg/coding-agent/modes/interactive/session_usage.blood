@@ -49,7 +49,7 @@ priv fn usage_label(name: str, row: UsageTotals) -> str {
     move text
 }
 
-priv fn session_tools(mut app: App) {
+priv fn session_tools(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
     let calls: Map<str, u64> = Map.new()
     for item in app.chat.session.history {
         if item is .Call(call) {
@@ -57,16 +57,29 @@ priv fn session_tools(mut app: App) {
             calls.insert(call.name.clone(), count + 1)
         }
     }
-    let groups: Vec<tui.ToolSource> = [tui.ToolSource { label: "Built-in" }]
-    let servers: Map<str, u64> = Map.new()
-    let offered = available_tools(app)
-    let direct: Set<str> = Set.new()
-    for tool in offered {
-        if tool.name.starts_with("mcp__") { let _ = direct.insert(tool.name.clone()) }
-        else { groups[0].names.push(tool.name.clone()) }
+    let groups = if app.chat.job is .Some(.Model { .. }) || app.chat.flight.is_some() || app.chat.session.pending_call(0).is_some() {
+        session_tool_groups(base_tools(app), app.chat.offered)
+    } else {
+        if app.chat.writer {
+            mcp_restrict(mut app)
+            refresh_image_access(mut app)
+        }
+        let (tools, offered) = available_declarations(app)
+        session_tool_groups(tools, offered)
     }
-    for entry in app.mcp.catalog.tools {
-        if !direct.contains(entry.name) { continue }
+    app.chat.transcript.push_session_tools(calls, groups)
+    restore_preview(mut app)
+}
+
+priv fn session_tool_groups(tools: [ai.Tool], offered: McpSnapshot) -> Vec<tui.ToolSource> {
+    let groups: Vec<tui.ToolSource> = [tui.ToolSource { label: "Built-in" }]
+    for tool in tools {
+        if !mcp_action(tool.name) { groups[0].names.push(tool.name.clone()) }
+    }
+    if offered.search { groups[0].names.push("tool_search") }
+    let servers: Map<str, u64> = Map.new()
+    for entry in offered.catalog.tools {
+        if !offered.direct.contains(entry.name) { continue }
         if !servers.contains(entry.server) {
             servers.insert(entry.server.clone(), groups.len())
             groups.push(tui.ToolSource { label: "MCP · ${entry.server}" })
@@ -74,8 +87,7 @@ priv fn session_tools(mut app: App) {
         let index = servers.get(entry.server) ?? continue
         groups[index].names.push(entry.tool.name.clone())
     }
-    app.chat.transcript.push_session_tools(calls, groups)
-    restore_preview(mut app)
+    move groups
 }
 
 priv fn session_info(mut app: App) {

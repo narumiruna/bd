@@ -128,6 +128,34 @@ test "every built-in command matches its Enter hint and lets the active task fin
     }
 }
 
+test "commands available during a task keep the draft and the active menu on failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        for (command, access) in BUILTINS {
+            let .DuringTask(screen) = access else { continue }
+            let app = sample_app()
+            app.dir = open_dir(home.path())?
+            app.mcp.settings.servers.push(registry_docs())
+            submit(mut app, "work", false)
+            on_key(mut app, .Text("draft"))
+            on_key(mut app, .Left)
+            on_key(mut app, .Up)
+            on_key(mut app, .Interrupt)
+            on_key(mut app, .Text(if command == "/mcp" { " /MCP " } else { command.clone() }))
+            on_key(mut app, .Enter)
+            assert app.chat.screen == screen && app.chat.editor.text == "draft" && app.chat.editor.position() == 4
+            receive(mut app, request_error(.Http { status: 403 }))
+            assert app.chat.screen == screen
+            if screen is .Mcp {
+                on_key(mut app, .Enter)
+                assert app.mcp_menu.page is .Actions && app.chat.editor.text == "draft"
+            }
+            assert app.chat.sent == ["work"] && !app.chat.session.busy()
+        }
+    }
+}
+
 test "session information and help leave the active task and its follow-up intact" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
@@ -143,6 +171,24 @@ test "session information and help leave the active task and its follow-up intac
         on_key(mut app, .Escape)
         assert app.chat.screen is .Chat && program_status(app) == .Working
         assert app.chat.sent == ["work", "later"] && app.chat.session.queued() == 1
+    }
+}
+
+test "usage reports restore the parked draft and undo state during a task" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
+        for command in ["/tool", " /SESSION "] {
+            let app = sample_app()
+            submit(mut app, "work", false)
+            on_key(mut app, .Text("/mod"))
+            on_key(mut app, .Escape)
+            on_key(mut app, .Up)
+            on_key(mut app, .Interrupt)
+            on_key(mut app, .Text(command.clone()))
+            on_key(mut app, .Enter)
+            assert app.chat.editor.text == "/mod" && app.chat.suggestions.labels == ["/model"]
+            on_key(mut app, .Undo)
+            assert app.chat.editor.text.is_empty() && app.chat.session.busy() && app.chat.sent == ["work"]
+        }
     }
 }
 

@@ -69,6 +69,38 @@ test "/mcp allows tool inspection but not changes while main or a teammate works
     }
 }
 
+test "/mcp stays read-only until manual compaction finishes in every tab" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
+        for peer in [false, true] {
+            let app = sample_app()
+            app.mcp.settings.servers.push(registry_docs())
+            if peer { add_agent(mut app, "Bob") }
+            app.chat.foreground = .Compacting
+            if peer { focus_agent(mut app, MAIN_ID) }
+            submit(mut app, "/mcp", false)
+            on_key(mut app, .Enter)
+            assert app.menu.labels == ["Registered tools"] && frame(mut app, 80, 16).contains("Read-only")
+            if peer { app.peers[0].foreground = .Done } else { app.chat.foreground = .Done }
+            assert frame(mut app, 80, 16).contains("Disable server")
+        }
+    }
+}
+
+test "/mcp stays read-only while a background summary outlives a task" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = at_capacity(260000)
+        schedule(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        on_key(mut app, .Escape)
+        assert !choice_blocked(app.chat) && app.chat.compact.active.is_some()
+        app.mcp.settings.servers.push(registry_docs())
+        mcp_test_actions(mut app)
+        assert app.menu.labels == ["Registered tools"]
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        assert frame(mut app, 80, 16).contains("Disable server")
+    }
+}
+
 test "/mcp keeps similar server names distinct in narrow lists and action pages after resize" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()

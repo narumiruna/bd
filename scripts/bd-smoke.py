@@ -5609,8 +5609,13 @@ def mcp_manage(t):
     path.write_text("{")
     t.send("/reload\r")
     t.chat_frame("Cannot reload MCP settings", "Settings unchanged")
+    t.send("/tool\r")
+    report = t.chat_frame("Session Tools", "Available now")
+    available = report.split("Available now", 1)[1]
+    assert "MCP ·" not in available and "tool_search" not in available
     t.send("Try old connection\r")
     request, tools = mcp_request(t)
+    assert f"Available now  {len(tools)}" in report and all(name in available for name in tools)
     assert MCP_ARCHIVE not in tools and "mcp__archive" not in json.dumps(request["input"][0])
     _, outputs = mcp_exchange(t, call(MCP_ARCHIVE, "revoked", query="no"))
     assert outputs[0].startswith("Error:") and mcp_calls(t) == [("docs", "get_index", {})]
