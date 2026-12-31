@@ -1,3 +1,29 @@
+## 0.0.12
+
+### Patch Changes
+
+- bd previews the first sentence of incoming agent messages and shows command names for completed Bash calls. Parallel tools show a separate details hint above progress. Press Ctrl+O or click a preview to see the full text.
+
+- bd now uses Blood colors to highlight the selected tab’s icon and name. New replies show the agent name, and a red line marks tool calls and results, including wrapped output.
+
+- Use slice, string addition, JSON.parse and JSON.stringify in bundled Blood Script. Set a first-line output budget or timeout with // @options:. Script errors now identify unsupported syntax or failed tools and suggest corrections.
+
+- Blood Script now returns structured values, text, images and console output. Use explicit return, text or image instead of relying on a trailing expression. Replies include status and elapsed time. Use same-chat read references for long output. New mixed image results need this or a newer bd reader; the legacy exporter refuses lossy conversion.
+
+- Let bd Blood Script process large tool replies, retain them across calls and run more than 32 calls without standalone worker snapshot limits.
+
+- Use Promise.all in bd Blood Script to run up to four independent tools at once. Runs no longer end automatically after 120 seconds. Press Esc to interrupt; per-tool limits still apply. Await dependent calls explicitly, including Bash commands.
+
+- Save and retrieve JSON values with store and load in bundled Blood Script. Successful changes follow the saved conversation branch. Values are plaintext. For an older bd, export to a new home with scripts/bd-export-legacy.py; the copy loses script state and cannot represent mixed image results.
+
+- In bd, enable Codex Imagegen in /settings to let a writable agent generate or edit project images with your Codex login. You review each request before upload.
+
+- In bd, press F8 to dictate into the draft with FFmpeg and your Codex login. Change or restore the shortcut in /settings. If prompted, move the cursor or edit before sending to prevent a held Enter from submitting your draft.
+
+- bd now displays the default agent as `main`. Consecutive `/agent` commands show an unchanged list only once. When `main` is the only tab, the hint shows just `/agent new [name]`. With teammates, click `▸ /agent commands` or press Ctrl+O to show the full command list.
+
+- In bd Blood Script, use `return await api("firecrawl")` to list a full namespace in one request. Search and inspect declarations, call registered tools with `tools.<name>`, or use `Tools.list_tools` to get all entries and their full descriptions without paging. If a server connects during a script and its catalog changes, bd rejects stale calls instead of redirecting them to another server.
+
 ## 0.0.11
 
 ### Patch Changes
