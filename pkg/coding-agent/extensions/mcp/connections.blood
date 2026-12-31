@@ -186,12 +186,13 @@ priv fn mcp_matches(report: McpReport, entry: McpEntry) -> bool {
 }
 
 priv fn mcp_send(link: McpLink, mut live: McpLive, entry: McpEntry, arguments: str,
-    dir: str, path: str, deadline: u64) -> mcp_client.CallResult
+    dir: str, path: str, deadline: u64, allowed: () -> bool) -> mcp_client.CallResult
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     mcp_refresh_tools(link, mut live, dir, path, deadline) catch {
         e => { mcp_link_failed(link, mut live, e, deadline); fail e }
     }
     if !link.report.with(|mut report| mcp_matches(report, entry)) { fail .InvalidConfig }
+    if !allowed() { fail .Cancelled }
     let .Some(client) = live.client.take() else { fail .Unavailable }
     let response = try client.call_checked(entry.tool.name, arguments, deadline) { end =>
         try mcp_exchange_guard(link, dir, path, live.auth, end)
@@ -203,11 +204,16 @@ priv fn mcp_send(link: McpLink, mut live: McpLive, entry: McpEntry, arguments: s
 
 priv fn mcp_invoke(link: McpLink, entry: McpEntry, arguments: str, dir: str, path: str, deadline: u64)
     -> mcp_client.CallResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    mcp_invoke_checked(link, entry, arguments, dir, path, deadline) { true }?
+}
+
+priv fn mcp_invoke_checked(link: McpLink, entry: McpEntry, arguments: str, dir: str, path: str, deadline: u64, allowed: () -> bool)
+    -> mcp_client.CallResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     loop {
         if std.tasks.scope_cancelled() { fail .Cancelled }
         if std.sys.Clock.now() >= deadline { fail .Timeout }
         let result = link.live.try_with { mut live =>
-            try mcp_send(link, mut live, entry, arguments, dir, path, deadline)
+            try mcp_send(link, mut live, entry, arguments, dir, path, deadline, allowed)
         }
         if move result is .Some(reply) { return reply? }
         std.tasks.fiber_sleep(5_000_000)

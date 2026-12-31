@@ -1,0 +1,116 @@
+namespace coding_agent
+
+priv struct ScriptSchedule {
+    run: u64
+    active: Map<u64, ScriptRoute> = Map.new()
+    actions: Vec<str> = []
+}
+
+priv fn ScriptSchedule.settle(mut schedule: ScriptSchedule, move completion: ScriptCompletion)
+    -> Result<codemode.host.Settlement, str> {
+    if completion.run != schedule.run || schedule.active.remove(completion.id).is_none() {
+        return .Err("invalid script completion")
+    }
+    schedule.actions.append_move(move completion.actions)
+    match move completion.reply {
+        .Ok(reply) => .Ok(codemode.host.Settlement { run: schedule.run, id: completion.id, reply })
+        .Err(reason) => .Err(move reason)
+    }
+}
+
+priv fn script_completion(completed: std.sync.Channel<ScriptCompletion>, deadline: u64)
+    -> Result<ScriptCompletion, str> needs { std.sys.Clock } {
+    if deadline == std.u64.MAX {
+        let done = completed.recv() ?? return .Err("interrupted")
+        return .Ok(move done)
+    }
+    let now = std.sys.Clock.now()
+    if now >= deadline { return .Err("timed out") }
+    let received = completed.recv_timeout(deadline - now)
+    match move received {
+        .Ok(done) => .Ok(move done)
+        .Err(reason) => .Err(if reason is .Closed { "interrupted" } else { "timed out" })
+    }
+}
+
+priv fn script_owner(mut vm: codemode.host.LiveScript, mut output: codemode.host.ScriptOutput,
+    mut schedule: ScriptSchedule, move calls: Vec<codemode.host.Call>, jobs: std.sync.Channel<codemode.host.Call>,
+    completed: std.sync.Channel<ScriptCompletion>, approval: Approval, deadline: u64, project: std.os.Fd,
+    dir: str, snapshot: McpSnapshot, links: [McpLink]) -> codemode.host.Outcome
+    needs { codemode.host.ScriptEngine, std.sys.Fs, std.sys.Clock } {
+    let pending: Vec<codemode.host.Call> = []
+    loop (incoming: Vec<codemode.host.Call> = move calls) {
+        if std.tasks.scope_cancelled() { return .Aborted("interrupted") }
+        if std.sys.Clock.now() >= deadline { return .Aborted("timed out") }
+        pending.append_move(move incoming)
+        let routes = script_cohort(schedule.active.values_view(), pending, approval, project, dir, snapshot, links)
+        for route in move routes {
+            if std.tasks.scope_cancelled() { return .Aborted("interrupted") }
+            if std.sys.Clock.now() >= deadline { return .Aborted("timed out") }
+            let call = pending.try_remove(0) ?? return .Aborted("invalid script cohort")
+            schedule.active.insert(call.id, move route)
+            if jobs.try_send(move call).is_err() { return .Aborted("script worker unavailable") }
+        }
+        if schedule.active.is_empty() { return .Aborted("never_resolving_promise") }
+        let completion = match script_completion(completed, deadline) {
+            .Ok(done) => move done
+            .Err(reason) => return .Aborted(move reason)
+        }
+        let settled = match schedule.settle(move completion) {
+            .Ok(value) => move value
+            .Err(reason) => return .Aborted(move reason)
+        }
+        match codemode.host.script_next(mut vm, mut output, .Some(move settled)) {
+            .Waiting { run, calls: more } => {
+                if run != schedule.run { return .Aborted("invalid script run") }
+                continue(move more)
+            }
+            .Finished(result) => return move result
+        }
+    }
+}
+
+priv fn script_parallel(source: codemode.host.Source, mut output: codemode.host.ScriptOutput, mut run: GuestRun,
+    project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>, path: str, snapshot: McpSnapshot, links: [McpLink], initial: str = "")
+    -> codemode.host.Outcome needs { codemode.host.ScriptEngine, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = run.deadline
+    let vm = match codemode.host.open_script(source, deadline, initial) {
+        .Ok(opened) => move opened
+        .Err(result) => { output = codemode.host.ScriptOutput {}; return move result }
+    }
+    defer codemode.host.close_script(move vm)
+    let (id, calls) = match codemode.host.script_next(mut vm, mut output, .None) {
+        .Waiting { run: number, calls: first } => (number, move first)
+        .Finished(result) => return move result
+    }
+    let approval = run.approval
+    let files = run.files.clone()
+    let gate = std.sync.Mutex.new(ScriptGate { failed: run.failed, outer: run.outer.clone() })
+    let jobs = std.sync.Channel.new<codemode.host.Call>(GROUP_LIMIT)
+    let completed = std.sync.Channel.new<ScriptCompletion>(GROUP_LIMIT)
+    let schedule = ScriptSchedule { run: id }
+    let outcome: codemode.host.Outcome = .Unavailable
+    scope {
+        let workers = fork {
+            std.tasks.for_n_unordered(GROUP_LIMIT, GROUP_LIMIT) { _ =>
+                while (try jobs.recv()) is .Ok(call) {
+                    if std.tasks.scope_cancelled() || (gate.with { mut state => state.closing }) { break }
+                    let done = script_dispatch(id, call, approval, deadline, files, project, dir, events, path, snapshot, links, gate)
+                    let _ = completed.try_send(move done)
+                }
+            }
+        }
+        outcome = script_owner(mut vm, mut output, mut schedule, move calls, jobs, completed, approval, deadline,
+            project, dir, snapshot, links)
+        gate.with { mut state => state.closing = true }
+        std.sync.Channel.close(jobs)
+        while jobs.try_recv() is .Ok(_) {}
+        workers.cancel()
+    }
+    std.sync.Channel.release(move jobs)
+    for done in move std.sync.Channel.into_vec(move completed) { let _ = schedule.settle(move done) }
+    let closed = std.sync.Mutex.into_inner(move gate)
+    run.failed = run.failed || closed.failed
+    run.actions.append_move(move schedule.actions)
+    move outcome
+}

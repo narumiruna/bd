@@ -1,6 +1,18 @@
 namespace coding_agent
 
+@derive(Eq)
+priv struct ScriptPosition {
+    chat: u64
+    journal: str
+    at: u64
+    call: str
+    serial: u64
+}
+
 priv struct Batch {
+    script: Option<ScriptPosition> = .None
+    initial: str = ""
+    files: ScriptFiles = ScriptFiles {}
     jobs: Vec<Job>
     grants: Vec<Option<Skill>>
     read_only: bool
@@ -52,14 +64,14 @@ priv fn run_lane(lane: Lane, project: std.os.Fd, dir: str, config_path: str, gat
             let worker = fork {
                 if batch.jobs[0] is .Tool { call, approval } && (call.name == "codemode" || mcp_action(call.name)) {
                     let start = std.sys.Clock.now()
-                    let result = if call.name == "codemode" {
-                        run_codemode(call, approval, project, dir, lane.events, config_path, if batch.read_only { .None } else { batch.codemode }, batch.offered, links)
+                    let (result, delta) = if call.name == "codemode" {
+                        run_codemode(call, approval, project, dir, lane.events, config_path, if batch.read_only { .None } else { batch.codemode }, batch.offered, links, batch.files, batch.initial)
                     } else {
-                        mcp_dispatch(batch.offered, links, call, !batch.read_only, false, dir, config_path, start + 120_000_000_000)
+                        (mcp_dispatch(batch.offered, links, call, !batch.read_only, false, dir, config_path, start + 120_000_000_000), "")
                     }
                     let duration_ms = (std.sys.Clock.now() - start) / 1_000_000
-                    let _ = lane.replies.try_send(Finished { index: 0, reply: .Tool(move result), duration_ms })
-                } else { work_group(batch.jobs, project, dir, lane.pending, lane.replies, gate, batch.grants, batch.read_only) }
+                    let _ = lane.replies.try_send(Finished { index: 0, reply: .Tool(move result), duration_ms, script: batch.script.clone(), delta })
+                } else { work_group(batch.jobs, project, dir, lane.pending, lane.replies, gate, batch.grants, batch.read_only, batch.files) }
             }
             if lane.finish.recv() ?? false { worker.join_ok() } else { worker.cancel() }
         }

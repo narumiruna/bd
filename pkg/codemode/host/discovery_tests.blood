@@ -1,0 +1,78 @@
+namespace codemode.host
+
+test "blood-script packs api arguments in order and receives plain declaration text" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"let ns = "FireCrawl"
+return await api(ns, ["Docs.read", {namespace:ns}], {query:"雪",namespace:ns,limit:7})"#
+        let args = r#"{"arguments":["FireCrawl",["Docs.read",{"namespace":"FireCrawl"}],{"query":"雪","namespace":"FireCrawl","limit":7}]}"#
+        let text = "tools.Docs.read({})\n雪"
+        let result = script_fixture(code, [("api", args, script_ok(text))])
+        assert result is .Done(answer) && answer == text
+        assert script_fixture("return api()", [("api", r#"{"arguments":[]}"#, script_ok(""))]) is .Done("")
+    }
+}
+
+test "blood-script discovery data can be projected directly or explicitly awaited" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"let tools = ALL_TOOLS.map(t => t.name)
+let hits = searchTools("scrape", {namespace:"FireCrawl",limit:2})
+let ns = await describeNamespace("FireCrawl")
+let doc = describeTool(hits[0].name)
+return [tools.join(","),hits[0].description,ns.tools[0],doc].join("|")"#
+        let result = script_fixture(code, [
+            ("ALL_TOOLS", r#"{"arguments":[]}"#, script_ok(r#"[{"name":"read"},{"name":"scrape"}]"#))
+            ("searchTools", r#"{"arguments":["scrape",{"namespace":"FireCrawl","limit":2}]}"#, script_ok(r#"[{"name":"scrape","description":"sample"}]"#))
+            ("describeNamespace", r#"{"arguments":["FireCrawl"]}"#, script_ok(r#"{"name":"FireCrawl","tools":["scrape"]}"#))
+            ("describeTool", r#"{"arguments":["scrape"]}"#, script_ok(std.json.encode("full\ndocs")))
+        ])
+        assert result is .Done("read,scrape|sample|scrape|full\ndocs")
+        let looped = r#"for t in ALL_TOOLS { return t.name }; return "empty""#
+        let listing: Vec<(str, str, Reply)> = [("ALL_TOOLS", r#"{"arguments":[]}"#, script_ok(r#"[{"name":"read"}]"#))]
+        assert script_fixture(looped, listing) is .Done("read")
+    }
+}
+
+test "blood-script converts only missing descriptions to undefined" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"let missing = await describeTool("none")
+let ns = describeNamespace("none")
+if missing == undefined && ns == undefined && ns != null { return "missing" }
+return "bad""#
+        let result = script_fixture(code, [
+            ("describeTool", r#"{"arguments":["none"]}"#, script_ok("null"))
+            ("describeNamespace", r#"{"arguments":["none"]}"#, script_ok(" null "))
+        ])
+        assert result is .Done("missing")
+    }
+}
+
+test "blood-script sends one object to the spelled lower-case action and preserves legacy text" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"let page = await tools.mcp__Docs__GetPage({n:9007199254740993})
+let text = await tools.Docs.getPage({path:page.path})
+let local = await tools.read({path:text})
+return [local,await Tools.read({path:text})].join("|")"#
+        let result = script_fixture(code, [
+            ("tools.mcp__Docs__GetPage", r#"{"n":9007199254740993}"#, script_ok(r#"{"path":"intro"}"#))
+            ("tools.Docs.getPage", r#"{"path":"intro"}"#, script_ok(std.json.encode("local")))
+            ("tools.read", r#"{"path":"local"}"#, script_ok(std.json.encode("JSON string")))
+            ("read", r#"{"path":"local"}"#, script_ok("legacy"))
+        ])
+        assert result is .Done("JSON string|legacy")
+    }
+}
+
+test "blood-script does not rewrite discovery syntax inside strings or shadowed bindings" {
+    provide { std.sys.Host, ScriptEngine } {
+        let text = r#"tools.Docs.getPage({}) api("x") ALL_TOOLS searchTools("x") describeTool("x") describeNamespace("x")"#
+        let code = "let tools = [${std.json.encode(text)}]; let ALL_TOOLS = tools; fn api(x) { return x }; return api(ALL_TOOLS[0])"
+        assert script_fixture(code, []) is .Done(answer) && answer == text
+        let prefix = r#"await Tools.write({path:"f",content:"x"}); "#
+        for expr in ["tools.read([])", "tools.Docs.fetch(null)", "api(true)", "describeTool({})"] {
+            expect_script_error(script_fixture("$prefix$expr", []), "argument_type")
+        }
+        for expr in ["tools.read({},{})", "ALL_TOOLS()", "searchTools()", "describeNamespace()"] {
+            expect_script_error(script_fixture("$prefix$expr", []), "arity")
+        }
+    }
+}

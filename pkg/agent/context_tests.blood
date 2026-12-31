@@ -25,6 +25,26 @@ test "checkpoints cover raw indices, preserve pending calls and replace earlier 
     assert s.context()[1] is .Message(m) && m.content.contains("new") && !m.content.contains("Done")
 }
 
+test "ordered blocks finish one pending call and count only authoritative content in checkpoints" {
+    let s = Session.new("developer")
+    assert s.submit(std.text.repeat("goal", 100), false) == .Start
+    assert s.next() is .Model
+    s.reply(calls([call("one"), call("two")]))
+    let picture = ai.Image { format: .Png, data: [1, 2, 3] }
+    s.result_with_status("local projection", true, [.Text("abc"), .Image(picture.clone()), .Text("字"), .Image(picture)])
+    assert s.next() is .Tool(c) && c.call_id == "two"
+    assert s.history.len() == 5 && estimate(s.history[4..]) == 12 + 2048 * 2 + 3
+    assert !s.commit(0, 5, done())
+    s.result("plain")
+    assert s.next() is .Model && s.commit(0, 2, done())
+    let items = s.context()
+    assert items.len() == 6 && items[4] is .Output { call_id: "one", output: "local projection", is_error: true, blocks } &&
+        blocks.len() == 4 && blocks[0] is .Text("abc") && blocks[1] is .Image(_) &&
+        blocks[2] is .Text("字") && blocks[3] is .Image(_)
+    assert items[5] is .Output { call_id: "two", blocks, .. } && blocks.is_empty()
+    assert s.commit(1, 6, done()) && s.context().len() == 2 && s.history.len() == 6
+}
+
 test "invalid handoffs cannot advance a checkpoint" {
     let s = Session.new("developer")
     let _ = s.submit(std.text.repeat("x", 50000), false)

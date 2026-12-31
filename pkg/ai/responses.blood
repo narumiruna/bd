@@ -142,11 +142,15 @@ pub fn ImageFormat.mime(format: ImageFormat) -> str {
     }
 }
 
+priv fn response_image(image: Image) -> ContentPart {
+    .InputImage { image_url: image_url(image), detail: "auto" }
+}
+
 priv fn image_part(image: Image, mut image_budget: u64) -> ContentPart fails { Error } {
     if image.data.is_empty() { fail .InvalidImage }
     if image.data.len() > image_budget / 4 * 3 { fail .RequestTooLarge }
     image_budget -= (image.data.len() + 2) / 3 * 4
-    .InputImage { image_url: image_url(image), detail: "auto" }
+    response_image(image)
 }
 
 priv fn input_message(msg: Message, index: u64, mut image_budget: u64) -> Input fails { Error } {
@@ -179,6 +183,7 @@ priv fn fill_outputs(mut body: Body, input: [Item], start: u64, available: u64) 
     let i = input.len()
     while i > start {
         i -= 1
+        if input[i] is .Output { blocks, .. } && !blocks.is_empty() { continue }
         let index = body.input.len() - (input.len() - i)
         let .FunctionCallOutput { call_id, output } = body.input[index] else { continue }
         let budget = remaining + quote(output).len()
@@ -243,10 +248,11 @@ pub fn fits(model: Model, input: [Item], tools: [Tool], effort: Option<Effort>, 
 priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, effort: Option<Effort>, mode: ToolMode, move req: Request, stream: bool = false)
     -> (Request, Set<str>, bool) fails { Error } {
     for tool in tools { if !supports_tool(model, tool) { fail .InvalidResponse } }
-    let (previous, latest) = validate_history(model, input)?
+    let (previous, latest, has_blocks) = validate_history(model, input)?
+    let allow_trim = fit_history && !has_blocks
     let supported: Option<Effort> = if effort is .Some(level) && model.efforts.contains(level) { effort } else { .None }
     if !responses_api(model.api) {
-        let trimmed = prepare_chat(mut req, model, input, tools, supported, mode, fit_history, latest)?
+        let trimmed = prepare_chat(mut req, model, input, tools, supported, mode, allow_trim, latest)?
         return (move req, move previous, trimmed)
     }
     let body = Body { model: model.id.clone(), input: [], stream: stream || model.provider != .OpenAI }
@@ -271,7 +277,7 @@ priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, e
         let size = try reserve_inputs(mut body, mut req, input, start)
         if size is .Ok(used) && used <= LIMIT {
             let trimmed = fill_outputs(mut body, input, start, LIMIT - used)?
-            if trimmed && !fit_history { fail .RequestTooLarge }
+            if trimmed && !allow_trim { fail .RequestTooLarge }
             if !previous.is_empty() {
                 req.body = std.json.encode(body)
                 if curl_config(req).len() > LIMIT { fail .RequestTooLarge }
@@ -279,7 +285,7 @@ priv fn prepare(model: Model, input: [Item], tools: [Tool], fit_history: bool, e
             return (move req, move previous, trimmed || start != 0)
         }
         if size is .Err(e) && e != .RequestTooLarge { fail e }
-        if !fit_history || start != 0 || latest <= 1 { fail .RequestTooLarge }
+        if !allow_trim || start != 0 || latest <= 1 { fail .RequestTooLarge }
         if !(input[0] is .Message(msg) && msg.role == .Developer) { fail .RequestTooLarge }
         // Drop only complete earlier turns, never part of a tool exchange.
         start = latest
@@ -295,6 +301,13 @@ priv fn reserve_inputs(mut body: Body, mut req: Request, input: [Item], start: u
             .Message(msg) => input_message(msg, i, mut image_budget)?
             .Call(call) => .FunctionCall {
                 call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone()
+            }
+            .Output { call_id, blocks, .. } if !blocks.is_empty() => {
+                let size = block_size(blocks)?
+                if size > image_budget { fail .RequestTooLarge }
+                image_budget -= size
+                let parts = tool_parts(blocks, response_image) { text => .InputText { text: text.clone() } }
+                .FunctionCallOutput { call_id: call_id.clone(), output: std.json.encode(parts) }
             }
             .Output { call_id, output } => {
                 // A short result can be cheaper than the omission notice at the limit.

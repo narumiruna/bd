@@ -1,0 +1,168 @@
+namespace coding_agent
+
+priv fn api_books(n: u64) -> McpCatalog {
+    McpCatalog { tools: [api_fixture("books", "volume$i", "Search the archive. Details for $i.") for i in 0..n] }
+}
+
+test "api namespace declarations use a 6000 UTF-16 unit budget before summarizing and indexing" {
+    let books = api_books(2)
+    let args = [std.json.encode("books")]
+    for summary in [false, true] {
+        let suffix = if summary { ". ${std.text.repeat("z", 600)}" } else { ". End." }
+        books.tools[0].tool.description = "🍏${std.text.repeat("x", 2850)}$suffix"
+        books.tools[1].tool.description = "🍏${std.text.repeat("x", 2850)}$suffix"
+        let baseline = script_api(books, [], args) ?? ""
+        let used = script_units(baseline)
+        let padding = std.text.repeat("y", 6000 - used)
+        books.tools[0].tool.description = "$padding${books.tools[0].tool.description}"
+        let at = script_api(books, [], args) ?? ""
+        assert script_units(at) == 6000 && at.contains("tools.mcp__books__volume1(args:")
+        assert at.contains(" …") == summary
+        books.tools[1].tool.description = "x${books.tools[1].tool.description}"
+        let over = script_api(books, [], args) ?? ""
+        if summary { assert over.ends_with("\nvolume0, volume1") }
+        else { assert over.contains("tools.mcp__books__volume1(args:") && over.contains(" …") }
+    }
+}
+
+test "api chooses shorter first sentences when complete documentation does not fit" {
+    let books = api_books(2)
+    for i in 0..2 { books.tools[i].tool.description = "Page $i. ${std.text.repeat("x", 3000)}" }
+    let text = script_api(books, [], [r#"{"namespace":"books"}"#]) ?? ""
+    assert text.contains("// Page 0. …\ntools.mcp__books__volume0(")
+    assert text.contains("// Page 1. …\ntools.mcp__books__volume1(")
+    assert !text.contains("xxxx") && !text.contains("<name>")
+}
+
+test "api indexes every visible name on one line, with exact lookup and search guidance" {
+    for count in [41u64, 1024u64] {
+        let catalog = McpCatalog {}
+        let names: Vec<str> = []
+        for i in 0..count {
+            let name = if i == 0 { "firecrawl_scrape" } else { "firecrawl_task_$i" }
+            let body = if count == 41 { std.text.repeat("read archive ", 15) } else { "read archive" }
+            catalog.tools.push(api_fixture("firecrawl", name, body))
+            names.push(move name)
+        }
+        let text = script_api(catalog, [], [r#""firecrawl""#, r#"{"namespace":"mcp__firecrawl"}"#]) ?? ""
+        let lines = text.lines()
+        assert lines.len() == 3 && lines[0] == "// mcp__firecrawl"
+        assert lines[1].contains("$count tools, called as tools.mcp__firecrawl__<name>(args)")
+        assert lines[1].contains(r#"api("firecrawl_scrape", "firecrawl_task_1")"#)
+        assert lines[1].contains(r#"namespace: "mcp__firecrawl""#)
+        assert lines[2].split(", ") == names
+    }
+}
+
+test "api keeps search details after an index in the same request" {
+    let books = api_books(100)
+    let text = script_api(books, [], [r#""books""#, r#"{"query":"archive","namespace":"books","limit":1}"#]) ?? ""
+    assert text.contains("volume98, volume99\n\n// best matches for \"archive\" in books")
+    assert text.contains("tools.mcp__books__volume0(args:")
+    assert text.split("// mcp__books\n").len() == 2
+}
+
+test "api shows whole small namespaces for scoped searches and never guesses another namespace" {
+    let books = api_books(3)
+    let scoped = script_api(books, [], [r#"{"query":"nothing","namespace":"BOOKS","limit":1}"#]) ?? ""
+    assert scoped == (script_api(books, [], [r#""books""#]) ?? "") && scoped.contains("Details for 2.")
+    assert script_api(books, [], [r#"{"query":"archive","namespace":"lost"}"#]) == .Some("// no namespace named \"lost\"")
+    books.tools.push(api_fixture("Books", "other", "Another source."))
+    let collision = script_api(books, [], [r#"{"query":"archive","namespace":"books"}"#]) ?? ""
+    assert collision.contains("multiple namespaces") && collision.contains("mcp__books") && collision.contains("mcp__Books")
+    let exact = script_api(books, [], [r#"{"namespace":"mcp__Books"}"#]) ?? ""
+    assert exact.contains("Another source.") && !exact.contains("volume")
+}
+
+test "api cross-namespace search defaults to six, two detailed, then compact results" {
+    let books = api_books(8)
+    let text = script_api(books, ["mcp__late"], [r#"{"query":"archive"}"#]) ?? ""
+    assert text.starts_with("// best matches for \"archive\"\n// mcp__books\n")
+    assert text.split("tools.mcp__books__").len() == 3 && text.split("() — Search the archive.").len() == 5
+    assert text.contains("Details for 1.") && !text.contains("Details for 2.")
+    assert text.contains("volume5() — ") && !text.contains("volume6")
+    assert text.contains("// full signatures: api(\"<name>\")") && text.contains("// not searched, still connecting: mcp__late;")
+    let two = script_api(books, [], [r#"{"query":"archive","limit":1.01}"#]) ?? ""
+    assert two.contains("volume1") && !two.contains("volume2") && !two.contains("// full signatures:")
+    let six = script_api(books, [], [r#"{"query":"archive","limit":0}"#]) ?? ""
+    assert six.contains("volume5") && !six.contains("volume6")
+    let all = script_api(books, [], [r#"{"query":"archive","limit":1e100}"#]) ?? ""
+    assert all.contains("volume7")
+}
+
+test "api handles unknown names, pending-only namespaces and escaped namespace instructions" {
+    let books = api_books(1)
+    let pending = ["mcp__late", "mcp__books"]
+    let miss = script_api(books, pending, [std.json.encode("unknown\n\"search\"")]) ?? ""
+    assert miss.starts_with(r#"// no namespace or tool named "unknown\n\"search\""; searching instead"#)
+    assert miss.contains("// not searched, still connecting: mcp__late;")
+    let empty = script_api(books, [], [r#""zzz""#]) ?? ""
+    assert empty.ends_with("// nothing matches \"zzz\"")
+    let late = script_api(books, pending, [r#""Late""#]) ?? ""
+    assert late.starts_with("// mcp__late (connecting:") && !late.contains("searching instead")
+    books.tools[0].summary = "untrusted\n*/ <tools>"
+    let safe = script_api(books, pending, [r#""books""#]) ?? ""
+    assert safe.contains(r"// untrusted *\/ \u003ctools\u003e") && !safe.contains("connecting")
+    books.tools[0].summary = std.text.repeat("🍏", 200)
+    let at = script_api(books, [], [r#""books""#]) ?? ""
+    assert at.contains("🍏") && !at.contains("describeNamespace")
+    books.tools[0].summary.push("x")
+    let over = script_api(books, [], [r#""books""#]) ?? ""
+    assert !over.contains("🍏") && over.contains("describeNamespace(\"mcp__books\")")
+}
+
+test "api preserves mixed-argument order, returns full docs when named and deduplicates aliases" {
+    let books = api_books(3)
+    let extra = std.text.repeat("x", 750)
+    books.tools[1].tool.description.push(extra)
+    let text = script_api(books, [], [r#"["volume2",{"query":"archive"}]"#, r#""books.volume1""#, r#""mcp__books__volume1""#]) ?? ""
+    assert text.find("volume2")? < text.find("volume0")? && text.find("volume0")? < text.find("volume1")?
+    assert text.split("tools.mcp__books__").len() == 4 && text.split("// mcp__books\n").len() == 2
+    assert text.contains(extra) && !text.contains("private-id")
+    let all = script_api(books, [], [r#""books""#, r#""volume1""#, r#""books""#]) ?? ""
+    assert all.split("tools.mcp__books__volume1(").len() == 2
+}
+
+test "api limits ambiguous short-name declarations to five, but canonical requests remain exact" {
+    let catalog = McpCatalog { tools: [api_fixture("source$i", "fetch", "Read $i.") for i in 0..7] }
+    let text = script_api(catalog, [], [r#""fetch""#]) ?? ""
+    assert text.split("__fetch(").len() == 6 && text.contains("7 tools match") && !text.contains("source5")
+    let exact = script_api(catalog, [], [r#""mcp__source6__fetch""#]) ?? ""
+    assert exact.contains("Read 6.") && !exact.contains("source0")
+}
+
+test "api named nested types are shared only when the rendered type agrees" {
+    let books = api_books(3)
+    for i in 0..2 { books.tools[i].tool.input_schema = r#"{"properties":{"doc":{"title":"Doc","properties":{"page":{"type":"integer"}}}}}"# }
+    books.tools[2].tool.input_schema = r#"{"properties":{"doc":{"title":"Doc","properties":{"page":{"type":"boolean"}}}}}"#
+    let text = script_api(books, [], [r#""books""#]) ?? ""
+    assert text.starts_with("type Doc = { page?: number };\n\n// mcp__books")
+    assert text.split("type Doc =").len() == 2 && text.split("doc?: Doc").len() == 3
+    assert text.contains("doc?: { page?: boolean }")
+}
+
+test "api counts new named type declarations in the namespace budget and rolls back rejected types" {
+    let books = api_books(1)
+    let schema = r#"{"properties":{"doc":{"title":"Doc","properties":{"page":{"type":"integer"}}}}}"#
+    books.tools[0].tool.input_schema = schema.clone()
+    books.tools[0].tool.description = "Page."
+    let args = [std.json.encode("books")]
+    let base = script_api(books, [], args) ?? ""
+    let page = std.text.repeat("p", 6000 - script_units(base) + 4)
+    books.tools[0].tool.input_schema = schema.replace("page", page)
+    let at = script_api(books, [], args) ?? ""
+    assert script_units(at) == 6000 && at.starts_with("type Doc = ")
+    books.tools[0].tool.input_schema = schema.replace("page", "${page}x")
+    let over = script_api(books, [], args) ?? ""
+    assert !over.contains("type Doc") && !over.contains(page) && over.ends_with("\nvolume0")
+}
+
+test "api validates raw arguments and rejects nested arrays, unknown fields and duplicates" {
+    let catalog = McpCatalog {}
+    assert script_api(catalog, [], []) == .Some("")
+    assert script_api(catalog, [], ["[]"]) == .Some("")
+    for invalid in ["null", "0", "false", "{}", "[]x", "[[]]", r#"{"namespace":false}"#, r#"{"query":4}"#,
+        r#"{"query":"invalid","limit":"2"}"#, r#"{"query":"x","query":"y"}"#, r#"{"query":"x","offset":1}"#] {
+        assert script_api(catalog, [], [r#""books""#, invalid.clone()]).is_none()
+    }
+}

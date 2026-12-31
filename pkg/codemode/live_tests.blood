@@ -1,0 +1,168 @@
+namespace codemode
+
+priv fn live_result(src: str) -> Event fails { Fault } {
+    let (_, event) = start_live(compile_live(src, [])?)
+    move event
+}
+
+test "live source and string limits do not change worker preflight" {
+    for n in MAX_SOURCE - 1..=MAX_SOURCE + 1 {
+        let src = "return 1${std.text.repeat(" ", n - 8)}"
+        assert live_result(src)? == Event.Done(.Int(1))
+        assert (try compile(src, [])).is_ok() == (n <= MAX_SOURCE)
+    }
+    for n in MAX_STRING - 1..=MAX_STRING + 1 {
+        let text = std.text.repeat("a", n)
+        let src = "return \"$text\""
+        assert live_result(src)? == Event.Done(.Text(text.clone()))
+        assert (try compile(src, [])).is_ok() == (n <= MAX_STRING)
+    }
+    let key = std.text.repeat("k", MAX_STRING + 1)
+    let escaped = std.text.repeat(r#"\ud83c\udf4e"#, MAX_STRING)
+    assert live_result("return {$key:\"$escaped\"}.$key")? == Event.Done(.Text(std.text.repeat("🍎", MAX_STRING)))
+}
+
+test "live arrays, records, arguments and projections retain positions above 64" {
+    for n in MAX_ITEMS - 1..=MAX_ITEMS + 1 {
+        let items = std.text.join(["$i" for i in 0..n], ",")
+        let src = "return [$items].length"
+        assert live_result(src)? == Event.Done(.Int(n.to_i32()))
+        assert (try compile(src, [])).is_ok() == (n <= MAX_ITEMS)
+    }
+    let names = std.text.join(["x$i" for i in 0..65], ",")
+    let args = std.text.join(["$i" for i in 0..65], ",")
+    let fields = std.text.join(["x$i:$i" for i in 0..65], ",")
+    assert live_result("fn last($names) { return x64 }; return last($args)")? == Event.Done(.Int(64))
+    assert live_result("return {$fields}.x64")? == Event.Done(.Int(64))
+    let src = "return await Tools.lookup((await Promise.all([$args]))[64])"
+    let (run, event) = start_live(compile_live(src, lookup_tools())?)
+    assert event == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(64) }])
+    assert run.resume(1, .Ok(.Int(99)))? == Event.Done(.Int(99))
+    assert codec_error(try compile_live("Tools.lookup([$args][65])", lookup_tools())) == "argument_type"
+}
+
+test "live text operations and promise groups accept wide computed lists and long results" {
+    let text = std.text.repeat("雪", 1025)
+    let src = "let s = \" $text \".trim().replace(\"雪\", \"花\"); return (await Promise.all(s.split(\"\"))).join(\"-\")"
+    assert live_result(src)? == Event.Done(.Text(std.text.join(["花" for _ in 0..1025], "-")))
+    assert live_result("return (await Promise.all(\"$text\"))[1024]")? == Event.Done(.Text("雪"))
+    let huge = std.text.repeat("x", 16385)
+    assert live_result("return \"$huge\".replace(\"x\",\"$huge\")")? == Event.Failed("string_limit")
+}
+
+test "live JSON replies, tool arguments and final output cross the old document and node limits" {
+    for n in MAX_SNAPSHOT - 1..=MAX_SNAPSHOT + 1 {
+        let doc = "{\"x\":\"${std.text.repeat("a", n - 8)}\"}"
+        assert doc.len() == n
+        let (run, _) = start_live(compile_live("return await Tools.search({})", search_tools())?)
+        assert run.resume(1, .Ok(.Json(doc.clone())))? == Event.Done(.Json(doc.clone()))
+    }
+    for n in MAX_DATA_NODES - 1..=MAX_DATA_NODES + 1 {
+        let doc = "{\"rows\":[${std.text.repeat("0,", n - 3)}0]}"
+        let src = "let a = await Tools.search({}); await Tools.search(a); return a"
+        let (run, _) = start_live(compile_live(src, search_tools())?)
+        assert run.resume(1, .Ok(.Json(doc.clone())))? == Event.Waiting([Call { id: 2, name: "search", arg: .Json(doc.clone()) }])
+        assert run.resume(2, .Ok(.Json("{}")))? == Event.Done(.Json(doc.clone()))
+    }
+}
+
+test "live closures retain a large structured reply across multiple tool waits without a snapshot" {
+    let row = "{\"name\":\"${std.text.repeat("雪", 9)}\",\"description\":\"${std.text.repeat("z", 8192)}\"}"
+    let doc = "{\"items\":[${std.text.repeat("$row,", 40)}$row]}"
+    assert doc.len() > 327680
+    let src = r#"let page = await Tools.search({})
+let names = () => page.items.map(t => t.name).join(",")
+await Tools.search({detail:page.items[40].description})
+await Tools.search({})
+return names()"#
+    let (run, first) = start_live(compile_live(src, search_tools())?)
+    assert first is .Waiting && run.pending_ids() == [1]
+    let second = run.resume(1, .Ok(.Json(move doc)))?
+    assert second == Event.Waiting([Call { id: 2, name: "search", arg: .Json("{\"detail\":\"${std.text.repeat("z", 8192)}\"}") }])
+    assert run.used() > 65536 && codec_error(try run.dump()) == "profile"
+    assert codec_error(try run.resume(1, .Error)) == "stale_reply"
+    assert run.resume(2, .Ok(.Json("{}")))? is .Waiting && run.pending_ids() == [3]
+    let expected = std.text.join([std.text.repeat("雪", 9) for _ in 0..41], ",")
+    assert expected.len() > MAX_STRING
+    assert run.resume(3, .Ok(.Json("{}")))? == Event.Done(.Text(move expected))
+}
+
+test "live string replies cross 320 KiB and project one MiB without a lifetime work cutoff" {
+    let tools: Vec<Tool> = [Tool { name: "read", input: .None, output: .Str }]
+    for n in [327679u64, 327680, 327681, 1048576] {
+        let (run, _) = start_live(compile_live("return (await Tools.read()).length", tools)?)
+        assert run.resume(1, .Ok(.Text(std.text.repeat("x", n))))? == Event.Done(.Int(n.to_i32()))
+    }
+    let list: Vec<Tool> = [Tool { name: "list", input: .None, output: .Strings }]
+    let src = r#"let rows = await Tools.list(); return rows.map(x => x).filter(x => true).join("").length"#
+    let (run, _) = start_live(compile_live(src, list)?)
+    let values: Vec<str> = [std.text.repeat("x", 1025)]
+    for _ in 0..2048 { values.push("a") }
+    assert run.resume(1, .Ok(.Strings(move values)))? == Event.Done(.Int(3073))
+    assert run.steps() > 10000 && run.used() > 65536
+}
+
+test "live sequential waits pass both 32 and 64 calls while workers keep their configured budgets" {
+    let src = "${std.text.repeat("await Tools.lookup(1);", 65)}return 42"
+    let (run, event) = start_live(compile_live(src, lookup_tools())?)
+    for id in 1u64..=65 {
+        assert event == Event.Waiting([Call { id, name: "lookup", arg: .Int(1) }])
+        assert run.call_id() == id && run.pending_ids() == [id]
+        event = run.resume(id, .Ok(.Int(2)))?
+    }
+    assert event == Event.Done(.Int(42)) && run.pending_ids().is_empty()
+    for limit in [32u64, 64] {
+        let (worker, next) = start(compile(src, lookup_tools())?, Limits { calls: limit })
+        for id in 1u64..=limit {
+            assert next is .Waiting && worker.accepts(id)
+            next = worker.resume(id, .Ok(.Int(2)))?
+        }
+        assert next == Event.Failed("call_limit") && worker.call_id() == limit
+    }
+}
+
+test "live parser, callbacks, decoder and writer retain their nesting guards" {
+    let doc = "${std.text.repeat("[", MAX_DEPTH)}1${std.text.repeat("]", MAX_DEPTH)}"
+    assert live_result(doc)? == Event.Done(.Json(doc.clone()))
+    assert codec_error(try compile_live("[$doc]", [])) == "depth_limit"
+    assert codec_error(try compile_live("${std.text.repeat("!", MAX_DEPTH + 1)}true", [])) == "depth_limit"
+    assert live_result("fn f() { return f() }; return f()")? == Event.Failed("depth_limit")
+    let tools: Vec<Tool> = [Tool { name: "data", input: .None, output: .Array }]
+    let (run, _) = start_live(compile_live("return await Tools.data()", tools)?)
+    assert run.resume(1, .Ok(.Json(doc.clone())))? == Event.Done(.Json(doc.clone()))
+    let (deep, _) = start_live(compile_live("return await Tools.data()", tools)?)
+    assert deep.resume(1, .Ok(.Json("[$doc]")))? == Event.Failed("depth_limit")
+    let (wrap, _) = start_live(compile_live("return [await Tools.data()]", tools)?)
+    assert wrap.resume(1, .Ok(.Json(doc.clone())))? == Event.Failed("depth_limit")
+}
+
+test "invalid live replies and cancellation remain terminal" {
+    let src = "Tools.search({}).catch(() => 1)"
+    for pair in [("[]", "reply_type"), ("{}[]", "json"), (r#"{"a":"\ud800"}"#, "json"),
+        (r#"{"\ud800":1}"#, "json"), (r#"{"a":1,"\u0061":2}"#, "duplicate"), ("{\"v\":1e999}", "number")] {
+        let (run, _) = start_live(compile_live(src, search_tools())?)
+        assert run.resume(1, .Ok(.Json(pair.0.clone())))? == Event.Failed(pair.1.clone())
+        assert !run.accepts(1)
+    }
+    let (cancel, _) = start_live(compile_live(src, search_tools())?)
+    assert cancel.resume(1, .Cancel)? == Event.Failed("cancelled")
+    assert codec_error(try compile_live("await Tools.search({}); Tools.nope()", search_tools())) == "unknown_tool"
+}
+
+test "the live profile cannot enter, export or restore worker snapshots" {
+    let src = "await Tools.search({})"
+    let tools = search_tools()
+    let (worker, _) = start(compile(src, tools)?)
+    let snapshot = worker.dump()?
+    assert snapshot.starts_with("J1:db59f77fb3c6f8038b1bba4e7f7b100c1ea1d9716d3117f91fb1421749be1087:0f3872905e394797537bd261df08c2a195e74cfd67469b11eb5ab092016750e2:")
+    let restored = restore(compile(src, tools)?, snapshot)?
+    assert restored.call_id() == 1 && restored.used() == 162 && restored.steps() == 3
+    assert restored.resume(1, .Ok(.Json(r#"{"x":"ok"}"#)))? == Event.Done(.Json(r#"{"x":"ok"}"#))
+    assert restored.used() == 197 && restored.steps() == 5
+    let (live, _) = start_live(compile_live(src, tools)?)
+    assert codec_error(try live.dump()) == "profile" && codec_error(try live.dump_compact()) == "profile"
+    assert codec_error(try restore(compile_live(src, tools)?, snapshot)) == "profile"
+    let (_, wrong_live) = start_live(compile(src, tools)?)
+    let (_, wrong_worker) = start(compile_live(src, tools)?)
+    assert wrong_live == Event.Failed("profile") && wrong_worker == Event.Failed("profile")
+}

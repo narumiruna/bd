@@ -1,13 +1,24 @@
 namespace blood_script
 
+priv const CHUNK: u64 = 65536
+priv const PAYLOAD_BYTES: u64 = 64 * 1024 * 1024
+priv const WINDOW: u64 = 32
+priv const SOURCE: u64 = 7
+priv const SOURCE_WITH_STATE: u64 = 21
+priv const INITIAL: u64 = 22
+priv const DELTA: i32 = 23
+priv const OK: u64 = 8
+priv const SKIPPED: u64 = 10
+priv const TRUNCATED: u64 = 4
+
 priv extern service Bridge {
-    fn source(mut code: [u8]) -> i32 = "bd_source_v1"
-    fn call(request: [u8], mut reply: [u8]) -> i32 = "bd_call_v1"
-    fn result(status: i32, output: [u8]) = "bd_result_v1"
+    fn read(id: u64, offset: u32, mut bytes: [u8]) -> u64 = "bd_read_v2"
+    fn submit(id: u64, request: [u8]) = "bd_submit_v2"
+    fn wait() -> u64 = "bd_wait_v2"
+    fn result(status: i32, output: [u8]) = "bd_result_v2"
 }
 
-@derive(std.Json)
-priv struct Reply { id: u64, status: str, output: str, truncated: bool }
+priv struct Payload { status: u64, output: str }
 
 priv fn signatures() -> Vec<codemode.Tool> {
     let tools: Vec<codemode.Tool> = []
@@ -21,62 +32,155 @@ priv fn signatures() -> Vec<codemode.Tool> {
     move tools
 }
 
-priv fn exchange(call: codemode.Call) -> Reply needs { Bridge } fails { codemode.Fault } {
-    let args = match call.arg {
-        .None => "{}"
-        .Json(text) => text.clone()
-        _ => fail codemode.Fault { code: "argument_type" }
+priv fn receive(id: u64) -> Payload needs { Bridge } fails { codemode.Fault } {
+    let buffer = std.bytes.Bytes.zeroed(CHUNK)
+    let header = Bridge.read(id, 0, mut buffer.slice_mut(0, CHUNK))
+    let status = header >> 32
+    let total = header & 0xffffffff
+    if id == 0 {
+        if (status != SOURCE && status != SOURCE_WITH_STATE) || total == 0 || total > 8 * 1024 * 1024 {
+            fail codemode.Fault { code: "source_limit" }
+        }
+    } else if id == std.u64.MAX {
+        if status != INITIAL || total == 0 || total > PAYLOAD_BYTES { fail codemode.Fault { code: "invalid_state" } }
+    } else if total > PAYLOAD_BYTES || status < OK || status > SKIPPED + TRUNCATED || status == SKIPPED + 1 {
+        fail codemode.Fault { code: "reply" }
     }
-    let request = "{\"op\":\"call\",\"id\":${call.id},\"name\":${std.json.encode(call.name)},\"args\":$args}"
-    let buffer = Vec.filled<u8>(327680, 0)
-    let n = Bridge.call(request, mut buffer.items.slice_mut(0, buffer.len()))
-    if n <= 0 || n.to_u64() > buffer.len() { fail codemode.Fault { code: "reply" } }
-    let reply = std.json.decode_bytes<Reply>(buffer.view_of()[..n.to_u64()]) ?? fail codemode.Fault { code: "reply" }
-    if reply.id != call.id { fail codemode.Fault { code: "stale_reply" } }
-    move reply
+    let output = std.bytes.Bytes.with_capacity(total)
+    loop {
+        output.push_bytes(buffer.view_of()[..std.num.min(CHUNK, total - output.len())])
+        if output.len() == total { break }
+        let next = Bridge.read(id, output.len().to_u32(), mut buffer.slice_mut(0, CHUNK))
+        if next != header { fail codemode.Fault { code: "stale_reply" } }
+    }
+    let text = std.bytes.Bytes.into_str(move output) ?? fail codemode.Fault { code: "invalid_utf8" }
+    Payload { status, output: move text }
 }
 
-priv fn interpret(code: str) needs { Bridge } fails { codemode.Fault } {
-    let program = codemode.compile(code, signatures())?
-    let (run, event) = codemode.start(move program, codemode.Limits { calls: 32 })
-    let skipped = false
-    let issued = 0u64
+priv struct Request { id: u64, head: str, args: str, tail: str }
+
+priv fn request(move call: codemode.Call) -> Request fails { codemode.Fault } {
+    let args = match move call.arg {
+        .None => "{}"
+        .Json(text) => move text
+        _ => fail codemode.Fault { code: "argument_type" }
+    }
+    let head = "{\"name\":${std.json.encode(call.name)},\"args\":"
+    let tail = "}"
+    if args.starts_with("[") {
+        head.push("{\"arguments\":")
+        tail = "}}"
+    } else if !args.starts_with("{") { fail codemode.Fault { code: "argument_type" } }
+    Request { id: call.id, head, args, tail }
+}
+
+priv fn request_len(r: Request) -> u64 { r.head.len() + r.args.len() + r.tail.len() }
+
+priv fn encode_request(r: Request) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(request_len(r))
+    bytes.push_str(r.head)
+    bytes.push_str(r.args)
+    bytes.push_str(r.tail)
+    move bytes
+}
+
+priv struct Window {
+    last: u64 = 0
+    queued: std.VecDeque<Request> = std.VecDeque.new()
+    pending: Map<u64, u64> = Map.new()
+    used: u64 = 0
+}
+
+priv fn enqueue(mut w: Window, run: codemode.Run, move calls: Vec<codemode.Call>) fails { codemode.Fault } {
+    for call in move calls {
+        if w.last == std.u64.MAX || call.id != w.last + 1 || !run.accepts(call.id) {
+            fail codemode.Fault { code: "stale_reply" }
+        }
+        let req = request(move call)?
+        if request_len(req) > PAYLOAD_BYTES { fail codemode.Fault { code: "request_limit" } }
+        w.last = req.id
+        w.queued.push_back(move req)
+    }
+    if w.last != run.call_id() { fail codemode.Fault { code: "stale_reply" } }
+}
+
+priv fn next_request(mut w: Window) -> Option<Request> {
+    if w.pending.len() >= WINDOW { return .None }
+    let .Some(req) = w.queued.front() else { return .None }
+    let bytes = request_len(req)
+    if bytes > PAYLOAD_BYTES - w.used { return .None }
+    w.pending.insert(req.id, bytes)
+    w.used += bytes
+    w.queued.pop_front()
+}
+
+priv fn select_request(mut w: Window, id: u64) fails { codemode.Fault } {
+    let .Some(bytes) = w.pending.remove(id) else { fail codemode.Fault { code: "stale_reply" } }
+    w.used -= bytes
+}
+
+priv fn begin(move source: Payload) -> (codemode.Run, codemode.Event) needs { Bridge } fails { codemode.Fault } {
+    let initial = if source.status == SOURCE_WITH_STATE {
+        let payload = receive(std.u64.MAX)?
+        move payload.output
+    } else { "" }
+    let program = codemode.compile_script(source.output, signatures())?
+    codemode.start_script(move program, initial)?
+}
+
+priv fn interpret(move source: Payload) needs { Bridge } fails { codemode.Fault } {
+    let (run, event) = begin(move source)?
+    let window = Window {}
     loop {
+        for item in move run.take_output() {
+            match move item {
+                .Text(text) => Bridge.result(15, text)
+                .Image(json) => Bridge.result(16, json)
+                .Console(line) => Bridge.result(17, line)
+            }
+        }
         match move event {
             .Waiting(calls) => {
-                if calls.len() != 1 || run.pending_ids().len() != 1 { fail codemode.Fault { code: "await_one_tool" } }
-                let reply = exchange(calls[0])?
-                issued += 1
-                skipped = reply.status == "skipped"
-                let result: codemode.Reply = if reply.status != "ok" || reply.truncated {
-                    .Error
-                } else if run.reply_kind(reply.id)? == .Str {
-                    if reply.output.len() > codemode.MAX_STRING { fail codemode.Fault { code: "string_limit" } }
-                    .Ok(.Text(move reply.output))
-                } else { .Ok(.Json(move reply.output)) }
-                event = run.resume(reply.id, move result)?
+                enqueue(mut window, run, move calls)?
+                while next_request(mut window) is .Some(req) { Bridge.submit(req.id, encode_request(req)) }
+                if window.pending.is_empty() { fail codemode.Fault { code: "never_resolving_promise" } }
+                let id = Bridge.wait()
+                select_request(mut window, id)?
+                let kind = run.reply_kind(id)?
+                let reply = receive(id)?
+                if reply.status != OK {
+                    let skipped = reply.status == SKIPPED || reply.status == SKIPPED + TRUNCATED
+                    event = run.reject_live(id, reply.output, skipped)?
+                } else if kind == .Str { event = run.resume(id, .Ok(.Text(move reply.output)))? }
+                else { event = run.resume(id, .Ok(.Json(move reply.output)))? }
             }
-            .Done(.Text(text)) => {
-                if issued != run.call_id() { fail codemode.Fault { code: "await_one_tool" } }
-                Bridge.result(2, text)
+            .Done(value) => {
+                let delta = run.state_changes()
+                if delta.len() > PAYLOAD_BYTES { fail codemode.Fault { code: "state_limit" } }
+                if !delta.is_empty() { Bridge.result(DELTA, delta) }
+                match move value {
+                    .None => Bridge.result(18, "")
+                    .Text(text) => Bridge.result(2, text)
+                    .Json(json) => Bridge.result(2, json)
+                    .Int(n) => Bridge.result(2, "$n")
+                    .Count(n) => Bridge.result(2, "$n")
+                    .Strings(items) => Bridge.result(2, std.json.encode(items))
+                }
                 return
             }
             .Failed(reason) => {
-                if reason == "tool_error" && skipped { Bridge.result(4, ""); return }
+                if reason == "tool_skipped" { Bridge.result(4, ""); return }
                 Bridge.result(3, reason)
                 return
             }
-            _ => fail codemode.Fault { code: "expected_string" }
+            .ToolCall { .. } => fail codemode.Fault { code: "instruction" }
         }
     }
 }
 
 pub fn main() {
     provide { Bridge } {
-        let source = Vec.filled<u8>(codemode.MAX_SOURCE, 0)
-        let n = Bridge.source(mut source.items.slice_mut(0, source.len()))
-        if n <= 0 || n.to_u64() > source.len() { return }
-        let code = std.text.from_utf8_slice(source.view_of()[..n.to_u64()]) ?? return
-        interpret(code) catch { codemode.Fault { code: reason, at } => Bridge.result(3, "$reason at byte $at") }
+        let source = receive(0) ?? return
+        interpret(move source) catch { codemode.Fault { code: reason, at } => Bridge.result(3, "$reason at byte $at") }
     }
 }

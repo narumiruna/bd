@@ -11,7 +11,8 @@ priv fn record_input(mut app: App, text: str, follow: bool, manual: bool) {
     record_queue(mut app, .Queued { content: text.clone(), follow, skill: if manual { .Some(true) } else { .None } })
 }
 
-priv fn reset_session(mut app: App) {
+priv fn reset_session(mut app: App) needs { std.sys.Fs } {
+    script_clear(mut app.chat.files)
     reset_drafts(mut app)
     invalidate_compaction(mut app)
     app.chat.tab_turn = TabTurn {}
@@ -52,14 +53,24 @@ priv fn append_chat(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     append_session(fd, mut app.chat.journal, app.chat.session, app.chat.skill_commands, app.cwd, move choice)?
 }
 
+priv fn unsaved_script_state(mut app: App) {
+    line(mut app, "  ! ", "CodeMode state changes were not saved. Previous values still apply.")
+}
+
 priv fn save_session(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if app.chat.journal.failed || !has_session_input(app.chat) { return }
     if app.chat.journal.saved == app.chat.session.history.len() && app.chat.journal.unsaved.is_empty() &&
         app.chat.journal.generation == app.chat.session.generation() && app.chat.journal.summary.is_none() &&
         (app.binding.is_none() || app.chat.journal.choice == .Some(current_choice(app))) { return }
+    let state_at: Option<u64> = .None
+    for i in 0..app.chat.journal.results.len() {
+        if app.chat.journal.results.get(i) is .Some(info) && info.state.is_some() { state_at = .Some(info.at) }
+    }
     if (try append_chat(mut app)).is_err() {
         // A write may have left a partial line. Never append after a failure.
         app.chat.journal.failed = true
+        app.chat.journal.results = std.VecDeque.new()
         line(mut app, "  ! ", "Cannot save this conversation to ~/.bd/sessions/. Continuing without saving.")
+        if state_at is .Some(at) && at >= app.chat.journal.saved { unsaved_script_state(mut app) }
     }
 }

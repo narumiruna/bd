@@ -1,0 +1,87 @@
+namespace codemode
+
+priv fn rejection_run(code: str) -> (Run, Event) fails { Fault } {
+    let tools: Vec<Tool> = [Tool { name: "read", input: .Object, output: .Str }, Tool { name: "bash", input: .Object, output: .Str }]
+    start_live(compile_script(code, tools)?)
+}
+
+test "live rejections give legacy catches the stable code but expose safe details on new calls and uncaught errors" {
+    for (expr, name, status, skipped) in [
+        ("Tools.read({})", "Tools.read", "truncated: request a smaller range", false)
+        ("Tools.bash({})", "Tools.bash", "skipped: approval declined", true)
+        ("tools.read({})", "tools.read", "failed: check the path and read range", false)
+        ("tools.bash({})", "tools.bash", "denied: approval required", false)
+        ("tools.bash({})", "tools.bash", "skipped: approval declined", true)
+        (r#"api("docs")"#, "api", "timed out: namespace unavailable", false)
+    ] {
+        let reason = "tool_error: $name $status"
+        let payload = "bd-diagnostic:$reason"
+        let (caught, _) = rejection_run("try { return await $expr } catch (e) { return e }")?
+        let expected = if expr.starts_with("Tools.") { "tool_error" } else { reason.clone() }
+        assert caught.reject_live(1, payload, skipped)? == Event.Done(.Text(move expected))
+        let (fatal, _) = rejection_run("text(1); return await $expr")?
+        let code = if skipped { "tool_skipped" } else { reason.clone() }
+        assert fatal.reject_live(1, payload, skipped)? == Event.Failed(move code)
+        assert fatal.take_output() == [.Text("1")] && fatal.call_id() == 1
+    }
+}
+
+test "live rejection ignores unmarked or malformed output in both caught and uncaught paths" {
+    let label = "tool_error: tools.read failed: "
+    let longest = "$label${std.text.repeat("x", 1024 - label.len())}"
+    let marked = "bd-diagnostic:$longest"
+    let call = "return tools.read({})"
+    for raw in ["", "private sentinel", "${label}private", "bd-diagnostic:private", "bd-diagnostic:tool_error: ",
+        "bd-diagnostic:${label}line\nprivate", "bd-diagnostic:${label}雪", "${marked}x"] {
+        let (caught, _) = script_run("$call.catch(e => e)")?
+        assert caught.reject_live(1, raw, false)? == Event.Done(.Text("tool_error"))
+        let (fatal, _) = script_run(call)?
+        assert fatal.reject_live(1, raw, false)? == Event.Failed("tool_error")
+    }
+    let (limit, _) = script_run(call)?
+    assert limit.reject_live(1, marked, false)? == Event.Failed(move longest)
+    let (data, _) = script_run(call)?
+    assert data.resume(1, .Ok(.Json(std.json.encode(marked))))? == Event.Done(.Text(move marked))
+}
+
+test "a legacy rethrow after reversed settlements reports the original failure or skip, not the last reply" {
+    let code = r#"let results = await Promise.allSettled([Tools.bash({}),Tools.read({})])
+text([results[0].reason,results[1].reason])
+throw results[1].reason"#
+    for (first, last) in [(false, false), (false, true), (true, false)] {
+        let (run, _) = rejection_run(code)?
+        let reason = if first { "tool_error: Tools.read skipped" } else { "tool_error: Tools.read timed out" }
+        let other = if last { "tool_error: Tools.bash skipped" } else { "tool_error: Tools.bash denied" }
+        assert run.reject_live(2, "bd-diagnostic:$reason", first)? == Event.Waiting([])
+        assert codec_error(try run.reject_live(2, "bd-diagnostic:$other", last)) == "stale_reply"
+        assert run.pending_ids() == [1] && codec_error(try run.dump()) == "profile"
+        let expected = if first { "tool_skipped" } else { reason.clone() }
+        assert run.reject_live(1, "bd-diagnostic:$other", last)? == Event.Failed(move expected)
+        assert run.take_output() == [.Text(r#"["tool_error","tool_error"]"#)]
+    }
+}
+
+test "cleanup preserves a live rejection but a fresh throw or terminal failure cannot inherit a skip" {
+    let source = "return tools.read({}).finally(() => tools.read({}))"
+    let reason = "tool_error: tools.read failed: check the path"
+    let (run, _) = script_run(source)?
+    assert run.reject_live(1, "bd-diagnostic:$reason", false)? is .Waiting
+    assert run.resume(2, .Ok(.Json("null")))? == Event.Failed(move reason)
+    let (fresh, _) = rejection_run(r#"await Tools.bash({}).catch(e => e); throw "tool_error""#)?
+    assert fresh.reject_live(1, "private sentinel", true)? == Event.Failed("tool_error")
+    for (reply, code) in [(Reply.Cancel, "cancelled"), (.Ok(.Json("bad")), "json")] {
+        let (fatal, _) = script_run(source)?
+        assert fatal.reject_live(1, "", true)? is .Waiting
+        assert fatal.resume(2, reply.clone())? == Event.Failed(code.clone())
+    }
+}
+
+test "live rejection cannot change a pending worker or its snapshot" {
+    let src = "return await Tools.lookup(1)"
+    let (worker, _) = start(compile(src, lookup_tools())?)
+    let saved = worker.dump()?
+    assert codec_error(try worker.reject_live(1, "bd-diagnostic:tool_error: Tools.lookup denied", true)) == "profile"
+    assert worker.dump()? == saved
+    let restored = restore(compile(src, lookup_tools())?, saved)?
+    assert restored.resume(1, .Error)? == Event.Failed("tool_error")
+}

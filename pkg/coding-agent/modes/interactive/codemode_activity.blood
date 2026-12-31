@@ -1,8 +1,27 @@
 namespace coding_agent
 
-priv fn finish_inner(mut app: App, status: ToolStatus, truncated: bool) {
-    let .Some(display) = app.chat.inner.take() else { return }
-    app.chat.transcript.dismiss_preview()
+priv struct CodeModeActivity {
+    run: Option<str> = .None
+    pending: Map<u64, Activity> = Map.new()
+    recent: Vec<u64> = []
+    oldest: u64 = 0
+}
+
+priv fn CodeModeActivity.key(inner: CodeModeActivity, run: str, id: str) -> Option<u64> {
+    let .Some(current) = inner.run else { return .None }
+    if run != current { return .None }
+    let key = std.num.parse_u64(id) ?? return .None
+    if "$key" != id { return .None }
+    .Some(key)
+}
+
+priv fn CodeModeActivity.remember(mut inner: CodeModeActivity, key: u64) {
+    if inner.recent.len() < CODEMODE_EVENTS { return inner.recent.push(key) }
+    inner.recent[inner.oldest] = key
+    inner.oldest = (inner.oldest + 1) % CODEMODE_EVENTS
+}
+
+priv fn finish_inner(mut app: App, display: Activity, status: ToolStatus, truncated: bool) {
     let note = match status {
         .Ok => if truncated { "Output truncated" } else { "" }
         .Error => "Tool failed"
@@ -14,27 +33,48 @@ priv fn finish_inner(mut app: App, status: ToolStatus, truncated: bool) {
         let _ = app.chat.changed.insert(display.file.clone())
     }
     if display.tool == "Bash" && status != .Skipped { app.chat.refresh_branch = true }
-    app.chat.working = "Running CodeMode"
-    preview_tools(mut app)
 }
 
-priv fn collect_inner(mut app: App, events: std.sync.Channel<CodeModeEvent>) -> bool {
+priv fn end_inner(mut app: App) {
+    if app.chat.inner.run.is_none() { return }
+    let inner = std.mem.replace(mut app.chat.inner, CodeModeActivity {})
+    for display in inner.pending.values_view() { finish_inner(mut app, display, .Interrupted, false) }
+    app.chat.transcript.dismiss_preview()
+    app.chat.working = ""
+}
+
+priv fn collect_inner(mut app: App, events: std.sync.Channel<CodeModeEvent>, ending: bool = false) -> bool {
     let changed = false
-    while events.try_recv() is .Ok(event) {
-        changed = true
+    for _ in 0..events.len() {
+        let .Ok(event) = events.try_recv() else { break }
         match move event {
-            .Start { call, approval } => {
-                let display = activity(call, approval)
+            .Start { run, id, display } => {
+                let key = app.chat.inner.key(run, id) ?? continue
+                if app.chat.inner.pending.len() >= GROUP_LIMIT || app.chat.inner.pending.contains(key) ||
+                    app.chat.inner.recent.contains(key) { continue }
+                display.diff = ""
                 if !display.reason.is_empty() {
                     let decision = if display.skip { "skip" } else { "approved" }
                     display.literal.push("  [Auto: $decision · ${display.reason}]")
                 }
-                app.chat.working = "CodeMode · ${display.tool}"
-                app.chat.inner = .Some(move display)
-                preview_tools(mut app)
+                app.chat.inner.pending.insert(key, move display)
             }
-            .Finish { status, truncated } => finish_inner(mut app, status, truncated)
+            .Finish { run, id, status, truncated } => {
+                let key = app.chat.inner.key(run, id) ?? continue
+                let display = app.chat.inner.pending.shift_remove(key) ?? continue
+                app.chat.inner.remember(key)
+                finish_inner(mut app, display, status, truncated)
+            }
         }
+        changed = true
+    }
+    if ending { end_inner(mut app) }
+    else if changed {
+        let pending = app.chat.inner.pending.values_view()
+        app.chat.working = if pending.len() == 0 { "Running CodeMode" }
+            else if pending.len() == 1 { "CodeMode · ${pending[0].tool}" }
+            else { "CodeMode · ${pending.len()} tools" }
+        preview_tools(mut app)
     }
     changed
 }

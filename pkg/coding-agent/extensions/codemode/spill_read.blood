@@ -1,0 +1,116 @@
+namespace coding_agent
+
+priv const SPILL_LINE: u64 = 48 * 1024
+
+priv struct SpillPage {
+    total: u64 = 0
+    line: u64 = 0
+    start: u64
+    ends: Vec<u64> = []
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn spill_scan(mut page: SpillPage, bytes: [u8], at: u64, offset: u64, limit: u64, eof: bool) {
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let edge = page.line + SPILL_LINE - at
+        let stop = std.num.min(bytes.len(), edge)
+        let lf = std.bytes.find_byte(bytes, pos, stop, 10)
+        if lf < stop { pos = lf + 1 }
+        else if edge <= bytes.len() { pos = std.bytes.utf8_safe_prefix_len(bytes, edge) }
+        else if eof { pos = bytes.len() }
+        else { break }
+        page.line = at + pos
+        page.total += 1
+        if page.total == offset - 1 { page.start = page.line }
+        if page.total >= offset && page.ends.len() < limit { page.ends.push(page.line - page.start) }
+    }
+    if page.start < at + bytes.len() && page.text.len() < OUTPUT_LIMIT {
+        let first = std.num.max(at, page.start) - at
+        let end = std.num.min(bytes.len(), first + OUTPUT_LIMIT - page.text.len())
+        page.text.push_bytes(bytes[first..end])
+    }
+}
+
+priv fn spill_page(page: SpillPage, offset: u64, limit: u64, ranged: bool) -> ToolResult {
+    let total = page.total
+    if total == 0 && !ranged { return ToolResult { output: "" } }
+    if offset > total { return ToolResult { output: "No lines at offset $offset ($total lines total)." } }
+    let count = std.num.min(limit, total - offset + 1)
+    let shown = page.ends.len()
+    let last = offset + shown - 1
+    let header = if ranged { "Lines $offset–$last of $total\n" } else { "" }
+    let label = if !ranged && page.text.len() >= 6 && page.text.view_of()[..6] == b"Error:" { FILE_LABEL.len() } else { 0 }
+    let truncated = shown < count || page.ends[shown - 1] + header.len() + label > OUTPUT_LIMIT
+    if truncated {
+        let room = OUTPUT_LIMIT - page_header(offset, last, total).len()
+        while shown > 1 && page.ends[shown - 1] > room { shown -= 1 }
+        header = page_header(offset, offset + shown - 1, total)
+    }
+    let text = std.text.from_utf8_slice(page.text.view_of()[..page.ends[shown - 1]]) ?? return failed(INVALID_TEXT.clone())
+    ToolResult { output: "$header$text", truncated }
+}
+
+priv fn spill_text(files: ScriptFiles, fd: std.os.Fd, name: str, tag: str, stat: std.sys.Stat, args: Map<str, str>)
+    -> Option<ToolResult> needs { std.sys.Fs } {
+    let offset = std.num.parse_u64(args.get_view("offset") ?? "1") ?? return .None
+    let limit = if args.get_view("limit") is .Some(raw) { std.num.parse_u64(raw) ?? return .None } else { std.u64.MAX }
+    if offset == 0 || limit == 0 { return .None }
+    let page = SpillPage { start: if offset == 1 { 0 } else { std.u64.MAX } }
+    let chunk = std.bytes.Bytes.with_capacity(std.num.min(CHUNK, stat.len))
+    let hash = std.hash.Blake3.new()
+    let at: u64 = 0
+    while at < stat.len {
+        if std.tasks.scope_cancelled() { return .Some(interrupted()) }
+        chunk.clear()
+        let want = std.num.min(CHUNK, stat.len - at)
+        if (std.sys.Fs.read_at(fd, at, want, mut chunk) ?? return .None) != want { return .None }
+        let eof = want == stat.len - at
+        let n = if eof { want } else { std.bytes.utf8_safe_prefix_len(chunk, want) }
+        let bytes = chunk.view_of()[..n]
+        if n == 0 || !std.bytes.is_valid_utf8(bytes) { return .None }
+        hash.update(bytes)
+        spill_scan(mut page, bytes, at, offset, std.num.min(limit, LINE_LIMIT), eof)
+        at += n
+    }
+    if !std.crypto.ct_eq(tag, spill_tag(files, name, stat, hash.finish())) { return .None }
+    .Some(spill_page(page, offset, limit, args.contains("offset") || args.contains("limit")))
+}
+
+priv fn spill_read(files: ScriptFiles, path: str, args: Map<str, str>) -> Option<ToolResult> needs { std.sys.Fs } {
+    let token = path.strip_prefix(SPILL_PREFIX) ?? return .None
+    if token.len() < 66 || token.len() > 90 || token.byte(64) != '.' { return .None }
+    let name = token[65..]
+    if !spill_name(name) { return .None }
+    let tag = token[..64]
+    let dir = spill_chat(files, false) ?? return .None
+    defer std.sys.Fs.close_quiet(move dir)
+    let file = "${fd_path(dir) ?? return .None}/${spill_leaf(files, name)}"
+    let stat = std.sys.Fs.lstat(file) ?? return .None
+    if (try check_private(stat)).is_err() || stat.len > SCRIPT_SPILL_LIMIT { return .None }
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    if !spill_native(fd, files.root.mount) || (try std.sys.Fs.stat_fd(fd)) != .Ok(stat) { return .None }
+    let result = if name.ends_with(".txt") { spill_text(files, fd, name, tag, stat, args) ?? return .None }
+        else {
+            if stat.len > FILE_LIMIT { return .None }
+            let data = std.sys.Fs.read_exact_at(fd, 0, stat.len) ?? return .None
+            if !std.crypto.ct_eq(tag, spill_tag(files, name, stat, std.hash.blake3(data))) { return .None }
+            let format = image_format(data) ?? return .None
+            read_image(move data, format, path)
+        }
+    if std.tasks.scope_cancelled() { return .Some(interrupted()) }
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(stat) || (try std.sys.Fs.lstat(file)) != .Ok(stat) ||
+        !spill_active(files.root) || !spill_matches("${files.root.anchor}/${files.name}", files.id) { return .None }
+    .Some(move result)
+}
+
+priv fn script_file_tool(files: ScriptFiles, call: ai.Call, approval: Approval) -> Option<ToolResult> needs { std.sys.Fs } {
+    if call.name != "read" && call.name != "write" && call.name != "edit" { return .None }
+    let args = arguments(call, approval) ?? return .None
+    let path = args.get_view("path") ?? return .None
+    if !path.starts_with(SPILL_PREFIX) { return .None }
+    if std.tasks.scope_cancelled() { return .Some(interrupted()) }
+    if call.name != "read" { return .Some(message_error("CodeMode output references are read-only.")) }
+    .Some(spill_read(files, path, args) ?? message_error("Invalid or expired CodeMode output reference."))
+}

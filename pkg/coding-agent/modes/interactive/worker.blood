@@ -11,7 +11,8 @@ priv fn finish_turn(mut app: App) {
     app.chat.elapsed = 0
 }
 
-priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0, loaded: Vec<str> = []) -> Outcome needs { std.sys.Fs } {
+priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0, loaded: Vec<str> = [],
+    move state: Option<ScriptDelta> = .None) -> Outcome needs { std.sys.Fs } {
     let active = app.chat.active.take()
     if active.is_some() { app.chat.transcript.dismiss_preview() }
     app.chat.working = ""
@@ -69,25 +70,41 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0, loaded: Vec<s
         }
         .Tool(result) => {
             let display = active ?? Activity { tool: "Tool", literal: "Tool" }
-            if result.image.is_some() && (try active_provider(app)) is .Ok(provider) &&
+            if !result.blocks.is_empty() || state.is_some() {
+                let script = app.chat.session.pending_call(0) is .Some(call) && block_output_call(call)
+                if !script || result.image.is_some() || !loaded.is_empty() ||
+                    (!result.blocks.is_empty() && !block_output_matches(result.blocks, result.output)) {
+                    stop(mut app, "Invalid CodeMode result. Completed actions were not rolled back.")
+                    return .ToolError
+                }
+            }
+            if (result.image.is_some() || !result.blocks.is_empty()) && (try active_provider(app)) is .Ok(provider) &&
                 (try selected_model(app, provider, app.settings.model, app.binding)) is .Ok(model) && !model.images {
-                result = ToolResult { status: .Error, output: "Error: The current model cannot accept images." }
+                let error = "Error: The current model cannot accept images."
+                if result.blocks.is_empty() { result = ToolResult { status: .Error, output: error } }
+                else {
+                    result.blocks.clear()
+                    if result.status == .Ok { result.status = .Error }
+                    result.output = "$error Images were not sent.\n${result.output}"
+                }
             }
             if result.status == .Error && display.tool != "Read" { app.chat.action_failed = true }
-            let output = text_output(result.status, move result.output)
+            let output = if result.blocks.is_empty() { text_output(result.status, move result.output) } else { move result.output }
             let outcome = completed(mut app.chat.transcript, display, output, result.status, result.truncated)
             if outcome is .Ok && (display.tool == "Edit" || display.tool == "Write") && !display.file.is_empty() {
                 let _ = app.chat.changed.insert(display.file.clone())
             }
             if move result.image is .Some(image) { app.chat.session.image_result(move output, move image) }
             else {
+                if result.status != .Ok { state = .None }
                 if !app.chat.journal.failed {
                     app.chat.journal.results.push_back(ResultInfo {
-                        status: result.status, truncated: result.truncated, at: app.chat.session.history.len(), loaded: loaded.clone()
+                        status: result.status, truncated: result.truncated, at: app.chat.session.history.len(), loaded: loaded.clone(), state
                     })
-                }
-                let is_error = result.status != .Ok && app.chat.session.pending_call(0) is .Some(call) && mcp_action(call.name)
-                app.chat.session.result_with_status(move output, is_error)
+                } else if state.is_some() { unsaved_script_state(mut app) }
+                let is_error = result.status != .Ok && (!result.blocks.is_empty() ||
+                    (app.chat.session.pending_call(0) is .Some(call) && mcp_action(call.name)))
+                app.chat.session.result_with_status(move output, is_error, move result.blocks)
                 if !loaded.is_empty() && result.status == .Ok {
                     mcp_remember(mut app.chat.journal.loaded, loaded)
                     mcp_refresh_context(mut app)

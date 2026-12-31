@@ -1,0 +1,183 @@
+namespace codemode.host
+
+priv const OUTPUT_GIF: str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+
+priv fn output_fixture(code: str, mut output: ScriptOutput) -> Outcome needs { ScriptEngine, std.sys.Clock } {
+    run_script_output(Source { code: code.clone(), auto: false }, mut output) { _, _ => .Err("unexpected tool call") }
+}
+
+test "live output retains typed order and complete UTF-8 across two embedded waits" {
+    provide { std.sys.Host, ScriptEngine } {
+        let image = std.json.encode("data:image/gif;base64,$OUTPUT_GIF")
+        let reads = r#"let a = await Tools.read({path:"a"})
+text(a)
+console.warn("line", 1)
+let b = await Tools.read({path:"b"})
+text("")
+return {answer:b}"#
+        let code = "text(\"before\"); image($image); $reads"
+        let first = "${std.text.repeat("x", CHUNK - 1)}🍎"
+        let calls = 0u64
+        let output = ScriptOutput {}
+        let result = run_script_output(Source { code, auto: false }, mut output) { call, _ =>
+            calls += 1
+            assert calls <= 2 && call.id == calls && call.name == "read"
+            if calls == 1 { return .Ok(script_ok(first)) }
+            .Ok(script_ok("雪"))
+        }
+        let returned = r#"{"answer":"雪"}"#
+        assert calls == 2 && result is .Done(text) && text == returned
+        assert output.returned && output.items.len() == 6
+        assert output.items[0] is .Text("before")
+        assert output.items[1] is .Image(json) && json == image
+        assert output.items[2] is .Text(text) && text == first
+        assert output.items[3] is .Console("line 1")
+        assert output.items[4] is .Text("")
+        assert output.items[5] is .Text(text) && text == returned
+    }
+}
+
+test "live output distinguishes no value, exit, null and empty return and resets reused collectors" {
+    provide { std.sys.Host, ScriptEngine } {
+        let output = ScriptOutput {}
+        assert output_fixture("return null", mut output) is .Done("null")
+        assert output.returned && output.items.len() == 1 && output.items[0] is .Text("null")
+        assert output_fixture("return \"\"", mut output) is .Done("")
+        assert output.returned && output.items.len() == 1 && output.items[0] is .Text("")
+        let stop = r#"text("only"); exit(); await Tools.read({path:"never"}); return "late""#
+        assert output_fixture(stop, mut output) is .Done("")
+        assert !output.returned && output.items.len() == 1 && output.items[0] is .Text("only")
+        assert script_fixture(stop, []) is .Done("")
+        assert output_fixture("let x = 1", mut output) is .Done("")
+        assert !output.returned && output.items.is_empty()
+        assert output_fixture("return true", mut output) is .Done("true")
+        assert output_fixture("", mut output) is .Aborted(_)
+        assert !output.returned && output.items.is_empty()
+    }
+}
+
+test "live output keeps only accepted partial items on script failure, skip and dispatch abort" {
+    provide { std.sys.Host, ScriptEngine } {
+        let output = ScriptOutput {}
+        let code = r#"text("before"); await Tools.read({path:"a"}); console.error("after"); throw 1"#
+        let source = Source { code, auto: false }
+        let failed = run_script_output(source, mut output) { _, _ => .Ok(script_ok("private")) }
+        assert failed is .Error(_) && !output.returned && output.items.len() == 2
+        assert output.items[0] is .Text("before") && output.items[1] is .Console("after")
+        let skipped = run_script_output(source, mut output) { _, _ => .Ok(Reply { status: .Skipped, output: "" }) }
+        assert skipped is .Skipped && !output.returned && output.items.len() == 1 && output.items[0] is .Text("before")
+        let aborted = run_script_output(source, mut output) { _, _ => .Err("interrupted") }
+        assert aborted is .Aborted("interrupted") && !output.returned && output.items.len() == 1
+        assert output.items[0] is .Text("before")
+    }
+}
+
+test "live output rejects a malformed image before dispatching the next requested tool" {
+    provide { std.sys.Host, ScriptEngine } {
+        let output = ScriptOutput {}
+        let code = r#"text("before"); image("data:image/png;base64,!!!!"); await Tools.write({path:"f",content:"late"})"#
+        let calls = 0u64
+        let result = run_script_output(Source { code, auto: false }, mut output) { _, _ =>
+            calls += 1
+            .Ok(script_ok("unexpected"))
+        }
+        assert calls == 0 && result is .Aborted("invalid script image")
+        assert !output.returned && output.items.len() == 1 && output.items[0] is .Text("before")
+    }
+}
+
+test "embedded output keeps the full character budget across waits and rejects one more returned unit" {
+    provide { std.sys.Host, ScriptEngine } {
+        let block = std.text.repeat("x", 1024 * 1024)
+        let emit = std.text.repeat("text(t);", 16)
+        let code = "let t = await Tools.read({path:\"f\"}); $emit await Tools.read({path:\"g\"}); return \"!\""
+        let output = ScriptOutput {}
+        let calls = 0u64
+        let result = run_script_output(Source { code, auto: false }, mut output) { call, _ =>
+            calls += 1
+            assert call.id == calls
+            .Ok(script_ok(if calls == 1 { block } else { "" }))
+        }
+        assert calls == 2 && result is .Error(reason) && reason.contains("output_limit")
+        assert !output.returned && output.items.len() == 16
+        for item in output.items { assert item is .Text(data) && data == block }
+    }
+}
+
+test "embedded output keeps 100000 empty console calls and fails an additional empty return" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"let rows = (await Tools.read({path:"f"})).split("")
+for row in rows { console.log() }
+await Tools.read({path:"g"})
+return """#
+        let output = ScriptOutput {}
+        let calls = 0u64
+        let result = run_script_output(Source { code, auto: false }, mut output) { call, _ =>
+            calls += 1
+            assert call.id == calls
+            .Ok(script_ok(if calls == 1 { std.text.repeat("x", 100_000) } else { "" }))
+        }
+        assert calls == 2 && result is .Error(reason) && reason.contains("output_limit")
+        assert !output.returned && output.items.len() == 100_000
+        for item in output.items { assert item is .Console("") }
+    }
+}
+
+test "output bridge counts UTF-16 units, console spaces and only decoded JSON image data through the exact limit" {
+    let budget = OutputBudget {}
+    let block = std.text.repeat("x", CHUNK)
+    for _ in 0..255 { charge_output(mut budget, SCRIPT_TEXT, block)? }
+    let gif = std.json.encode("data:image/gif;base64,$OUTPUT_GIF")
+    charge_output(mut budget, SCRIPT_IMAGE, gif.replace("=", r#"\u003d"#))?
+    charge_output(mut budget, SCRIPT_CONSOLE, "雪 🍎")?
+    charge_output(mut budget, SCRIPT_TEXT, std.text.repeat("a", CHUNK - OUTPUT_GIF.len() - 5))?
+    assert budget.units == 1
+    assert (try charge_output(mut budget, 2, "🍎")).is_err()
+    assert (try charge_output(mut budget, SCRIPT_IMAGE, gif)).is_err()
+    charge_output(mut budget, 2, "雪")?
+    assert budget.units == 0
+    assert (try charge_output(mut budget, SCRIPT_CONSOLE, " ")).is_err()
+}
+
+test "output bridge reserves items and encoded bytes before allocation including empty items and return" {
+    let run = GuestRun { deadline: std.u64.MAX }
+    let budget = OutputBudget {}
+    for _ in 0..99_998 { script_header(run, Frame { kind: SCRIPT_TEXT }, mut budget)? }
+    script_header(run, Frame { kind: SCRIPT_CONSOLE }, mut budget)?
+    assert budget.items == 1 && budget.bytes == PAYLOAD_BYTES
+    script_header(run, Frame { kind: 1, id: 1, total: 5 }, mut budget)?
+    script_header(run, Frame { kind: 2 }, mut budget)?
+    assert budget.items == 0
+    assert (try script_header(run, Frame { kind: 2 }, mut budget)).is_err()
+    assert (try script_header(run, Frame { kind: SCRIPT_TEXT }, mut budget)).is_err()
+    script_header(run, Frame { kind: SCRIPT_EMPTY }, mut budget)?
+    let encoded = OutputBudget {}
+    script_header(run, Frame { kind: SCRIPT_IMAGE, total: 67_108_863 }, mut encoded)?
+    assert encoded.bytes == 1
+    script_header(run, Frame { kind: SCRIPT_TEXT, total: 1 }, mut encoded)?
+    assert encoded.bytes == 0
+    assert (try script_header(run, Frame { kind: 2, total: 1 }, mut encoded)).is_err()
+}
+
+test "output bridge rejects malformed headers, remote or ambiguous images, invalid JSON and invalid base64" {
+    let run = GuestRun { deadline: std.u64.MAX }
+    let budget = OutputBudget {}
+    for kind in [2i32, 3, 4, SCRIPT_TEXT, SCRIPT_IMAGE, SCRIPT_CONSOLE, SCRIPT_EMPTY] {
+        assert (try script_header(run, Frame { kind, id: 1 }, mut budget)).is_err()
+    }
+    for frame in [Frame { kind: 4 }, Frame { kind: SCRIPT_EMPTY, total: 1 }, Frame { kind: 19 }] {
+        assert (try script_header(run, frame, mut budget)).is_err()
+    }
+    let url = std.json.encode("data:image/gif;base64,$OUTPUT_GIF")
+    for image in [url.clone(), "{\"image_url\":$url}", "{\"type\":\"image\",\"mimeType\":\"image/gif\",\"data\":\"$OUTPUT_GIF\",\"note\":\"雪🍎\"}"] {
+        assert image_units(image, budget.units) == .Some(OUTPUT_GIF.len())
+    }
+    for image in [
+        "", "null", "[]", "{}", "$url$url", r#""https://example.invalid/i.png""#
+        r#""data:text/plain;base64,QQ==""#, r#""data:image/png,QQ==""#, r#""data:image/png;base64,""#
+        r#""data:image/png;base64,QQ""#, r#""data:image/png;base64,!!==""#, r#""data:image/png;base64,QR==""#
+        r#"{"type":"image","data":"QQ=="}"#, r#"{"type":"text","mimeType":"image/png","data":"QQ=="}"#
+        "{\"image_url\":$url,\"image_url\":$url}", "{\"image_url\":$url,\"data\":\"QQ==\"}"
+        r#"{"type":"image","mimeType":"image/png","data":"QQ==","note":1}"#
+    ] { assert (try charge_output(mut budget, SCRIPT_IMAGE, image)).is_err() }
+}

@@ -2,15 +2,19 @@ import argparse
 import base64
 import fcntl
 import json
+import math
 import os
 import re
 import stat
-from collections import deque
+import sys
+from collections import Counter, deque
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 SETTINGS_LIMIT = 1024 * 1024
 SESSION_LIMIT = 64 * SETTINGS_LIMIT
+VALUE_UNITS = 262144
+BRANCH_UNITS = 1048576
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
 EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 PROVIDERS = {
@@ -110,6 +114,94 @@ def image(url):
     base64.b64decode(content, validate=True)
 
 
+def script_call(call):
+    require(call["name"] == "codemode" and call["call_id"].strip(), "expected a blood-script call")
+    args = decode(call["arguments"].encode("utf-8"))
+    fields(args, {"language": str, "code": str})
+    code = args["code"]
+    require(args["language"] == "blood-script" and code.strip() and "\0" not in code
+            and len(code.encode("utf-8")) <= 8 * 1024 * 1024, "invalid blood-script call")
+
+
+class NumberToken(str):
+    pass
+
+
+def compact(value, depth=0):
+    if isinstance(value, NumberToken):
+        require(len(value) <= 1024)
+        base, _, exponent = value.lower().partition("e")
+        if exponent or "." in base:
+            require(abs(int(exponent or "0")) <= 10000 and math.isfinite(float(value)))
+        else:
+            require(-(2**63) <= int(value) < 2**64)
+        return value
+    if isinstance(value, (dict, list)):
+        require(depth < 32)
+        if isinstance(value, list):
+            return "[" + ",".join(compact(item, depth + 1) for item in value) + "]"
+        pairs = (json.dumps(key, ensure_ascii=False) + ":" + compact(item, depth + 1) for key, item in value.items())
+        return "{" + ",".join(pairs) + "}"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def units(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def state_sizes(delta, line):
+    fields(delta, {"version": int, "changes": list})
+    require(tuple(delta) == ("version", "changes") and delta["version"] == 1 and delta["changes"],
+            "invalid blood-script state delta")
+    sizes = {}
+    added = deleted = 0
+    for change in delta["changes"]:
+        require(isinstance(change, dict), "invalid blood-script state change")
+        fields(change, {"key": str}, value=str)
+        require(next(iter(change)) == "key", "invalid blood-script state field order")
+        key = change["key"]
+        require(key not in sizes, "duplicate blood-script state key")
+        key_units = units(key)
+        if "value" not in change:
+            deleted += key_units
+            require(deleted <= BRANCH_UNITS, "oversized blood-script state deletion")
+            sizes[key] = 0
+            continue
+        raw = change["value"]
+        value_units = units(raw)
+        require(value_units <= VALUE_UNITS, "oversized blood-script state value")
+        added += key_units + value_units
+        require(added <= BRANCH_UNITS, "oversized blood-script state delta")
+        try:
+            value = json.loads(raw, object_pairs_hook=unique, parse_int=NumberToken, parse_float=NumberToken)
+            require(compact(value) == raw)
+        except (ValueError, RecursionError):
+            raise ValueError("invalid blood-script state value") from None
+        sizes[key] = key_units + value_units
+    require(encode(delta)[:-1] in line, "noncompact blood-script state delta")
+    return sizes
+
+
+def check_branch_quotas(children):
+    sizes = {}
+    total = 0
+    stack = [(0, {})]
+    while stack:
+        line, changes = stack.pop()
+        for key, size in changes.items():
+            previous = sizes.pop(key, 0)
+            if size:
+                sizes[key] = size
+            elif line is not None:
+                require(previous, f"line {line}: deletion of a missing blood-script state key")
+            total += size - previous
+            changes[key] = previous
+        if line is not None:
+            require(total <= BRANCH_UNITS, f"line {line}: blood-script branch state exceeds quota")
+            stack.append((None, changes))
+            stack.extend(children.get(line, ()))
+
+
 def entry(obj, index, pending):
     tag = obj.pop("type", None)
     role = obj.get("role")
@@ -144,18 +236,25 @@ def entry(obj, index, pending):
             image(url)
     elif tag == "call":
         fields(obj, {"call_id": str, "name": str, "arguments": str})
-        pending.append(obj["call_id"])
+        pending.append(obj)
+    elif tag == "block_output":
+        raise ValueError("legacy bd cannot represent ordered tool output blocks; keep the original journal and use the newer bd")
     elif tag in ("output", "image_output"):
         if tag == "output":
-            fields(obj, {"call_id": str, "output": str}, status=str | None, truncated=bool, loaded=list)
+            fields(obj, {"call_id": str, "output": str}, status=str | None, truncated=bool, loaded=list, state=dict)
             loaded = obj.pop("loaded", [])
             require(len(loaded) <= 8 and all(isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key) for key in loaded),
                     "invalid MCP tool selections")
             require(obj.get("status") in (None, "ok", "error", "skipped", "interrupted"), "invalid tool status")
+            if "state" in obj:
+                require(obj.get("status") == "ok" and not loaded, "invalid blood-script state result")
         else:
             fields(obj, {"call_id": str, "output": str, "image": str})
             image(obj["image"])
-        require(pending and pending.popleft() == obj["call_id"], "unmatched tool result")
+        require(pending and pending[0]["call_id"] == obj["call_id"], "unmatched tool result")
+        call = pending.popleft()
+        if "state" in obj:
+            script_call(call)
     elif tag == "checkpoint":
         fields(obj, {"version": int, "generation": int, "boundary": int, "summary": str}, usage=dict | None)
         usage(obj.get("usage"))
@@ -173,16 +272,43 @@ def entry(obj, index, pending):
 
 def journal(source, target):
     pending = deque()
+    call_ids = Counter()
+    results_started = False
+    tips = []
+    children = {}
+    tip = 0
     count = 0
     for count, line in enumerate(source, 1):
         try:
             require(line.endswith(b"\n"), "incomplete final line")
-            record = encode(entry(decode(line), count - 1, pending))
+            obj = entry(decode(line), count - 1, pending)
+            if obj["type"] == "call":
+                if len(pending) == 1:
+                    call_ids.clear()
+                    results_started = False
+                if results_started:
+                    call_ids.clear()
+                else:
+                    call_ids[obj["call_id"]] += 1
+            elif obj["type"] in ("output", "image_output"):
+                results_started = True
+            if obj["type"] == "branch":
+                tip = tips[obj["parent"]]
+            elif "state" in obj:
+                require(call_ids[obj["call_id"]] == 1, "ambiguous blood-script call group")
+                require(tip is not None, "state on a branch with an unfinished tool group")
+                changes = state_sizes(obj.pop("state"), line)
+                children.setdefault(tip, []).append((count, changes))
+                tip = count
+            tips.append(None if pending else tip)
+            record = encode(obj)
             require(target.tell() + len(record) <= SESSION_LIMIT, "export would exceed 64 MiB")
             target.write(record)
         except ValueError as error:
             raise ValueError(f"line {count}: {error}") from None
     require(count >= 2, "incomplete journal")
+    check_branch_quotas(children)
+    return bool(children)
 
 
 @contextmanager
@@ -220,6 +346,7 @@ def exists(parent, name):
 
 
 def copy_file(source, target, name):
+    dropped = False
     limit = SETTINGS_LIMIT if name == "settings.json" else SESSION_LIMIT
     try:
         before = os.stat(name, dir_fd=source, follow_symlinks=False)
@@ -232,7 +359,7 @@ def copy_file(source, target, name):
             if name == "settings.json":
                 data = settings(src.read(limit + 1))
                 if data is None:
-                    return
+                    return False
                 require(len(data) <= limit, "settings export would exceed 1 MiB")
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             with os.fdopen(os.open(name, flags, 0o600, dir_fd=target), "wb") as dst:
@@ -240,16 +367,18 @@ def copy_file(source, target, name):
                 if name == "settings.json":
                     dst.write(data)
                 else:
-                    journal(src, dst)
+                    dropped = journal(src, dst)
                 require(src.tell() == info.st_size and os.fstat(src.fileno()).st_ctime_ns == info.st_ctime_ns,
                         "file changed; stop bd before exporting")
                 dst.flush()
                 os.fsync(dst.fileno())
+        return dropped
     except (OSError, ValueError) as error:
         raise ValueError(f"{name!r}: {error}") from None
 
 
 def copy_storage(source, target):
+    dropped = False
     if exists(source, "settings.json"):
         copy_file(source, target, "settings.json")
     if exists(source, "sessions"):
@@ -261,8 +390,9 @@ def copy_storage(source, target):
                 private(output, 0o700)
                 for name in os.listdir(sessions):
                     if name.endswith(".jsonl"):
-                        copy_file(sessions, output, name)
+                        dropped |= copy_file(sessions, output, name)
                 os.fsync(output)
+    return dropped
 
 
 def check_destination(root, parent):
@@ -287,10 +417,11 @@ def export(source_path, destination):
         with directory(destination.name, parent) as target:
             created = private(target, 0o700)
             require(not os.listdir(target), "destination directory is no longer empty")
-            copy_storage(source, target)
+            dropped = copy_storage(source, target)
             os.fsync(target)
             current = os.stat(destination.name, dir_fd=parent, follow_symlinks=False)
             require(os.path.samestat(created, current), "destination directory changed")
+            return dropped
 
 
 def main():
@@ -302,9 +433,11 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        export(args.source, args.destination)
+        dropped = export(args.source, args.destination)
     except (OSError, ValueError) as error:
         parser.exit(1, f"Export failed: {error}\nDo not use an incomplete export. Retry with a new directory.\n")
+    if dropped:
+        print("Warning: This export omits saved blood-script state. Legacy bd cannot restore it.", file=sys.stderr)
     print("Export complete. Conversations are private plaintext. Sign in again in legacy bd.")
 
 

@@ -1,0 +1,105 @@
+namespace coding_agent
+
+test "mixed tool output survives delivery, compaction and resume without changing the projection" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.codemode = true
+        submit(mut app, "show images", false)
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [example_guest("return 1", "blood-script")] }))
+        schedule(mut app)
+        assert app.chat.job.take() is .Some(.Tool { call, .. }) && call.call_id == "guest"
+        assert receive(mut app, .Tool(mixed_result(.Ok, true)?)) is .Ok
+        assert !app.chat.action_failed && app.chat.session.pending_call(0).is_none()
+        assert app.chat.journal.results.front() is .Some(info) && info.at == 3 && info.truncated && info.status == .Ok
+        assert mixed_item(app.chat.session.history[3]) && local_checkpoint(app, 1, 4).results == 1
+        schedule(mut app)
+        let input = take_model(mut app)
+        assert input.len() == 4 && mixed_item(input[3])
+        receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+        schedule(mut app)
+        manual_compact(mut app)
+        let .Some(snapshot) = app.chat.compact.queued.take() else { assert false; return }
+        assert mixed_item(snapshot.input[3]) && snapshot.ticket.boundary == 5
+        finish_compaction(mut app, handoff_result(snapshot.ticket))
+        save_session(mut app)
+        assert !app.chat.journal.failed && app.chat.journal.saved == 5 && app.chat.journal.results.is_empty()
+        let text = std.sys.Fs.read_text("${app.dir}/sessions/${app.chat.journal.name}")?
+        let entries = decode_journal(text)?
+        assert entries.len() == 6 && entries[3] is .BlockOutput { version: 1, status: .Ok, truncated: true, .. }
+        let restored = reopen(app.dir)
+        assert restored.chat.session.next() is .Idle && restored.chat.session.context().len() == 2
+        assert restored.chat.session.history.len() == 5 && mixed_item(restored.chat.session.history[3])
+        let view = plain_screen(restored.chat.transcript.render(80, 16))
+        assert view.contains("! Warning Tool · CodeMode") && view.contains("output truncated")
+        assert restored.chat.transcript.contains("Error: literal 字") && !restored.chat.transcript.contains("data:image/")
+        apply_choice(mut restored, ModelChoice { provider: "deepseek", model: "deepseek-v4-pro" }, false, .None)
+        assert restored.settings.provider == "openai" && restored.chat.transcript.contains("contains images")
+    }
+}
+
+test "a failed mixed result skips the next pending action and keeps both call IDs in order" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.codemode = true
+        submit(mut app, "inspect", false)
+        let write = ai.Call { call_id: "later", name: "write", arguments: r#"{"path":"file","content":"skip"}"# }
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [example_guest("return 1", "blood-script"), write] }))
+        schedule(mut app)
+        let _ = app.chat.job.take()
+        assert receive(mut app, .Tool(mixed_result(.Error)?)) is .ToolError
+        assert app.chat.action_failed && app.chat.session.pending_call(0) is .Some(call) && call.call_id == "later"
+        schedule(mut app)
+        let input = take_model(mut app)
+        assert input.len() == 6 && mixed_item(input[4], true)
+        assert input[5] is .Output { call_id: "later", output, blocks } && output == agent.SKIP_FAILED && blocks.is_empty()
+    }
+}
+
+test "mixed output on a text-only model gives an explicit error with safe action text and truncation" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.codemode = true
+        app.settings = Settings { provider: "deepseek", model: "deepseek-v4-pro" }
+        submit(mut app, "inspect", false)
+        receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [example_guest("return 1", "blood-script")] }))
+        schedule(mut app)
+        let _ = app.chat.job.take()
+        assert receive(mut app, .Tool(mixed_result(.Ok, true)?)) is .ToolError
+        assert app.chat.journal.results.front() is .Some(info) && info.status == .Error && info.truncated
+        schedule(mut app)
+        let input = take_model(mut app)
+        assert input.len() == 4 && !input[3].has_images() && input[3] is .Output { call_id: "guest", output, blocks } &&
+            blocks.is_empty() && output.contains("cannot accept images") && output.contains("literal 字") &&
+            output.contains("private") && !output.contains("\u{1b}") && !output.contains("data:image/")
+    }
+}
+
+test "an unexpected mixed reply cannot attach to another call or dispatch the next pending action" {
+    provide { std.sys.MemFs } {
+        let app = sample_app()
+        let _ = app.chat.session.submit("inspect", false)
+        let read = ai.Call { call_id: "read", name: "read", arguments: "{}" }
+        app.chat.session.reply(ai.Completion { text: "", usage: .None, calls: [read, example_guest("return 1", "blood-script")] })
+        assert receive(mut app, .Tool(mixed_result()?)) is .ToolError
+        assert app.chat.session.next() is .Idle && app.chat.journal.results.is_empty() && app.chat.job.is_none()
+        assert app.chat.transcript.contains("Invalid CodeMode result") && !app.chat.transcript.contains("private")
+        for i in 4..6 {
+            assert app.chat.session.history[i] is .Output { output, blocks, .. } && output == agent.INTERRUPTED && blocks.is_empty()
+        }
+    }
+}
+
+test "mixed tool traces count raw blocks once without logging any payload or projection" {
+    provide { std.sys.Clock.Fixed } {
+        let trace = Trace { operation: .Tool(.Codemode) }
+        let bytes = "Error: literal 字".len() + "after\u{1b}private".len() +
+            decode_image(JOURNAL_PNG)?.data.len() + decode_image(JOURNAL_GIF)?.data.len()
+        trace_reply(mut trace, .Tool(mixed_result(.Error, true)?))
+        let entry = debug_line(sample_app(), .Finish { trace, outcome: .ToolError })
+        assert entry.output_bytes == .Some(bytes) && entry.truncated == .Some(true)
+        let encoded = std.json.encode(entry)
+        assert !encoded.contains("literal") && !encoded.contains("private") && !encoded.contains("iVBOR") && !encoded.contains("R0lGOD")
+    }
+}

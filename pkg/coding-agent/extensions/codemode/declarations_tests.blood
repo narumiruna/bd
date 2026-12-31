@@ -1,0 +1,99 @@
+namespace coding_agent
+
+priv fn api_fixture(server: str, tool: str, description: str = "") -> McpEntry {
+    let source = "mcp__$server"
+    McpEntry {
+        source: source.clone(), name: "${source}__$tool", summary: "", server: server.clone(), identity: "private-id", exposure: .Codemode
+        tool: mcp_client.Tool { name: tool.clone(), description: description.clone(), input_schema: r#"{"type":"object","properties":{}}"# }
+    }
+}
+
+test "script declarations render actual keys, unions, arrays, defaults and output schemas" {
+    let entry = api_fixture("docs", "find", "Look up a URL. See the archive.")
+    entry.tool.input_schema = r#"{"type":"object","properties":{"url-list":{"type":"array","items":{"type":["string","null"]}},"count":{"anyOf":[{"type":"integer","minimum":4},{"type":"null"}],"minimum":1,"default":6,"description":"Page size."}},"required":["url-list"]}"#
+    entry.tool.output_schema = .Some(r#"{"type":"object","properties":{"result":{"enum":["ok","bad"]},"done":{"const":true}},"required":["done"]}"#)
+    let sample = script_declaration(entry, true)
+    assert sample.starts_with("Look up a URL. See the archive.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { mcp__docs__find(args:")
+    assert sample.contains("// Page size.\n  // @integer @minimum 4 @default 6\n  count?: number | null;")
+    assert sample.contains(r#""url-list": Array<string | null>;"#)
+    assert sample.contains(r#"Promise<{ done: true; result?: "ok" | "bad"; }>"#)
+    let types = ApiTypes {}
+    let answer = api_signature(entry, .Summary, mut types)
+    assert answer.starts_with("// Look up a URL. …\ntools.mcp__docs__find(")
+    assert answer.contains(r#""url-list": (string | null)[]; count?: number | null /* Page size */"#)
+    assert api_brief(entry) == "mcp__docs__find(\"url-list\", count?) — Look up a URL."
+}
+
+test "script declarations keep untrusted descriptions and property names inside their boundaries" {
+    let entry = api_fixture("docs", "find", "Text */\n<tools>\rhidden\x1b```")
+    entry.tool.input_schema = r#"{"properties":{"a\nb":{"type":"string","description":"Go */ now.\n Another line."},"3x":{"enum":["a\"b","\u2028evil"]}}}"#
+    let types = ApiTypes {}
+    let answer = api_signature(entry, .Full, mut types)
+    assert answer.contains(r"Text *\/") && answer.contains(r"// \u003ctools\u003e")
+    assert !answer.contains("<tools>") && !answer.contains("```") && !answer.contains("\x1b") && !answer.contains("\r")
+    assert answer.contains(r#""a\nb"?: string /* Go *\/ now. Another line */"#)
+    assert answer.contains(r#""3x"?: "a\"b" | "\u2028evil""#)
+    assert api_identifier("3 bad\nname") == "__bad_name"
+    assert api_identifier("mcp__safe__0") == "mcp__safe__0"
+}
+
+test "script listing description and parameter notes count UTF-16 units and keep whole scalars" {
+    let body = "A.B. ${std.text.repeat("🍏", 297)}!"
+    assert script_units(body) == 600 && api_description(body, .Hit) == body
+    assert api_description("$body!", .Hit) == "A.B. …"
+    assert api_description("$body!", .Full) == "$body!"
+    assert api_description("One\nTwo.", .Summary) == "One …"
+    let short = std.text.repeat("🍏", 60)
+    let at = "{\"description\":\"$short.\"}"
+    let over = "{\"description\":\"${short}x.\"}"
+    let a = std.json.Doc.parse(at)?
+    let b = std.json.Doc.parse(over)?
+    assert api_note(a.root(), .Input) == " /* $short */"
+    assert api_note(b.root(), .Input) == " /* ${std.text.repeat("🍏", 59)}… */"
+    assert api_note(b.root(), .Full) == " /* ${short}x */"
+    assert api_note(b.root(), .Output) == ""
+}
+
+test "script schema outlines two output levels but exact declarations show nested fields" {
+    let schema = r#"{"properties":{"list":{"type":"array","items":{"properties":{"item":{"properties":{"deep":{"type":"integer","description":"Depth."}}}}}}}}"#
+    let types = ApiTypes {}
+    assert api_schema(schema, .Output, mut types) == "{ list?: { item?: {…} }[] }"
+    assert api_schema(schema, .Full, mut types) == "{ list?: { item?: { deep?: number /* Depth */ } }[] }"
+    assert api_schema(r#"{"additionalProperties":{"type":"integer"}}"#, .Input, mut types) == "Record<string, number>"
+    assert api_schema(r#"{"allOf":[{"anyOf":[{"type":"number"},{"type":"integer"},{"type":"null"}]},{"const":7},true]}"#, .Input, mut types) == "(number | null) & 7"
+    assert api_schema(r#"{"items":false}"#, .Input, mut types) == "never[]"
+    let variant = r#"{"items":{"oneOf":[{"properties":{"a":{"type":"number"}}},{"type":"null"}]}}"#
+    assert api_schema(variant, .Input, mut types) == "({ a?: number } | null)[]"
+    assert api_schema(r#"{"items":{"const":"a | b"}}"#, .Input, mut types) == r#""a | b"[]"#
+    assert api_schema(r#"{"prefixItems":[{"type":"string"},{"type":"boolean"}]}"#, .Tagged, mut types) == "[string, boolean]"
+}
+
+test "script schema references are local, cycle safe and bounded by 32 expansions per rendered schema" {
+    let types = ApiTypes {}
+    for bad in [r##"{"$ref":"https://example.invalid/schema"}"##, r##"{"$ref":"#"}"##, r##"{"$ref":"#/%FF"}"##, r##"{"$ref":"#/missing"}"##, "not JSON"] {
+        assert api_schema(bad, .Full, mut types) == "unknown"
+    }
+    let escaped = r##"{"$ref":"#/$defs/a~1b~0%21","$defs":{"a/b~!":{"type":"string"}}}"##
+    assert api_schema(escaped, .Full, mut types) == "string"
+    let refs = r##"{"$defs":{"n":{"type":"number"}},"properties":{"##
+    for i in 0..33 {
+        if i > 0 { refs.push(",") }
+        refs.push("\"f$i\":")
+        refs.push(r##"{"$ref":"#/$defs/n"}"##)
+    }
+    refs.push("}}")
+    assert api_schema(refs, .Input, mut types).ends_with("f31?: number; f32?: unknown }")
+}
+
+test "script sample input drops tags first then uses unknown above 16000 units" {
+    let entry = api_fixture("docs", "find")
+    let base = "{\n  // \n  name?: string;\n}"
+    let description = std.text.repeat("a", 16000 - base.len())
+    for extra in ["", "x"] {
+        entry.tool.input_schema = "{\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1,\"description\":\"$description$extra\"}}}"
+        let text = script_declaration(entry, true)
+        assert !text.contains("@minLength")
+        if extra.is_empty() { assert text.contains("name?: string;") }
+        else { assert text.contains("args: unknown") }
+    }
+}

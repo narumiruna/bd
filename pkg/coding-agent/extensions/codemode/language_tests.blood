@@ -1,0 +1,139 @@
+namespace coding_agent
+
+priv const SCRIPT_MISSING_READ: str = "tool_error: tools.read failed: file or parent directory not found; check the path"
+
+test "the Blood Script options example and legacy discovery expressions inspect all 41 tools without acting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        std.r#test.with_temp_dir("bd-script-language") { home =>
+            let app = link_configured_app(home, r#""firecrawl":{"command":"fixture"}"#)?
+            let project = std.sys.Fs.open(app.cwd, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let short: Vec<str> = ["firecrawl_scrape"]
+            for i in 1..41 { short.push(if i < 10 { "firecrawl_task_000$i" } else { "firecrawl_task_00$i" }) }
+            let names = ["mcp__firecrawl__$name" for name in short]
+            let description = std.text.repeat("雪", 400)
+            let tools = [registry_tool(name, description) for name in short]
+            mcp_publish(links[0], mcp_catalog(links[0].server, tools))
+            let example = r#"// @options: {"max_output_tokens": 2000, "timeout_ms": 60000}
+let hits = await searchTools("scrape", {namespace:"firecrawl"})
+return JSON.stringify(hits.slice(0, 3).map(t => "tool: " + t.name))"#
+            let index = r#"return await api("firecrawl")"#
+            let list = r#"return (await Tools.list_tools({namespace:"mcp__firecrawl"})).tools.map(t=>t.name).join(" ")"#
+            let first = r#"return (await Tools.list_tools({namespace:"mcp__firecrawl"})).tools[0].name"#
+            let search = r#"return (await Tools.search_tools({query:"scrape"})).tools.map(t=>t.name).join(" ")"#
+            for (code, expected) in [
+                (example, r#"["tool: mcp__firecrawl__firecrawl_scrape"]"#)
+                (index.clone(), std.text.join(short, ", "))
+                (list, std.text.join(names, " "))
+                (first, names[0].clone())
+                (search, names[0].clone())
+            ] {
+                let call = example_guest(code, "blood-script")
+                let result = run_guest(call, .Auto, project, app.dir, events, app.config_path, McpSnapshot { guest: true }, links, .Script)
+                assert result.status == .Ok && !result.truncated && events.try_recv().is_err()
+                let body = script_body(result)
+                if code == index { assert body.contains("tools.mcp__firecrawl__") && body.ends_with("\n$expected") }
+                else { assert body == expected }
+            }
+        }?
+    }
+}
+
+test "Blood Script parses a project document and slices its Unicode and array data without losing exact numbers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        parallel_project { root, project, events =>
+            let input = r#"{"word":"雪🍎a","items":[null,9007199254740993,1.25e-8]}"#
+            std.sys.write_text("$root/value", input)?
+            let code = r#"let row = JSON.parse(await tools.read({path:"value"}))
+let last = row.items.slice(-1)[0]
+return JSON.stringify(["fruit: " + row.word.slice(1,-1),last,row.items.slice()])"#
+            let result = parallel_guest(code, root, project, events)
+            assert result.status == .Ok && script_body(result) == r#"["fruit: 🍎",1.25e-8,[null,9007199254740993,1.25e-8]]"#
+            expect_script_activity(events, "1", "Read", .Ok)
+            assert events.try_recv().is_err()
+        }?
+    }
+}
+
+test "Blood Script preflight reports original UTF-8 bytes and corrections in unused code before any earlier action" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        parallel_project { root, project, events =>
+            let directive = " \t// @options: {\"max_output_tokens\":10000}\r\n\r\n"
+            let write = "  await tools.write({path:\"effect\",content:\"private 雪🍎\"})\r\n"
+            for leading in [" \t \n  ", directive] {
+                for (unused, token, error, advice) in [
+                    ("let never = items => items.pop()", "pop()", "unknown_method", "items.slice(-1)[0]")
+                    ("for (let t of tools) { text(t) }", "(let t", "syntax", "for t in tools { ... }")
+                ] {
+                    let code = "$leading${write}if false { $unused }"
+                    let at = code.find(token)?
+                    let result = parallel_guest(code, root, project, events)
+                    assert result.status == .Error && result.output.contains("$error at byte $at") && result.output.contains(advice)
+                    assert result.output.contains("No tool calls were made.") && !result.output.contains("private")
+                    assert events.try_recv().is_err() && !std.sys.Fs.exists("$root/effect")?
+                }
+            }
+        }?
+    }
+}
+
+test "an uncaught Blood Script read failure keeps partial output and exactly one prior write without exposing arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        for read in ["tools.read", "Tools.read"] {
+            parallel_project { root, project, events =>
+                let code = "await tools.write({path:\"proof\",content:\"private body\"})\ntext(\"saved\")\nreturn await $read({path:\"private-missing\"})"
+                let result = parallel_guest(code, root, project, events)
+                let body = script_body(result)
+                assert result.status == .Error && body.starts_with("saved\nScript error:\n")
+                assert body.contains("tool_error: $read failed: file or parent directory not found; check the path")
+                assert body.ends_with("1. write: ok, 2. read: failed") && !body.contains("private") && !body.contains("bd-diagnostic:")
+                expect_script_activity(events, "1", "Write", .Ok)
+                expect_script_activity(events, "2", "Read", .Error)
+                assert events.try_recv().is_err() && std.sys.Fs.read_text("$root/proof")? == "private body"
+            }?
+        }
+    }
+}
+
+test "lowercase read rejections expose safe guidance while existing Tools.read catches still receive tool_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        parallel_project { root, project, events =>
+            for (read, expected) in [("Tools.read", "tool_error"), ("tools.read", SCRIPT_MISSING_READ.clone())] {
+                let code = "try { return await $read({path:\"private-missing\"}) } catch (reason) { return reason }"
+                let result = parallel_guest(code, root, project, events)
+                assert result.status == .Ok && script_body(result) == expected
+                expect_script_activity(events, "1", "Read", .Error)
+                assert events.try_recv().is_err()
+            }
+            let malformed = r#"try { return await tools.read({path:"private-path",offset:"private-value"}) }
+catch (reason) { return reason }"#
+            let denied = parallel_guest(malformed, root, project, events)
+            assert denied.status == .Ok && script_body(denied) == "tool_error: tools.read denied: check the public name and required fields with api"
+            assert events.try_recv().is_err() && !denied.output.contains("private")
+        }?
+    }
+}
+
+test "Blood Script allSettled distinguishes returned Bash error data from a rejected read without clearing failed actions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        parallel_project { root, project, events =>
+            let code = r#"let results = await Promise.allSettled([
+    tools.bash({command:"printf private-output; exit 7",approved:true,reason:"test",risk:"low"}),
+    tools.read({path:"private-missing"})
+])
+return [results[0].status,results[0].value.exit_code,results[1].status,results[1].reason]"#
+            let result = parallel_guest(code, root, project, events)
+            let body = script_body(result)
+            assert result.status == .Error && body.starts_with("[\"fulfilled\",7,\"rejected\",\"$SCRIPT_MISSING_READ\"]\n")
+            assert body.contains("an action failed") && body.ends_with("1. bash: failed, 2. read: failed") && !body.contains("private")
+            expect_script_activity(events, "1", "Bash", .Error)
+            expect_script_activity(events, "2", "Read", .Error)
+            assert events.try_recv().is_err()
+        }?
+    }
+}

@@ -1,0 +1,140 @@
+namespace coding_agent
+
+priv struct ScriptState {
+    values: Map<str, str> = Map.new()
+    units: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScriptChange {
+    key: str
+    @std.Json(omit_empty)
+    value: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScriptDelta { version: u64, changes: Vec<ScriptChange> }
+
+priv const SCRIPT_VALUE_UNITS: u64 = 262_144
+priv const SCRIPT_STATE_UNITS: u64 = 1_048_576
+
+priv fn script_initial(state: ScriptState) -> str {
+    if state.values.is_empty() { return "" }
+    let out = std.json.Writer.new()
+    out.begin_array()
+    state.values.for_each { key, value =>
+        out.begin_object()
+        out.key("key")
+        out.str(key)
+        out.key("value")
+        out.str(value)
+        out.end_object()
+    }
+    out.end_array()
+    out.finish()
+}
+
+priv fn script_state_number(text: str) -> bool {
+    if text.len() > 1024 { return false }
+    let end = std.bytes.find_byte2(text, 0, text.len(), 'e', 'E')
+    if end < text.len() {
+        let exponent = std.num.parse_i32(text[end + 1..]) ?? return false
+        if exponent < -10000 || exponent > 10000 { return false }
+    }
+    if end < text.len() || text.contains(".") {
+        return std.f64.is_finite(std.num.parse_f64(text) ?? return false)
+    }
+    if text.starts_with("-") { let _ = std.num.parse_i64(text) ?? return false }
+    else { let _ = std.num.parse_u64(text) ?? return false }
+    true
+}
+
+priv fn script_state_node(mut input: std.json.Pull, mut out: std.json.Writer) -> bool fails { std.json.Bad } {
+    let kind = input.peek_kind()?
+    if (kind is .Array | .Object) && out.depth() >= 32 { return false }
+    match kind {
+        .Null => { input.read_null()?; out.null() }
+        .Bool => out.bool(input.read_bool()?)
+        .Str => out.str(input.read_str()?)
+        .Number => {
+            let token = std.text.from_utf8_slice(input.read_raw()?) ?? return false
+            if !script_state_number(token) { return false }
+            out.raw(token)?
+        }
+        .Array => {
+            input.enter_array()?
+            out.begin_array()
+            while input.next_elem_kind()?.is_some() {
+                if !script_state_node(mut input, mut out)? { return false }
+            }
+            out.end_array()
+        }
+        .Object => {
+            input.enter_object()?
+            out.begin_object()
+            let keys: Set<str> = Set.new()
+            while input.next_field_key()? is .Some(raw) {
+                let key = std.json.key_str(raw)?
+                out.key(key)
+                if !keys.insert(move key) || !script_state_node(mut input, mut out)? { return false }
+            }
+            out.end_object()
+        }
+    }
+    true
+}
+
+priv fn script_state_value(json: str) -> bool {
+    let input = std.json.Pull.with_surrogates(json, .Reject)
+    let out = std.json.Writer.new()
+    (script_state_node(mut input, mut out) ?? false) && input.at_end() && out.finish() == json
+}
+
+priv fn script_change_units(delta: ScriptDelta) -> Option<u64> {
+    if delta.version != 1 || delta.changes.is_empty() { return .None }
+    let keys: Set<str> = Set.new()
+    let added = 0u64
+    let deleted = 0u64
+    for change in delta.changes {
+        if !keys.insert(change.key.clone()) { return .None }
+        let key = script_units(change.key)
+        if change.value is .Some(value) {
+            let units = script_units(value)
+            if units > SCRIPT_VALUE_UNITS || !script_state_value(value) { return .None }
+            added = std.u64.checked_add(added, key) ?? return .None
+            added = std.u64.checked_add(added, units) ?? return .None
+            if added > SCRIPT_STATE_UNITS { return .None }
+        } else {
+            deleted = std.u64.checked_add(deleted, key) ?? return .None
+            if deleted > SCRIPT_STATE_UNITS { return .None }
+        }
+    }
+    .Some(added)
+}
+
+priv fn script_delta(json: str) -> Option<ScriptDelta> {
+    let delta = std.json.decode<ScriptDelta>(json) ?? return .None
+    if std.json.encode(delta) != json || script_change_units(delta).is_none() { return .None }
+    .Some(move delta)
+}
+
+priv fn script_apply(mut state: ScriptState, delta: ScriptDelta) -> bool {
+    let added = script_change_units(delta) ?? return false
+    let units = state.units
+    for change in delta.changes {
+        if state.values.get_view(change.key) is .Some(old) {
+            units = std.u64.checked_sub(units, script_units(change.key)) ?? return false
+            units = std.u64.checked_sub(units, script_units(old)) ?? return false
+        } else if change.value.is_none() { return false }
+    }
+    units = std.u64.checked_add(units, added) ?? return false
+    if units > SCRIPT_STATE_UNITS { return false }
+    for change in delta.changes {
+        if change.value is .Some(value) { state.values.insert(change.key.clone(), value.clone()) }
+        else { let _ = state.values.remove(change.key) }
+    }
+    state.units = units
+    true
+}

@@ -1,0 +1,153 @@
+namespace coding_agent
+
+priv fn cohort_write(path: str) -> codemode.host.Call {
+    registry_request("tools.write", "{\"path\":${std.json.encode(path)},\"content\":\"x\"}")
+}
+
+test "script cohorts admit a bounded FIFO prefix and never wait for a solo head when idle" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-script-cohort") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let pool = mcp_links(McpSettings {}, root)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let snapshot = McpSnapshot { guest: true }
+            let read = registry_request("read", r#"{"path":"f"}"#)
+            let lower = registry_request("tools.read", read.args_json)
+            let generic = registry_request("call_tool", r#"{"name":"read","arguments":{"path":"f"}}"#)
+            let calls = [read.clone(), lower, generic.clone(), read.clone(), read.clone()]
+            let routes = script_cohort([], calls, .Auto, project, root, snapshot, links)
+            assert routes.len() == GROUP_LIMIT && routes.len() == 4
+            for route in routes { assert route is .Read }
+            assert script_cohort(routes, calls, .Auto, project, root, snapshot, links).is_empty()
+            assert script_cohort(routes.view_of()[..3], calls, .Auto, project, root, snapshot, links).len() == 1
+            assert script_cohort([], [], .Auto, project, root, snapshot, links).is_empty()
+            assert script_route(generic, .Auto, project, root, McpSnapshot {}, links) is .Solo
+            for barrier in [
+                registry_request("api", r#"{"arguments":["read"]}"#)
+                registry_request("tools.codemode")
+                registry_request("tools.read", r#"{"path":"f","offset":0}"#)
+                registry_request("call_tool", r#"{"name":"read","arguments":null}"#)
+            ] {
+                let queue = [read.clone(), barrier.clone(), read.clone()]
+                assert script_cohort([], queue, .Auto, project, root, snapshot, links).len() == 1
+                let tail = queue[1..]
+                assert script_cohort([.Read], tail, .Auto, project, root, snapshot, links).is_empty()
+                let single = script_cohort([], tail, .Auto, project, root, snapshot, links)
+                assert single.len() == 1 && single[0] is .Solo
+                assert script_cohort(single, calls, .Auto, project, root, snapshot, links).is_empty()
+            }
+        }?
+    }
+}
+
+test "script Bash cohorts validate approval without inferring dependencies from command text" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-script-bash-cohort") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let pool = mcp_links(McpSettings {}, root)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let snapshot = McpSnapshot {}
+            let args = r#"{"command":"printf test > f","reason":"test","risk":"low","approved":true}"#
+            let first = registry_request("tools.bash", args)
+            let second = registry_request("bash", args.replace("printf test > f", "wc -c f"))
+            let calls = [first.clone(), second, cohort_write("other"), first.clone()]
+            let routes = script_cohort([], calls, .Auto, project, root, snapshot, links)
+            assert routes.len() == 2 && routes[0] is .Bash && routes[1] is .Bash
+            assert script_cohort([.Bash], calls, .Auto, project, root, snapshot, links).len() == 2
+            assert script_cohort([.Read], calls, .Auto, project, root, snapshot, links).is_empty()
+            assert script_route(first, .Yolo, project, root, snapshot, links) is .Solo
+            let yolo = registry_request("tools.bash", r#"{"command":"true"}"#)
+            assert script_route(yolo, .Yolo, project, root, snapshot, links) is .Bash
+            for invalid in [
+                yolo
+                registry_request("bash", args.replace("true", "false"))
+                registry_request("bash", args.replace("low", "other"))
+            ] {
+                assert script_route(invalid, .Auto, project, root, snapshot, links) is .Solo
+            }
+            assert !std.sys.Fs.exists("$root/f")?
+        }?
+    }
+}
+
+test "script mutations precompute disjoint targets and serialize aliases, parents and uncertain paths" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-script-mutations") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let pool = mcp_links(McpSettings {}, root)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let snapshot = McpSnapshot {}
+            std.sys.write_text("$root/f", "original")?
+            std.sys.Fs.symlink("f", "$root/link")?
+            let edit = registry_request("edit", r#"{"path":"f","edits":[{"old_text":"original","new_text":"new"}]}"#)
+            let absolute = cohort_write("${project_location(project)}/f")
+            let calls = [edit, cohort_write("dir/a"), cohort_write("dir/b"), absolute, cohort_write("next")]
+            let routes = script_cohort([], calls, .Auto, project, root, snapshot, links)
+            assert routes.len() == 3
+            for route in routes { assert route is .Mutation }
+            assert script_cohort(routes.view_of()[..1], [cohort_write("next")], .Auto, project, root, snapshot, links).is_empty()
+            for (a, b) in [("dir/a", "./dir//a"), ("dir", "dir/a"), ("DIR/a", "dir"), ("abcdefghijk", "abcdefgh"), ("x.", "x")] {
+                let pair = [cohort_write(a), cohort_write(b)]
+                assert script_cohort([], pair, .Auto, project, root, snapshot, links).len() == 1
+            }
+            for path in ["link", "link/file", "f/sub", "../out", "dir/", "dir/.", "bd-spill://read-only"] {
+                assert script_route(cohort_write(path), .Auto, project, root, snapshot, links) is .Solo
+            }
+            assert std.sys.Fs.read_text("$root/f")? == "original" && !std.sys.Fs.exists("$root/dir")?
+        }?
+    }
+}
+
+test "script MCP cohorts group distinct ready servers and reject hidden, ambiguous, stale or unpinned targets" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-script-mcp-cohort") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let docs = registry_docs()
+            let other = registry_docs()
+            other.name = "other"
+            let pending = McpServer { name: "read", identity: "pending" }
+            let pool = mcp_links(McpSettings { servers: [docs.clone(), other.clone(), pending] }, root)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let initial = McpSnapshot { guest: true }
+            let read = registry_request("tools.read", r#"{"path":"f"}"#)
+            assert script_route(read, .Auto, project, root, initial, links) is .Solo
+            mcp_publish(links[2], McpCatalog {})
+            assert script_route(read, .Auto, project, root, initial, links) is .Read
+            mcp_publish(links[2], McpCatalog {}, "unavailable")
+            assert script_route(read, .Auto, project, root, initial, links) is .Solo
+            let first = registry_request("tools.docs.get_page")
+            let second = registry_request("tools.mcp__other__get_page")
+            let same = registry_request("call_tool", r#"{"name":"mcp__docs__get_index","arguments":{}}"#)
+            assert script_route(first, .Auto, project, root, initial, links) is .Solo
+            mcp_publish(links[0], mcp_catalog(docs, [registry_tool("get_page"), registry_tool("get_index"), registry_tool("delete_page")]))
+            assert script_route(first, .Auto, project, root, initial, links) is .Solo
+            assert script_route(same, .Auto, project, root, initial, links) is .Mcp("docs")
+            mcp_publish(links[1], mcp_catalog(other, [registry_tool("get_page")]))
+            let snapshot = guest_snapshot(initial, links, root)
+            let calls = [first.clone(), second.clone(), same.clone()]
+            let routes = script_cohort([], calls, .Auto, project, root, snapshot, links)
+            assert routes.len() == 2 && routes[0] is .Mcp("docs") && routes[1] is .Mcp("other")
+            let running = routes.view_of()[..1]
+            assert script_cohort(running, [same.clone(), second.clone()], .Auto, project, root, snapshot, links).is_empty()
+            assert script_cohort(running, [second, same], .Auto, project, root, snapshot, links).len() == 1
+            for request in [
+                registry_request("tools.get_page")
+                registry_request("tools.mcp__docs__delete_page")
+                registry_request("tools.mcp__docs__get_index", r#"{"x":1,"x":2}"#)
+                registry_request("tools.mcp__other__get_page", "[]")
+            ] { assert script_route(request, .Auto, project, root, snapshot, links) is .Solo }
+            assert script_route(first, .Auto, project, root, McpSnapshot {}, links) is .Solo
+            mcp_publish(links[0], mcp_catalog(docs, [registry_tool("get_page", "changed")]))
+            assert script_route(first, .Auto, project, root, snapshot, links) is .Solo
+            assert script_route(calls[2], .Auto, project, root, snapshot, links) is .Solo
+        }?
+    }
+}

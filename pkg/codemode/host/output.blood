@@ -1,0 +1,90 @@
+namespace codemode.host
+
+pub enum Emission { Text(str), Image(str), Console(str) }
+
+pub struct ScriptOutput {
+    pub items: Vec<Emission> = []
+    pub returned: bool = false
+    pub delta: str = ""
+}
+
+priv const SCRIPT_TEXT: i32 = 15
+priv const SCRIPT_IMAGE: i32 = 16
+priv const SCRIPT_CONSOLE: i32 = 17
+priv const SCRIPT_EMPTY: i32 = 18
+
+@derive(Copy)
+priv struct OutputBudget {
+    bytes: u64 = PAYLOAD_BYTES
+    items: u64 = 100_000
+    units: u64 = 16_777_216
+}
+
+priv fn reserve_output(mut budget: OutputBudget, total: u64) fails { GuestFailure } {
+    if budget.items == 0 || total > budget.bytes { fail GuestFailure { reason: "script output limit exceeded" } }
+    budget.items -= 1
+    budget.bytes -= total
+}
+
+priv fn image_mime(mime: [u8]) -> bool {
+    mime == b"image/png" || mime == b"image/jpeg" || mime == b"image/gif" || mime == b"image/webp"
+}
+
+priv fn image_payload_units(data: [u8], url: bool, remaining: u64) -> Option<u64> {
+    let start = 0u64
+    if url {
+        let separator = ";base64,"
+        let end = std.bytes.find(data, 0, data.len(), separator)
+        if end == data.len() || end < 5 || data[..5] != b"data:" || !image_mime(data[5..end]) { return .None }
+        start = end + separator.len()
+    }
+    let size = data.len() - start
+    if size == 0 { return .None }
+    if size <= remaining { let _ = std.enc.base64_decode_vec(data[start..], .Standard) ?? return .None }
+    .Some(size)
+}
+
+priv fn image_units(json: str, remaining: u64) -> Option<u64> {
+    let input = std.json.Pull.with_surrogates(json, .Reject)
+    let scratch = std.bytes.Bytes.new()
+    let units = 0u64
+    if (input.peek_kind() ?? return .None) == .Str {
+        let url = input.read_str_bytes(mut scratch) ?? return .None
+        units = image_payload_units(url, true, remaining) ?? return .None
+    } else {
+        input.enter_object() ?? return .None
+        let fields: Vec<str> = []
+        while (input.next_field_key() ?? return .None) is .Some(raw) {
+            let name = std.json.key_str(raw) ?? return .None
+            if fields.contains(name) { return .None }
+            match name {
+                "image_url" | "data" => {
+                    let data = input.read_str_bytes(mut scratch) ?? return .None
+                    units = image_payload_units(data, name == "image_url", remaining) ?? return .None
+                }
+                "type" => if (input.read_str_bytes(mut scratch) ?? return .None) != b"image" { return .None }
+                "mimeType" => if !image_mime(input.read_str_bytes(mut scratch) ?? return .None) { return .None }
+                "note" => { let _ = input.read_str_raw() ?? return .None }
+                _ => return .None
+            }
+            fields.push(move name)
+        }
+        if fields.contains("image_url") {
+            if fields.len() != 1 { return .None }
+        } else if !fields.contains("type") || !fields.contains("mimeType") || !fields.contains("data") { return .None }
+    }
+    if !input.at_end() { return .None }
+    .Some(units)
+}
+
+priv fn charge_output(mut budget: OutputBudget, kind: i32, text: str) fails { GuestFailure } {
+    let units = 0u64
+    if kind == SCRIPT_IMAGE {
+        units = image_units(text, budget.units) ?? fail GuestFailure { reason: "invalid script image" }
+    } else if std.text.is_ascii(text) { units = text.len() }
+    else {
+        for c in text.chars() { units += if c > 0xffff { 2 } else { 1 } }
+    }
+    if units > budget.units { fail GuestFailure { reason: "script output limit exceeded" } }
+    budget.units -= units
+}

@@ -1,0 +1,153 @@
+namespace coding_agent
+
+priv const SCRIPT_GIF: str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+
+priv fn script_gif_url() -> str { "data:image/gif;base64,$SCRIPT_GIF" }
+
+test "script images accept the three inline shapes with matching decoded PNG, JPEG, GIF and WebP data" {
+    let pixel = image_pixel()
+    let pictures = [
+        ai.Image { format: .Png, data: image.png_encode(pixel)? }
+        ai.Image { format: .Jpeg, data: image.jpeg_encode(pixel, 90)? }
+        ai.Image { format: .Gif, data: std.enc.base64_decode_vec(SCRIPT_GIF, .Standard)? }
+        ai.Image { format: .Webp, data: image.webp_encode(pixel)? }
+    ]
+    let checked: Map<str, bool> = Map.new()
+    for pic in pictures {
+        let url = image_url(pic)
+        let block = "{\"type\":\"image\",\"mimeType\":\"${pic.format.mime()}\",\"data\":\"${std.enc.base64_str(pic.data, .Standard)}\"}"
+        for arg in [std.json.encode(url), "{\"image_url\":\"$url\"}", block] {
+            let .Some(parsed) = script_picture(arg, 0, mut checked) else { assert false; return }
+            assert parsed.image.format == pic.format && parsed.image.data == pic.data
+        }
+    }
+    assert checked.len() == 4
+}
+
+test "script images reject remote, ambiguous, malformed, oversized and mislabeled values without echoing them" {
+    provide { std.sys.Host } {
+        let url = script_gif_url()
+        let inline = "\"image_url\":\"$url\""
+        let block = "\"type\":\"image\",\"data\":\"$SCRIPT_GIF\""
+        let cases = [
+            "null", "[]", "{}", "\"https://invalid.example/private\"", "\"data:image/gif,$SCRIPT_GIF\"",
+            "\"data:image/gif;base64,\"", "\"data:image/svg+xml;base64,$SCRIPT_GIF\"", "\"$url\"false",
+            std.json.encode(url.replace("gif", "png")), std.json.encode(url.replace("Ow==", "Ox==")),
+            std.json.encode(url.replace("Ow==", "O==")), std.json.encode(url.replace("Ow==", "?w==")),
+            "{$inline,$inline}", "{$inline,$block}", "{$block}", "{$block,\"mimeType\":\"image/jpeg\"}",
+            "{$block,\"mimeType\":\"image/gif\",\"note\":false}", "{$inline}false",
+            "\"data:image/png;base64,iVBORw0KGgo=\"", "\"data:image/gif;base64,${std.text.repeat("A", SCRIPT_IMAGE_BASE64 + 4)}\""
+        ]
+        for arg in move cases {
+            let result = script_sample([.Text("earlier"), .Image(move arg)])
+            assert result.status == .Error && result.image.is_none() && result.blocks.is_empty()
+            assert result.output.contains("earlier\nScript error:\nInvalid image output")
+            assert !result.output.contains("invalid.example") && !result.output.contains(SCRIPT_GIF) && result.output.len() < 500
+        }
+    }
+}
+
+test "script image validation refuses trailing GIF data, animation and incomplete image files" {
+    let bytes = std.enc.base64_decode_vec(SCRIPT_GIF, .Standard)?
+    let gif = ai.Image { format: .Gif, data: bytes.clone() }
+    assert script_image_valid(gif)
+    gif.data.push_bytes(bytes)
+    assert !script_image_valid(gif)
+    gif.data = bytes.slice(0, bytes.len() - 1)
+    gif.data.push_bytes(bytes[19..])
+    assert !script_image_valid(gif)
+    gif.data = bytes.slice(0, bytes.len() - 1)
+    assert !script_image_valid(gif)
+    let png = image.png_encode(image_pixel())?
+    assert !script_image_valid(ai.Image { format: .Png, data: png.slice(0, 33) })
+    assert !script_image_valid(ai.Image { format: .Webp, data: png.clone() })
+    let animated = std.bytes.Bytes.new()
+    animated.push_bytes(png[..33])
+    animated.push_u32_be(8)
+    animated.push_bytes(b"acTL\x00\x00\x00\x02\x00\x00\x00\x00")
+    animated.push_u32_be(std.hash.crc32(animated.view_of()[37..]))
+    animated.push_bytes(png[33..])
+    assert !script_image_valid(ai.Image { format: .Png, data: std.bytes.Bytes.into_vec(move animated) })
+}
+
+test "script image validation enforces read dimensions and encoded byte limits at the boundary" {
+    for w in [1999u32, 2000u32, 2001u32] {
+        let pixel = image.Image { w, h: 1, pixels: Vec.filled(w.to_u64() * 4, 255) }
+        let pic = ai.Image { format: .Png, data: image.png_encode(pixel)? }
+        assert script_image_valid(pic) == (w <= 2000)
+    }
+    let png = image.png_encode(image_pixel())?
+    let limit = SCRIPT_IMAGE_BASE64 / 4 * 3
+    for size in [limit - 1, limit, limit + 1] {
+        let padded = std.bytes.Bytes.with_capacity(size)
+        let extra = size - png.len() - 12
+        padded.push_bytes(png[..33])
+        padded.push_u32_be(extra.to_u32())
+        padded.push_bytes(b"bdAd")
+        padded.resize(padded.len() + extra, 0)
+        padded.push_u32_be(std.hash.crc32(padded.view_of()[37..]))
+        padded.push_bytes(png[33..])
+        let pic = ai.Image { format: .Png, data: std.bytes.Bytes.into_vec(move padded) }
+        assert pic.data.len() == size && script_image_valid(pic) == (size <= limit)
+    }
+}
+
+test "script mixed output retains ordered images and moves both after the preview only on truncation" {
+    provide { std.sys.Host } {
+        let png = ai.Image { format: .Png, data: image.png_encode(image_pixel())? }
+        let gif = std.json.encode(script_gif_url())
+        let items: Vec<codemode.host.Emission> = [
+            .Text("start"), .Image(std.json.encode(image_url(png))), .Console("log"), .Text("end"), .Image(gif)
+        ]
+        let normal = script_sample(items.clone())
+        assert normal.status == .Ok && !normal.truncated && normal.image.is_none() && normal.blocks.len() == 5
+        assert normal.blocks[0] is .Text(first) && first.starts_with("${SCRIPT_HEADER}==> text 1/2 <==\nstart\n[Image (image/png,")
+        assert normal.blocks[1] is .Image(p) && p.data == png.data
+        assert normal.blocks[2] is .Text(last) && last.starts_with("==> text 2/2 <==\nend\n[Image (image/gif, 34B) could not be saved:")
+        assert normal.blocks[3] is .Image(g) && g.format == .Gif
+        assert normal.blocks[4] is .Text(log) && log == "<console_output>\nlog\n</console_output>"
+        assert normal.output == script_projection(normal.blocks) && !normal.output.contains(SCRIPT_GIF)
+        assert !normal.output.contains("bd-spill://") && !normal.output.contains("File contents:")
+        let short = script_sample(move items, 2)
+        assert short.status == .Ok && short.truncated && short.image.is_none() && short.blocks.len() == 4
+        assert short.blocks[0] is .Text(first) && first.contains("Warning: truncated output") && first.contains("\n[Image (image/png,")
+        assert short.blocks[1] is .Image(p) && p.data == png.data
+        assert short.blocks[2] is .Text(label) && label.starts_with("[Image (image/gif,")
+        assert short.blocks[3] is .Image(g) && g.format == .Gif
+        assert short.output == script_projection(short.blocks)
+        let blank = script_sample([.Image(std.json.encode(script_gif_url())), .Text("")])
+        assert blank.blocks.len() == 3 && blank.blocks[2] is .Text("")
+        for tail in ["bxx", "bxxx"] {
+            let split = script_sample([.Text("a\n"), .Image(std.json.encode(script_gif_url())), .Text(tail.clone())], 10)
+            assert split.truncated == (tail.len() > 3)
+        }
+    }
+}
+
+test "script images from read save once per payload but display every occurrence without private notes" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-format-image") { root =>
+            let dir = open_dir(root)?
+            let lease = script_store(dir, dir, true)
+            defer script_close(move lease)
+            let files = ScriptFiles {}
+            script_start(mut files, lease.root)
+            let png = image.png_encode(image_pixel())?
+            let read = read_image(png.clone(), .Png, "private-name.png")
+            let block = script_read_value(mut read)
+            let url = "data:image/png;base64,${std.enc.base64_str(png, .Standard)}"
+            let output = codemode.host.ScriptOutput { items: [.Image(block), .Image(std.json.encode(url))] }
+            let result = script_format(move output, ToolResult { output: "" }, 0, 0, files, [])
+            assert result.status == .Ok && !result.truncated && result.blocks.len() == 4
+            assert result.blocks[1] is .Image(first) && first.data == png
+            assert result.blocks[3] is .Image(second) && second.data == png
+            let start = result.output.find("bd-spill://")?
+            let path = result.output[start..result.output.find_from(" ", start)?]
+            let label = "[Image saved to PATH (image/png, ${png.len()}B)]"
+            assert result.output.replace(path, "PATH") == "Script completed\nWall time 0.0 seconds\nOutput:\n$label\n$label"
+            assert std.sys.Fs.list("${files.root.anchor}/${files.name}")?.len() == 1
+            let .Some(stored) = script_file_tool(files, call("read", "{\"path\":\"$path\"}"), .Yolo) else { assert false; return }
+            assert stored.status == .Ok && stored.image is .Some(pic) && pic.data == png
+        }?
+    }
+}

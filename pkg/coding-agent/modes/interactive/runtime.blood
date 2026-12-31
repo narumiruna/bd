@@ -118,11 +118,19 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
     .None
 }
 
-priv fn finish_jobs(mut app: App, move traces: Vec<Trace>, mut done: Map<u64, Finished>, retries: u64 = 0) needs { std.sys.Fs, std.sys.Clock } {
+priv fn finish_jobs(mut app: App, move traces: Vec<Trace>, mut done: Map<u64, Finished>, retries: u64 = 0,
+    script: Option<ScriptPosition> = .None, cancel: bool = false) needs { std.sys.Fs, std.sys.Clock } {
     let i: u64 = 0
     for trace in move traces {
         if i > 0 { app.chat.active = app.chat.siblings.pop_front() }
         let outcome = if done.remove(i) is .Some(item) {
+            let state: Option<ScriptDelta> = match script_publication(app.chat, item, script, cancel) {
+                .Ok(changes) => move changes
+                .Err(reason) => {
+                    item.reply = .Tool(if cancel { interrupted() } else { codemode_failure(reason) })
+                    .None
+                }
+            }
             if app.settings.debug {
                 trace_reply(mut trace, item.reply)
                 trace.duration_ms = .Some(item.duration_ms)
@@ -131,7 +139,7 @@ priv fn finish_jobs(mut app: App, move traces: Vec<Trace>, mut done: Map<u64, Fi
                 a.duration_ms = item.duration_ms
                 app.chat.active = .Some(move a)
             }
-            receive(mut app, move item.reply, retries)
+            receive(mut app, move item.reply, retries, [], move state)
         } else if app.chat.active.is_some() {
             receive(mut app, .Tool(ToolResult { output: agent.INTERRUPTED.clone(), status: .Interrupted }))
         } else { Outcome.Cancelled }
@@ -301,6 +309,9 @@ priv fn event_loop(mut app: App, prompt: str) needs {
     let project = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move project)
     app.project_anchor = fd_path(project) ?? ""
+    let script_lease = script_store(app.dir, app.config_path, app.dialect == .Script)
+    app.script_root = script_lease.root.clone()
+    defer script_close(move script_lease)
     let scan = PathScan.new(project)
     defer scan.close()
     let terminal = tui.Terminal.open()?

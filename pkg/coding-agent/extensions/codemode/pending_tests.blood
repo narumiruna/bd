@@ -1,0 +1,80 @@
+namespace coding_agent
+
+test "only explicit namespace queries wait for connecting tools" {
+    provide { std.sys.Clock.Test, std.sys.Process.Test } {
+        let pool = mcp_links(McpSettings { servers: [registry_docs()] }, "/")
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        for request in [
+            registry_request("api", r#"{"arguments":[{"query":"docs"}]}"#)
+            registry_request("ALL_TOOLS", r#"{"arguments":[]}"#)
+            registry_request("searchTools", r#"{"arguments":["docs"]}"#)
+            registry_request("search_tools", r#"{"query":"docs"}"#)
+            registry_request("tools.docs2.get")
+        ] {
+            let names = script_wait(request, links, NAMESPACE_WAIT_NS)?
+            assert names.len() == 1 && names[0] == "mcp__docs"
+        }
+        std.sys.Clock.Test.set_step(std.time.nanos(30_000_000_000))
+        for request in [
+            registry_request("api", r#"{"arguments":[["docs"]]}"#)
+            registry_request("searchTools", r#"{"arguments":["search",{"namespace":"DOCS"}]}"#)
+            registry_request("describeNamespace", r#"{"arguments":["mcp__docs"]}"#)
+            registry_request("describeTool", r#"{"arguments":["docs.get_page"]}"#)
+            registry_request("tools.Docs.get_page")
+            registry_request("tools.mcp__docs__get_page")
+            registry_request("list_tools", r#"{"namespace":"mcp__docs"}"#)
+            registry_request("call_tool", r#"{"name":"mcp__docs__get_page","arguments":{}}"#)
+        ] {
+            assert (try script_wait(request, links, std.u64.MAX)) is .Err(.Timeout)
+        }
+        let soon = std.sys.Clock.now() + 30_000_000_001
+        let named = registry_request("tools.docs.get_page")
+        assert (try script_wait(named, links, soon)) is .Err(.Timeout)
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        mcp_publish(links[0], McpCatalog {}, "not connected")
+        assert (try script_wait(named, links, std.u64.MAX)) is .Err(.Unavailable)
+        assert script_wait(registry_request("ALL_TOOLS"), links, std.u64.MAX)?.is_empty()
+    }
+}
+
+test "a named lookup sees late publication without a new direct declaration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = mcp_links(McpSettings { servers: [registry_docs()] }, "/")
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        scope {
+            let publisher = fork {
+                std.tasks.fiber_sleep(10_000_000)
+                mcp_publish(links[0], mcp_catalog(registry_docs(), [registry_tool("get_page")]))
+            }
+            let request = registry_request("api", r#"{"arguments":[{"namespace":"docs"}]}"#)
+            let ready = try script_wait(request, links, deadline)
+            publisher.join_ok()
+            assert ready is .Ok(pending) && pending.is_empty()
+        }
+        let current = guest_snapshot(McpSnapshot { guest: true }, links, "/")
+        assert current.direct.is_empty()
+        assert script_resolve("docs.get_page", current.catalog, McpCatalog {}, .Auto) == .Some("mcp__docs__get_page")
+    }
+}
+
+test "a script alias cannot switch to a remaining server or to an updated identity" {
+    let docs = registry_docs()
+    let old = mcp_catalog(docs, [registry_tool("get_page")])
+    docs.name = "other"
+    let other = mcp_catalog(docs, [registry_tool("get_page")])
+    let original = old.clone()
+    original.tools.push(other.tools[0].clone())
+    assert script_resolve("get_page", other, original, .Auto).is_none()
+    assert script_resolve("get_page", other, old, .Auto).is_none()
+    assert script_resolve("get_page", original, old, .Auto).is_none()
+    assert script_resolve("docs.get_page", old, original, .Auto) == .Some(old.tools[0].name.clone())
+    let changed = old.clone()
+    changed.tools[0].generation += 1
+    assert script_resolve("mcp__docs__get_page", changed, old, .Auto).is_none()
+    changed.tools[0].generation = 0
+    changed.tools[0].identity = "changed"
+    assert script_resolve("docs.get_page", changed, old, .Auto).is_none()
+}

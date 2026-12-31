@@ -1,0 +1,89 @@
+namespace coding_agent
+
+priv enum ScriptRoute { Read, Bash, Mutation(MutationTarget), Mcp(str), Solo }
+
+priv fn script_project_route(request: codemode.host.Call, approval: Approval, project: std.os.Fd)
+    -> ScriptRoute needs { std.sys.Fs } {
+    let call = guest_call(request, approval) ?? return .Solo
+    if call.name == "read" { return .Read }
+    let args = std.json.Cursor.new(call.arguments)
+    if call.name == "bash" {
+        if approval == .Auto {
+            let decision = args.field("approved") ?? return .Solo
+            if !(decision.as_bool() ?? false) { return .Solo }
+        }
+        return .Bash
+    }
+    let path = (args.opt_str("path") ?? .None) ?? return .Solo
+    if path.starts_with(SPILL_PREFIX) || path.ends_with("/") || path.ends_with("/.") { return .Solo }
+    let target = mutation_target(call, approval, project_location(project), project) ?? return .Solo
+    .Mutation(move target)
+}
+
+priv fn script_registry_ready(name: str, links: [McpLink]) -> bool {
+    for i in 0..links.len() {
+        if links[i].report.with(|mut report| report.serial > 0 && report.problem.is_empty()) { continue }
+        if !mcp_may_publish(links[i].server) { continue }
+        let server = links[i].server.name
+        let source = "mcp__${mcp_component(server, MCP_SOURCE_COMPONENT_LIMIT)}"
+        if script_named(name, server, source) { return false }
+    }
+    true
+}
+
+priv fn script_route(request: codemode.host.Call, approval: Approval, project: std.os.Fd, dir: str,
+    snapshot: McpSnapshot, links: [McpLink]) -> ScriptRoute needs { std.sys.Fs, std.sys.Clock } {
+    let lower = request.name.starts_with("tools.")
+    if !lower && (!snapshot.guest || request.name != "call_tool") {
+        return script_project_route(request, approval, project)
+    }
+    let call = if lower {
+        ai.Call { name: request.name[6..].clone(), arguments: request.args_json.clone(), call_id: "${request.id}" }
+    } else { guest_target(request) ?? return .Solo }
+    if snapshot.guest && !script_registry_ready(call.name, links) { return .Solo }
+    if call.name == "read" || call.name == "bash" || call.name == "write" || call.name == "edit" {
+        let inner = codemode.host.Call { id: request.id, name: move call.name, args_json: move call.arguments }
+        return script_project_route(inner, approval, project)
+    }
+    if !snapshot.guest || !lower && !call.name.starts_with("mcp__") { return .Solo }
+    let current = guest_snapshot(snapshot, links, dir)
+    if lower {
+        let name = script_resolve(call.name, current.catalog, snapshot.catalog, approval) ?? return .Solo
+        if mcp_registered(snapshot.catalog, name).is_none() { return .Solo }
+        call.name = move name
+    }
+    let entry = mcp_target(current, call, true, true) ?? return .Solo
+    if entry.identity.is_empty() || entry.server.is_empty() { return .Solo }
+    .Mcp(entry.server.clone())
+}
+
+priv fn script_compatible(group: [ScriptRoute], route: ScriptRoute) -> bool {
+    for prior in group {
+        let compatible = match prior {
+            .Read => route is .Read
+            .Bash => route is .Bash
+            .Mutation(path) => route is .Mutation(target) && !conflicts([path.clone()], target)
+            .Mcp(server) => route is .Mcp(other) && server != other
+            .Solo => false
+        }
+        if !compatible { return false }
+    }
+    true
+}
+
+priv fn script_cohort(active: [ScriptRoute], pending: [codemode.host.Call], approval: Approval,
+    project: std.os.Fd, dir: str, snapshot: McpSnapshot, links: [McpLink])
+    -> Vec<ScriptRoute> needs { std.sys.Fs, std.sys.Clock } {
+    for route in active {
+        if route is .Mutation || route is .Solo { return [] }
+    }
+    let routes: Vec<ScriptRoute> = []
+    for request in pending {
+        if active.len() + routes.len() >= GROUP_LIMIT { break }
+        let route = script_route(request, approval, project, dir, snapshot, links)
+        if !script_compatible(active, route) || !script_compatible(routes, route) { break }
+        routes.push(move route)
+        if routes[0] is .Solo { break }
+    }
+    move routes
+}

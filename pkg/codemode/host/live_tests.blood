@@ -1,0 +1,204 @@
+namespace codemode.host
+
+priv const LIVE_LIST: str = r#"(await Tools.list_tools({namespace:"mcp__firecrawl"})).tools"#
+priv const LIVE_NAMESPACE: str = r#"{"namespace":"mcp__firecrawl"}"#
+
+@derive(std.Json)
+priv struct LiveTool { name: str, description: str }
+
+priv fn live_catalog(names: Vec<str>, description: str, first_suffix: str = "") -> str {
+    let tools: Vec<LiveTool> = []
+    for name in names {
+        let detail = if tools.is_empty() { "$description$first_suffix" } else { description.clone() }
+        tools.push(LiveTool { name: name.clone(), description: move detail })
+    }
+    "{\"tools\":${std.json.encode(tools)}}"
+}
+
+test "live discovery joins 41 names and keeps long descriptions across two more awaits" {
+    provide { std.sys.Host, ScriptEngine } {
+        let names: Vec<str> = ["mcp__firecrawl__firecrawl_scrape"]
+        for i in 1..41 { names.push("mcp__firecrawl__firecrawl_export_$i") }
+        let joined = std.text.join(names, "\n")
+        let description = std.text.repeat("雪を検索 \"page\" \\ path\n", 21)
+        let suffix = "${std.text.repeat("🍎", 256)}needle"
+        let catalog = live_catalog(names, description, suffix)
+        assert catalog.len() > 16384 && joined.len() > 1024 && description.len() + suffix.len() < 4096
+        let code = "return $LIVE_LIST.map(t => t.name).join(\"\\n\")"
+        let result = script_fixture(code, [("list_tools", LIVE_NAMESPACE, script_ok(catalog))])
+        assert result is .Done(answer) && answer == joined
+
+        let capture = "let tools = $LIVE_LIST\nlet first = () => tools[0].description"
+        let next = r#"let page = await Tools.describe_tool({name:tools[40].name})
+let marker = await Tools.read({path:page.name})
+return [first(),tools[40].name,marker].join("|")"#
+        let last = names[40]
+        let retained = script_fixture("$capture\n$next", [
+            ("list_tools", LIVE_NAMESPACE, script_ok(catalog))
+            ("describe_tool", "{\"name\":\"$last\"}", script_ok(r#"{"name":"marker"}"#))
+            ("read", r#"{"path":"marker"}"#, script_ok("done"))
+        ])
+        assert retained is .Done(answer) && answer == "$description$suffix|$last|done"
+    }
+}
+
+test "live second await is independent of the serialized continuation size" {
+    provide { std.sys.Host, ScriptEngine } {
+        let names = ["mcp__firecrawl__firecrawl_scrape_$i" for i in 0..41]
+        let code = "let tools = $LIVE_LIST; await Tools.read({path:\"a\"}); return tools[40].name"
+        let snapshot_without_descriptions = 9099u64
+        for bytes in [16383u64, 16384, 16385] {
+            let padding = bytes - snapshot_without_descriptions
+            let data = live_catalog(names, std.text.repeat("x", padding / 41), std.text.repeat("x", padding % 41))
+            let result = script_fixture(code, [
+                ("list_tools", LIVE_NAMESPACE, script_ok(data))
+                ("read", r#"{"path":"a"}"#, script_ok("ok"))
+            ])
+            assert result is .Done(answer) && answer == names[40]
+        }
+    }
+}
+
+test "live escaped source, JSON keys, values and joins cross the old UTF-8 limits" {
+    provide { std.sys.Host, ScriptEngine } {
+        for (source_bytes, decoded_bytes) in [(4095u64, 1023u64), (4096, 1024), (4097, 1025)] {
+            let tail = std.text.repeat("x", decoded_bytes - 255 * 4)
+            let escaped = "${std.text.repeat(r#"\ud83c\udf4e"#, 255)}$tail"
+            let plain = "${std.text.repeat("🍎", 255)}$tail"
+            let literal = "return \"$escaped\""
+            let code = "$literal${std.text.repeat(" ", source_bytes - literal.len())}"
+            assert script_fixture(code, []) is .Done(text) && text == plain
+            let doc = "{\"$escaped\":\"$escaped\"}"
+            let lookup = "return (await Tools.list_namespaces())[\"$plain\"]"
+            let result = script_fixture(lookup, [("list_namespaces", "{}", script_ok(doc))])
+            assert result is .Done(text) && text == plain
+            let join = "return [\"${std.text.repeat("🍎", 255)}\",\"$tail\"].join(\"\")"
+            assert script_fixture(join, []) is .Done(text) && text == plain
+        }
+    }
+}
+
+test "live JSON, literals, splits and promises preserve all entries across the old width" {
+    provide { std.sys.Host, ScriptEngine } {
+        for width in [63u64, 64, 65] {
+            let values = ["v$i" for i in 0..width]
+            let expected = std.text.join(values, "|")
+            let array = std.json.encode(values)
+            let keys = ["\"k$i\":$i" for i in 1..width]
+            let object = "{${std.text.join(keys, ",")},\"items\":$array}"
+            let read = r#"return (await Tools.list_namespaces()).items.map(x => x).join("|")"#
+            let decoded = script_fixture(read, [("list_namespaces", "{}", script_ok(object))])
+            assert decoded is .Done(text) && text == expected
+            for code in ["return $object.items.join(\"|\")", "return \"$expected\".split(\"|\").join(\"|\")",
+                         "return (await Promise.all($array)).join(\"|\")"] {
+                assert script_fixture(code, []) is .Done(text) && text == expected
+            }
+        }
+    }
+}
+
+test "live structured replies preserve the last of more than 1024 JSON nodes" {
+    provide { std.sys.Host, ScriptEngine } {
+        let rows = std.text.repeat("[${std.text.repeat("0,", 62)}0],", 15)
+        for nodes in [1023u64, 1024, 1025] {
+            let zeros = nodes - (2 + 15 * 64 + 2)
+            let data = "{\"tools\":[$rows[${std.text.repeat("0,", zeros)}\"end\"]]}"
+            let result = script_fixture("return $LIVE_LIST[15][$zeros]", [("list_tools", LIVE_NAMESPACE, script_ok(data))])
+            assert result is .Done("end")
+        }
+    }
+}
+
+test "live replies and final JSON strings cross the old 16 KiB serialization limit" {
+    provide { std.sys.Host, ScriptEngine } {
+        for size in [16383u64, 16384, 16385] {
+            let data = r#"{"tools":["end"]}"#
+            let padded = "$data${std.text.repeat(" ", size - data.len())}"
+            let result = script_fixture("return $LIVE_LIST[0]", [("list_tools", LIVE_NAMESPACE, script_ok(padded))])
+            assert result is .Done("end")
+            let text = std.text.repeat("x", size - 2)
+            let returned = script_fixture(r#"return await Tools.read({path:"a"})"#, [("read", r#"{"path":"a"}"#, script_ok(text))])
+            assert returned is .Done(answer) && answer == text
+        }
+    }
+}
+
+test "live arguments cross the old 16 KiB JSON and 32 KiB call frame limits" {
+    provide { std.sys.Host, ScriptEngine } {
+        let envelope = r#"{"op":"call","id":1,"name":"call_tool","args":}"#
+        let prefix = r#"{"name":"mcp__firecrawl__firecrawl_scrape","arguments":{"rows":["#
+        let suffix = "]}}"
+        let block = std.text.repeat("x", 1021)
+        for size in [16383u64, 16384, 16385, 32767 - envelope.len(), 32768 - envelope.len(), 32769 - envelope.len()] {
+            let payload = size - prefix.len() - suffix.len() - 2
+            let tail = std.text.repeat("y", payload % 1024)
+            let args = "$prefix${std.text.repeat("x,", payload / 1024)}\"$tail\"$suffix"
+            let expected = "$prefix${std.text.repeat("\"$block\",", payload / 1024)}\"$tail\"$suffix"
+            assert expected.len() == size
+            let code = "let x = \"$block\"; return (await Tools.call_tool($args)).ok"
+            let result = script_fixture(code, [("call_tool", expected, script_ok(r#"{"ok":"done"}"#))])
+            assert result is .Done("done")
+        }
+    }
+}
+
+test "live encoded replies cross 320 KiB without truncating escaped text" {
+    provide { std.sys.Host, ScriptEngine } {
+        let envelope = r#"{"id":1,"status":"ok","output":"","truncated":false}"#
+        let prefix = std.text.repeat("\"\\\n🍎", 31000)
+        let overhead = envelope.len() + std.json.str_encoded_len(prefix) - 2
+        for size in [327679u64, 327680, 327681] {
+            let text = "$prefix${std.text.repeat("x", size - overhead - 3)}end"
+            assert reply_fits(1, .Ok, text, false) == (size <= 327680)
+            let result = script_fixture(r#"return await Tools.read({path:"a"})"#, [("read", r#"{"path":"a"}"#, script_ok(text))])
+            assert result is .Done(answer) && answer == text
+        }
+    }
+}
+
+test "live script projects a one MiB read to a small answer" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"let text = await Tools.read({path:"bulk"})
+if text.length == 1048576 && text.contains("x:end") { return "found" }
+return "missing""#
+        let text = "${std.text.repeat("x", 1048576 - 4)}:end"
+        let result = script_fixture(code, [("read", r#"{"path":"bulk"}"#, script_ok(text))])
+        assert result is .Done("found")
+    }
+}
+
+test "live computation crosses 10000 steps and 65536 logical allocation bytes" {
+    provide { std.sys.Host, ScriptEngine } {
+        let start = "let t = \"${std.text.repeat("x", 1024)}\";"
+        let replacements = std.text.repeat(r#"t.replace("x","");"#, 9)
+        let instructions = 53u64
+        for steps in [9999u64, 10000, 10001] {
+            let tail = std.text.repeat("x", steps - instructions - 9 * 1024)
+            let code = "$start$replacements return \"$tail\".replace(\"x\",\"\")"
+            assert script_fixture(code, []) is .Done("")
+        }
+        let copies = std.text.repeat("t.trim();", 62)
+        let initial_bytes = 56u64
+        let string_header = 8u64
+        for bytes in [65535u64, 65536, 65537] {
+            let tail = std.text.repeat("x", bytes - initial_bytes - 63 * (1024 + string_header) - string_header)
+            assert script_fixture("$start$copies return \"$tail\"", []) is .Done(text) && text == tail
+        }
+    }
+}
+
+test "live JSON, expressions and callbacks stop at safe depth without a trap" {
+    provide { std.sys.Host, ScriptEngine } {
+        for depth in [31u64, 32, 33] {
+            let inner = "${std.text.repeat("[", depth - 1)}\"ok\"${std.text.repeat("]", depth - 1)}"
+            let lookup = "return (await Tools.list_namespaces()).a${std.text.repeat("[0]", depth - 1)}"
+            let json = script_fixture(lookup, [("list_namespaces", "{}", script_ok("{\"a\":$inner}"))])
+            let expr = "return ${std.text.repeat("(", depth)}\"ok\"${std.text.repeat(")", depth)}"
+            let callback = "fn f(i) { if i == $depth { return \"ok\" }; return f(i+1) }; return f(1)"
+            for result in [json, script_fixture(expr, []), script_fixture(callback, [])] {
+                if depth <= 32 { assert result is .Done("ok") }
+                else { expect_script_error(result, "depth_limit") }
+            }
+        }
+    }
+}

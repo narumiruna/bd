@@ -1,5 +1,40 @@
 namespace codemode
 
+priv fn slice_index(item: Item) -> i64 fails { Fault } {
+    match item {
+        .Scalar(.Int(n)) => n.to_i64()
+        .Scalar(.Count(n)) => std.num.min(n, LIVE_BYTES).to_i64()
+        .Number(raw) => std.num.parse_i64(raw) ?? fail Fault { code: "type" }
+        _ => fail Fault { code: "type" }
+    }
+}
+
+priv fn array_bound(index: i64, len: u64) -> u64 {
+    if index < 0 { return std.num.max(len.to_i64() + index, 0i64).to_u64() }
+    std.num.min(index.to_u64(), len)
+}
+
+priv fn slice_value(mut m: Machine, receiver: u64, args: Vec<u64>) -> u64 fails { Fault } {
+    let start = if args.is_empty() { 0i64 } else { slice_index(m.values[args[0]])? }
+    let end = if args.len() < 2 { std.i64.MAX } else { slice_index(m.values[args[1]])? }
+    let result: Item = if m.values[receiver] is .Scalar(.Text(text)) {
+        let first = scalar_boundary(text, start)
+        let last = std.num.max(first, scalar_boundary(text, end))
+        string_budget(mut m.state, .Live, last - first)?
+        .Scalar(.Text(text[first..last].clone()))
+    } else {
+        let len = array_length(m, receiver)?
+        let first = array_bound(start, len)
+        let last = std.num.max(first, array_bound(end, len))
+        match m.values[receiver] {
+            .Array(items) => .Array(items.slice(first, last))
+            .Scalar(.Strings(items)) => .Scalar(.Strings(items.slice(first, last)))
+            _ => fail Fault { code: "type" }
+        }
+    }
+    put(mut m, move result, .Live)?
+}
+
 priv fn array_call(p: Program, mut m: Machine, mut t: Turn, method: Method, receiver: u64, args: Vec<u64>, depth: u64) -> Outcome fails { Fault } {
     let callback = argument(args, 0)
     if !callable(m, callback) { return type_error(mut m)? }
@@ -21,7 +56,7 @@ priv fn array_call(p: Program, mut m: Machine, mut t: Turn, method: Method, rece
     let items: Vec<u64> = []
     for i in 0..n {
         tick(mut m)?
-        let value = element(mut m, receiver, i)?
+        let value = element(mut m, receiver, i, p.profile)?
         if use_first && i == 0 { acc = value; continue }
         let index = put(mut m, .Scalar(.Int(i.to_i32())))?
         let inputs: Vec<u64> = if reducing { [acc, value, index, receiver] } else { [value, index, receiver] }

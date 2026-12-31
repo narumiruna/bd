@@ -1,0 +1,176 @@
+namespace coding_agent
+
+priv fn scheduler_reply(run: u64, id: u64) -> ScriptCompletion {
+    let reply = codemode.host.Reply { status: .Ok, output: "v$id" }
+    ScriptCompletion { run, id, reply: .Ok(move reply), actions: ["done $id"] }
+}
+
+test "script owner resumes the race before the first read, then keeps its loser and output across empty waits" {
+    provide { std.sys.Host, codemode.host.ScriptEngine, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bd-script-owner") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let pool = mcp_links(McpSettings {}, root)
+            defer mcp_release(move pool)
+            let code = r#"text("before")
+let a = Tools.read({path:"slow"})
+let b = Tools.read({path:"fast"})
+let first = await Promise.race([a,b])
+text(first)
+let c = await Tools.read({path:first})
+return (await Promise.all([a,b,c])).join(":")"#
+            let source = codemode.host.Source { code, auto: false }
+            let .Ok(vm) = codemode.host.open_script(source, std.u64.MAX) else { assert false; return }
+            defer codemode.host.close_script(move vm)
+            let output = codemode.host.ScriptOutput {}
+            let .Waiting { run, calls } = codemode.host.script_next(mut vm, mut output, .None) else { assert false; return }
+            let schedule = ScriptSchedule { run }
+            let jobs = std.sync.Channel.new<codemode.host.Call>(GROUP_LIMIT)
+            defer std.sync.Channel.release(move jobs)
+            let completed = std.sync.Channel.new<ScriptCompletion>(GROUP_LIMIT)
+            defer std.sync.Channel.release(move completed)
+            scope {
+                let dispatcher = fork {
+                    assert jobs.recv_timeout(5_000_000_000) is .Ok(a) && a.id == 1
+                    assert jobs.recv_timeout(5_000_000_000) is .Ok(b) && b.id == 2
+                    assert completed.try_send(scheduler_reply(run, 2)).is_ok()
+                    assert jobs.recv_timeout(5_000_000_000) is .Ok(c) && c.id == 3 && c.args_json == r#"{"path":"v2"}"#
+                    assert completed.try_send(scheduler_reply(run, 3)).is_ok()
+                    assert completed.try_send(scheduler_reply(run, 1)).is_ok()
+                }
+                let deadline = std.sys.Clock.now() + 10_000_000_000
+                let result = script_owner(mut vm, mut output, mut schedule, move calls, jobs, completed, .Yolo,
+                    deadline, project, root, McpSnapshot {}, pool.view_linear())
+                dispatcher.join_ok()
+                assert result is .Done("v1:v2:v3")
+            }
+            assert output.returned && output.items.len() == 3
+            assert output.items[0] is .Text("before") && output.items[1] is .Text("v2") && output.items[2] is .Text("v1:v2:v3")
+            assert schedule.active.is_empty() && schedule.actions == ["done 2", "done 3", "done 1"]
+            assert jobs.try_recv().is_err() && completed.try_recv().is_err()
+        }?
+    }
+}
+
+test "script owner refuses stale, unknown, duplicate and failed completions before further dispatch" {
+    provide { std.sys.Host, codemode.host.ScriptEngine } {
+        std.r#test.with_temp_dir("bd-script-invalid") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let pool = mcp_links(McpSettings {}, root)
+            defer mcp_release(move pool)
+            let code = r#"await Promise.all([Tools.read({path:"a"}),Tools.read({path:"b"})])
+return await Tools.write({path:"late",content:"bad"})"#
+            let source = codemode.host.Source { code, auto: false }
+            for mode in ["stale", "unknown", "duplicate", "failure", "closed"] {
+                let .Ok(vm) = codemode.host.open_script(source, std.u64.MAX) else { assert false; return }
+                defer codemode.host.close_script(move vm)
+                let output = codemode.host.ScriptOutput {}
+                let .Waiting { run, calls } = codemode.host.script_next(mut vm, mut output, .None) else { assert false; return }
+                let schedule = ScriptSchedule { run }
+                let jobs = std.sync.Channel.new<codemode.host.Call>(GROUP_LIMIT)
+                defer std.sync.Channel.release(move jobs)
+                let completed = std.sync.Channel.new<ScriptCompletion>(GROUP_LIMIT)
+                defer std.sync.Channel.release(move completed)
+                let bad = scheduler_reply(run, 1)
+                if mode == "stale" { bad.run = 0 }
+                if mode == "unknown" { bad.id = 3 }
+                if mode == "duplicate" { assert completed.try_send(scheduler_reply(run, 1)).is_ok() }
+                if mode == "failure" { bad.reply = .Err("failed dispatch") }
+                if mode != "closed" { assert completed.try_send(move bad).is_ok() }
+                std.sync.Channel.close(completed)
+                let result = script_owner(mut vm, mut output, mut schedule, move calls, jobs, completed, .Yolo,
+                    std.u64.MAX, project, root, McpSnapshot {}, pool.view_linear())
+                if mode == "failure" { assert result is .Aborted("failed dispatch") }
+                else if mode == "closed" { assert result is .Aborted("interrupted") }
+                else { assert result is .Aborted("invalid script completion") }
+                assert jobs.len() == 2 && output.items.is_empty()
+                if mode == "duplicate" || mode == "failure" { assert schedule.actions == ["done 1"] }
+                else { assert schedule.actions.is_empty() && schedule.active.contains(1) }
+                assert schedule.active.contains(2)
+            }
+        }?
+    }
+}
+
+priv fn scheduler_script(code: str, mut run: GuestRun, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>)
+    -> codemode.host.Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, codemode.host.ScriptEngine } {
+    let pool = mcp_links(McpSettings {}, dir)
+    defer mcp_release(move pool)
+    let source = codemode.host.Source { code: code.clone(), auto: false }
+    let output = codemode.host.ScriptOutput {}
+    script_parallel(source, mut output, mut run, project, dir, events, dir, McpSnapshot {}, pool.view_linear())
+}
+
+test "script scheduler closes on invalid open, expiry, impossible wait and terminal turns without starting queued writes" {
+    provide { std.sys.Host, codemode.host.ScriptEngine, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bd-script-terminal") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = "$root/.bd"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            std.sys.write_text("$root/f", "ok")?
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let run = GuestRun { approval: .Yolo, deadline: 0 }
+            let late = r#"Tools.write({path:"late",content:"bad"})"#
+            assert scheduler_script("await $late", mut run, project, dir, events) is .Aborted("timed out")
+            run.deadline = std.u64.MAX
+            assert scheduler_script("", mut run, project, dir, events) is .Aborted("invalid source length")
+            let dead = scheduler_script("return await Promise.race([])", mut run, project, dir, events)
+            assert dead is .Error(reason) && reason.contains("never_resolving_promise")
+            assert run.actions.is_empty() && events.try_recv().is_err()
+            for terminal in ["return value", "exit()", "throw value"] {
+                let code = "let read = Tools.read({path:\"f\"}); let pending = $late; let value = await read; $terminal"
+                run.actions.clear()
+                let result = scheduler_script(code, mut run, project, dir, events)
+                if terminal == "return value" { assert result is .Done("ok") }
+                else if terminal == "exit()" { assert result is .Done("") }
+                else { assert result is .Error(_) }
+                assert !run.failed && run.actions == ["1. read: ok"]
+                assert events.try_recv() is .Ok(.Start { id: "1", .. })
+                assert events.try_recv() is .Ok(.Finish { id: "1", status: .Ok, .. })
+                assert events.try_recv().is_err() && !std.sys.Fs.exists("$root/late")?
+            }
+        }?
+    }
+}
+
+test "script cancellation joins a blocked worker, records its write once and allows a fresh run" {
+    provide { std.sys.Host, codemode.host.ScriptEngine, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bd-script-cancel") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = "$root/.bd"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let events = std.sync.Channel.new<CodeModeEvent>(1)
+            defer std.sync.Channel.release(move events)
+            let code = r#"await Tools.write({path:"proof",content:"once"})
+await Tools.write({path:"proof",content:"twice"})"#
+            scope {
+                let owner = fork {
+                    let run = GuestRun { outer: "cancel", approval: .Yolo, deadline: std.u64.MAX }
+                    let result = scheduler_script(code, mut run, project, dir, events)
+                    (move result, move run.actions)
+                }
+                errdefer owner.cancel()
+                let stop = std.tasks.scope_token()
+                let deadline = std.sys.Clock.now() + 5_000_000_000
+                while !std.sys.Fs.exists("$root/proof")? {
+                    assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
+                }
+                stop.cancel()
+                let (result, actions) = owner.join_ok()
+                assert result is .Aborted("interrupted")
+                assert actions.len() == 1 && actions[0].starts_with("1. write:")
+            }
+            assert events.try_recv() is .Ok(.Start { run: "cancel", id: "1", .. })
+            assert events.try_recv().is_err() && std.sys.Fs.read_text("$root/proof")? == "once"
+            let fresh = GuestRun { approval: .Yolo, deadline: std.u64.MAX }
+            let ready = codemode_events()
+            defer std.sync.Channel.release(move ready)
+            let result = scheduler_script(r#"return await Tools.read({path:"proof"})"#, mut fresh, project, dir, ready)
+            assert result is .Done("once") && fresh.actions == ["1. read: ok"]
+        }?
+    }
+}

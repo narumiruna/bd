@@ -1,0 +1,185 @@
+namespace coding_agent
+
+priv struct ScriptRoot {
+    config: str = ""
+    config_path: str = ""
+    store: Option<std.sys.FileId> = .None
+    name: str = ""
+    anchor: str = ""
+    id: Option<std.sys.FileId> = .None
+    mount: u64 = 0
+}
+
+priv linear struct ScriptLease {
+    root: ScriptRoot = ScriptRoot {}
+    pin: Option<std.os.Fd> = .None
+}
+
+priv struct ScriptFiles {
+    root: ScriptRoot = ScriptRoot {}
+    name: str = ""
+    id: Option<std.sys.FileId> = .None
+    key: Vec<u8> = []
+}
+
+priv fn spill_native(fd: std.os.Fd, mount: u64) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.native_fd(fd).is_some() && skill_mount(fd) == .Some(mount)
+}
+
+priv fn spill_owner(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let uid = std.os.current_euid() ?? return false
+    std.sys.stat_uid(fd.fstat() ?? return false) == uid
+}
+
+priv fn spill_matches(path: str, id: Option<std.sys.FileId>) -> bool needs { std.sys.Fs } {
+    if id.is_none() { return false }
+    let stat = std.sys.Fs.lstat(path) ?? return false
+    stat.file_id() == id && (try check_dir(stat)).is_ok()
+}
+
+priv fn spill_dir(path: str, mount: u64, lock: bool, expected: Option<std.sys.FileId> = .None) -> std.os.Fd
+    needs { std.sys.Fs } fails { StorageError } {
+    let entry = std.sys.Fs.lstat(path) ?? fail .StorageUnavailable
+    check_dir(entry)?
+    let id = entry.file_id() ?? fail .UnsafePermissions
+    if expected.is_some() && expected != .Some(id) { fail .ConfigChanged }
+    let fd = if lock { lock_dir(path, .ExclusiveNonBlocking)? }
+        else { std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    check_dir(stat)?
+    if !spill_native(fd, mount) || stat.file_id() != .Some(id) || !spill_matches(path, .Some(id)) { fail .UnsafePermissions }
+    move fd
+}
+
+priv fn spill_active(root: ScriptRoot) -> bool needs { std.sys.Fs } {
+    if root.id.is_none() || (try check_config_path(root.config, root.config_path)).is_err() { return false }
+    let base = "${root.config}/spills"
+    spill_matches(base, root.store) && spill_matches("$base/${root.name}", root.id) && spill_matches("${root.anchor}/.", root.id)
+}
+
+priv fn spill_chat(files: ScriptFiles, lock: bool) -> std.os.Fd needs { std.sys.Fs } fails { StorageError } {
+    if files.id.is_none() || files.key.len() != 32 || !spill_active(files.root) { fail .StorageUnavailable }
+    spill_dir("${files.root.anchor}/${files.name}", files.root.mount, lock, files.id)?
+}
+
+priv fn spill_group(name: str, prefix: str) -> bool {
+    if name.len() != prefix.len() + 32 || !name.starts_with(prefix) { return false }
+    for i in prefix.len()..name.len() {
+        let b = name.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn spill_remove_dir(path: str, fd: std.os.Fd) needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_fd(fd) ?? return
+    if spill_matches(path, stat.file_id()) { std.sys.Fs.remove(path) ?? return }
+}
+
+priv fn spill_remove_chat(path: str, mount: u64, expected: Option<std.sys.FileId> = .None) needs { std.sys.Fs } {
+    let dir = spill_dir(path, mount, true, expected) ?? return
+    defer std.sys.Fs.close_quiet(move dir)
+    let anchor = fd_path(dir) ?? return
+    let entries = std.sys.Fs.list("$anchor/.") ?? return
+    for entry in entries {
+        if entry.kind != .File || !spill_group(entry.name, "file-") { continue }
+        let file = "$anchor/${entry.name}"
+        let stat = std.sys.Fs.lstat(file) ?? continue
+        if (try check_private(stat)).is_err() { continue }
+        let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) ?? continue
+        defer std.sys.Fs.close_quiet(move fd)
+        if spill_native(fd, mount) && (try std.sys.Fs.stat_fd(fd)) == .Ok(stat) && (try std.sys.Fs.lstat(file)) == .Ok(stat) {
+            std.sys.Fs.remove(file) ?? continue
+        }
+    }
+    spill_remove_dir(path, dir)
+}
+
+priv fn spill_remove_process(path: str, pin: std.os.Fd, mount: u64) needs { std.sys.Fs } {
+    if !spill_matches(path, (std.sys.Fs.stat_fd(pin) ?? return).file_id()) { return }
+    let anchor = fd_path(pin) ?? return
+    let entries = std.sys.Fs.list("$anchor/.") ?? return
+    for entry in entries {
+        if entry.kind == .Dir && spill_group(entry.name, "chat-") { spill_remove_chat("$anchor/${entry.name}", mount) }
+    }
+    spill_remove_dir(path, pin)
+}
+
+priv fn spill_sweep(base: str, mount: u64) needs { std.sys.Fs, std.os.Libc } {
+    let entries = std.sys.Fs.list("$base/.") ?? return
+    for entry in entries {
+        if entry.kind != .Dir || !spill_group(entry.name, "process-") { continue }
+        let path = "$base/${entry.name}"
+        let pin = spill_dir(path, mount, true) ?? continue
+        defer std.sys.Fs.close_quiet(move pin)
+        if spill_owner(pin) { spill_remove_process(path, pin, mount) }
+    }
+}
+
+priv fn spill_lease(dir: str, config_path: str) -> ScriptLease
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { StorageError } {
+    check_config_path(dir, config_path)?
+    let config = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move config)
+    let mount = skill_mount(config) ?? fail .StorageUnavailable
+    if !spill_native(config, mount) || !spill_owner(config) { fail .UnsafePermissions }
+    let base = "${directory_path(config)?}/spills"
+    if (try std.sys.Fs.create_dir_mode(base, 0o700)) is .Err(e) && e.kind != .Exists { fail .StorageUnavailable }
+    let store = spill_dir(base, mount, true)?
+    defer std.sys.Fs.close_quiet(move store)
+    if !spill_owner(store) { fail .UnsafePermissions }
+    let parent = directory_path(store)?
+    spill_sweep(parent, mount)
+    let name = "process-${std.enc.hex_str(std.sys.Random.bytes(16) ?? fail .StorageUnavailable)}"
+    if !spill_group(name, "process-") { fail .StorageUnavailable }
+    let path = "$parent/$name"
+    std.sys.Fs.create_dir_mode(path, 0o700) ?? fail .StorageUnavailable
+    let pin = spill_dir(path, mount, true)?
+    errdefer std.sys.Fs.close_quiet(move pin)
+    if !spill_owner(pin) { fail .UnsafePermissions }
+    let root = ScriptRoot {
+        config: dir.clone(), config_path: config_path.clone(), name, mount, anchor: directory_path(pin)?
+        store: (std.sys.Fs.stat_fd(store) ?? fail .StorageUnavailable).file_id()
+        id: (std.sys.Fs.stat_fd(pin) ?? fail .StorageUnavailable).file_id()
+    }
+    if !spill_active(root) { fail .ConfigChanged }
+    ScriptLease { root, pin: .Some(move pin) }
+}
+
+priv fn script_store(dir: str, config_path: str, enabled: bool) -> ScriptLease needs { std.sys.Fs, std.sys.Random, std.os.Libc } {
+    if !enabled { return ScriptLease {} }
+    spill_lease(dir, config_path) ?? ScriptLease {}
+}
+
+priv fn script_close(move lease: ScriptLease) needs { std.sys.Fs } {
+    let ScriptLease { root, pin } = move lease
+    let .Some(fd) = move pin else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let store = spill_dir("${root.config}/spills", root.mount, false, root.store) ?? return
+    defer std.sys.Fs.close_quiet(move store)
+    let base = fd_path(store) ?? return
+    spill_remove_process("$base/${root.name}", fd, root.mount)
+}
+
+priv fn script_start(mut files: ScriptFiles, root: ScriptRoot) needs { std.sys.Fs, std.sys.Random } {
+    if files.id.is_some() && files.root.id != root.id { script_clear(mut files) }
+    if files.id.is_some() || !spill_active(root) { return }
+    let key = std.sys.Random.bytes(32) ?? return
+    if key.len() != 32 { return }
+    let tag = std.crypto.hmac_sha256(key, "bd-spill-chat")
+    let name = "chat-${std.enc.hex_str(tag[..16])}"
+    let path = "${root.anchor}/$name"
+    std.sys.Fs.create_dir_mode(path, 0o700) ?? return
+    let dir = spill_dir(path, root.mount, false) ?? return
+    defer std.sys.Fs.close_quiet(move dir)
+    let id = (std.sys.Fs.stat_fd(dir) ?? return).file_id() ?? return
+    files = ScriptFiles { root: root.clone(), name, id: .Some(id), key }
+}
+
+priv fn script_clear(mut files: ScriptFiles) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut files, ScriptFiles {})
+    if old.id.is_some() && spill_active(old.root) {
+        spill_remove_chat("${old.root.anchor}/${old.name}", old.root.mount, old.id)
+    }
+}

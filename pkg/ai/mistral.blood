@@ -76,6 +76,8 @@ priv fn mistral_reasoning(mut body: MistralBody, model: Model, effort: Option<Ef
     }
 }
 
+priv fn mistral_image(image: Image) -> MistralPart { .ImageUrl { image_url: image_url(image) } }
+
 priv fn mistral_id(id: str, mut used: Set<str>, mut next: u64) -> str {
     if id.len() == 9 {
         let valid = for i in 0..id.len() {
@@ -133,7 +135,7 @@ priv fn mistral_body(model: Model, input: [Item], tools: [Tool], effort: Option<
                 .User => {
                     let content: Vec<MistralPart> = []
                     if !msg.content.is_empty() || msg.images.is_empty() { content.push(.Text { text: msg.content.clone() }) }
-                    for image in msg.images { content.push(.ImageUrl { image_url: image_url(image) }) }
+                    for image in msg.images { content.push(mistral_image(image)) }
                     body.messages.push(.User { content })
                 }
             }
@@ -145,11 +147,16 @@ priv fn mistral_body(model: Model, input: [Item], tools: [Tool], effort: Option<
             }
             .Output { call_id, output } | .ImageOutput { call_id, output, .. } => {
                 let (tool_call_id, name) = ids.remove(call_id) ?? fail .InvalidResponse
-                let value = if !output.trim().is_empty() { output.clone() }
-                    else if input[i] is .ImageOutput { .. } { "(see attached image)" }
-                    else { "(no tool output)" }
-                let content: Vec<MistralPart> = [.Text { text: move value }]
-                if input[i] is .ImageOutput { image, .. } { content.push(.ImageUrl { image_url: image_url(image) }) }
+                let content = if input[i] is .Output { blocks, .. } && !blocks.is_empty() {
+                    tool_parts(blocks, mistral_image) { text => .Text { text: text.clone() } }
+                } else {
+                    let value = if !output.trim().is_empty() { output.clone() }
+                        else if input[i] is .ImageOutput { .. } { "(see attached image)" }
+                        else { "(no tool output)" }
+                    let parts: Vec<MistralPart> = [.Text { text: move value }]
+                    if input[i] is .ImageOutput { image, .. } { parts.push(mistral_image(image)) }
+                    parts
+                }
                 results.push(.Tool { tool_call_id, name, content })
             }
         }

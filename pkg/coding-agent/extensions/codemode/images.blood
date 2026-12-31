@@ -1,0 +1,103 @@
+namespace coding_agent
+
+priv const SCRIPT_IMAGE_BASE64: u64 = 4608 * 1024
+
+priv fn script_image_valid(image: ai.Image) -> bool {
+    if image.data.len() > SCRIPT_IMAGE_BASE64 / 4 * 3 || image_format(image.data) != .Some(image.format) { return false }
+    let caps = image.Caps { max_pixels: 16_000_000 }
+    if !script_image_fits(image.data, caps) { return false }
+    if image.format == .Gif {
+        return static_gif(image.data, caps) && !static_gif(image.data.view_of()[..image.data.len() - 1], caps)
+    }
+    (try validate_image_file(image.data, image.format)).is_ok()
+}
+
+priv fn script_image_fits(data: [u8], caps: image.Caps) -> bool {
+    let limits = image.Limits {}
+    let size = image.probe(data, caps) ?? return false
+    size.w <= limits.max_width && size.h <= limits.max_height
+}
+
+priv fn script_decode_image(mime: str, payload: str) -> Option<ai.Image> {
+    if payload.is_empty() || payload.len() > SCRIPT_IMAGE_BASE64 { return .None }
+    let data = std.enc.base64_decode_vec(payload, .Standard) ?? return .None
+    let format = image_format(data) ?? return .None
+    if format.mime() != mime { return .None }
+    .Some(ai.Image { format, data })
+}
+
+priv fn script_data_url(url: str) -> Option<ai.Image> {
+    let marker = ";base64,"
+    if !url.starts_with("data:") { return .None }
+    let at = url.find(marker) ?? return .None
+    script_decode_image(url[5..at], url[at + marker.len()..])
+}
+
+priv fn script_image_argument(raw: str) -> Option<ai.Image> {
+    let input = std.json.Cursor.new(raw)
+    if (input.kind() ?? return .None) == .Str { return script_data_url(std.json.decode<str>(raw) ?? return .None) }
+    let url: Option<str> = .None
+    let data: Option<str> = .None
+    let mime: Option<str> = .None
+    let image = false
+    let note = false
+    while (input.next_field() ?? return .None) is .Some(field) {
+        match field.key_str() ?? return .None {
+            "image_url" if url.is_none() => url = .Some(field.value.as_str() ?? return .None)
+            "type" if !image => {
+                if (field.value.as_str() ?? return .None) != "image" { return .None }
+                image = true
+            }
+            "data" if data.is_none() => data = .Some(field.value.as_str() ?? return .None)
+            "mimeType" if mime.is_none() => mime = .Some(field.value.as_str() ?? return .None)
+            "note" if !note => {
+                if (field.value.kind() ?? return .None) != .Str { return .None }
+                note = true
+            }
+            _ => return .None
+        }
+    }
+    if !input.at_end() { return .None }
+    if url is .Some(value) {
+        if image || note || data.is_some() || mime.is_some() { return .None }
+        return script_data_url(value)
+    }
+    if !image { return .None }
+    script_decode_image(mime ?? return .None, data ?? return .None)
+}
+
+priv struct ScriptPicture {
+    before: u64
+    image: ai.Image
+    digest: str
+}
+
+priv fn script_picture(raw: str, before: u64, mut checked: Map<str, bool>) -> Option<ScriptPicture> {
+    let image = script_image_argument(raw) ?? return .None
+    let digest = std.enc.hex_32(std.hash.blake3(image.data))
+    let valid = checked.get(digest) ?? {
+        let valid = script_image_valid(image)
+        checked.insert(digest.clone(), valid)
+        valid
+    }
+    if !valid { return .None }
+    .Some(ScriptPicture { before, image, digest })
+}
+
+priv fn script_image_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    if bytes < 1024 * 1024 { return "${script_decimal(bytes, 1024)}KB" }
+    "${script_decimal(bytes, 1024 * 1024)}MB"
+}
+
+priv fn script_image_label(picture: ScriptPicture, files: ScriptFiles, mut labels: Map<str, str>) -> str needs { std.sys.Fs } {
+    if labels.lookup(picture.digest) is .Some(label) { return move label }
+    let format = picture.image.format
+    let kind = "${format.mime()}, ${script_image_size(picture.image.data.len())}"
+    let suffix = match format { .Png => "png", .Jpeg => "jpg", .Gif => "gif", .Webp => "webp" }
+    let label = if script_save(files, picture.image.data, suffix) is .Some(path) {
+        "[Image saved to $path ($kind)]"
+    } else { "[Image ($kind) could not be saved: private storage unavailable]" }
+    labels.insert(picture.digest.clone(), label.clone())
+    move label
+}

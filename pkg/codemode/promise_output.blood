@@ -4,29 +4,30 @@ namespace codemode
 // count repeated references, but only reject references on the active path.
 priv struct JsonOutput {
     writer: std.json.Writer
+    profile: Profile
     tool: bool
-    remaining: u64
+    budget: OutputBudget
     nodes: u64 = 0
     path: Vec<u64> = []
 }
 
-priv fn JsonOutput.take(mut out: JsonOutput, bytes: u64) fails { Fault } {
-    if bytes > out.remaining {
-        fail Fault { code: if out.tool { "snapshot_limit" } else { "output_limit" } }
+priv fn JsonOutput.take(mut out: JsonOutput, bytes: u64, text: str = "") fails { Fault } {
+    if out.tool && bytes > out.budget.bytes {
+        fail Fault { code: if out.profile == .Live { "memory_limit" } else { "snapshot_limit" } }
     }
-    out.remaining = out.remaining - bytes
+    charge_output(mut out.budget, bytes, text)?
 }
 
 priv fn JsonOutput.container(mut out: JsonOutput, count: u64) fails { Fault } {
     if out.writer.depth() >= MAX_DEPTH { fail Fault { code: "depth_limit" } }
-    if count > MAX_ITEMS { fail Fault { code: "collection_limit" } }
+    if count > max_items(out.profile) { fail Fault { code: "collection_limit" } }
     // Both delimiters and every comma. Object keys pay for their own colons.
     out.take(if count == 0 { 2 } else { count + 1 })?
 }
 
 priv fn JsonOutput.quoted(mut out: JsonOutput, text: str, key: bool = false) fails { Fault } {
-    if text.len() > MAX_STRING { fail Fault { code: "string_limit" } }
-    out.take(std.json.str_encoded_len(text))?
+    if text.len() > max_string(out.profile) { fail Fault { code: "string_limit" } }
+    out.take(std.json.str_encoded_len(text), text)?
     if key {
         out.take(1)?
         out.writer.key(text)
@@ -45,7 +46,7 @@ priv fn JsonOutput.begin_record(mut out: JsonOutput, key: str, text: str, next: 
 priv fn encode_item(m: Machine, mut out: JsonOutput, id: u64) fails { Fault } {
     if id >= m.values.len() { fail Fault { code: "reference" } }
     if out.path.contains(id) { fail Fault { code: "cycle" } }
-    if out.tool { count_data_node(mut out.nodes)? }
+    if out.tool { count_data_node(mut out.nodes, out.profile)? }
     let parents = out.path.len()
     out.path.push(id)
     match m.values[id] {
@@ -73,7 +74,7 @@ priv fn encode_item(m: Machine, mut out: JsonOutput, id: u64) fails { Fault } {
             out.container(items.len())?
             out.writer.begin_array()
             for s in items {
-                if out.tool { count_data_node(mut out.nodes)? }
+                if out.tool { count_data_node(mut out.nodes, out.profile)? }
                 out.quoted(s)?
             }
             out.writer.end_array()
@@ -85,10 +86,18 @@ priv fn encode_item(m: Machine, mut out: JsonOutput, id: u64) fails { Fault } {
             out.writer.end_array()
         }
         .Object(fields) => {
-            out.container(fields.len())?
+            let count = fields.len()
+            if out.profile == .Live && !out.tool {
+                for entry in fields {
+                    if entry.value >= m.values.len() { fail Fault { code: "reference" } }
+                    if m.values[entry.value] is .Scalar(.None) { count -= 1 }
+                }
+            }
+            out.container(count)?
             out.writer.begin_object()
             for i in 0..fields.len() {
                 let entry = fields[i]
+                if count < fields.len() && m.values[entry.value] is .Scalar(.None) { continue }
                 unique_data_key(fields.view_of()[0..i], entry.key)?
                 out.quoted(entry.key, true)?
                 encode_item(m, mut out, entry.value)?
@@ -111,20 +120,34 @@ priv fn encode_item(m: Machine, mut out: JsonOutput, id: u64) fails { Fault } {
     out.path.truncate(parents)
 }
 
-priv fn encode_data(m: Machine, id: u64) -> str fails { Fault } {
-    let out = JsonOutput { writer: std.json.Writer.new(), tool: true, remaining: MAX_SNAPSHOT }
+priv fn encode_data(m: Machine, id: u64, profile: Profile = .Worker) -> str fails { Fault } {
+    let budget = OutputBudget { bytes: max_document(profile) }
+    let out = JsonOutput { writer: std.json.Writer.new(), profile, tool: true, budget }
     encode_item(m, mut out, id)?
     out.writer.finish()
 }
 
-priv fn finish(m: Machine, result: Outcome) -> Event fails { Fault } {
+priv fn finish(m: Machine, result: Outcome, profile: Profile = .Worker, live: LiveOutput = LiveOutput {}) -> Event fails { Fault } {
+    if result.value >= m.values.len() { fail Fault { code: "reference" } }
     if result.rejected {
-        if result.value >= m.values.len() { fail Fault { code: "reference" } }
+        if profile == .Live && live.rejections.get_view(result.value) is .Some(failure) {
+            if failure.skipped { return .Failed("tool_skipped") }
+            return .Failed(failure.message.clone())
+        }
         if m.values[result.value] is .Scalar(.Text(s)) && s == "tool_error" { return .Failed("tool_error") }
         if m.values[result.value] is .Aggregate { return .Failed("aggregate_error") }
         return .Failed("unhandled_rejection")
     }
-    let out = JsonOutput { writer: std.json.Writer.new(), tool: false, remaining: m.state.limits.output }
+    if profile == .Live {
+        if m.values[result.value] is .Scalar(.None) { return .Done(.None) }
+        let left = next_budget(live)?
+        let text = output_text(m, result.value, mut left)?
+        if m.values[result.value] is .Scalar(.Text(_)) { return .Done(.Text(move text)) }
+        if m.values[result.value] is .Scalar(v) { return .Done(v.clone()) }
+        return .Done(.Json(move text))
+    }
+    let budget = OutputBudget { bytes: m.state.limits.output }
+    let out = JsonOutput { writer: std.json.Writer.new(), profile, tool: false, budget }
     encode_item(m, mut out, result.value)?
     if m.values[result.value] is .Scalar(v) { return .Done(v.clone()) }
     .Done(.Json(out.writer.finish()))

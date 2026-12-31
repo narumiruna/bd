@@ -13,6 +13,7 @@ priv struct McpState {
     catalog: McpCatalog = McpCatalog {}
     accounts: Vec<McpAccount> = []
     filtered: bool = false
+    prompt_stale: bool = false
     versions: Map<str, u64> = Map.new()
     failures: Map<str, str> = Map.new()
     unsupported: Map<str, McpSkipped> = Map.new()
@@ -154,14 +155,33 @@ priv fn mcp_collect(mut app: App, links: [McpLink]) -> bool {
     true
 }
 
+priv fn mcp_prompt_script(app: App) -> bool {
+    active_dialect(app) == .Some(.Script) && app.mcp.extended && !app.mcp.disabled && mcp_enabled(app.mcp)
+}
+
+priv fn mcp_prompt_summary(app: App) -> str {
+    if !app.chat.writer || app.mcp.disabled { return "" }
+    if !mcp_prompt_script(app) { return mcp_summary(app.mcp.catalog) }
+    if app.mcp.prompt_stale || !mcp_location_ready(app) { return "" }
+    let connecting: Vec<str> = []
+    for server in app.mcp.settings.servers {
+        if app.mcp.versions.contains(server.name) || app.mcp.failures.contains(server.name) || !mcp_may_publish(server) { continue }
+        if (app.mcp.catalog.tools.any { entry => entry.server == server.name }) { continue }
+        connecting.push("mcp__${mcp_component(server.name, MCP_SOURCE_COMPONENT_LIMIT)}")
+    }
+    mcp_summary(app.mcp.catalog, true, connecting)
+}
+
 priv fn mcp_disclosure(app: App) -> Option<McpDisclosure> {
-    if !app.chat.writer || app.mcp.catalog.tools.is_empty() { return .None }
+    if !app.chat.writer || (app.mcp.catalog.tools.is_empty() && mcp_prompt_summary(app).is_empty()) { return .None }
     .Some(McpDisclosure { pin: mcp_app_pin(app), accounts: app.mcp.accounts.clone() })
 }
 
 priv fn mcp_restrict(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
-    if app.mcp.catalog.tools.is_empty() { return }
-    if !mcp_pin_current(mcp_app_pin(app), app.dir) {
+    if app.mcp.catalog.tools.is_empty() && !mcp_prompt_script(app) { return }
+    app.mcp.prompt_stale = !mcp_pin_current(mcp_app_pin(app), app.dir)
+    if app.mcp.prompt_stale {
+        if app.mcp.catalog.tools.is_empty() { return }
         app.mcp.catalog = McpCatalog {}
         app.mcp.accounts.clear()
     } else {

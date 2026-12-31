@@ -11,7 +11,7 @@
 
 [CodeMode](../pkg/codemode/) has three parts:
 
-- [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It links [Wasmi](../pkg/codemode/host/engine/) and the [guest](../cmd/blood-script/) into `bd`. It starts a fresh Wasm instance per program or, only with `--codemode blood`, probes and starts the optional runner. It validates both protocols and enforces a shared deadline. For each call it passes the ID, name, raw JSON arguments and shared deadline to the application handler. The handler validates [guest requests](codemode.md#guest-abi-v1) and checks the configuration directory before each action. Only `main` and agents added with `/agent new` can use the tool.
+- [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It links [Wasmi](../pkg/codemode/host/engine/) and the [guest](../cmd/blood-script/) into `bd`. It starts a fresh Wasm instance per program or, only with `--codemode blood`, probes and starts the optional runner. It validates both protocols. Each bundled script has one VM owner. The dispatcher receives the ID, name and JSON arguments for each call. It shares a deadline across admission, execution and tools only when the script sets `timeout_ms`. Separate queue and tool limits still apply. The compiled runner retains its 120-second deadline. The handler validates [guest requests](codemode.md#guest-abi-v1) and checks the configuration directory before each action. Only `main` and agents added with `/agent new` can use the tool.
 - [`runtime/`](../pkg/codemode/runtime/) contains the optional Linux installer, compiler adapter, guest bindings and Wasmtime runner.
 - The [`codemode` package](../pkg/codemode/package.blood) at the directory root is the interpreter used by both the guest and standalone worker. It requires no capabilities. [`cmd/codemode`](../cmd/codemode/) implements the worker's JSON Lines protocol without depending on `codemode.host` or the optional runtime.
 
@@ -152,6 +152,8 @@ To inspect stdio discovery without a model, run this from the repository root on
 Expect `connected` with four tools and no `tools/call`. The [fixture](../scripts/bd-mcp-fixture.py) also accepts `archive` or `draft` instead of `docs`. With `draft`, expect three visible tools: Draft-07 `lookup` and 2020-12 `control` register, and `unknown` reports `unsupported_dialect`. The bundled CodeMode smoke test checks that only the valid `lookup` call reaches the server. The [PTY suite](../scripts/bd-smoke.py) also configures `docs` and `archive`, hides `delete_page`, checks exact-name precedence and sends each `search` to its own server. It checks that only the next model request can use a search hit, and that a lost reply produces one server call, including after retry and resume.
 
 ## Verify bd CodeMode
+
+The default offline PTY suite exercises the bundled interpreter. The Firecrawl fixture lists 41 visible tools and checks that discovery sends no tool actions. The state scenario runs independent reads, retrieves a saved preview, commits a cursor and uses it after restart. It checks that failed or interrupted runs do not overwrite the cursor. Use only the fixture accounts and disposable homes.
 
 ### Bundled release package
 

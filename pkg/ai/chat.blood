@@ -23,10 +23,57 @@ priv fn chat_model(model: Model) -> Model fails { Error } {
     model.provider.model(model.id)?
 }
 
-priv fn validate_history(model: Model, input: [Item]) -> (Set<str>, u64) fails { Error } {
+priv fn tool_parts<T>(blocks: [ToolBlock], image: Image -> T, text: str -> T) -> Vec<T> {
+    let parts: Vec<T> = []
+    for block in blocks {
+        parts.push(match block {
+            .Text(value) => text(value)
+            .Image(pic) => image(pic)
+        })
+    }
+    parts
+}
+
+priv fn projected_output(call_id: str, blocks: [ToolBlock], mut marker_budget: u64, attach: (str, Image) -> ()) -> str fails { Error } {
+    let text = ""
+    let id = std.json.encode(call_id)
+    let number: u64 = 0
+    for block in blocks {
+        match block {
+            .Text(value) => text.push(value)
+            .Image(image) => {
+                number += 1
+                let marker = "[tool $id image $number]"
+                if marker.len() > marker_budget { fail .RequestTooLarge }
+                marker_budget -= marker.len()
+                text.push(marker)
+                attach(marker, image)
+            }
+        }
+    }
+    text
+}
+
+priv fn block_size(blocks: [ToolBlock]) -> u64 fails { Error } {
+    let size: u64 = 0
+    for block in blocks {
+        match block {
+            .Text(text) => size = size.checked_add(text.len()) ?? fail .RequestTooLarge
+            .Image(image) => {
+                if image.data.len() > (LIMIT - size) / 4 * 3 { fail .RequestTooLarge }
+                size += (image.data.len() + 2) / 3 * 4
+            }
+        }
+        if size > LIMIT { fail .RequestTooLarge }
+    }
+    size
+}
+
+priv fn validate_history(model: Model, input: [Item]) -> (Set<str>, u64, bool) fails { Error } {
     let pending: Set<str> = Set.new()
     let previous: Set<str> = Set.new()
     let latest: u64 = 0
+    let has_blocks = false
     for i in 0..input.len() {
         match input[i] {
             .Message(msg) => {
@@ -41,11 +88,17 @@ priv fn validate_history(model: Model, input: [Item]) -> (Set<str>, u64) fails {
             .Output { call_id, .. } | .ImageOutput { call_id, .. } => {
                 if !pending.remove(call_id) { fail .InvalidResponse }
                 if input[i] is .ImageOutput { image, .. } && (image.data.is_empty() || !model.images) { fail .InvalidImage }
+                if input[i] is .Output { blocks, .. } && !blocks.is_empty() {
+                    has_blocks = true
+                    for block in blocks {
+                        if block is .Image(image) && (image.data.is_empty() || !model.images) { fail .InvalidImage }
+                    }
+                }
             }
         }
     }
     if !pending.is_empty() { fail .InvalidResponse }
-    (move previous, latest)
+    (move previous, latest, has_blocks)
 }
 
 priv fn normalized_call_id(id: str, mut used: Set<str>, mut next: u64) -> str {
@@ -80,7 +133,7 @@ priv fn chat_body(model: Model, input: [Item], tools: [Tool], effort: Option<Eff
                 for image in m.images { size += (image.data.len() + 2) / 3 * 4 }
             }
             .Call(call) => size += call.arguments.len()
-            .Output { output, .. } => size += output.len()
+            .Output { output, blocks, .. } => size += if blocks.is_empty() { output.len() } else { block_size(blocks)? }
             .ImageOutput { output, image, .. } => size += output.len() + (image.data.len() + 2) / 3 * 4
         }
         if size > LIMIT { fail .RequestTooLarge }

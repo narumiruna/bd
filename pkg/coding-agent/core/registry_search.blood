@@ -70,3 +70,172 @@ priv fn mcp_find(catalog: McpCatalog, query: str) -> Vec<McpEntry> {
     })
     [catalog.tools[matches[i].index].clone() for i in 0..std.num.min(matches.len(), 8)]
 }
+
+priv fn script_term(word: str, visit: str -> ()) {
+    match word {
+        "" | "a" | "an" | "and" | "are" | "as" | "at" | "be" | "by" | "for" | "from" | "in" |
+        "is" | "it" | "of" | "on" | "or" | "that" | "the" | "this" | "to" | "with" => return
+        _ => {}
+    }
+    let n = word.len()
+    if n <= 3 || !word.ends_with("s") || !std.text.is_ascii(word) { visit(word) }
+    else if n > 4 && word.ends_with("ies") { visit("${word[..n - 3]}y") }
+    else if n > 4 && (word.ends_with("ches") || word.ends_with("shes") || word.ends_with("sses") ||
+        word.ends_with("xes") || word.ends_with("zes")) { visit(word[..n - 2].clone()) }
+    else if !word.ends_with("ss") { visit(word[..n - 1].clone()) }
+    else { visit(word) }
+}
+
+priv fn script_terms(text: str, visit: str -> ()) {
+    let word = ""
+    for (i, c) in std.text.char_indices(text) {
+        let alnum = std.text.is_alphanumeric(c)
+        let upper = c >= 'A' && c <= 'Z'
+        let boundary = upper && i > 0 && (std.text.is_ascii_lower(text.byte(i - 1)) || std.text.is_ascii_digit(text.byte(i - 1)) ||
+            std.text.is_ascii_upper(text.byte(i - 1)) && i + 1 < text.len() && std.text.is_ascii_lower(text.byte(i + 1)))
+        if !word.is_empty() && (!alnum || boundary) {
+            script_term(word, visit)
+            word.clear()
+        }
+        if alnum { std.text.push_char(mut word, std.text.lower_char(c)) }
+    }
+    script_term(word, visit)
+}
+
+priv fn script_schema_text(root: std.json.DocNode, node: std.json.DocNode, mut seen: Set<str>, mut text: str) {
+    if !node.is_object() { return }
+    if node.get(r"$ref") is .Some(ref) && ref.as_str() is .Some(path) && seen.insert(path.clone()) {
+        if (try path.strip_prefix(r"#/$defs/")) is .Ok(key) && root.get(r"$defs") is .Some(defs) && defs.get(key) is .Some(target) {
+            script_schema_text(root, target, mut seen, mut text)
+        }
+    }
+    if node.get("description") is .Some(description) && description.as_str() is .Some(value) {
+        text.push(" ")
+        text.push(value)
+    }
+    if node.get("properties") is .Some(properties) {
+        let fields = properties.fields()
+        while fields.next(properties) is .Some(field) {
+            text.push(" ")
+            text.push(field.key_str())
+            script_schema_text(root, field.value, mut seen, mut text)
+        }
+    }
+    if node.get("items") is .Some(items) { script_schema_text(root, items, mut seen, mut text) }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        let .Some(choices) = node.get(key) else { continue }
+        let elements = choices.elems()
+        while elements.next(choices) is .Some(choice) { script_schema_text(root, choice, mut seen, mut text) }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ScriptField { Name, Namespace, Text }
+
+@derive(Copy)
+priv struct ScriptFrequency {
+    name: bool = false
+    source: bool = false
+    text: u64 = 0
+}
+
+priv struct ScriptMatch {
+    index: u64
+    terms: Map<u64, ScriptFrequency> = Map.new()
+    length: u64 = 0
+    local: bool = false
+    exact: bool = false
+    score: f64 = 0.0
+}
+
+priv fn script_index(mut row: ScriptMatch, terms: Map<str, u64>, text: str, field: ScriptField) {
+    script_terms(text) { word =>
+        if field == .Text { row.length += 1 }
+        if terms.lookup(word) is .Some(term) {
+            let i = row.terms.ensure(term, ScriptFrequency {})
+            row.terms.with_value_mut(i) { mut hits =>
+                match field {
+                    .Name => { hits.name = true }
+                    .Namespace => { hits.source = true }
+                    .Text => { hits.text += 1 }
+                }
+            }
+        }
+    }
+}
+
+priv fn script_query_name(query: str) -> str {
+    let out = ""
+    for c in query.trim().lower().chars() {
+        if c == '_' || c == '$' || c < 128 && std.text.is_ascii_alnum(c.to_u8()) { std.text.push_char(mut out, c) }
+        else { out.push("_") }
+    }
+    move out
+}
+
+priv fn script_bm25(catalog: McpCatalog, query: str, sources: Vec<str>, limit: u64) -> Vec<McpEntry> {
+    let terms: Map<str, u64> = Map.new()
+    script_terms(query) { word => let _ = terms.ensure(word.clone(), terms.len()) }
+    if terms.is_empty() { return [] }
+    let exact = script_query_name(query)
+    let suffix = "__$exact"
+    let documents = Vec.filled<u64>(terms.len(), 0)
+    let matches: Vec<ScriptMatch> = []
+    let count = 0u64
+    let total = 0u64
+    for i in 0..catalog.tools.len() {
+        let entry = catalog.tools[i]
+        if !sources.is_empty() && !sources.contains(entry.source) { continue }
+        count += 1
+        let row = ScriptMatch { index: i }
+        script_index(mut row, terms, entry.name, .Name)
+        if sources.is_empty() && !entry.source.is_empty() {
+            script_index(mut row, terms, "${entry.source} ${entry.summary}", .Namespace)
+        }
+        let text = entry.tool.description.clone()
+        if (try std.json.Doc.parse(entry.tool.input_schema)) is .Ok(schema) {
+            let seen = Set.new<str>()
+            script_schema_text(schema.root(), schema.root(), mut seen, mut text)
+        }
+        script_index(mut row, terms, text, .Text)
+        total += row.length
+        if row.terms.is_empty() { continue }
+        for term in row.terms.keys_view() { documents[term] += 1 }
+        let name = entry.name.lower()
+        row.exact = name == exact || name.ends_with(suffix)
+        let local = false
+        let complete = true
+        script_terms(script_local_name(entry)) { word =>
+            local = true
+            if !terms.contains(word) { complete = false }
+        }
+        row.local = local && complete
+        matches.push(move row)
+    }
+    if matches.is_empty() { return [] }
+    let average = if total == 0 { 1.0 } else { total.to_f64() / count.to_f64() }
+    let idf = [std.f64.ln((count.to_f64() + 1.0) / (n.to_f64() + 0.5)) for n in documents]
+    let bonus = 0.0
+    for weight in idf { bonus += weight }
+    for row in mut matches {
+        let penalty = 1.2 * (0.25 + 0.75 * row.length.to_f64() / average)
+        let order = row.terms.keys()
+        order.sort()
+        for term in order {
+            let hits = row.terms.get_view(term) ?? continue
+            let tf = hits.text.to_f64()
+            let name = if hits.name { 3.0 } else { 0.0 }
+            let source = if hits.source { 0.5 } else { 0.0 }
+            row.score += idf[term] * (name + source + tf * 2.2 / (tf + penalty))
+        }
+        if row.local { row.score += bonus }
+    }
+    matches.sort_by(|a, b| {
+        if a.exact != b.exact { if a.exact { .Less } else { .Greater } }
+        else if a.terms.len() != b.terms.len() { b.terms.len().cmp(a.terms.len()) }
+        else if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else { a.index.cmp(b.index) }
+    })
+    [catalog.tools[matches[i].index].clone() for i in 0..std.num.min(matches.len(), limit)]
+}

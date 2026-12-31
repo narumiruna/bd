@@ -1,0 +1,150 @@
+namespace coding_agent
+
+priv fn rejected_script_options(source: str) -> str {
+    let code = source.clone()
+    let .Err(message) = script_options(mut code, 123) else { assert false; return "" }
+    assert code == source
+    assert message.starts_with("invalid_options at byte ") && message.contains("Example: // @options: {")
+    assert !message.contains("SECRET") && message.len() < 256
+    move message
+}
+
+test "script options leave ordinary code and quoted directive text untouched" {
+    for source in [
+        "\t  return 1\r\n"
+        "\n// ordinary text\nreturn 2"
+        r#"return "// @options: {\"timeout_ms\":1}""#
+        r#"text("\" // @options: {} \\" ); return "雪\n// @options: {}""#
+        r#"return {"// @options: {}": ["\u0022// @options:", "\\\"// @options:"]}"#
+    ] {
+        let code = source.clone()
+        let .Ok(options) = script_options(mut code, 7) else { assert false; return }
+        assert code == source && options.budget == 10000 && options.deadline == std.u64.MAX
+    }
+}
+
+test "script options mask all header bytes but preserve CRLF or LF and the original body" {
+    let header = " \t // @options:\t{ \"timeout_ms\" : 12, \"max_output_\\u0074okens\": 1 }  "
+    let body = "\ttext(\"雪🍏\")\r\nreturn \"// @options: {}\"\n"
+    for newline in ["\n", "\r\n"] {
+        let code = "$header$newline$body"
+        let length = code.len()
+        let .Ok(options) = script_options(mut code, 15) else { assert false; return }
+        assert options.budget == 1 && options.deadline == 12_000_015
+        assert code.len() == length && code == "${std.text.repeat(" ", header.len())}$newline$body"
+    }
+    let empty = "// @options:{}\nreturn 1"
+    let .Ok(options) = script_options(mut empty, 10) else { assert false; return }
+    assert options.budget == 10000 && options.deadline == std.u64.MAX
+}
+
+test "script options accept the full safe output range and saturate absolute nanosecond deadlines" {
+    for budget in [0u64, 1, 10000, 9_007_199_254_740_991] {
+        let code = "// @options: {\"max_output_tokens\":$budget}\nreturn 1"
+        let .Ok(options) = script_options(mut code, 92) else { assert false; return }
+        assert options.budget == budget && options.deadline == std.u64.MAX
+    }
+    for (start, ms, deadline) in [
+        (0u64, 1u64, 1_000_000u64)
+        (13, 2_147_483_647, 2_147_483_647_000_013)
+        (std.u64.MAX - 1_000_001, 1, std.u64.MAX - 1)
+        (std.u64.MAX - 1_000_000, 1, std.u64.MAX)
+        (std.u64.MAX - 1, 1, std.u64.MAX)
+        (std.u64.MAX, 2_147_483_647, std.u64.MAX)
+    ] {
+        let code = "// @options: {\"timeout_ms\":$ms}\nreturn 1"
+        let .Ok(options) = script_options(mut code, start) else { assert false; return }
+        assert options.budget == 10000 && options.deadline == deadline
+    }
+}
+
+test "script options evaluate integral JSON numbers exactly without floating point rounding" {
+    let zeros = std.text.repeat("0", 10000)
+    for (number, expected) in [
+        ("-0", 0u64), ("-0.000e-99999999999999999999999", 0), ("0.00", 0), ("1.0", 1)
+        ("1.20e+1", 12), ("0.0001E04", 1), ("10000.00000E-4", 1), ("1e+3", 1000)
+        ("9.007199254740991e15", 9_007_199_254_740_991), ("90071992547409910e-1", 9_007_199_254_740_991)
+        ("1${zeros}e-10000", 1), ("0.${zeros}1e10001", 1), ("1e+${zeros}3", 1000)
+    ] {
+        let code = "// @options: {\"max_output_tokens\":$number,\"timeout_ms\":2.147483647e9}\nreturn 1"
+        let .Ok(options) = script_options(mut code, 5) else { assert false; return }
+        assert options.budget == expected && options.deadline == 2_147_483_647_000_005
+    }
+}
+
+test "script options reject unsafe numbers fractions bad types and zero timeouts at the value byte" {
+    for key in ["max_output_tokens", "timeout_ms"] {
+        let prefix = " \t// @options: {\"$key\":  "
+        for value in [
+            "-1", "-0.1", "1.1", "1e-1", "1e16", "1e10000000000000000000", "1e-9223372036854775808"
+            "10e9223372036854775807", "1.1e-9223372036854775808", "1e-10000000000000000000"
+            "1.00000000000000001", "9007199254740991.1", "9007199254740992", "18446744073709551616"
+            "false", "true", "null", "[]", "{}", "\"1\"", "\"SECRET\""
+        ] {
+            let message = rejected_script_options("$prefix$value}\nreturn 1")
+            assert message.starts_with("invalid_options at byte ${prefix.len()}: $key must be an integer")
+        }
+    }
+    for value in ["0", "-0", "0e500", "2147483648", "2147483647.00000001", "2.147483648E9"] {
+        let code = "// @options: {\"timeout_ms\":$value}\nreturn 1"
+        assert rejected_script_options(code).contains("timeout_ms must be an integer")
+    }
+}
+
+test "script options reject malformed JSON and extra documents without exposing input" {
+    for json in [
+        "", "   ", "null", "[]", "12", "\"SECRET\"", "{", "{unquoted:0}", "{} {}", "{} // @options: {}"
+        r#"{"timeout_ms" 1}"#, r#"{"timeout_ms":1,}"#, r#"{"timeout_ms":1"#, r#"{"timeout_ms":1 "max_output_tokens":1}"#
+        r#"{"SECRET\q":2}"#, r#"{"\ud800":2}"#, r#"{"timeout_ms":1} SECRET"#
+    ] {
+        assert rejected_script_options("// @options: $json\r\nreturn 1").contains("invalid_options")
+    }
+    for number in ["", "+1", "01", "-00", "0x1", "1_0", "1.", ".1", "1e", "1e+", "NaN", "Infinity", "1 2"] {
+        assert rejected_script_options("// @options: {\"max_output_tokens\":$number}\nreturn 1").contains("invalid_options")
+    }
+    let prefix = "\t// @options: {\"timeout_ms\":2, "
+    assert rejected_script_options("$prefix}\nreturn 1").starts_with("invalid_options at byte ${prefix.len()}:")
+}
+
+test "script options reject unknown and repeated decoded keys at their opening quote" {
+    let prefix = "\t// @options: {\"timeout_ms\":1,\"max_output_tokens\":3,  "
+    for key in ["timeout_ms", "max_output_tokens", r"\u0074imeout_ms", r"max_output_\u0074okens"] {
+        let message = rejected_script_options("$prefix\"$key\":2}\nreturn 1")
+        assert message.starts_with("invalid_options at byte ${prefix.len()}: duplicate option")
+    }
+    for key in ["", "maxOutputTokens", "timeout", "__proto__", "雪🍏SECRET", r#"SECRET\"// @options:"#] {
+        let message = rejected_script_options("$prefix\"$key\":2}\nreturn 1")
+        assert message.starts_with("invalid_options at byte ${prefix.len()}: unknown option")
+    }
+}
+
+test "script options reject blank scripts and require LF or CRLF after the directive" {
+    for source in ["", "\t \n\r", "// @options: {}", "// @options: {}\n", "\t// @options:{}\r\n\t \n\u{2003}\u{feff}"] {
+        assert rejected_script_options(source).starts_with("invalid_options at byte ${source.len()}:")
+    }
+    let prefix = "// @options: {}"
+    for suffix in ["\rreturn 1", "\r\r\nreturn 1"] {
+        assert rejected_script_options("$prefix$suffix").starts_with("invalid_options at byte ${prefix.len()}:")
+    }
+}
+
+test "script options reject misplaced and repeated directives at original multibyte byte offsets" {
+    for prefix in [
+        "\n", "  \r\n\t", "return 1 ", "text(\"雪🍏\")\n\t", "// @options: {}\r\n  "
+        "// @options: {\"max_output_tokens\":1}\ntext(\"// @options: {}\")\n "
+        r#"return "雪🍏\\" "#
+    ] {
+        let message = rejected_script_options("$prefix// @options: {\"SECRET\":2}\nreturn 1")
+        assert message.starts_with("invalid_options at byte ${prefix.len()}: use one options directive")
+    }
+}
+
+test "script options handle source and directive lines over one MiB without a new size gate" {
+    let header = "// @options:${std.text.repeat(" ", 1_048_576)}{\"max_output_tokens\":0}"
+    let body = "return \"${std.text.repeat("a", 1_048_576)}雪// @options: {}\""
+    let code = "$header\r\n$body"
+    let .Ok(options) = script_options(mut code, 3) else { assert false; return }
+    assert options.budget == 0 && code[header.len()..] == "\r\n$body"
+    let message = rejected_script_options("$body\n// @options: {}")
+    assert message.starts_with("invalid_options at byte ${body.len() + 1}:")
+}

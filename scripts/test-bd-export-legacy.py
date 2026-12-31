@@ -16,11 +16,24 @@ CHOICE = {"provider": "openai", "model": "gpt-5.4-mini", "thinking": "minimal"}
 USAGE = {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8, "input_tokens_details": {"cached_tokens": 2}}
 METER = {"provider": "openai", "model": "gpt-5.4-mini", "usage": USAGE}
 SELECTION = {"type": "selection", "choice": CHOICE}
+SCRIPT_CALL = {"type": "call", "name": "codemode", "call_id": "script",
+               "arguments": '{"language":"blood-script","code":"return 1"}'}
+SCRIPT_OUTPUT = {"type": "output", "call_id": "script", "output": "1", "status": "ok", "truncated": False}
 NOOP = {"type": "checkpoint", "version": 0, "generation": 0, "boundary": 0, "summary": "", "usage": None}
 
 
 def lines(*entries):
-    return b"".join(json.dumps(entry).encode() + b"\n" for entry in entries)
+    def record(entry):
+        if "state" in entry:
+            return json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode(errors="backslashreplace")
+        return json.dumps(entry).encode()
+
+    return b"".join(record(entry) + b"\n" for entry in entries)
+
+
+def state_pair(call_id, *changes):
+    return ({**SCRIPT_CALL, "call_id": call_id},
+            {**SCRIPT_OUTPUT, "call_id": call_id, "state": {"version": 1, "changes": list(changes)}})
 
 
 def write(path, data):
@@ -114,6 +127,158 @@ class LegacyExport(unittest.TestCase):
         for invalid in ("bad", [None], ["fake-secret"], ["x" * 64], ["0" * 64] * 9):
             write(self.journal, lines(DEVELOPER, USER, call, {**output, "loaded": invalid}))
             self.assertIn("line 4", self.export(fails=True))
+
+    def test_drop_only_saved_script_state_and_warn_once(self):
+        direct = {**SCRIPT_CALL, "name": "read", "call_id": "read", "arguments": "{}"}
+        read = {**SCRIPT_OUTPUT, "call_id": "read"}
+        raw = (r'{"z":["fake-secret",null,true,-0,-9223372036854775808,18446744073709551615,'
+               r'9.00719925474099300E+15,1e-10000,0E+10000,1.7976931348623157e308],"a":"🍏\n\u000b\b\f\"\\"}')
+        call, output = state_pair("script", {"key": "fake-secret", "value": raw}, {"key": "data", "value": "null"},
+                                  {"key": "depth", "value": "[" * 32 + "1." + "0" * 1022 + "]" * 32})
+        next_call, deletion = state_pair("delete", {"key": "fake-secret"}, {"key": "data", "value": "false"})
+        original = lines(DEVELOPER, USER, direct, call, read, {**output, "truncated": True}, next_call, deletion)
+        write(self.journal, original)
+        other = self.sessions / "another.jsonl"
+        write(other, original)
+        warning = self.export()
+        self.assertEqual(warning.count("Warning:"), 1)
+        self.assertIn("omits saved blood-script state", warning)
+        for source in (self.journal, other):
+            self.assertEqual(source.read_bytes(), original)
+            copy = self.dst / "sessions" / source.name
+            self.assertNotIn(b"fake-secret", copy.read_bytes())
+            self.assertEqual([json.loads(line) for line in copy.read_bytes().splitlines()], [
+                DEVELOPER, USER, direct, call, read, {**SCRIPT_OUTPUT, "truncated": True}, next_call,
+                {**SCRIPT_OUTPUT, "call_id": "delete"},
+            ])
+
+    def test_no_state_keeps_legacy_call_handling_and_no_warning(self):
+        records = [DEVELOPER, USER, {**SCRIPT_CALL, "arguments": "not JSON"}, {**SCRIPT_OUTPUT, "status": "error"}]
+        write(self.journal, lines(*records))
+        self.assertEqual(self.export(), "")
+        copy = self.dst / "sessions" / self.journal.name
+        self.assertEqual([json.loads(line) for line in copy.read_bytes().splitlines()], records)
+
+    def reject_state(self, data, line=4):
+        write(self.journal, data)
+        self.assertIn(f"line {line}:", self.export(fails=True))
+        self.assertEqual(self.journal.read_bytes(), data)
+
+    def test_state_requires_a_matching_successful_blood_script_call(self):
+        call, result = state_pair("script", {"key": "fake-secret", "value": "true"})
+        for args in ("[]", "{}", "not JSON", '{"code":"1","language":"blood"}',
+                     '{"language":"blood-script","code":"1","code":"2"}',
+                     '{"language":"blood-script","code":"1","extra":null}',
+                     '{"language":"blood-script","code":" "}', '{"language":"blood-script","code":false}',
+                     r'{"language":"blood-script","code":"a\u0000b"}'):
+            with self.subTest(args=args):
+                self.reject_state(lines(DEVELOPER, USER, {**call, "arguments": args}, result))
+        self.reject_state(lines(DEVELOPER, USER, {**call, "name": "read"}, result))
+        self.reject_state(lines(DEVELOPER, USER, {**call, "call_id": " "}, {**result, "call_id": " "}))
+        self.reject_state(lines(DEVELOPER, USER, result), 3)
+        self.reject_state(lines(DEVELOPER, USER, call, {**result, "call_id": "wrong"}))
+        self.reject_state(lines(DEVELOPER, USER, call, result, result), 5)
+        self.reject_state(lines(DEVELOPER, USER, call, call, result, SCRIPT_OUTPUT), 5)
+        self.reject_state(lines(DEVELOPER, USER, call, call, SCRIPT_OUTPUT, result), 6)
+        self.reject_state(lines(DEVELOPER, USER, call, SCRIPT_OUTPUT, {"type": "branch", "parent": 2}, call, result), 7)
+        for status in (None, "error", "skipped", "interrupted"):
+            self.reject_state(lines(DEVELOPER, USER, call, {**result, "status": status}))
+        self.reject_state(lines(DEVELOPER, USER, call, {k: v for k, v in result.items() if k != "status"}))
+        self.reject_state(lines(DEVELOPER, USER, call, {**result, "loaded": ["0" * 64]}))
+        image = {"type": "image_output", "call_id": "script", "output": "", "image": "data:image/png;base64,AQID"}
+        self.reject_state(lines(DEVELOPER, USER, call, {**image, "state": result["state"]}))
+        self.reject_state(lines(DEVELOPER, USER, {**call, "state": result["state"]}), 3)
+
+    def test_reject_state_on_interleaved_tool_groups(self):
+        first, first_result = state_pair("a", {"key": "key", "value": "1"})
+        second, second_result = state_pair("b", {"key": "key", "value": "2"})
+        for call_id in ("a", "b", "c"):
+            later, later_result = state_pair(call_id, {"key": "key", "value": "3"})
+            prefix = lines(DEVELOPER, USER, first, second, first_result, later)
+            self.reject_state(prefix + lines(second_result, later_result), 7)
+            self.reject_state(prefix + lines({**SCRIPT_OUTPUT, "call_id": "b"}, later_result), 8)
+
+    def test_reject_unknown_malformed_and_duplicate_state_fields(self):
+        change = {"key": "fake-secret", "value": "null"}
+        delta = {"version": 1, "changes": [change]}
+        for bad in (None, 0, [], {}, {"changes": [change]}, {"version": 1}, {**delta, "extra": 0},
+                    {**delta, "version": 2}, {**delta, "version": True}, {**delta, "version": 1.0}):
+            self.reject_state(lines(DEVELOPER, USER, SCRIPT_CALL, {**SCRIPT_OUTPUT, "state": bad}))
+        for changes in (None, {}, [], [None], [{}], [change, {"key": "fake-secret"}], [{"value": "true"}],
+                        [{"key": 0}], [{"key": "\ud800"}], [{**change, "field": 1}], [{**change, "value": None}],
+                        [{**change, "value": False}], [{**change, "value": {}}]):
+            self.reject_state(lines(DEVELOPER, USER, SCRIPT_CALL, {**SCRIPT_OUTPUT, "state": {**delta, "changes": changes}}))
+        data = lines(DEVELOPER, USER, SCRIPT_CALL, {**SCRIPT_OUTPUT, "state": delta})
+        for field in (b'"state":', b'"version":', b'"key":', b'"value":'):
+            self.reject_state(data.replace(field, field + b'null,' + field))
+
+    def test_only_the_state_envelope_requires_compact_ordered_fields(self):
+        change = {"key": "data", "value": "123"}
+        call, result = state_pair("script", change)
+        data = lines(DEVELOPER, USER, call, result)
+        for old, new in ((b'"version":1', b'"version": 1'), (b'"data"', br'"\u0064ata"'),
+                         (b'"key":"data","value":"123"', b'"value":"123","key":"data"')):
+            self.reject_state(data.replace(old, new))
+        reordered = {"changes": [change], "version": 1}
+        self.reject_state(lines(DEVELOPER, USER, call, {**result, "state": reordered}))
+        write(self.journal, data.replace(b'"state":', b' "state" :  '))
+        self.assertIn("blood-script state", self.export())
+
+    def test_reject_invalid_noncompact_and_unsupported_saved_json(self):
+        for raw in ("", "true ", "[1, 2]", "{}[]", r'"\u0061"', r'"\/"', r'"\u000B"', r'"\ud800"',
+                    r'{"a":0,"a":1}', r'{"a":0,"\u0061":1}', "01", "NaN", "Infinity", "-Infinity", "1e999",
+                    "18446744073709551616", "-9223372036854775809", "1.7976931348623159e308", "1e-10001", "0e10001",
+                    "1." + "0" * 1023, "[" * 33 + "]" * 33):
+            with self.subTest(raw=raw[:32]):
+                self.reject_state(lines(DEVELOPER, USER, *state_pair("script", {"key": "fake-secret", "value": raw})))
+
+    def test_state_deletion_requires_an_existing_key_on_this_branch(self):
+        delete = state_pair("same", {"key": "fake-secret"})
+        self.reject_state(lines(DEVELOPER, USER, *delete))
+        root = [DEVELOPER, USER, *state_pair("same", {"key": "fake-secret", "value": "null"})]
+        self.reject_state(lines(*root, *delete, *delete), 8)
+        self.reject_state(lines(*root, {"type": "branch", "parent": 1}, *delete), 7)
+        write(self.journal, lines(*root, *delete, {"type": "branch", "parent": 3}, *delete))
+        self.assertIn("blood-script state", self.export())
+
+    def test_state_utf16_quotas_follow_the_selected_branch(self):
+        def value(n):
+            return '"🍏\\n' + "v" * (n - 6) + '"'
+
+        limit = 262144
+        root = [DEVELOPER, USER, *state_pair("root", {"key": "🍏", "value": value(limit)},
+                                             {"key": "b", "value": value(limit - 1)},
+                                             {"key": "c", "value": value(limit - 1)},
+                                             {"key": "d", "value": value(limit - 3)})]
+        left = [*root, *state_pair("left", {"key": "b"})]
+        right = [*left, {"type": "branch", "parent": 3}]
+        swap = state_pair("swap", {"key": "e", "value": value(limit - 4)}, {"key": "d"})
+        refill = state_pair("refill", {"key": "z", "value": value(limit - 1)})
+        original = lines(*right, *swap, {"type": "branch", "parent": 5}, *refill)
+        write(self.journal, original)
+        self.assertIn("blood-script state", self.export())
+        self.assertEqual(self.journal.read_bytes(), original)
+        exported = (self.dst / "sessions" / self.journal.name).read_bytes()
+        self.assertNotIn(b'"state"', exported)
+        self.assertEqual([json.loads(line)["parent"] for line in exported.splitlines() if b'"parent"' in line], [3, 5])
+        self.reject_state(lines(*right, *state_pair("over", {"key": "d", "value": value(limit - 2)})), 9)
+        self.reject_state(lines(DEVELOPER, USER, *state_pair("over", {"key": "k", "value": value(limit + 1)})))
+
+    def test_reject_ordered_tool_output_without_exposing_or_changing_it(self):
+        call = {"type": "call", "name": "codemode", "call_id": "one",
+                "arguments": '{"language":"blood-script","code":"return 1"}'}
+        image = {"type": "image", "image": "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="}
+        text = {"type": "text", "text": "fake-secret"}
+        for blocks in ([text, image, text, image], [image]):
+            output = "\n".join(block["text"] for block in blocks if block["type"] == "text")
+            result = {"type": "block_output", "version": 1, "call_id": "one", "output": output,
+                      "blocks": blocks, "status": "error", "truncated": True}
+            state = {"version": 1, "changes": [{"key": "fake-secret", "value": "null"}]}
+            for record in (result, {**result, "status": "ok", "state": state}):
+                original = lines(DEVELOPER, USER, call, record)
+                write(self.journal, original)
+                self.assertIn("line 4: legacy bd cannot represent ordered tool output blocks", self.export(fails=True))
+                self.assertEqual(self.journal.read_bytes(), original)
 
     def test_no_credentials_or_other_files_even_without_settings(self):
         for name in ("auth.json", "trust.json", "project-trust.json", "mcp.json", "mcp-auth.json", "mcp-trust.json",

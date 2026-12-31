@@ -22,6 +22,24 @@ priv fn expect_script_error(result: Outcome, code: str) {
     assert result is .Error(reason) && reason.contains(code)
 }
 
+test "the script bridge accepts exactly a public name and an object" {
+    let args = r#"{"n":9007199254740993,"text":"🚀"}"#
+    let valid = "{\"name\":\"read\",\"args\":$args}"
+    assert script_call(33, valid) is .Some(c) && c.id == 33 && c.name == "read" && c.args_json == args
+    assert script_call(0, valid).is_none()
+    for bad in [
+        r#"{"name":"","args":{}}"#
+        r#"{"name":"read","args":null}"#
+        r#"{"name":"read","args":[]}"#
+        r#"{"name":"read","name":"write","args":{}}"#
+        r#"{"args":{},"args":{},"name":"read"}"#
+        r#"{"args":{},"id":1,"name":"read"}"#
+        r#"{"name":"read","args":{},"run":1}"#
+        r#"{"args":{},"name":"read","role":"writer"}"#
+        "$valid$valid"
+    ] { assert script_call(1, bad).is_none() }
+}
+
 test "blood-script uses the first read to choose the second and returns only the answer" {
     provide { std.sys.Host, ScriptEngine } {
         let code = r#"let path = (await Tools.read({path:"index.txt"})).trim()
@@ -112,16 +130,23 @@ test "blood-script propagates an Auto skip unless the script catches it" {
         let code = "return await Tools.bash($args)"
         assert script_fixture(code, steps, true) is .Skipped
         assert script_fixture("try { $code } catch (reason) { return \"caught\" }", steps, true) is .Done("caught")
+        steps.push(("read", r#"{"path":"f"}"#, script_ok("ok")))
+        assert script_fixture("try { $code } catch (reason) { await Tools.read({path:\"f\"}); throw reason }", steps, true) is .Skipped
     }
 }
 
-test "blood-script requires exactly one suspended tool before dispatch" {
+test "the synchronous script driver dispatches FIFO and discards actions after a terminal result" {
     provide { std.sys.Host, ScriptEngine } {
         let batch = r#"return await Promise.all([Tools.write({path:"a",content:"x"}),Tools.write({path:"b",content:"y"})])"#
+        let result = script_fixture(batch, [
+            ("write", r#"{"path":"a","content":"x"}"#, script_ok("first"))
+            ("write", r#"{"path":"b","content":"y"}"#, script_ok("second"))
+        ])
+        assert result is .Done(r#"["first","second"]"#)
         let ignored = r#"Tools.write({path:"a",content:"x"}); return "done""#
-        for code in [batch, ignored, "return await Promise.race([])"] {
-            expect_script_error(script_fixture(code, []), "await_one_tool")
-        }
+        assert script_fixture(ignored, []) is .Done("done")
+        let race = r#"return await Promise.race([Tools.read({path:"a"}),Tools.write({path:"b",content:"y"})])"#
+        assert script_fixture(race, [("read", r#"{"path":"a"}"#, script_ok("first"))]) is .Done("first")
     }
 }
 
@@ -141,42 +166,70 @@ return await Tools.read({path:"a"})"#
     }
 }
 
-test "blood-script starts fresh and rejects compiled syntax and nontext results" {
+test "blood-script starts fresh, rejects compiled syntax and returns compact JSON" {
     provide { std.sys.Host, ScriptEngine } {
         assert script_fixture(r#"let value = "here"; return value"#, []) is .Done("here")
         expect_script_error(script_fixture("return value", []), "unknown_name")
         expect_script_error(script_fixture(r#"return Tools.read("index.txt")?"#, []), "argument_type")
-        expect_script_error(script_fixture(r#"return {answer:"ok"}"#, []), "expected_string")
+        assert script_fixture(r#"return {answer:"ok"}"#, []) is .Done(r#"{"answer":"ok"}"#)
     }
 }
 
-test "blood-script charges pending tools against the same deadline" {
+test "blood-script has no default execution timeout while the compiled runner keeps 120 seconds" {
     provide { std.sys.Clock.Test, ScriptEngine } {
+        assert runner_command().timeout_ns == 120_000_000_000
         let code = r#"await Tools.read({path:"f"}); return await Tools.write({path:"late",content:"x"})"#
         let count: u64 = 0
         let outcome = run_script(Source { code, auto: false }) { request, deadline =>
-            assert request.name == "read" && deadline == TIMEOUT_NS
+            assert deadline == std.u64.MAX
             count += 1
-            std.sys.Clock.Test.advance(std.time.nanos(TIMEOUT_NS))
+            if count == 1 {
+                assert request.name == "read"
+                std.sys.Clock.Test.advance(std.time.millis(121_001))
+            } else { assert request.name == "write" }
             .Ok(script_ok("ok"))
         }
-        assert count == 1 && outcome is .Aborted("timed out")
+        assert count == 2 && outcome is .Done("ok")
     }
 }
 
-test "blood-script counts calls across suspensions and bounds interpreter work" {
+test "blood-script charges pending tools and large reply chunks against one explicit deadline" {
+    provide { std.sys.Clock.Test, ScriptEngine } {
+        let code = r#"await Tools.read({path:"f"}); return await Tools.write({path:"late",content:"x"})"#
+        for pending in [true, false] {
+            let deadline = std.sys.Clock.now() + 100_000_000
+            let vm = test_script(code, deadline)?
+            defer close_script(move vm)
+            let output = ScriptOutput {}
+            let .Waiting { run, calls } = script_next(mut vm, mut output, .None) else { assert false; return }
+            assert calls.len() == 1 && calls[0].name == "read"
+            if pending { std.sys.Clock.Test.advance(std.time.millis(100)) }
+            else { std.sys.Clock.Test.set_step(std.time.millis(5)) }
+            let reply = script_ok(std.text.repeat("x", 1024 * 1024))
+            let settled = Settlement { run, id: calls[0].id, reply }
+            let turn = script_next(mut vm, mut output, .Some(move settled))
+            assert turn is .Finished(.Aborted("timed out"))
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+        }
+        assert script_fixture(r#"return "ready""#, []) is .Done("ready")
+    }
+}
+
+test "blood-script can exceed the worker call and step budgets" {
     provide { std.sys.Host, ScriptEngine } {
         let read = "await Tools.read({path:\"a\"})\n"
-        let calls = [("read", r#"{"path":"a"}"#, script_ok("ok")) for _ in 0..32]
-        let code = std.text.repeat(read, 33)
-        expect_script_error(script_fixture("$code return \"done\"", calls), "call_limit")
+        for n in [31u64, 32, 33, 65] {
+            let calls = [("read", r#"{"path":"a"}"#, script_ok("ok")) for _ in 0..n]
+            let code = std.text.repeat(read, n)
+            assert script_fixture("$code return \"done\"", calls) is .Done("done")
+        }
         let start = "let text = \"${std.text.repeat("x", 1024)}\"\n"
         let work = std.text.repeat("text.replace(\"x\",\"\")\n", 10)
-        expect_script_error(script_fixture("$start$work return \"done\"", []), "step_limit")
+        assert script_fixture("$start$work return \"done\"", []) is .Done("done")
     }
 }
 
-test "blood-script limits source and text replies by UTF-8 byte count" {
+test "blood-script accepts source and UTF-8 replies beyond worker limits" {
     provide { std.sys.Host, ScriptEngine } {
         let read = r#"return await Tools.read({path:"a"})"#
         let code = "$read${std.text.repeat(" ", 4096 - read.len())}"
@@ -184,7 +237,9 @@ test "blood-script limits source and text replies by UTF-8 byte count" {
         let args = r#"{"path":"a"}"#
         let result = script_fixture(code, [("read", args.clone(), script_ok(text))])
         assert result is .Done(answer) && answer == text
-        expect_script_error(script_fixture(read, [("read", args.clone(), script_ok("$text!"))]), "string_limit")
-        assert script_fixture("$code ", []) is .Aborted(_)
+        let larger = "$text!"
+        let longer = script_fixture("$code ", [("read", args.clone(), script_ok(larger))])
+        assert longer is .Done(answer) && answer == larger
+        assert script_fixture(std.text.repeat("x", SCRIPT_BYTES + 1), []) is .Aborted(_)
     }
 }

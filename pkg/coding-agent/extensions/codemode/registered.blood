@@ -1,6 +1,6 @@
 namespace coding_agent
 
-priv fn guest_lookup(request: codemode.host.Call, catalog: McpCatalog) -> Option<str> {
+priv fn guest_lookup(request: codemode.host.Call, catalog: McpCatalog, dialect: codemode.host.Dialect) -> Option<str> {
     let key = match request.name {
         "list_namespaces" => ""
         "list_tools" => "namespace"
@@ -9,22 +9,31 @@ priv fn guest_lookup(request: codemode.host.Call, catalog: McpCatalog) -> Option
         _ => return .None
     }
     let input = std.json.Cursor.new(request.args_json)
+    let script = dialect == .Script
     let value = ""
-    if !key.is_empty() {
-        let .Some(field) = input.next_field() ?? return .None else { return .None }
-        if (field.key_str() ?? return .None) != key { return .None }
-        value = field.value.as_str() ?? return .None
-        if value.trim().is_empty() || value.len() > 512 { return .None }
+    let offset: Option<u64> = .None
+    while (input.next_field() ?? return .None) is .Some(field) {
+        let name = field.key_str() ?? return .None
+        if script && request.name == "list_tools" && name == "offset" && offset.is_none() {
+            offset = .Some(field.value.as_u64() ?? return .None)
+        } else if !key.is_empty() && name == key && value.is_empty() {
+            value = field.value.as_str() ?? return .None
+            if value.trim().is_empty() || value.len() > 512 { return .None }
+        } else { return .None }
     }
-    if (input.next_field() ?? return .None).is_some() || !input.at_end() { return .None }
+    if !input.at_end() || (!key.is_empty() && value.is_empty()) { return .None }
     match request.name {
         "list_namespaces" => .Some(mcp_namespaces(catalog))
         "list_tools" => {
             let entries = catalog.tools.filter { entry => entry.source == value }
-            .Some(mcp_tools_json(entries))
+            let start = std.num.min(offset ?? 0, entries.len())
+            .Some(mcp_tools_json(entries.view_of()[start..]))
         }
         "search_tools" => .Some(mcp_tools_json(mcp_find(catalog, value)))
-        "describe_tool" => .Some(mcp_describe(mcp_registered(catalog, value) ?? return .None))
+        "describe_tool" => {
+            let entry = mcp_registered(catalog, value) ?? return .None
+            .Some(mcp_describe(entry))
+        }
         _ => .None
     }
 }
@@ -55,7 +64,11 @@ priv fn guest_snapshot(snapshot: McpSnapshot, links: [McpLink], dir: str) -> Mcp
     let accounts: Vec<McpAccount> = []
     let current = McpSnapshot { guest: snapshot.guest }
     let offered: Map<str, u64> = Map.new()
-    for entry in snapshot.catalog.tools { offered.insert(entry.server.clone(), entry.generation) }
+    let identities: Map<str, str> = Map.new()
+    for entry in snapshot.catalog.tools {
+        offered.insert(entry.server.clone(), entry.generation)
+        identities.insert(entry.name.clone(), entry.identity.clone())
+    }
     let names = Set.new<str>()
     let collisions = Set.new<str>()
     for i in 0..links.len() {
@@ -65,7 +78,7 @@ priv fn guest_snapshot(snapshot: McpSnapshot, links: [McpLink], dir: str) -> Mcp
             if original.is_some() && original != .Some(report.serial) { return "" }
             if original.is_none() && report.serial != 1 { return "" }
             for entry in report.catalog.tools {
-                if entry.exposure == .Hidden { continue }
+                if entry.exposure == .Hidden || (original.is_some() && identities.get_view(entry.name) != .Some(entry.identity)) { continue }
                 if !names.insert(entry.name.clone()) { let _ = collisions.insert(entry.name.clone()) }
                 let tool = entry.clone()
                 tool.generation = report.serial
@@ -80,45 +93,107 @@ priv fn guest_snapshot(snapshot: McpSnapshot, links: [McpLink], dir: str) -> Mcp
     move current
 }
 
-priv fn guest_payload(id: u64, move result: ToolResult) -> ToolResult {
+priv fn guest_payload(dialect: codemode.host.Dialect, id: u64, move result: ToolResult) -> ToolResult {
+    if dialect == .Script { return move result }
     let status = guest_status(result.status) ?? return move result
     if codemode.host.reply_fits(id, status, result.output, result.truncated) { return move result }
     ToolResult { output: "Error: MCP result too large. Do not retry.", status: .Error, truncated: true }
 }
 
-priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project: std.os.Fd, dir: str,
-    events: std.sync.Channel<CodeModeEvent>, path: str, snapshot: McpSnapshot, links: [McpLink])
-    -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
-    if !snapshot.guest { return failed(INVALID.clone()) }
-    if links.len() > 0 { mcp_guard(links[0], dir, path, run.deadline)? }
-    if request.name != "call_tool" {
-        if run.failed { return ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() } }
-        let current = guest_snapshot(snapshot, links, dir)
-        let output = guest_lookup(request, current.catalog) ?? return failed(INVALID.clone())
-        return guest_payload(request.id, ToolResult { output })
-    }
-    let call = guest_target(request) ?? return failed(INVALID.clone())
-    if !call.name.starts_with("mcp__") {
-        let inner = codemode.host.Call { id: request.id, name: call.name.clone(), args_json: call.arguments.clone() }
-        let project_call = guest_call(inner, run.approval) ?? return failed(INVALID.clone())
-        let result = guest_action(mut run, project_call, project, dir, events)
-        if result.status != .Ok || result.truncated { return move result }
-        let content = "[{\"type\":\"text\",\"text\":${std.json.encode(result.output)}}]"
-        return guest_payload(request.id, mcp_output(mcp_client.CallResult { content }, true))
-    }
-    let _ = events.try_send(.Start { call: ai.Call { name: call.name.clone(), call_id: call.call_id.clone(), arguments: "{}" }, approval: run.approval })
-    let action = if run.failed { ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() } }
-        else {
-            let current = guest_snapshot(snapshot, links, dir)
-            mcp_perform(current, links, call, true, true, dir, path, run.deadline) catch {
-                e => {
-                    let status: ToolStatus = if e is .Cancelled { .Interrupted } else { .Error }
-                    let _ = events.try_send(.Finish { status, truncated: false })
-                    fail e
-                }
+priv fn script_helper(name: str) -> bool {
+    name == "ALL_TOOLS" || name == "api" || name == "searchTools" || name == "describeTool" || name == "describeNamespace"
+}
+
+priv fn script_resolve(name: str, current: McpCatalog, offered: McpCatalog, approval: Approval) -> Option<str> {
+    if name.is_empty() || name.len() > 4096 { return .None }
+    let catalog = script_catalog(current, approval)
+    let matches = script_matches(catalog, name)
+    if matches.len() != 1 { return .None }
+    let selected = catalog.tools[matches[0]]
+    if !offered.tools.is_empty() {
+        let original = script_catalog(offered, approval)
+        let before = script_matches(original, name)
+        if before.len() > 1 { return .None }
+        if before.len() == 1 {
+            let expected = original.tools[before[0]]
+            if selected.name != expected.name || selected.identity != expected.identity || selected.generation != expected.generation {
+                return .None
             }
         }
-    let result = guest_payload(request.id, move action)
-    let _ = events.try_send(.Finish { status: result.status, truncated: result.truncated })
+    }
+    .Some(selected.name.clone())
+}
+
+priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project: std.os.Fd, dir: str,
+    events: std.sync.Channel<CodeModeEvent>, path: str, snapshot: McpSnapshot, links: [McpLink], gate: std.sync.Mutex<ScriptGate>)
+    -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    let lower = run.dialect == .Script && request.name.starts_with("tools.")
+    let helper = run.dialect == .Script && script_helper(request.name)
+    if !snapshot.guest && !lower && !helper { return failed(INVALID.clone()) }
+    let pending: Vec<str> = []
+    if snapshot.guest && links.len() > 0 {
+        mcp_guard(links[0], dir, path, run.deadline)?
+        if run.dialect == .Script {
+            pending = script_wait(request, links, run.deadline)?
+            mcp_guard(links[0], dir, path, run.deadline)?
+        }
+    }
+    let current = if snapshot.guest { guest_snapshot(snapshot, links, dir) } else { McpSnapshot {} }
+    if !lower && request.name != "call_tool" {
+        if run.failed { return ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() } }
+        let output = if helper {
+            script_lookup(request, script_catalog(current.catalog, run.approval), pending)
+        } else { guest_lookup(request, current.catalog, run.dialect) }
+        return guest_payload(run.dialect, request.id, ToolResult { output: output ?? return failed(INVALID.clone()) })
+    }
+    let call = if lower {
+        let name = script_resolve(request.name[6..], current.catalog, snapshot.catalog, run.approval) ?? {
+            run.failed = true
+            return failed(INVALID.clone())
+        }
+        ai.Call { name, arguments: request.args_json.clone(), call_id: "${request.id}" }
+    } else { guest_target(request) ?? return failed(INVALID.clone()) }
+    if !call.name.starts_with("mcp__") {
+        if call.name == "read" || call.name == "write" || call.name == "edit" || call.name == "bash" { run.resolved = call.name.clone() }
+        let inner = codemode.host.Call { id: request.id, name: call.name.clone(), args_json: call.arguments.clone() }
+        let project_call = guest_call(inner, run.approval) ?? {
+            if call.name != "read" { run.failed = true }
+            return failed(INVALID.clone())
+        }
+        let result = guest_project(mut run, project_call, project, dir, events, lower, gate)
+        if lower || result.status != .Ok || result.truncated { return move result }
+        let content = "[{\"type\":\"text\",\"text\":${std.json.encode(result.output)}}]"
+        return guest_payload(run.dialect, request.id, mcp_output(mcp_client.CallResult { content }, true))
+    }
+    let target = mcp_target(current, call, true, true)
+    if target.is_some() { run.resolved = call.name.clone() }
+    if !run.failed && target.is_none() {
+        run.failed = true
+        return failed(INVALID.clone())
+    }
+    let label = ai.Call { name: call.name.clone(), call_id: call.call_id.clone(), arguments: "{}" }
+    if !guest_begin(run, label, events) { fail .Cancelled }
+    let allowed = guest_permission(run, gate, false)
+    let action = if allowed == .Interrupted { interrupted() }
+    else if allowed == .Ok && target is .Some(entry) {
+        let now = std.sys.Clock.now()
+        let end = std.num.min(run.deadline, std.u64.saturating_add(now, 120_000_000_000))
+        let raw = mcp_perform_known(links, entry, call.arguments, dir, path, end) {
+            allowed = guest_permission(run, gate, false)
+            allowed == .Ok
+        } catch {
+            e => {
+                let status: ToolStatus = if allowed == .Skipped { .Skipped } else if e is .Cancelled { .Interrupted } else { .Error }
+                guest_finish(mut run, gate, call, status, false, events)
+                if status == .Skipped { return ToolResult { status, output: agent.SKIP_FAILED.clone() } }
+                if e is .InvalidArguments { return message_error(mcp_problem(e)) }
+                fail e
+            }
+        }
+        run.inspectable = lower
+        mcp_output(raw, true)
+    } else { ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() } }
+    let result = guest_payload(run.dialect, request.id, move action)
+    guest_finish(mut run, gate, call, result.status, result.truncated, events)
     move result
 }

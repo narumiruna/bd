@@ -319,6 +319,67 @@ test "MCP discovery exposes only escaped public fields and original nested schem
     assert mcp_find(catalog, "private").is_empty()
 }
 
+test "MCP pending namespace eligibility honors hidden defaults, catch-all order and exact overrides" {
+    let server = McpServer { name: "docs", identity: "fixture", exposure: .Hidden }
+    assert !mcp_may_publish(server)
+    server.overrides.insert("delete_*", .Hidden)
+    server.overrides.insert("delete_page*", .Direct)
+    assert !mcp_may_publish(server)
+    server.overrides.insert("get_*", .Codemode)
+    assert mcp_may_publish(server)
+    server.overrides.insert("*", .Hidden)
+    assert mcp_may_publish(server)
+    server.exposure = .Direct
+    server.overrides = Map.new()
+    server.overrides.insert("**", .Hidden)
+    server.overrides.insert("get_*", .Deferred)
+    assert !mcp_may_publish(server)
+    server.overrides.insert("get_page", .Direct)
+    assert mcp_may_publish(server)
+    server.enabled = false
+    assert !mcp_may_publish(server)
+    server.enabled = true
+    server.problem = "invalid configuration"
+    assert !mcp_may_publish(server)
+}
+
+test "MCP structured discovery keeps full records from empty to 1024 visible tools" {
+    let server = McpServer { name: "firecrawl", identity: "fixture", description: std.text.repeat("雪", 150) }
+    server.overrides.insert("firecrawl_hidden", .Hidden)
+    let sizes: Vec<u64> = [0, 1, 15, 16, 41, 64, 65, 1024]
+    for size in sizes {
+        let tools: Vec<mcp_client.Tool> = []
+        for i in 0..size {
+            let number = "${10000 + i}"
+            let name = if i == 0 { "firecrawl_scrape" } else { "firecrawl_task_${number[1..]}" }
+            let description = if size != 41 { "short" } else if i == 0 { "${std.text.repeat("雪", 500)}quartzneedle" }
+                else { std.text.repeat("東京", 100) }
+            tools.push(registry_tool(name, description))
+        }
+        if size == 41 {
+            tools.push(registry_tool("firecrawl_hidden"))
+            tools.push(mcp_client.Tool { name: "firecrawl_unsupported", input_schema: "null" })
+        }
+        let catalog = mcp_catalog(server, tools)
+        let rows = std.json.Cursor.new(mcp_tools_json(catalog.tools)).field("tools")?.decode<Vec<McpToolLabel>>()?
+        let sources = std.json.Cursor.new(mcp_namespaces(catalog)).field("namespaces")?.decode<Vec<McpNamespace>>()?
+        assert rows.len() == size
+        if size == 0 { assert sources.is_empty(); continue }
+        assert sources.len() == 1 && sources[0].count == size && sources[0].description == server.description
+        assert rows[0].name == "mcp__firecrawl__firecrawl_scrape"
+        for i in 1..size {
+            let digits = "$i"
+            let suffix = "${std.text.repeat("0", 4 - digits.len())}$digits"
+            assert rows[i].name == "mcp__firecrawl__firecrawl_task_$suffix"
+        }
+        if size == 41 {
+            let info = mcp_describe(catalog.tools[0])
+            assert rows[0].description.len() > 1024 && rows[0].description == tools[0].description
+            assert std.json.Cursor.new(info).field("description")?.as_str()? == rows[0].description
+        }
+    }
+}
+
 test "MCP namespace prompts bound UTF-8 summaries and complete source records, never tool descriptions" {
     let catalog = McpCatalog {}
     let docs = registry_docs()
@@ -336,4 +397,14 @@ test "MCP namespace prompts bound UTF-8 summaries and complete source records, n
         let row = std.json.decode<McpNamespace>(lines[i])?
         assert row.description.len() <= 256 && row.count == 1
     }
+    let script = mcp_summary(catalog, true, ["mcp__waiting"])
+    assert script.len() + 2 <= 4096 && script.contains("雪…") && !script.contains("omitted")
+    let status = script.lines()
+    assert status[1] == r#"connecting: ["mcp__waiting"]"# && status[2] == "ready:"
+    for i in 3..status.len() {
+        let row = std.json.decode<McpNamespace>(status[i])?
+        assert row.description.len() <= 256 && row.name == "mcp__docs${i - 3}" && row.count == 1
+    }
+    assert !script.contains("mcp__docs31") && mcp_namespaces(catalog).contains("mcp__docs31")
+    assert mcp_registered(catalog, "mcp__docs31__search").is_some()
 }

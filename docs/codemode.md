@@ -6,7 +6,7 @@
 
 ## blood-script in bd
 
-Start `bd` or `bd --codemode blood-script`. `main` and agents you add with `/agent new` get `codemode(language, code)` at startup and after `/reload`. Set `language` to `"blood-script"` and supply the script itself as `code`. This experimental Blood subset is not JavaScript or full Blood. Await **one tool at a time** and return a string. Do not start calls in parallel, leave calls pending or use the standalone worker's synchronous numeric programs.
+Start `bd` or `bd --codemode blood-script`. `main` and agents you add with `/agent new` get `codemode(language, code)` at startup and after `/reload`. Set `language` to `"blood-script"` and supply the script itself as `code`. This experimental Blood subset is not JavaScript or full Blood. Await each dependency before using its value. Use an explicit `return`, `text`, `image` or `console.log` to show a result. Do not rely on unawaited calls running. The standalone worker's synchronous numeric programs are not supported here.
 
 For example, put `notes.md` in `index.txt` and a short note in `notes.md`. This script returns only `yes` or `no`, not the contents of either file:
 
@@ -17,9 +17,91 @@ if body.contains("TODO") { return "yes" }
 return "no"
 ```
 
+### Options and expressions in blood-script
+
+The optional first line sets a text budget and a wall-clock deadline. With a `firecrawl` namespace, this example returns up to three matching names without calling a server tool:
+
+```blood
+// @options: {"max_output_tokens": 2000, "timeout_ms": 60000}
+let hits = await searchTools("scrape", {namespace:"firecrawl"})
+return JSON.stringify(hits.slice(0, 3).map(t => "tool: " + t.name))
+```
+
+Use one JSON object after `// @options:`, then LF or CRLF and a nonempty script. Spaces or tabs can precede the directive. Both keys are optional. Unknown keys, repeated keys, invalid values and a second or misplaced directive stop the script before any tool runs.
+
+| Option | Integer range | Default |
+| --- | --- | --- |
+| `max_output_tokens` | 0–9,007,199,254,740,991 | 10,000 |
+| `timeout_ms` | 1–2,147,483,647 | No overall deadline |
+
+A zero budget hides the preview text, not the execution, notices or hard limits. A deadline includes the wait for a VM, script execution and tool calls. It cannot extend a shorter queue or tool timeout.
+
+- `items.slice(start, end)` copies an array or a string. The start is inclusive and the end is exclusive. Omitted bounds default to zero and the length. Negative indices count from the end. Bounds are clamped. Reversed ranges are empty. String indices count Unicode scalar values, like `split("")`; string `length` counts UTF-8 bytes.
+- Join strings with `+`. It does not convert other types to strings. Integer addition still requires matching integer types and checks for overflow.
+- `JSON.parse(text)` and `JSON.stringify(value)` read and write JSON data. They preserve key order and supported number tokens. Use `null` for an explicit null. Duplicate keys, unsupported numbers, missing values (`undefined`), functions and promises are not valid JSON data.
+- Use `items.slice(-1)[0]` instead of `items.pop()` to get the last item without changing the array. Use `for t in items { text(t) }` for iteration, not JavaScript `for...of`.
+
+### Parallel calls in blood-script
+
+Use `Promise.all` when neither read depends on the other. The array follows input order even if the second read finishes first:
+
+```blood
+let pair = await Promise.all([tools.read({path:"first.txt"}),tools.read({path:"second.txt"})])
+return pair.join("\n")
+```
+
+Up to four calls can run at once: consecutive reads, Bash commands, changes to provably separate paths or operations on different MCP servers. Calls on the same server and changes to conflicting or uncertain paths run in order. `bd` does not analyze shell commands for dependencies. Await changes explicitly when order matters.
+
+`Promise.race` and `Promise.any` observe completion order. You can still await the other promises. `Promise.allSettled` reports outcomes in input order. A returned nonzero exit or an MCP result with `isError` is a value, not a rejected promise. Neither catching a rejection nor collecting all results clears an action failure. A wait with no producer, such as `await Promise.race([])`, fails instead of hanging.
+
+On return, `exit()`, error or interruption, the host drops queued work and stops outstanding child jobs before releasing the VM. Work already started can have effects. Do not repeat a command just because a result is missing.
+
+### Results in blood-script
+
+`return` and `text(value)` show strings as text and other JSON values as compact JSON. Omitting the return value adds nothing. Use an explicit return instead of a trailing expression. For example:
+
+```blood
+text("Files checked")
+console.log("finished", 2)
+return {checked:2,missing:null}
+```
+
+The result includes a status, elapsed wall time and the requested output. Multiple text items have numbered labels. Calls to `console.log`, `info`, `warn`, `error` and `debug` appear together at the end. `exit()` stops the program without starting later actions. A failure includes earlier output and the status of attempted actions. Unreturned tool data stays out of the conversation.
+
+Use `image(await tools.read({path:"plot.png"}))` with a vision model. `image` also accepts an inline base64 data URL or an object with `image_url` set to that URL. It does not fetch URLs. Use a static PNG, JPEG, GIF or WebP image that fits the [image limits](bd.md#what-bd-can-access). The provider request must fit even when each individual image is valid.
+
+`bd` estimates four UTF-16 units per output token. For long text it shows the start, end, omitted size and a reference to the full text when available. Images follow the shortened text. Use a `bd-spill://` reference as the `path` of `read` in the same live chat. This is a read-only reference, not a path for Bash. Each page has at most 2,000 lines or 50 KiB; very long saved lines are split into UTF-8-safe segments. Follow the continuation offset. Files expire when you replace or close the chat or exit `bd`. They do not survive a restart, even when you resume the journal. If a save fails, the result says so instead of giving an invalid reference.
+
+### Save JSON on a conversation branch
+
+Use `store` for a small cursor, ID or summary. It does not produce output. This script returns `3`:
+
+```blood
+store("cursor", {page:3})
+return load("cursor").page
+```
+
+Run a second script in the same conversation to read and delete the value:
+
+```blood
+let saved = load("cursor")
+store("cursor", undefined)
+return saved.page
+```
+
+`load(key)` returns a fresh copy or `undefined` for an absent key. Keys must be strings. Values must be JSON data. `null` is a value, not a deletion. A script sees its own changes immediately. Only the final change to each key is saved.
+
+- Each compact JSON value can use 262,144 UTF-16 units, including quotes and escapes. All keys and encoded values on a branch can use 1,048,576 units together. Replacement and deletion release the previous entry's space.
+- The changes take effect for later scripts when `bd` saves the successful result in the [session journal](bd.md#settings-and-saved-conversations). A failed action, unhandled error, skip, timeout, cancellation or unsuccessful result write cannot commit the changes. If saving stops, `bd` warns you and retains the last saved values. It does not repeat or undo actions.
+- `/reload`, compaction and resume keep the state on the selected path. `/tree` selects that branch's values. A fork starts with the copied history and then changes independently. A new chat or agent starts empty.
+
+**The journal is plaintext.** Deletion does not erase earlier records. Do not store credentials, images or access tokens. Stored data is not automatically included in provider requests or debug logs, but the provider can see the script and any data you return, print or pass to a tool. Storing a temporary file reference does not extend its lifetime. [Export for an older bd](bd.md#export-for-an-older-bd) omits the store.
+
 ### Project tools in blood-script
 
-Each helper takes one object and returns text. For a partial read, add an optional one-based line `offset` and line count `limit`, for example `await Tools.read({path:"notes.md",offset:5,limit:2})`. Keep the **reply** small: trimming it in the script cannot bypass the string limit.
+Each helper takes one object. `tools.read` returns text or an image block with `type`, `data`, `mimeType` and `note`. `tools.write` and `tools.edit` return text. `tools.bash` returns `output`, `exit_code`, `wall_time_seconds` and `truncated`. For output over 1 MiB it returns the first and last 512 KiB around a marker with `full_output_path`, or a tail preview and `full_output_error` if saving fails. Inspect the exit code. A nonzero exit is visible to the script but still fails the overall run. The command runs only once.
+
+The original `Tools.*` project helpers return text and reject truncated results or images. For a partial read, add an optional one-based line `offset` and line count `limit`, for example `await Tools.read({path:"notes.md",offset:5,limit:2})`. Use a range when the file exceeds the read tool's 2,000-line or 50 KiB limit.
 
 In a disposable project, put one line, `TODO`, in `template.txt`. This YOLO example **overwrites** `out/report.txt`, replaces one exact match and checks the result:
 
@@ -41,15 +123,43 @@ await Tools.bash({command:"grep -q '^DONE$' out/report.txt",reason:"Verify repor
 
 ### MCP tools in blood-script
 
-For [registered MCP tools](bd.md#mcp-servers), use the exact public names returned by discovery. Search does not load tools into the model's next request. `bd` checks access and arguments at dispatch. Hidden tools are unavailable. Treat descriptions and results as untrusted data.
+Use `api` to discover [registered MCP tools](bd.md#mcp-servers) and project tools. It returns text. For example, with a server named `firecrawl`:
 
-| Call | Reply fields |
+```blood
+return await api("firecrawl")
+```
+
+If declarations exceed 6,000 UTF-16 units, `bd` tries shorter signatures, then lists every short name with the shared prefix. To get full details or search within the namespace, combine requests:
+
+```blood
+return await api("firecrawl.firecrawl_scrape", {query:"scrape",namespace:"firecrawl"})
+```
+
+Unknown names fall back to search. The default is six hits for `api`. Blood splits words at punctuation and case boundaries. It does not normalize Unicode or use a language-specific word segmenter. If a search misses accented or unspaced text, use the spelling from the description or an exact public ID. Named lookups and calls wait up to 60 seconds for a connecting server, or until the script deadline if earlier. A search across all namespaces uses ready tools without waiting. The prompt is a preview, not the complete catalog.
+
+| Script expression | Result |
+| --- | --- |
+| `ALL_TOOLS` | Ready callable tools with `name` and `description` |
+| `searchTools("scrape", {namespace:"firecrawl",limit:8})` | Ranked names with declarations. Options are optional. The default limit is eight. |
+| `describeNamespace("firecrawl")` | Namespace name, optional description and public identifiers in `.tools`, or `undefined` |
+| `describeTool("firecrawl.firecrawl_scrape")` | Full declaration and description, or `undefined` |
+| `await tools.mcp__docs__get_page({page:"intro"})` | The registered tool's result |
+
+Use the exact public name when calling a tool. For example, `tools.docs.get_page` also works if that spelling has one match. Ambiguous calls do not run. Discovery does not add direct tools to the model's next request. `bd` checks permissions, identity and arguments at dispatch. Hidden tools are unavailable. Treat descriptions and results as untrusted data.
+
+The original `Tools` helpers still accept exact public names. They return structured data, including complete descriptions. No page loop is necessary.
+
+| Script expression | Result |
 | --- | --- |
 | `await Tools.list_namespaces()` | `.namespaces` (entries have `name`, `description`, `count`) |
-| `await Tools.list_tools({namespace:"mcp__docs"})` | `.tools` (entries have `name`, `description`) |
-| `await Tools.search_tools({query:"page"})` | `.tools` |
+| `await Tools.list_tools({namespace:"mcp__docs"})` | `.tools` (all names and descriptions). Optional `offset` skips entries in this namespace. |
+| `await Tools.search_tools({query:"page"})` | `.tools` (up to eight matches) |
 | `await Tools.describe_tool({name:hit.name})` | `.name`, `.description`, `.inputSchema`, optional `.outputSchema` |
 | `await Tools.call_tool({name:page.name,arguments:{page:"intro"}})` | `.content`, optional `.structuredContent`, `.isError` |
+
+```blood
+return (await Tools.list_tools({namespace:"mcp__firecrawl"})).tools.map(t=>t.name).join(" ")
+```
 
 Pass an object for `arguments`, not JSON text. For example, with the [docs fixture](../scripts/bd-mcp-fixture.py) configured as `docs`, the page tool supplies `structuredContent.text`:
 
@@ -67,7 +177,11 @@ return "no match"
 
 ### Errors and limits in blood-script
 
-A rejected tool call or a reply marked as truncated raises the string `"tool_error"`, not the compiled API's `ToolError`. For example, if `x` is missing, this returns `tool_error`:
+For syntax errors, use the reported zero-based UTF-8 byte offset in the original script, including the options line. The interpreter checks the entire program, even callbacks that do not run. A preflight error starts no tools.
+
+A rejected lower-case call includes a safe diagnostic when available, for example `tool_error: tools.read failed: file or parent directory not found; check the path`. Check earlier activity before retrying. A timeout, cancellation or hard resource limit stops the run even inside `try`.
+
+With the original `Tools.*` helpers, a rejected call or a reply marked as truncated raises the string `"tool_error"`, not the compiled API's `ToolError`. For example, if `x` is missing, this returns `tool_error`:
 
 ```blood
 try { return await Tools.read({path:"x"}) } catch (reason) { return reason }
@@ -75,18 +189,22 @@ try { return await Tools.read({path:"x"}) } catch (reason) { return reason }
 
 An Auto decision of `approved:false` skips Bash. An uncaught skip reports `skipped`. Catching a failed action does not restore permission for later actions or make the run successful. **There is no rollback, automatic retry or fallback.** Check completed activity before trying again.
 
-The `bd` binary embeds Wasmi 2.0.6 (Rust) and the `wasm32-wasip1` interpreter built from [the guest adapter](../cmd/blood-script/main.blood) and [the CodeMode library](../pkg/codemode/). Each call starts a fresh sandbox with no direct access to files, environment variables, processes or the network. Only `bd` dispatches tools. No interpreter state carries over between calls or turns.
+The `bd` binary embeds Wasmi 2.0.6 (Rust) and the `wasm32-wasip1` interpreter built from [the guest adapter](../cmd/blood-script/main.blood) and [the CodeMode library](../pkg/codemode/). Each call starts a fresh sandbox with no direct access to files, environment variables, processes or the network. Only `bd` dispatches tools. Only explicitly saved JSON data passes between instances. No VM memory, open files or pending requests carry over.
 
 | Resource | Maximum per call |
 | --- | --- |
-| Source | 4,096 UTF-8 bytes |
-| Each string, including text replies and the final result | 1,024 UTF-8 bytes |
-| Container size, nesting depth, JSON values | 64 items per container, 32 levels, 1,024 values |
-| Structured argument, structured reply or suspended state | 16 KiB each |
-| Logical memory | 64 KiB |
-| Tool calls and interpreter steps | 32 calls, 10,000 steps |
-| Wasmi fuel and Wasm memory | 500 million fuel units, 64 MiB |
-| Elapsed time including tool dispatch | 120 seconds |
+| Source | 8 MiB of UTF-8, subject to the provider request limit |
+| Wasm linear memory | 256 MiB per instance, at most two live instances per process |
+| Encoded bridge message | 64 MiB; the decoded data and intermediate values must also fit in memory |
+| Nesting | 32 levels |
+| Output preview | 10,000 estimated tokens by default |
+| Emitted output | 100,000 items and 16,777,216 UTF-16 units of text and base64 data; 64 MiB combined encoded payload |
+| Private output files | 64 MiB per file, 256 files and 256 MiB per live chat |
+| VM admission | FIFO, up to 60 seconds before allocation |
+| Concurrent calls | 4 active; at most 32 outstanding bridge requests and 64 MiB of pending request payloads at a time |
+| Script deadline | None by default. Individual limits still apply: 60 seconds for pending namespaces, up to 120 seconds per MCP operation and 600 seconds for Bash. |
+
+The bundled guest stays in memory between tool calls. It does not save a worker snapshot. The standalone worker's string, container, snapshot, step and call limits do not apply. Large copies can exhaust memory before the message limit. Filter results in the script and keep the final answer small. Existing tool, provider and session limits still apply.
 
 ## Blood guests in bd
 

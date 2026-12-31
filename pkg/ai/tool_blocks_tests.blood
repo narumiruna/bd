@@ -1,0 +1,256 @@
+namespace ai
+
+priv const BLOCK_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+priv const BLOCK_GIF: str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+
+priv fn block_turn(padding: u64 = 0) -> Vec<Item> fails { Error } {
+    let input: Vec<Item> = [.Message(Message { role: .User, content: "compare" })]
+    for i in 0..2 {
+        input.push(.Call(Call { call_id: "codemode$i", name: "read", arguments: r#"{"path":"a"}"# }))
+    }
+    for i in 0..2 {
+        let png = Image { format: .Png, data: std.enc.base64_decode_vec(BLOCK_PNG, .Standard) ?? fail .InvalidImage }
+        let gif = Image { format: .Gif, data: std.enc.base64_decode_vec(BLOCK_GIF, .Standard) ?? fail .InvalidImage }
+        let (first, second) = if i == 0 { (move png, move gif) } else { (move gif, move png) }
+        let tail = "tail-$i"
+        if i == 0 { tail.push(std.text.repeat("x", padding)) }
+        input.push(.Output {
+            call_id: "codemode$i", output: "UI-ONLY-$i", is_error: i == 1
+            blocks: [.Text("head-$i\n你好🌏\"\\"), .Image(move first), .Text(move tail), .Image(move second)]
+        })
+    }
+    input
+}
+
+priv fn expect_block_parts(api: str, parts: std.json.Cursor, i: u64, start: u64 = 0) fails { std.json.Bad } {
+    assert parts.index(start)?.field("text")?.as_str()? == "head-$i\n你好🌏\"\\"
+    assert parts.index(start + 2)?.field("text")?.as_str()? == "tail-$i"
+    if start == 0 { assert (try parts.index(4)).is_err() }
+    for j in 0..2 {
+        let image = parts.index(start + 1 + j * 2)?
+        let format = if i == j { "png" } else { "gif" }
+        let data = if i == j { BLOCK_PNG } else { BLOCK_GIF }
+        match api {
+            "bedrock-converse-stream" => {
+                let media = image.field("image")?
+                assert media.field("format")?.as_str()? == format && media.field("source")?.field("bytes")?.as_str()? == data
+            }
+            "anthropic-messages" => {
+                let source = image.field("source")?
+                assert source.field("media_type")?.as_str()? == "image/$format" && source.field("data")?.as_str()? == data
+            }
+            "pi-messages" | "google-interactions" => {
+                let mime = if api == "pi-messages" { "mimeType" } else { "mime_type" }
+                assert image.field(mime)?.as_str()? == "image/$format" && image.field("data")?.as_str()? == data
+            }
+            _ => {
+                let kind = if api == "mistral-conversations" { "image_url" } else { "input_image" }
+                assert image.field("type")?.as_str()? == kind
+                assert image.field("image_url")?.as_str()? == "data:image/$format;base64,$data"
+            }
+        }
+    }
+}
+
+priv fn expect_projected_blocks(model: Model, body: std.json.Cursor, i: u64) fails { std.json.Bad } {
+    let id = "codemode$i"
+    let expected = "head-$i\n你好🌏\"\\[tool \"$id\" image 1]tail-$i[tool \"$id\" image 2]"
+    let chat = model.api == "openai-completions"
+    let separate = model.id.starts_with("gemini-2.")
+    let parts = if chat {
+        let messages = body.field("messages")?
+        let tool = messages.index(2 + i)?
+        assert tool.field("tool_call_id")?.as_str()? == id && tool.field("content")?.as_str()? == expected
+        assert messages.index(4)?.field("role")?.as_str()? == "user"
+        messages.index(4)?.field("content")?
+    } else {
+        let contents = body.field("contents")?
+        let call = contents.index(1)?.field("parts")?.index(i)?.field("functionCall")?
+        let result = contents.index(2)?.field("parts")?.index(i)?.field("functionResponse")?
+        assert result.opt_str("id")? == call.opt_str("id")?
+        let field = if i == 1 { "error" } else { "output" }
+        assert result.field("response")?.field(field)?.as_str()? == expected
+        if separate { contents.index(3)?.field("parts")? } else { result.field("parts")? }
+    }
+    for j in 0..2 {
+        let format = if i == j { "png" } else { "gif" }
+        let data = if i == j { BLOCK_PNG } else { BLOCK_GIF }
+        let index = if chat || separate {
+            let marker = 4 * i + 2 * j + if chat { 1 } else { 0 }
+            assert parts.index(marker)?.field("text")?.as_str()? == "[tool \"$id\" image ${j + 1}]"
+            marker + 1
+        } else { j }
+        if chat {
+            assert parts.index(index)?.field("image_url")?.field("url")?.as_str()? == "data:image/$format;base64,$data"
+        } else {
+            let image = parts.index(index)?.field("inlineData")?
+            assert image.field("mimeType")?.as_str()? == "image/$format" && image.field("data")?.as_str()? == data
+        }
+    }
+}
+
+test "mixed tool results preserve order and sibling correlation on all eleven chat APIs" {
+    let input = block_turn()?
+    let apis = Set.new<str>()
+    provide { std.sys.Clock.Fixed } {
+        for (provider_id, model_id) in [
+            ("openai", "gpt-5.4"), ("openai-codex", "gpt-6.1-sol"), ("azure", "chat-latest"),
+            ("anthropic", "claude-sonnet-4-6"), ("amazon-bedrock", "anthropic.claude-sonnet-4-6"),
+            ("google-ai-ultra", "gemini-4-carbon"), ("google", "gemini-2.5-flash"),
+            ("google", "gemini-3.1-pro-preview"), ("google-vertex", "gemini-3.1-pro-preview"),
+            ("deepseek", "deepseek-flash"), ("mistral", "mistral-large-latest"), ("radius", "gpt-6.1-sol")
+        ] {
+            let model = provider(provider_id)?.model(model_id)?
+            let _ = apis.insert(model.api.clone())
+            check_fit(model, input, functions(), .None, .Parallel)?
+            let (req, previous, trimmed) = request(model, catalog_key(model.provider), input, functions(), true, .None, .Parallel)?
+            assert !trimmed && previous.len() == 2 && !req.body.contains("UI-ONLY") && !req.body.contains(OMITTED)
+            assert req.body.split(BLOCK_PNG).len() == 3 && req.body.split(BLOCK_GIF).len() == 3
+            let body = document(req.body)?
+            for i in 0..2 {
+                let id = "codemode$i"
+                assert previous.contains(id) && req.body.split("head-$i").len() == 2 && req.body.split("tail-$i").len() == 2
+                let parts = match model.api {
+                    "openai-completions" | "google-generative-ai" | "google-vertex" => {
+                        expect_projected_blocks(model, body, i)?
+                        continue
+                    }
+                    "pi-messages" => {
+                        let item = body.field("context")?.field("messages")?.index(3 + i)?
+                        assert item.field("toolCallId")?.as_str()? == id && item.field("isError")?.as_bool()? == (i == 1)
+                        item.field("content")?
+                    }
+                    "bedrock-converse-stream" => {
+                        let item = body.field("messages")?.index(2)?.field("content")?.index(i)?.field("toolResult")?
+                        assert item.field("toolUseId")?.as_str()? == id
+                        assert item.field("status")?.as_str()? == (if i == 1 { "error" } else { "success" })
+                        item.field("content")?
+                    }
+                    "anthropic-messages" => {
+                        let item = body.field("messages")?.index(2)?.field("content")?.index(i)?
+                        assert item.field("tool_use_id")?.as_str()? == id && item.bool_or("is_error", false)? == (i == 1)
+                        item.field("content")?
+                    }
+                    "google-interactions" => {
+                        let item = body.field("input")?.index(4 + i)?
+                        assert item.field("call_id")?.as_str()? == id && item.bool_or("is_error", false)? == (i == 1)
+                        item.field("result")?
+                    }
+                    "mistral-conversations" => {
+                        let item = body.field("messages")?.index(2 + i)?
+                        assert item.field("tool_call_id")?.as_str()? == id
+                        item.field("content")?
+                    }
+                    _ => {
+                        let item = body.field("input")?.index(3 + i)?
+                        assert responses_api(model.api) && item.field("call_id")?.as_str()? == id
+                        assert item.field("type")?.as_str()? == "function_call_output"
+                        item.field("output")?
+                    }
+                }
+                expect_block_parts(model.api, parts, i)?
+            }
+        }
+    }
+    assert apis.len() == 11
+}
+
+test "Bedrock handoffs keep mixed tool media under each result label" {
+    let model = provider("amazon-bedrock")?.model("anthropic.claude-sonnet-4-6")?
+    let raw = bedrock_body(model, block_turn()?, functions(), .None, .Disabled)?
+    assert !raw.contains("UI-ONLY")
+    let parts = document(raw)?.field("messages")?.index(2)?.field("content")?
+    assert parts.index(0)?.field("text")?.as_str()? == "Tool result codemode0:"
+    assert parts.index(5)?.field("text")?.as_str()? == "Tool result codemode1 (error):"
+    expect_block_parts(model.api, parts, 0, 1)?
+    expect_block_parts(model.api, parts, 1, 6)?
+    assert (try parts.index(10)).is_err()
+}
+
+test "only actual image blocks require vision and the Copilot vision header" {
+    let input = block_turn()?
+    let copilot = provider("github-copilot")?.model("claude-fable-5.1")?
+    let text = provider("deepseek")?.model("deepseek-v4-pro")?
+    let header = "Copilot-Vision-Request: true"
+    assert !input[0].has_images() && !input[1].has_images() && input[3].has_images()
+    assert request_headers(copilot, key(), input, false)?.headers.contains(header)
+    let plain: Vec<Item> = [.Call(read_call()), .Output { call_id: "call_1", output: "UI-ONLY", blocks: [.Text("body")] }]
+    assert !plain[1].has_images() && !request_headers(copilot, key(), plain, false)?.headers.contains(header)
+    check_fit(text, plain, functions(), .None)?
+    provide { std.sys.Clock.Fixed, Endpoint(.Err(.TransportFailed)) } {
+        assert (try respond_with(text, key(), input, functions())) is .Err(.InvalidImage)
+        let good = Image { format: .Png, data: [1] }
+        let empty = Image { format: .Png, data: [] }
+        plain[1] = .Output { call_id: "call_1", output: "", blocks: [.Image(move good), .Text(""), .Image(move empty)] }
+        assert (try respond_with(copilot, key(), plain, functions())) is .Err(.InvalidImage)
+        assert Probe.requests().is_empty()
+    }
+}
+
+test "image-only and empty text blocks override the projection, including its byte count" {
+    let picture = Image { format: .Png, data: [1, 2, 3] }
+    let input: Vec<Item> = [
+        .Call(read_call())
+        .Output { call_id: "call_1", output: std.text.repeat("x", LIMIT), blocks: [.Image(picture.clone())] }
+    ]
+    provide { std.sys.Clock.Fixed } {
+        let chat = provider("deepseek")?.model("deepseek-flash")?
+        let (req, _, _) = request(chat, key(), input, functions())?
+        let messages = document(req.body)?.field("messages")?
+        assert messages.index(1)?.field("content")?.as_str()? == "[tool \"call_1\" image 1]"
+        let attached = messages.index(2)?.field("content")?.index(2)?
+        assert attached.field("image_url")?.field("url")?.as_str()? == "data:image/png;base64,AQID"
+        input[1] = .Output { call_id: "call_1", output: "UI-ONLY", blocks: [.Text(""), .Image(move picture)] }
+        let bedrock = provider("amazon-bedrock")?.model("anthropic.claude-sonnet-4-6")?
+        let (wire, _, _) = request(bedrock, key(), input, functions())?
+        let result = document(wire.body)?.field("messages")?.index(2)?.field("content")?.index(0)?.field("toolResult")?
+        assert result.field("content")?.index(0)?.field("text")?.as_str()? == ""
+        assert result.field("content")?.index(1)?.field("image")?.field("source")?.field("bytes")?.as_str()? == "AQID"
+    }
+}
+
+test "mixed tool requests honor curl and preflight limits at minus one, exact and plus one byte" {
+    provide { std.sys.Clock.Fixed, Endpoint(.Err(.TransportFailed)) } {
+        for (provider_id, model_id) in [("openai", "gpt-5.4"), ("google", "gemini-2.5-flash")] {
+            let model = provider(provider_id)?.model(model_id)?
+            let empty = Request { url: "", headers: [], body: "" }
+            let (bare, _, _) = prepare(model, block_turn()?, functions(), false, .None, .Parallel, move empty)?
+            let strict = LIMIT - 16384 - curl_config(bare).len()
+            let (base, _, _) = request(model, key(), block_turn()?, functions(), false, .None, .Parallel)?
+            let actual = LIMIT - curl_config(base).len()
+            for n in [strict - 1, strict, strict + 1] {
+                let fit = try check_fit(model, block_turn(n)?, functions(), .None, .Parallel)
+                if n > strict { assert fit is .Err(.RequestTooLarge) } else { assert fit.is_ok() }
+            }
+            for n in [actual - 1, actual] {
+                let (req, _, trimmed) = request(model, key(), block_turn(n)?, functions(), true, .None, .Parallel)?
+                assert !trimmed && checked_config(req)?.len() == LIMIT - (actual - n)
+            }
+            let oversized = block_turn(actual + 1)?
+            assert (try respond_with(model, key(), oversized, functions(), true, .None, .Parallel)) is .Err(.RequestTooLarge)
+        }
+        assert Probe.requests().is_empty()
+    }
+}
+
+test "base64 size of every mixed image counts even with an empty text projection" {
+    let input: Vec<Item> = [
+        .Message(Message { role: .Developer, content: "rules" })
+        .Message(Message { role: .User, content: "inspect" })
+        .Call(read_call())
+        .Output {
+            call_id: "call_1", output: "", blocks: [
+                .Image(Image { format: .Png, data: Vec.filled(3456 * 1024, 1) })
+                .Image(Image { format: .Png, data: Vec.filled(3456 * 1024, 2) })
+            ]
+        }
+        .Message(Message { role: .User, content: "continue" })
+    ]
+    provide { std.sys.Clock.Fixed, Endpoint(.Err(.TransportFailed)) } {
+        for model in [provider("openai")?.model("gpt-5.4")?, provider("anthropic")?.model("claude-sonnet-4-6")?] {
+            assert (try check_fit(model, input, functions(), .None)) is .Err(.RequestTooLarge)
+            assert (try respond_with(model, key(), input, functions(), true)) is .Err(.RequestTooLarge)
+        }
+        assert Probe.requests().is_empty()
+    }
+}

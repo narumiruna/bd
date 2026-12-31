@@ -1,0 +1,286 @@
+namespace coding_agent
+
+priv fn journal_delta(move value: Option<str>) -> ScriptDelta {
+    ScriptDelta { version: 1, changes: [ScriptChange { key: "cursor", value }] }
+}
+
+priv fn journal_guest(move id: str) -> ai.Call {
+    let call = example_guest("return 1", "blood-script")
+    call.call_id = move id
+    move call
+}
+
+priv fn stored_call(move id: str) -> SessionEntry {
+    let call = journal_guest(move id)
+    .Call { call_id: move call.call_id, name: move call.name, arguments: move call.arguments }
+}
+
+priv fn stored_result(move id: str, move value: Option<str>) -> SessionEntry {
+    .Output { call_id: id, output: "visible", status: .Some(.Ok), state: .Some(journal_delta(move value)) }
+}
+
+test "journal publishes script state once with a complete matching plain or mixed result, never in history" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let ids = std.uuid.Sequence {}
+        let journal = Journal {}
+        let fd = journal_writer(dir, dir, mut ids, mut journal)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let session = agent.Session.new("current")
+        let _ = session.submit("inspect", false)
+        let read = ai.Call { call_id: "picture", name: "read", arguments: "{}" }
+        session.reply(ai.Completion { text: "", calls: [read, journal_guest("first")], usage: .None })
+        session.image_result("direct", decode_image(JOURNAL_GIF)?)
+        session.result("plain")
+        let value = r#""store-only 🐈""#
+        journal.results.push_back(ResultInfo { at: 5, status: .Ok, truncated: true, state: .Some(journal_delta(.Some(value.clone()))) })
+        assert journal.state.values.is_empty()
+        append_session(fd, mut journal, session, Map.new(), "")?
+        assert journal.saved == 6 && journal.state.values.lookup("cursor") == .Some(value.clone())
+        session.reply(ai.Completion { text: "", calls: [journal_guest("guest")], usage: .None })
+        let result = mixed_result()?
+        session.result_with_status(move result.output, false, move result.blocks)
+        let delta = journal_delta(.None)
+        delta.changes.push(ScriptChange { key: "next", value: .Some("null") })
+        delta.changes.push(ScriptChange { key: "decimal", value: .Some("1.20e-2") })
+        journal.results.push_back(ResultInfo { at: 7, status: .Ok, truncated: false, state: .Some(move delta) })
+        assert journal.state.values.contains("cursor") && !journal.state.values.contains("next")
+        append_session(fd, mut journal, session, Map.new(), "")?
+        append_session(fd, mut journal, session, Map.new(), "")?
+        let text = std.sys.Fs.read_text("$dir/sessions/${journal.name}")?
+        let lines = text.lines()
+        assert journal.saved == 8 && journal.bytes == text.len() && lines.len() == 8 && journal.results.is_empty()
+        assert (std.sys.Fs.stat_fd(fd)?.mode & 0o7777) == 0o600
+        for i in 0..lines.len() { assert lines[i].contains(r#""state":"#) == (i == 5 || i == 7) }
+        assert lines[5].contains("store-only") && lines[7].contains(r#"{"key":"cursor"}"#) && !lines[7].contains("store-only")
+        assert !journal.state.values.contains("cursor") && journal.state.values.lookup("next") == .Some("null")
+        assert journal.state.values.lookup("decimal") == .Some("1.20e-2") && journal.state.units == 22
+        let restored = replay_chat("current", session_path(decode_journal(text)?))?
+        assert restored.saved == 8 && restored.session.history.len() == 8 && restored.session.next() is .Idle
+        assert restored.session.history[5] is .Output { output: "plain", .. } && mixed_item(restored.session.history[7])
+        assert script_initial(restored.recovery.state) == script_initial(journal.state)
+        while restored.recovery.results.pop_front() is .Some(info) { assert info.state.is_none() }
+    }
+}
+
+test "journal state follows the selected path across checkpoints, edits, deletion, prefix forks and incomplete calls" {
+    let entries: Vec<SessionEntry> = [
+        .Message { role: .Developer, content: "old", images: [] }
+        .Message { role: .User, content: "inspect", images: [] }
+        stored_call("a"), stored_result("a", .Some("1"))
+        .Checkpoint { version: 1, generation: 1, boundary: 4, summary: "handoff", usage: .None }
+        stored_call("b"), stored_result("b", .Some("2"))
+        .Branch { parent: 4 }
+        stored_call("c"), stored_result("c", .None)
+        .Branch { parent: 6 }
+        stored_call("unfinished")
+    ]
+    let interrupted = replay_chat("current", session_path(entries.clone()))?
+    assert interrupted.recovery.state.values.lookup("cursor") == .Some("2") && interrupted.saved == 7
+    assert interrupted.session.history[7] is .Output { call_id: "unfinished", output, .. } && output == agent.INTERRUPTED
+    let cases: Vec<(u64, Option<str>)> = [(1, .None), (3, .Some("1")), (4, .Some("1")), (6, .Some("2")), (9, .None)]
+    for (line, expected) in cases {
+        let branch = entries.clone()
+        branch.push(.Branch { parent: line })
+        let selected = session_path(move branch)
+        let copy = fork_prefix(entries[0], mut selected)
+        assert !copy.contains("unfinished")
+        let paths: Vec<Vec<SessionEntry>> = [move selected, session_path(decode_journal(copy)?)]
+        for path in move paths {
+            let restored = replay_chat("current", move path)?
+            assert restored.recovery.state.values.lookup("cursor") == expected && restored.session.next() is .Idle
+            assert (restored.session.generation() == 1) == (line >= 4)
+            if line == 4 { assert restored.session.context().len() == 2 }
+        }
+    }
+}
+
+test "legacy results have no state and raw journals reject null, duplicate, malformed or misplaced metadata" {
+    let first = journal_record(.Message { role: .Developer, content: "old", images: [] })
+    let prompt = journal_record(.Message { role: .User, content: "inspect", images: [] })
+    let call = journal_record(stored_call("a"))
+    let prefix = "$first$prompt$call"
+    let legacy = r#"{"type":"output","call_id":"a","output":"plain"}"#
+    let restored = replay_chat("today", session_path(decode_journal("$prefix$legacy\n")?))?
+    assert restored.recovery.state.values.is_empty() && restored.saved == 4
+    assert !journal_record(mixed_entry()?).contains(r#""state":"#)
+    let valid = journal_record(stored_result("a", .Some("null")))
+    let delta = std.json.encode(journal_delta(.Some("null")))
+    assert (try decode_journal("$prefix$valid")).is_ok()
+    for bad in [
+        "null", "{}", "[]", r#"{"changes":[{"key":"cursor"}]}"#, r#"{"version":1,"changes":[]}"#,
+        r#"{"version":2,"changes":[{"key":"cursor"}]}"#, r#"{"version":1,"changes":[{"key":"cursor","value":null}]}"#,
+        r#"{"version":1,"changes":[{"key":"cursor","value":"01"}]}"#, r#"{"version":1,"changes":[{"key":"cursor","extra":1}]}"#,
+        r#"{"version":1,"changes":[{"key":"cursor"},{"key":"cursor"}]}"#, r#"{"version":1,"changes":[{"key":"a","key":"b"}]}"#,
+        r#"{"version":1,"changes":[{"key":"cursor"}],"extra":1}"#, r#"{"version":1,"version":1,"changes":[{"key":"cursor"}]}"#
+    ] {
+        assert (try decode_journal("$prefix${valid.replace(delta, bad)}")) is .Err(.StorageUnavailable)
+    }
+    for bad in [
+        valid.replace(delta, "$delta,\"state\":$delta"), valid.replace(delta, "$delta,\"extra\":true"),
+        valid.replace(r#""state":"#, r#""\u0073tate":null,"other":"#), valid.replace(r#""status":"ok","#, ""),
+        valid.replace(r#""ok""#, r#""interrupted""#), valid.replace(r#""ok""#, r#""error""#), valid.replace(r#""ok""#, r#""skipped""#)
+    ] { assert (try decode_journal("$prefix$bad")) is .Err(.StorageUnavailable) }
+    let image = journal_record(.ImageOutput { call_id: "a", output: "direct", image: JOURNAL_GIF.clone() })
+    let checkpoint = r#"{"type":"checkpoint","version":"future"}"#
+    for record in [first.clone(), prompt.clone(), call.clone(), image, checkpoint] {
+        let bad = record.replace(r#""type":"#, "\"state\":$delta,\"type\":")
+        assert (try decode_journal("$prefix$bad")) is .Err(.StorageUnavailable)
+    }
+    let header = first.replace(r#""type":"#, "\"state\":null,\"type\":")
+    assert (try decode_journal("$header$prompt")) is .Err(.StorageUnavailable)
+}
+
+test "state must match the successful script result, not a direct or compiled tool, duplicate or missing call" {
+    let valid = stored_result("a", .Some("1"))
+    let read = SessionEntry.Call { call_id: "a", name: "read", arguments: "{}" }
+    let compiled = example_guest("return 1")
+    let legacy = SessionEntry.Call { call_id: "a", name: "codemode", arguments: move compiled.arguments }
+    let wrong: Vec<Vec<SessionEntry>> = [
+        [valid.clone()], [read.clone(), valid.clone()], [legacy, valid.clone()], [stored_call("b"), valid.clone()],
+        [stored_call("b"), read, .Output { call_id: "b", output: "done" }, stored_call("a"), valid.clone()],
+        [stored_call("b"), stored_call("a"), valid.clone()], [stored_call("a"), stored_call("a"), valid.clone()],
+        [stored_call("a"), valid.clone(), valid], [stored_call("a"), stored_result("a", .None)],
+        [stored_call("a"), .Output { call_id: "a", output: "plain", status: .Some(.Ok), loaded: ["bad"], state: .Some(journal_delta(.Some("1"))) }]
+    ]
+    for path in move wrong { assert (try replay_chat("current", move path)) is .Err(.StorageUnavailable) }
+    let session = agent.Session.new("current")
+    let info = ResultInfo { at: 2, status: .Ok, truncated: false, state: .Some(journal_delta(.Some("1"))) }
+    session.history.push(.Call(journal_guest("a")))
+    session.history.push(.Output { call_id: "a", output: "plain" })
+    assert (try session_entry(session, Journal {}, Map.new(), "", 2, .Some(info.clone()))).is_ok()
+    for status in [ToolStatus.Error, .Interrupted, .Skipped] {
+        info.status = status
+        assert (try session_entry(session, Journal {}, Map.new(), "", 2, .Some(info.clone()))).is_err()
+        let .BlockOutput { output, blocks, .. } = mixed_entry(status)? else { assert false; return }
+        let result = SessionEntry.BlockOutput { version: 1, call_id: "guest", output, status, truncated: false, blocks, state: info.state.clone() }
+        assert (try replay_chat("current", [mixed_call(), move result])).is_err()
+    }
+    info.status = .Ok
+    for item in [ai.Item.ImageOutput { call_id: "a", output: "direct", image: decode_image(JOURNAL_GIF)? },
+        .Output { call_id: "a", output: "failed", is_error: true }, .Output { call_id: "other", output: "wrong" }] {
+        session.history[2] = item.clone()
+        assert (try session_entry(session, Journal {}, Map.new(), "", 2, .Some(info.clone()))).is_err()
+    }
+    session.history[2] = .Output { call_id: "a", output: "plain" }
+    session.history[1] = .Call(ai.Call { call_id: "a", name: "read", arguments: "{}" })
+    assert (try session_entry(session, Journal {}, Map.new(), "", 2, .Some(info.clone()))).is_err()
+    session.history[1] = .Call(journal_guest("b"))
+    session.history[2] = .Call(journal_guest("a"))
+    session.history.push(.Output { call_id: "a", output: "out of order" })
+    session.history.push(.Output { call_id: "a", output: "duplicate" })
+    info.at = 4
+    assert (try session_entry(session, Journal {}, Map.new(), "", 4, .Some(info))).is_err()
+}
+
+priv fn pending_update(fd: std.os.Fd, mut journal: Journal) -> agent.Session needs { std.sys.Fs } fails { StorageError } {
+    let session = agent.Session.new("current")
+    let _ = session.submit("inspect", false)
+    session.reply(ai.Completion { text: "", calls: [journal_guest("a")], usage: .None })
+    session.result("first")
+    journal.results.push_back(ResultInfo { at: 3, status: .Ok, truncated: false, state: .Some(journal_delta(.Some("1"))) })
+    session.reply(ai.Completion { text: "", calls: [journal_guest("b")], usage: .None })
+    append_session(fd, mut journal, session, Map.new(), "")?
+    session.result("visible")
+    journal.results.push_back(ResultInfo { at: 5, status: .Ok, truncated: false, state: .Some(journal_delta(.Some("2"))) })
+    move session
+}
+
+priv layer JournalShortWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[..bytes.len() / 2])?
+        fail std.sys.io(.Denied, "")
+    }
+    ..
+}
+
+test "a locked or short journal write cannot publish a pending update or append after failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let ids = std.uuid.Sequence {}
+        let journal = Journal {}
+        let fd = journal_writer(dir, dir, mut ids, mut journal)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let session = pending_update(fd, mut journal)?
+        let before = journal.bytes
+        let other = journal.clone()
+        if (try journal_writer(dir, dir, mut ids, mut other)) is .Ok(writer) { std.sys.Fs.close_quiet(move writer); assert false }
+        assert other.failed && other.state.values.lookup("cursor") == .Some("1") && other.saved == 5
+        provide { JournalShortWrite } {
+            assert (try append_session(fd, mut journal, session, Map.new(), "")) is .Err(.StorageUnavailable)
+        }
+        let after = std.sys.Fs.stat_fd(fd)?.len
+        assert after > before && journal.failed && journal.bytes == before && journal.saved == 5
+        assert journal.state.values.lookup("cursor") == .Some("1")
+        assert (try append_session(fd, mut journal, session, Map.new(), "")) is .Err(.StorageUnavailable)
+        assert std.sys.Fs.stat_fd(fd)?.len == after
+        std.sys.Fs.lock(fd, .Unlock)?
+        let chat = saved_chat(dir, dir, journal.name.clone())?
+        assert (try read_journal(dir, dir, chat)) is .Err(.StorageUnavailable)
+    }
+}
+
+test "journal preflights the full serialized result including state at the 64 MiB limit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let ids = std.uuid.Sequence {}
+        for extra in 0..2 {
+            let journal = Journal {}
+            let fd = journal_writer(dir, dir, mut ids, mut journal)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let session = pending_update(fd, mut journal)?
+            let before = SESSION_LIMIT - journal_record(stored_result("b", .Some("2"))).len() + extra
+            std.sys.Fs.truncate(fd, before)?
+            journal.bytes = before
+            let result = try append_session(fd, mut journal, session, Map.new(), "")
+            if extra == 0 {
+                assert result.is_ok() && journal.bytes == SESSION_LIMIT && journal.saved == 6 && !journal.failed
+                assert journal.state.values.lookup("cursor") == .Some("2")
+            } else {
+                assert result.is_err() && journal.bytes == before && journal.saved == 5 && journal.failed
+                assert journal.state.values.lookup("cursor") == .Some("1")
+            }
+            assert std.sys.Fs.stat_fd(fd)?.len == journal.bytes
+        }
+    }
+}
+
+priv layer JournalFailSecondWrite: std.sys.Fs needs { std.sys.Fs } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if count.fetch_add(1, .Relaxed) == 1 { fail std.sys.io(.Denied, "") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "a failed checkpoint does not undo a committed script result or cause a second append" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let ids = std.uuid.Sequence {}
+        let journal = Journal {}
+        let fd = journal_writer(dir, dir, mut ids, mut journal)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let session = pending_update(fd, mut journal)?
+        assert session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 6, summary: "handoff" })
+        provide { JournalFailSecondWrite } {
+            assert (try append_session(fd, mut journal, session, Map.new(), "")) is .Err(.StorageUnavailable)
+        }
+        assert journal.failed && journal.saved == 6 && journal.generation == 0 && journal.state.values.lookup("cursor") == .Some("2")
+        assert (try append_session(fd, mut journal, session, Map.new(), "")).is_err()
+        std.sys.Fs.lock(fd, .Unlock)?
+        let chat = saved_chat(dir, dir, journal.name.clone())?
+        let text = read_journal(dir, dir, chat)?
+        assert text.lines().len() == 6 && journal.bytes == text.len() && !text.contains("handoff")
+        let restored = replay_chat("current", session_path(decode_journal(text)?))?
+        assert restored.recovery.state.values.lookup("cursor") == .Some("2") && restored.saved == 6
+    }
+}

@@ -1,0 +1,177 @@
+namespace coding_agent
+
+priv fn script_catalog(catalog: McpCatalog, approval: Approval) -> McpCatalog {
+    let ready = McpCatalog {}
+    for tool in move tools(approval) {
+        if tool.name != "read" && tool.name != "write" && tool.name != "edit" && tool.name != "bash" { continue }
+        let input_schema = tool.input_schema()
+        let output_schema = match tool.name {
+            "bash" => {
+                tool.description = "Run one unsandboxed Bash command from the project root. Inspect exit_code even when the call returns a result. Output is captured up to 1 MiB; read full_output_path for more. Timeout: 600 s or earlier script deadline."
+                if approval == .Auto { tool.description.push(" Give a reason and risk estimate. Set approved to true to run or false to skip.") }
+                r#"{"type":"object","properties":{"output":{"type":"string"},"exit_code":{"type":"integer"},"wall_time_seconds":{"type":"number"},"truncated":{"type":"boolean"},"full_output_path":{"type":"string"},"full_output_error":{"type":"string"}},"required":["output","exit_code","wall_time_seconds","truncated"]}"#
+            }
+            "read" => {
+                tool.description = "Read UTF-8 text or an image block from a project file or this chat's bd-spill:// reference. Use image(block) to display the image. Text pages: 2000 lines, 50 KiB. Optional one-based offset and line count limit."
+                r#"{"anyOf":[{"type":"string"},{"type":"object","properties":{"type":{"type":"string","enum":["image"]},"mimeType":{"type":"string"},"data":{"type":"string"},"note":{"type":"string"}},"required":["type","mimeType","data","note"]}]}"#
+            }
+            _ => r#"{"type":"string"}"#
+        }
+        ready.tools.push(McpEntry {
+            name: tool.name.clone(), source: "", server: "", summary: "", identity: "", exposure: .Codemode
+            tool: mcp_client.Tool {
+                name: move tool.name, description: move tool.description, input_schema
+                output_schema: .Some(move output_schema)
+            }
+        })
+    }
+    for entry in catalog.tools {
+        if entry.exposure != .Hidden && !entry.source.is_empty() && !entry.identity.is_empty() {
+            ready.tools.push(entry.clone())
+        }
+    }
+    move ready
+}
+
+priv fn script_alias(name: str) -> str {
+    let lower = name.trim().lower()
+    let start = if lower.starts_with("mcp__") { 5u64 }
+        else if lower.starts_with("mcp.") || lower.starts_with("mcp/") { 4u64 }
+        else { 0u64 }
+    let alias = ""
+    for c in lower[start..].chars() {
+        if std.text.is_alphanumeric(c) { std.text.push_char(mut alias, c) }
+    }
+    move alias
+}
+
+priv fn script_local_name(entry: McpEntry) -> str {
+    if entry.source.is_empty() { return entry.name.clone() }
+    entry.name.strip_prefix("${entry.source}__") ?? entry.name.clone()
+}
+
+priv fn script_tool_alias(entry: McpEntry, wanted: str) -> bool {
+    if wanted.is_empty() { return false }
+    if entry.source.is_empty() { return wanted == script_alias(entry.name) }
+    let local = script_alias(script_local_name(entry))
+    let original = script_alias(entry.tool.name)
+    if wanted == local || wanted == original { return true }
+    for prefix in [script_alias(entry.source), script_alias(entry.server)] {
+        if prefix.is_empty() { continue }
+        if wanted == "$prefix$local" || !original.is_empty() && wanted == "$prefix$original" { return true }
+    }
+    false
+}
+
+priv fn script_matches(catalog: McpCatalog, name: str) -> Vec<u64> {
+    let matches: Vec<u64> = []
+    for i in 0..catalog.tools.len() {
+        if catalog.tools[i].name == name { matches.push(i) }
+    }
+    if !matches.is_empty() { return move matches }
+    let wanted = script_alias(name)
+    for i in 0..catalog.tools.len() {
+        let entry = catalog.tools[i]
+        if entry.tool.name == name || script_tool_alias(entry, wanted) { matches.push(i) }
+    }
+    move matches
+}
+
+priv fn script_namespace(catalog: McpCatalog, name: str) -> Vec<str> {
+    let wanted = script_alias(name)
+    let seen = Set.new<str>()
+    let names: Vec<str> = []
+    for entry in catalog.tools {
+        if entry.source.is_empty() || !seen.insert(entry.source.clone()) { continue }
+        if entry.server == name || !wanted.is_empty() && (script_alias(entry.source) == wanted || script_alias(entry.server) == wanted) {
+            names.push(entry.source.clone())
+        }
+    }
+    move names
+}
+
+priv fn script_rank(catalog: McpCatalog, query: str, source: str, limit: u64) -> Vec<McpEntry> {
+    if limit == 0 || catalog.tools.is_empty() { return [] }
+    let sources = if source.is_empty() { [] } else { script_namespace(catalog, source) }
+    if !source.is_empty() && sources.is_empty() { return [] }
+    if sources.contains(source) { sources = [source.clone()] }
+    script_bm25(catalog, query, sources, limit)
+}
+
+@derive(std.Json)
+priv struct ScriptNamespace {
+    name: str
+    @std.Json(omit_empty)
+    description: str = ""
+    tools: Vec<str> = []
+}
+
+priv fn script_describe_namespace(catalog: McpCatalog, pending: [str], name: str) -> str {
+    let sources = script_namespace(catalog, name)
+    let wanted = script_alias(name)
+    for source in pending {
+        if script_alias(source) == wanted && !sources.contains(source) { sources.push(source.clone()) }
+    }
+    if sources.contains(name) { sources = [name.clone()] }
+    if sources.len() != 1 { return "null" }
+    let info = ScriptNamespace { name: sources[0].clone() }
+    for entry in catalog.tools {
+        if entry.source != info.name { continue }
+        if info.tools.is_empty() { info.description = entry.summary.clone() }
+        info.tools.push(entry.name.clone())
+    }
+    std.json.encode(info)
+}
+
+priv fn script_search_tools(catalog: McpCatalog, query: str, args: std.json.DocNode) -> Option<str> {
+    let limit = 8u64
+    let source = ""
+    if args.at(1) is .Some(options) {
+        if !options.is_object() { return .None }
+        let fields = 0u64
+        if options.get("limit") is .Some(value) {
+            fields += 1
+            if !value.is_null() { limit = value.as_u64() ?? return .None }
+            if limit == 0 { return .None }
+        }
+        if options.get("namespace") is .Some(value) {
+            fields += 1
+            if !value.is_null() { source = value.as_str() ?? return .None }
+        }
+        if fields != options.len() { return .None }
+    }
+    let results: Vec<McpToolLabel> = []
+    for entry in move script_rank(catalog, query, source, limit) {
+        let description = script_declaration(entry, false)
+        results.push(McpToolLabel { name: move entry.name, description })
+    }
+    .Some(std.json.encode(results))
+}
+
+priv fn script_lookup(request: codemode.host.Call, catalog: McpCatalog, pending: [str]) -> Option<str> {
+    let doc = std.json.Doc.parse_with(request.args_json, std.json.ParseOptions { surrogates: .Reject }) ?? return .None
+    let args = doc.root().get("arguments") ?? return .None
+    if doc.root().len() != 1 || !args.is_array() { return .None }
+    if request.name == "ALL_TOOLS" && args.len() == 0 {
+        let labels = [McpToolLabel { name: entry.name.clone(), description: entry.tool.description.clone() } for entry in catalog.tools]
+        return .Some(std.json.encode(labels))
+    }
+    if request.name == "api" {
+        let raw: Vec<str> = []
+        let items = args.elems()
+        while items.next(args) is .Some(arg) { raw.push(std.text.from_utf8_slice(arg.raw_bytes()) ?? return .None) }
+        return script_api(catalog, pending, raw)
+    }
+    let first = args.at(0) ?? return .None
+    let name = first.as_str() ?? return .None
+    match request.name {
+        "searchTools" if args.len() <= 2 => script_search_tools(catalog, name, args)
+        "describeNamespace" if args.len() == 1 => .Some(script_describe_namespace(catalog, pending, name))
+        "describeTool" if args.len() == 1 => {
+            let matches = script_matches(catalog, name)
+            if matches.len() != 1 { return .Some("null") }
+            .Some(std.json.encode(script_declaration(catalog.tools[matches[0]], true)))
+        }
+        _ => .None
+    }
+}
