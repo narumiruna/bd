@@ -1,0 +1,165 @@
+namespace coding_agent
+
+priv fn script_decimal(value: u64, scale: u64) -> str {
+    let tenths = value / scale * 10 + (value % scale * 10 + scale / 2) / scale
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn script_suffix(value: str, units: u64) -> str {
+    let at = value.len()
+    let left = units
+    while at > 0 && left > 0 {
+        let start = value.floor_char_boundary(at - 1)
+        let width: u64 = if at - start == 4 { 2 } else { 1 }
+        if left < width { break }
+        at = start
+        left -= width
+    }
+    value[at..].clone()
+}
+
+priv fn script_preview(parts: Vec<str>, budget: u64, files: ScriptFiles) -> Option<str> needs { std.sys.Fs } {
+    if parts.is_empty() { return .None }
+    let units = parts.len() - 1
+    for part in parts { units += script_units(part) }
+    let tokens = (units + 3) / 4
+    if tokens <= budget { return .None }
+    let text = std.text.join(parts, "\n")
+    let lines = std.bytes.count_byte(text, 10) + 1
+    let head = script_prefix(text, budget * 2)
+    let tail = script_suffix(text, budget * 2)
+    let omitted = units - script_units(head) - script_units(tail)
+    let preview = "Warning: truncated output (original token count: $tokens)\nTotal output lines: $lines\nOmitted UTF-16 units: $omitted\n\n"
+    preview.push("$head…${(omitted + 3) / 4} tokens truncated…$tail\n\n")
+    if script_save(files, text, "txt") is .Some(path) {
+        preview.push("[Full output: $path (read with offset/limit)]")
+    } else { preview.push("[Could not save the full output: private storage unavailable]") }
+    .Some(move preview)
+}
+
+priv fn script_visible(move text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for (i, c) in std.text.char_indices(text) {
+        if c == '\n' || c == '\t' || !std.text.is_term_hazard(c) { continue }
+        if c == '\r' && i + 1 < text.len() && text.byte(i + 1) == '\n' { continue }
+        out.push(text[start..i])
+        out.push(r"\u")
+        std.text.push_hex_u64(mut out, c.to_u64(), 4)
+        start = i + std.text.decode_char(text, i).len
+    }
+    if start == 0 { return move text }
+    out.push(text[start..])
+    move out
+}
+
+priv fn script_newline(mut text: str) {
+    if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+}
+
+priv fn script_projection(blocks: [ai.ToolBlock]) -> str {
+    let out = ""
+    for block in blocks {
+        if block is .Text(text) {
+            script_newline(mut out)
+            out.push(text)
+        }
+    }
+    script_visible(move out)
+}
+
+priv struct ScriptLayout {
+    parts: Vec<str> = []
+    pictures: Vec<ScriptPicture> = []
+}
+
+priv fn ScriptLayout.append(mut layout: ScriptLayout, value: str, heading: str = "") {
+    let images = layout.pictures.len()
+    if layout.parts.is_empty() || images > 0 && layout.pictures[images - 1].before == layout.parts.len() {
+        layout.parts.push("")
+    }
+    let i = layout.parts.len() - 1
+    script_newline(mut layout.parts[i])
+    layout.parts[i].push(heading)
+    layout.parts[i].push(value)
+}
+
+priv fn script_failure(message: str, actions: [str]) -> str {
+    let error = "Script error:\n$message\n\n"
+    if actions.is_empty() { error.push("No tool calls were made.") }
+    else {
+        error.push("Tool calls made before the failure (they are not undone): ")
+        for i in 0..actions.len() {
+            if i > 0 { error.push(", ") }
+            error.push(actions[i])
+        }
+    }
+    move error
+}
+
+priv fn script_layout(move output: codemode.host.ScriptOutput, mut terminal: ToolResult, actions: [str]) -> ScriptLayout {
+    let total: u64 = 0
+    for item in output.items { if item is .Text(_) { total += 1 } }
+    let layout = ScriptLayout {}
+    let checked: Map<str, bool> = Map.new()
+    let invalid = false
+    let console = ""
+    let index: u64 = 0
+    for item in move output.items {
+        match move item {
+            .Text(text) => {
+                index += 1
+                let label = if total > 1 { "==> text $index/$total <==\n" } else { "" }
+                layout.append(text, label)
+            }
+            .Console(line) => {
+                if console.is_empty() { console.push("<console_output>") }
+                console.push("\n")
+                console.push(line)
+            }
+            .Image(raw) => {
+                if script_picture(raw, layout.parts.len(), mut checked) is .Some(picture) {
+                    layout.pictures.push(move picture)
+                } else { invalid = true }
+            }
+        }
+    }
+    if !console.is_empty() {
+        console.push("\n</console_output>")
+        layout.append(console)
+    }
+    if invalid {
+        if terminal.status == .Ok { terminal.status = .Error }
+        script_newline(mut terminal.output)
+        terminal.output.push("Invalid image output. Use inline base64 for a valid static PNG, JPEG, GIF or WebP with matching MIME type within the read image limits.")
+    }
+    if terminal.status != .Ok { layout.append(script_failure(terminal.output, actions)) }
+    move layout
+}
+
+priv fn script_format(move output: codemode.host.ScriptOutput, move terminal: ToolResult, elapsed_ns: u64, budget: u64,
+    files: ScriptFiles, actions: [str]) -> ToolResult needs { std.sys.Fs } {
+    let layout = script_layout(move output, mut terminal, actions)
+    let status = terminal.status
+    let state = if status == .Ok { "completed" } else { "failed" }
+    let text = "Script $state\nWall time ${script_decimal(elapsed_ns, 1_000_000_000)} seconds\nOutput:\n"
+    let preview = script_preview(layout.parts, budget, files)
+    let truncated = terminal.truncated || preview.is_some()
+    if preview is .Some(value) { text.push(value) }
+    let blocks: Vec<ai.ToolBlock> = []
+    let labels: Map<str, str> = Map.new()
+    let used: u64 = 0
+    for picture in move layout.pictures {
+        if preview.is_none() && used < picture.before { text.push(layout.parts[used]) }
+        used = picture.before
+        script_newline(mut text)
+        text.push(script_image_label(picture, files, mut labels))
+        blocks.push(.Text(std.mem.take(mut text)))
+        blocks.push(.Image(move picture.image))
+    }
+    let trailing = preview.is_none() && used < layout.parts.len()
+    if trailing { text.push(layout.parts[used]) }
+    if blocks.is_empty() { return ToolResult { status, truncated, output: script_visible(move text) } }
+    if trailing { blocks.push(.Text(move text)) }
+    ToolResult { status, truncated, output: script_projection(blocks), blocks }
+}

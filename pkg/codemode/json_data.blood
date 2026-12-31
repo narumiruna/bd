@@ -4,7 +4,8 @@ namespace codemode
 priv const MAX_DATA_NODES: u64 = 1024
 priv const MAX_DECIMAL_EXPONENT: i32 = 10000
 
-priv fn count_data_node(mut nodes: u64) fails { Fault } {
+priv fn count_data_node(mut nodes: u64, profile: Profile) fails { Fault } {
+    if profile == .Live { return }
     if nodes >= MAX_DATA_NODES { fail Fault { code: "node_limit" } }
     nodes = nodes + 1
 }
@@ -110,26 +111,26 @@ priv fn data_string(raw: [u8]) -> str fails { Fault } {
     out.finish()
 }
 
-priv fn decode_node(mut m: Machine, mut input: std.json.Pull, depth: u64, mut nodes: u64) -> u64 fails { Fault, std.json.Bad } {
-    count_data_node(mut nodes)?
+priv fn decode_node(mut m: Machine, mut input: std.json.Pull, depth: u64, mut nodes: u64, profile: Profile, exact: bool) -> u64 fails { Fault, std.json.Bad } {
+    count_data_node(mut nodes, profile)?
     let kind = input.peek_kind()?
     if (kind is .Array | .Object) && depth >= MAX_DEPTH { fail Fault { code: "depth_limit" } }
     let item: Item = match kind {
         .Null => { input.read_null()?; .Null }
         .Bool => .Bool(input.read_bool()?)
-        .Str => .Scalar(.Text(data_string(input.read_str_raw()?)?))
+        .Str => .Scalar(.Text(if profile == .Live { input.read_str()? } else { data_string(input.read_str_raw()?)? }))
         .Number => {
             let raw = input.read_raw()?
             if raw.len > MAX_STRING { fail Fault { code: "number" } }
             let text = std.text.from_utf8_slice(raw) ?? fail Fault { code: "json" }
-            number_item(text)?
+            if exact && text == "-0" { .Number(move text) } else { number_item(text)? }
         }
         .Array => {
             input.enter_array()?
             let items: Vec<u64> = []
             while input.next_elem_kind()?.is_some() {
-                if items.len() >= MAX_ITEMS { fail Fault { code: "collection_limit" } }
-                items.push(decode_node(mut m, mut input, depth + 1, mut nodes)?)
+                if items.len() >= max_items(profile) { fail Fault { code: "collection_limit" } }
+                items.push(decode_node(mut m, mut input, depth + 1, mut nodes, profile, exact)?)
             }
             .Array(move items)
         }
@@ -137,27 +138,36 @@ priv fn decode_node(mut m: Machine, mut input: std.json.Pull, depth: u64, mut no
             input.enter_object()?
             let fields: Vec<Entry> = []
             while input.next_field_key()? is .Some(raw) {
-                if fields.len() >= MAX_ITEMS { fail Fault { code: "collection_limit" } }
-                let key = data_string(raw)?
+                if fields.len() >= max_items(profile) { fail Fault { code: "collection_limit" } }
+                let key = if profile == .Live { std.json.key_str(raw)? } else { data_string(raw)? }
                 unique_data_key(fields, key)?
-                let value = decode_node(mut m, mut input, depth + 1, mut nodes)?
+                let value = decode_node(mut m, mut input, depth + 1, mut nodes, profile, exact)?
                 fields.push(Entry { key, value })
             }
             .Object(move fields)
         }
     }
-    put(mut m, move item)?
+    put(mut m, move item, profile)?
 }
 
-priv fn decode_data(mut m: Machine, text: str) -> u64 fails { Fault } {
-    if text.len() > MAX_SNAPSHOT { fail Fault { code: "snapshot_limit" } }
+priv fn parse_json(mut m: Machine, id: u64) -> u64 fails { Fault } {
+    let input = std.mem.replace(mut m.values[id], .Scalar(.None))
+    defer { m.values[id] = move input }
+    let .Scalar(.Text(text)) = input else { fail Fault { code: "argument_type" } }
+    decode_data(mut m, text, .Live, true)?
+}
+
+priv fn decode_data(mut m: Machine, text: str, profile: Profile = .Worker, exact: bool = false) -> u64 fails { Fault } {
+    if text.len() > max_document(profile) {
+        fail Fault { code: if profile == .Live { "memory_limit" } else { "snapshot_limit" } }
+    }
     // A bad child or trailing document must not leave a partial reply behind.
     let before = m.values.len()
     let used = m.state.used
     errdefer { m.values.truncate(before); m.state.used = used }
     let input = std.json.Pull.with_surrogates(text, .Reject)
     let nodes = 0u64
-    let id = try { decode_node(mut m, mut input, 0, mut nodes)? } catch {
+    let id = try { decode_node(mut m, mut input, 0, mut nodes, profile, exact)? } catch {
         std.json.Bad { at, .. } => fail Fault { code: "json", at }
         _ => ?
     }

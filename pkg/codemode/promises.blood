@@ -65,6 +65,9 @@ priv struct Turn {
     unhandled: Set<u64>
     sync_array: bool = false
     calls: Vec<Call> = []
+    live_pending: std.OrderedMap<u64, Pending>
+    output: LiveOutput
+    live_state: LiveState
     first: Option<u64> = .None
 }
 
@@ -77,12 +80,12 @@ priv fn tick(mut m: Machine) fails { Fault } {
     m.state.steps = m.state.steps + 1
 }
 
-priv fn put(mut m: Machine, move item: Item) -> u64 fails { Fault } {
+priv fn put(mut m: Machine, move item: Item, profile: Profile = .Worker) -> u64 fails { Fault } {
     let bytes = match item {
-        .Scalar(v) => cost(v)?
+        .Scalar(v) => cost(v, profile)?
         .Object(fields) => {
             let total = 8u64
-            for pair in fields { total = total + string_cost(pair.key)? + 8 }
+            for pair in fields { total = total + string_cost(pair.key, profile)? + 8 }
             total
         }
         .Number(text) => string_cost(text)?
@@ -90,6 +93,7 @@ priv fn put(mut m: Machine, move item: Item) -> u64 fails { Fault } {
         .Function { captures, .. } => 16 + captures.len() * 8
         _ => 16u64
     }
+    if bytes > LIVE_BYTES { fail Fault { code: "memory_limit" } }
     spend(mut m, bytes)?
     let id = m.values.len()
     m.values.push(move item)

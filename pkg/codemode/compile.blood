@@ -55,6 +55,7 @@ priv struct Parser {
     depth: u64 = 0
     scope: u64 = 0
     can_await: bool = true
+    explicit_return: bool = false
     frame_base: u64 = 0
 }
 
@@ -120,7 +121,7 @@ priv fn Parser.quoted(mut p: Parser) -> str fails { Fault } {
         if c == '\\' && p.at < p.src.len() { p.at = p.at + 1; continue }
         if c == '"' {
             let s = std.json.decode<str>(p.src[at..p.at]) ?? fail Fault { code: "string", at }
-            if s.len() > MAX_STRING { fail Fault { code: "string_limit", at } }
+            if s.len() > max_string(p.program.profile) { fail Fault { code: "string_limit", at } }
             return s
         }
     }
@@ -181,7 +182,7 @@ priv fn Parser.call(mut p: Parser) -> Hint fails { Fault } {
     p.expect(".")?
     let start = p.at
     let name = p.name()?
-    for i in 0..p.program.tools.len() {
+    for i in 0..p.program.declared {
         if p.program.tools[i].name != name { continue }
         let input = p.program.tools[i].input
         p.expect("(")?
@@ -196,6 +197,88 @@ priv fn Parser.call(mut p: Parser) -> Hint fails { Fault } {
         return if p.program.promises { future_hint(mut p, .Plain(result), .Plain(.Str)) } else { .Plain(result) }
     }
     fail Fault { code: "unknown_tool", at: start }
+}
+
+priv fn Parser.live_call(mut p: Parser, move tool: Tool) {
+    let index = p.program.tools.len()
+    p.program.tools.push(move tool)
+    p.program.code.push(.Call(index))
+}
+
+priv fn Parser.live_global(mut p: Parser, name: str, at: u64) -> Hint fails { Fault } {
+    if p.program.profile != .Live { fail Fault { code: "unknown_name", at } }
+    if name == "exit" { p.invoke(.Exit, 0, 0)?; return .Never }
+    if name == "text" || name == "image" {
+        p.invoke(if name == "text" { .Text } else { .Image }, 1, 1)?
+        return type_error_hint(mut p, .Undefined)
+    }
+    if name == "store" || name == "load" {
+        let write = name == "store"
+        let count = if write { 2u64 } else { 1u64 }
+        let args = p.invoke_args(if write { .Store } else { .Load }, count, count)?
+        if !accepts_argument(p, args[0], .Str) { fail Fault { code: "argument_type", at } }
+        if !write { return alternatives(mut p, [.Plain(.Json), .Undefined]) }
+        let deletion = args[1] == .Undefined || (args[1] is .Choice { index, .. } && p.shapes[index].items.contains(.Undefined))
+        if !deletion && !accepts_argument(p, args[1], .Json) { fail Fault { code: "argument_type", at } }
+        return .Undefined
+    }
+    if name == "JSON" {
+        p.expect(".")?
+        p.space()
+        let method_at = p.at
+        let method: Method = match p.name()? {
+            "parse" => .JsonParse
+            "stringify" => .JsonStringify
+            _ => fail Fault { code: "unknown_method", at: method_at }
+        }
+        let args = p.invoke_args(method, 1, 1)?
+        let input = if method is .JsonParse { Kind.Str } else { Kind.Json }
+        if !accepts_argument(p, args[0], input) { fail Fault { code: "argument_type", at: method_at } }
+        return .Plain(if method is .JsonParse { .Json } else { .Str })
+    }
+    if name == "console" {
+        p.expect(".")?
+        p.space()
+        let method_at = p.at
+        let level = p.name()?
+        if level != "log" && level != "info" && level != "warn" && level != "error" && level != "debug" {
+            fail Fault { code: "unknown_method", at: method_at }
+        }
+        p.invoke(.Console, 0, max_items(.Live))?
+        return type_error_hint(mut p, .Undefined)
+    }
+    if name == "tools" {
+        p.expect(".")?
+        let target = "tools.${p.name()?}"
+        if p.eat(".") { target.push("."); target.push(p.name()?) }
+        if !p.suffix("(") { fail Fault { code: "syntax", at: p.at } }
+        let args = p.arguments(")")?
+        if args.len() != 1 { fail Fault { code: "arity", at } }
+        if !accepts_argument(p, args[0], .Object) { fail Fault { code: "argument_type", at } }
+        p.live_call(Tool { name: move target, input: .Object, output: .Json })
+        return future_hint(mut p, .Plain(.Json), .Plain(.Str))
+    }
+    let .Some(helper) = discovery(name) else { fail Fault { code: "unknown_name", at } }
+    let args: Vec<Hint> = if helper.max == 0 {
+        if p.suffix("(") { fail Fault { code: "arity", at } }
+        []
+    } else {
+        if !p.suffix("(") { fail Fault { code: "syntax", at: p.at } }
+        p.arguments(")")?
+    }
+    if args.len() < helper.min || args.len() > helper.max { fail Fault { code: "arity", at } }
+    for i in 0..args.len() {
+        if !(discovery_argument(name, i) { kind => accepts_argument(p, args[i], kind) }) {
+            fail Fault { code: "argument_type", at }
+        }
+    }
+    p.emit(.Array(args.len()))
+    p.live_call(Tool { name: name.clone(), input: .Array, output: if helper.optional { .Json } else { helper.result } })
+    if !helper.promise {
+        if !p.can_await { fail Fault { code: "await", at } }
+        p.emit(.Await)
+    }
+    discovery_hint(mut p, helper)
 }
 
 priv fn Parser.atom(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
@@ -220,7 +303,7 @@ priv fn Parser.atom(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
     }
     let name = p.name()?
     if name == "Tools" { return p.call()? }
-    let local = p.lookup(name, start)?
+    let local = p.lookup(name, start) ?? return p.live_global(name, start)?
     // A binding read during its own initialization can throw TypeError.
     p.program.code.push(.Load(local.slot))
     if local.initializing {
@@ -283,18 +366,25 @@ priv fn Parser.comparison(mut p: Parser, expected: Kind, ordered: bool) -> Hint 
 priv fn Parser.sum(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
     let hint = p.operand(expected)?
     while p.eat("+") {
+        let live = p.program.profile == .Live
+        let at = p.at - 1
         hint = binding_hint(p, hint)
         let inferred = hint.unknown_width()
         let kind = if inferred {
             if expected == .U64 { Kind.U64 } else { Kind.I32 }
         } else if hint is .Plain(k) && numeric(k) { k }
-        else { fail Fault { code: "type", at: p.at } }
+        else if live && hint.accepts(.Str) { Kind.Str }
+        else { fail Fault { code: "type", at: if live { at } else { p.at } } }
         let right = p.operand(kind)?
-        if inferred && binding_hint(p, right) == .Plain(.U64) { kind = .U64 }
-        if !right.accepts(kind) { fail Fault { code: "type", at: p.at } }
-        if p.program.promises { check_pair(mut p, hint, right, false) }
+        if live && concat_hint(mut p, hint, right) is .Some(result) {
+            hint = result
+        } else {
+            if inferred && binding_hint(p, right) == .Plain(.U64) { kind = .U64 }
+            if kind == .Str || !right.accepts(kind) { fail Fault { code: "type", at: if live { at } else { p.at } } }
+            if p.program.promises { check_pair(mut p, hint, right, false) }
+            hint = if inferred && right.unknown_width() { .Integer } else { .Plain(kind) }
+        }
         p.program.code.push(.Add)
-        hint = if inferred && right.unknown_width() { .Integer } else { .Plain(kind) }
     }
     hint
 }
@@ -335,6 +425,12 @@ priv fn Parser.loop_body(mut p: Parser) fails { Fault } {
     let name = p.name()?
     if p.name()? != "in" { fail Fault { code: "syntax", at: p.at } }
     let source = p.name()?
+    if p.program.profile == .Live && source == "ALL_TOOLS" && (try p.lookup(source, p.at)).is_err() {
+        let slot = p.declare(source, .Plain(.Array))?
+        p.emit(.Reserve(slot))
+        let _ = p.live_global(source, p.at)?
+        p.emit(.Bind { slot, expected: .None })
+    }
     let list = p.lookup(source, p.at)?
     if !list.hint.accepts(.Strings) && !(p.program.promises && list.hint is .Callable | .AsyncCallable) {
         fail Fault { code: "type", at: p.at }
@@ -458,7 +554,7 @@ priv fn Parser.enter(mut p: Parser) fails { Fault } {
 priv fn Parser.arguments(mut p: Parser, end: str) -> Vec<Hint> fails { Fault } {
     let args: Vec<Hint> = []
     while !p.eat(end) {
-        if args.len() == MAX_ITEMS { fail Fault { code: "collection_limit", at: p.at } }
+        if args.len() == max_items(p.program.profile) { fail Fault { code: "collection_limit", at: p.at } }
         args.push(p.expr(.None)?)
         if !p.eat(",") { p.expect(end)?; break }
     }
@@ -502,6 +598,7 @@ priv fn Parser.resolvers(mut p: Parser) fails { Fault } {
 
 priv fn Parser.static_method(mut p: Parser) -> Hint fails { Fault } {
     p.expect(".")?
+    if p.program.profile == .Live { p.space() }
     let at = p.at
     let name = p.name()?
     if name == "withResolvers" { p.invoke(.WithResolvers, 0, 0)?; return .Kit }
@@ -514,7 +611,7 @@ priv fn Parser.static_method(mut p: Parser) -> Hint fails { Fault } {
         return future_hint(mut p, result.value, result.reason)
     }
     else if name == "try" {
-        let args = p.invoke_args(.Try, 1, MAX_ITEMS)?
+        let args = p.invoke_args(.Try, 1, max_items(p.program.profile))?
         let called = invocation(mut p, args[0])
         let result = outcomes(mut p, called.value)
         let reason = alternatives(mut p, [called.reason, result.reason])
@@ -530,6 +627,7 @@ priv fn Parser.static_method(mut p: Parser) -> Hint fails { Fault } {
 }
 
 priv fn Parser.member(mut p: Parser, receiver: Hint) -> Hint fails { Fault } {
+    if p.program.profile == .Live { p.space() }
     let at = p.at
     let name = p.name()?
     let after = p.at
@@ -543,6 +641,10 @@ priv fn Parser.member(mut p: Parser, receiver: Hint) -> Hint fails { Fault } {
         let method: Method = if name == "then" { .Then } else if name == "catch" { .Catch } else { .Finally }
         let args = p.invoke_args(method, 0, if name == "then" { 2 } else { 1 })?
         return chain_hint(mut p, receiver, method, args)
+    }
+    if name == "slice" && p.program.profile == .Live {
+        let args = p.invoke_args(.Slice, 0, 2)?
+        return slice_hint(mut p, receiver, args)
     }
     if name == "map" || name == "filter" || name == "find" || name == "reduce" {
         let method: Method = if name == "map" { .Map } else if name == "filter" { .Filter }
@@ -570,7 +672,7 @@ priv fn Parser.parameters(mut p: Parser, named: bool = false) -> Vec<str> fails 
     let names: Vec<str> = []
     if p.eat("(") {
         while !p.eat(")") {
-            if names.len() == MAX_ITEMS { fail Fault { code: "collection_limit", at: p.at } }
+            if names.len() == max_items(p.program.profile) { fail Fault { code: "collection_limit", at: p.at } }
             names.push(p.name()?)
             if !p.eat(",") { p.expect(")")?; break }
         }
@@ -610,11 +712,11 @@ priv fn Parser.record(mut p: Parser) -> Hint fails { Fault } {
     let keys: Vec<str> = []
     let items: Vec<Hint> = []
     while !p.eat("}") {
-        if keys.len() >= MAX_ITEMS { fail Fault { code: "collection_limit", at: p.at } }
+        if keys.len() >= max_items(p.program.profile) { fail Fault { code: "collection_limit", at: p.at } }
         p.space()
         let key = if p.peek() == '"' { p.quoted()? } else { p.name()? }
         if keys.contains(key) { fail Fault { code: "duplicate", at: p.at } }
-        let _ = string_cost(key)?
+        let _ = string_cost(key, p.program.profile)?
         keys.push(move key)
         p.expect(":")?
         items.push(p.expr(.None)?)
@@ -644,7 +746,7 @@ priv fn Parser.number(mut p: Parser, expected: Kind) -> Hint fails { Fault } {
         Item.Scalar(.Count(n))
     } else { number_item(raw) ?? fail Fault { code: "integer", at } }
     let hint: Hint = if value is .Scalar(.Int(n)) { .Index(n) }
-        else if value is .Scalar(.Count(n)) && n >= MAX_ITEMS { .LargeIndex }
+        else if value is .Scalar(.Count(n)) && n >= max_items(p.program.profile) { .LargeIndex }
         else if value is .Number { .Decimal }
         else { .Plain(data_kind(value)) }
     p.emit(.Data(move value))
@@ -825,8 +927,8 @@ priv fn Parser.async_statement(mut p: Parser) -> bool fails { Fault } {
         p.reachable = completed || p.reachable
     } else if p.word("throw") || p.word("return") {
         let rejected = p.src[start..p.at] == "throw"
-        if !rejected && (p.eat(";") || p.eat("}")) {
-            p.at = p.at - 1
+        p.space()
+        if !rejected && (p.peek() == ';' || p.peek() == '}' || (p.program.profile == .Live && p.at == p.src.len())) {
             p.program.code.push(.Push(.None))
         } else {
             let result = p.expr(.None)?
@@ -839,7 +941,8 @@ priv fn Parser.async_statement(mut p: Parser) -> bool fails { Fault } {
             let name = p.name()?
             if p.eat("=") && p.peek() != '>' && p.peek() != '=' {
                 let local = p.lookup(name, start)?
-                if local.hint == .Integer {
+                if local.hint == .Integer || (p.program.profile == .Live && local.hint is .Choice { index, .. } &&
+                    p.shapes[index].items.contains(.Integer)) {
                     let value = p.expr(.None)?
                     if !value.accepts(.I32) && !value.accepts(.U64) { fail Fault { code: "type", at: start } }
                     let _ = type_error_hint(mut p)
@@ -871,7 +974,10 @@ priv fn Parser.body(mut p: Parser, nested: bool, callback: bool) fails { Fault }
         }
         p.space()
         if expression {
-            if !nested && p.at == p.src.len() { p.emit(.Return(false)); return }
+            if !nested && p.at == p.src.len() {
+                if !p.explicit_return { p.emit(.Return(false)); return }
+                p.emit(.Await)
+            }
             p.emit(.Drop)
         }
     }
@@ -879,13 +985,13 @@ priv fn Parser.body(mut p: Parser, nested: bool, callback: bool) fails { Fault }
     if callback || !nested { p.program.code.push(.Push(.None)); p.emit(.Return(false)) }
 }
 
-priv fn validate_tools(tools: Vec<Tool>) -> bool fails { Fault } {
-    if tools.len() > MAX_ITEMS { fail Fault { code: "collection_limit" } }
+priv fn validate_tools(tools: Vec<Tool>, profile: Profile = .Worker) -> bool fails { Fault } {
+    if tools.len() > max_items(profile) { fail Fault { code: "collection_limit" } }
     let names = Set.new<str>()
     let extended = false
     for tool in tools {
         if structured(tool.input) || structured(tool.output) { extended = true }
-        let _ = string_cost(tool.name)?
+        let _ = string_cost(tool.name, profile)?
         if tool.output == .None || tool.name.is_empty() || !names.insert(tool.name.clone()) { fail Fault { code: "signature" } }
         for i in 0..tool.name.len() {
             let c = tool.name.byte(i)
@@ -898,7 +1004,7 @@ priv fn validate_tools(tools: Vec<Tool>) -> bool fails { Fault } {
 // Recompile declarations for stable function addresses, but execute only the
 // new fragment. Turn boundaries must not change an older trailing expression.
 priv fn session_program(history: Vec<str>, src: str, tools: Vec<Tool>, key: str) -> Program fails { Fault } {
-    let program = Program { key: key.clone(), tools: tools.clone(), code: [], slots: 0, promises: true, session: true }
+    let program = Program { key: key.clone(), tools: tools.clone(), declared: tools.len(), code: [], slots: 0, promises: true, session: true }
     let p = Parser { src: "", program }
     for fragment in history {
         preflight(fragment)?
@@ -916,11 +1022,28 @@ priv fn session_program(history: Vec<str>, src: str, tools: Vec<Tool>, key: str)
     move p.program
 }
 
+pub fn compile_live(src: str, tools: Vec<Tool>) -> Program fails { Fault } {
+    live_program(src, tools, false)?
+}
+
+pub fn compile_script(src: str, tools: Vec<Tool>) -> Program fails { Fault } {
+    live_program(src, tools, true)?
+}
+
+priv fn live_program(src: str, tools: Vec<Tool>, explicit_return: bool) -> Program fails { Fault } {
+    preflight(src, .Live)?
+    let _ = validate_tools(tools, .Live)?
+    let program = Program { key: "", tools: tools.clone(), declared: tools.len(), code: [], slots: 0, profile: .Live, promises: true }
+    let p = Parser { src: src.clone(), program, explicit_return }
+    p.parse()?
+    move p.program
+}
+
 pub fn compile(src: str, tools: Vec<Tool>) -> Program fails { Fault } {
     preflight(src)?
     let extended = validate_tools(tools)?
     let key = digest("${digest(src)}${std.json.encode(tools)}")
-    let p = Parser { src: src.clone(), program: Program { key, tools: tools.clone(), code: [], slots: 0 } }
+    let p = Parser { src: src.clone(), program: Program { key, tools: tools.clone(), declared: tools.len(), code: [], slots: 0 } }
     if !extended {
         try { p.parse()?; return move p.program } catch {
             Fault { code, at } => {

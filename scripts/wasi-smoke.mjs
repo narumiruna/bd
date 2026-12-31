@@ -237,6 +237,9 @@ function smoke(workers) {
     both([{ ...restore, tools: [{ ...search.tools[0], output: 'json' }] }, failed('snapshot')]);
   }
   both([search, query], [reply(1, []), failed('reply_type')]);
+  const retained = { ...search, source: 'let x = await Tools.search({query:"TODO",limit:3}); await Tools.search({}); return x' };
+  const large = { items: Array.from({ length: 16 }, () => 'x'.repeat(970)) };
+  both([retained, query], [reply(1, large), failed('snapshot_limit')]);
 
   replace(
     [start('await Promise.all([Tools.lookup(1), Tools.lookup(2)])'), waiting([lookup(1, 1), lookup(2, 2)])],

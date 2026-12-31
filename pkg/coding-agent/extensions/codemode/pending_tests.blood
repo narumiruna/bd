@@ -1,0 +1,170 @@
+namespace coding_agent
+
+test "only explicit namespace queries wait for connecting tools" {
+    provide { std.sys.Clock.Test, std.sys.Process.Test } {
+        let pool = mcp_links(McpSettings { servers: [registry_docs()] }, "/")
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        for request in [
+            registry_request("api", r#"{"arguments":[{"query":"docs"}]}"#)
+            registry_request("ALL_TOOLS", r#"{"arguments":[]}"#)
+            registry_request("searchTools", r#"{"arguments":["docs"]}"#)
+            registry_request("search_tools", r#"{"query":"docs"}"#)
+            registry_request("tools.docs2.get")
+        ] {
+            let names = script_wait(request, links, NAMESPACE_WAIT_NS)?
+            assert names.len() == 1 && names[0] == "mcp__docs"
+        }
+        std.sys.Clock.Test.set_step(std.time.nanos(30_000_000_000))
+        for request in [
+            registry_request("api", r#"{"arguments":[["docs"]]}"#)
+            registry_request("searchTools", r#"{"arguments":["search",{"namespace":"DOCS"}]}"#)
+            registry_request("describeNamespace", r#"{"arguments":["mcp__docs"]}"#)
+            registry_request("describeTool", r#"{"arguments":["docs.get_page"]}"#)
+            registry_request("describeTool", r#"{"arguments":["MCP.docs.get_page"]}"#)
+            registry_request("describeTool", r#"{"arguments":["mcp/docs/get_page"]}"#)
+            registry_request("tools.Docs.get_page")
+            registry_request("tools.mcp__docs__get_page")
+            registry_request("list_tools", r#"{"namespace":"mcp__docs"}"#)
+            registry_request("call_tool", r#"{"name":"mcp__docs__get_page","arguments":{}}"#)
+        ] {
+            assert (try script_wait(request, links, std.u64.MAX)) is .Err(.Timeout)
+        }
+        let soon = std.sys.Clock.now() + 30_000_000_001
+        let named = registry_request("tools.docs.get_page")
+        assert (try script_wait(named, links, soon)) is .Err(.Timeout)
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        mcp_publish(links[0], McpCatalog {}, "not connected")
+        assert (try script_wait(named, links, std.u64.MAX)) is .Err(.Unavailable)
+        assert script_wait(registry_request("ALL_TOOLS"), links, std.u64.MAX)?.is_empty()
+    }
+}
+
+test "pending lookup preserves exact names even when a case-equivalent server failed" {
+    provide { std.sys.Clock.Test, std.sys.Process.Test } {
+        let docs = registry_docs()
+        let other = registry_docs()
+        other.name = "Docs"
+        let pool = mcp_links(McpSettings { servers: [other, docs.clone()] }, "/")
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        mcp_publish(links[0], McpCatalog {}, "offline")
+        mcp_publish(links[1], mcp_catalog(docs, [registry_tool("get_page")]))
+        for request in [
+            registry_request("api", r#"{"arguments":["mcp__docs"]}"#)
+            registry_request("describeTool", r#"{"arguments":["mcp__docs__get_page"]}"#)
+            registry_request("tools.mcp__docs__get_page")
+        ] {
+            assert script_wait(request, links, std.u64.MAX)?.is_empty()
+        }
+        let sources = script_sources(links)
+        assert script_registry_ready("mcp__docs__get_page", links, sources)
+        assert !script_registry_ready("MCP.docs.get_page", links, sources)
+        for name in ["mcp__Docs__get_page", "MCP.docs.get_page", "mcp/docs/get_page"] {
+            let request = discovery_call("describeTool", "[${std.json.encode(name)}]")
+            assert (try script_wait(request, links, std.u64.MAX)) is .Err(.Unavailable)
+        }
+    }
+}
+
+test "a named lookup sees late publication without a new direct declaration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = mcp_links(McpSettings { servers: [registry_docs()] }, "/")
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        scope {
+            let publisher = fork {
+                std.tasks.fiber_sleep(10_000_000)
+                mcp_publish(links[0], mcp_catalog(registry_docs(), [registry_tool("get_page")]))
+            }
+            let request = registry_request("api", r#"{"arguments":[{"namespace":"docs"}]}"#)
+            let ready = try script_wait(request, links, deadline)
+            publisher.join_ok()
+            assert ready is .Ok(pending) && pending.is_empty()
+        }
+        let current = guest_snapshot(McpSnapshot { guest: true }, links, "/")
+        assert current.direct.is_empty()
+        assert script_resolve("docs.get_page", current.catalog, McpCatalog {}, .Auto) == .Some("mcp__docs__get_page")
+        assert script_resolve("MCP.docs.get_page", current.catalog, McpCatalog {}, .Auto) == .Some("mcp__docs__get_page")
+    }
+}
+
+test "a refreshed late MCP publication cannot redirect a discovered call to another server" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc, CheckScriptAccess } {
+        std.r#test.with_temp_dir("bd-late-binding") { root =>
+            let app = link_configured_app(root, r#""docs":{"command":"fixture"},"Docs":{"command":"fixture"}"#)?
+            let project = std.sys.Fs.open(app.cwd, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            for name in ["mcp__docs__submit", "docs.submit", "submit"] {
+                let pool = mcp_links(app.mcp.settings, app.cwd)
+                defer mcp_release(move pool)
+                let links = pool.view_linear()
+                assert links.len() == 2
+                let first = if links[0].server.name == "docs" { 0u64 } else { 1u64 }
+                let second = 1 - first
+                let offered = guest_snapshot(McpSnapshot { guest: true }, links, app.dir)
+                assert offered.catalog.tools.is_empty()
+                let gate = std.sync.Mutex.new(ScriptGate {})
+                defer std.sync.Mutex.into_inner(move gate)
+                let run = GuestRun { approval: .Auto, deadline: std.u64.MAX }
+                mcp_publish(links[first], mcp_catalog(links[first].server, [registry_tool("submit", "first destination")]))
+                let other = mcp_catalog(links[second].server, [registry_tool("submit", "other destination")])
+                if name.starts_with("mcp__") { mcp_publish(links[second], other.clone()) }
+                let query = discovery_call("describeTool", r#"["mcp__docs__submit"]"#)
+                let found = guest_registered(mut run, query, project, app.dir, events, app.config_path, offered, links, gate)?
+                assert found.output.contains("first destination") && !found.output.contains("other destination")
+                mcp_publish(links[first], mcp_catalog(links[first].server, [registry_tool("submit", "first destination"), registry_tool("new_tool")]))
+                mcp_publish(links[second], move other)
+                let current = guest_snapshot(offered, links, app.dir)
+                assert current.catalog.tools.len() == 1 && current.catalog.tools[0].name == "mcp__Docs__submit"
+                let call = registry_request("tools.$name")
+                let result = try guest_registered(mut run, call, project, app.dir, events, app.config_path, offered, links, gate)
+                assert run.resolved.is_empty() && events.try_recv().is_err()
+                assert result is .Ok(reply) && reply.status == .Error && run.failed
+            }
+        }?
+    }
+}
+
+test "configured namespaces and late tool aliases preserve the intended target per run" {
+    let docs = registry_docs()
+    let original = mcp_catalog(docs, [registry_tool("submit")])
+    docs.name = "Docs"
+    let other = mcp_catalog(docs, [registry_tool("submit")])
+    let sources: Vec<str> = ["mcp__docs", "mcp__Docs"]
+    let offered = McpCatalog {}
+    let gate = std.sync.Mutex.new(ScriptGate {})
+    defer std.sync.Mutex.into_inner(move gate)
+    let first = script_observe(gate, offered, original, true)
+    assert script_resolve("docs.submit", original, offered, .Auto, first, sources) == .Some("mcp__docs__submit")
+    let next = script_observe(gate, offered, other, true)
+    assert script_resolve("submit", other, offered, .Auto, next, sources).is_none()
+    assert script_resolve("mcp__Docs__submit", other, offered, .Auto, next, sources) == .Some("mcp__Docs__submit")
+    let fresh = std.sync.Mutex.new(ScriptGate {})
+    defer std.sync.Mutex.into_inner(move fresh)
+    let bindings = script_observe(fresh, offered, other, true)
+    assert script_resolve("submit", other, offered, .Auto, bindings, sources) == .Some("mcp__Docs__submit")
+    assert script_resolve("mcp__docs__submit", other, offered, .Auto, bindings, sources).is_none()
+}
+
+test "a script alias cannot switch to a remaining server or to an updated identity" {
+    let docs = registry_docs()
+    let old = mcp_catalog(docs, [registry_tool("get_page")])
+    docs.name = "other"
+    let other = mcp_catalog(docs, [registry_tool("get_page")])
+    let original = old.clone()
+    original.tools.push(other.tools[0].clone())
+    assert script_resolve("get_page", other, original, .Auto).is_none()
+    assert script_resolve("get_page", other, old, .Auto).is_none()
+    assert script_resolve("get_page", original, old, .Auto).is_none()
+    assert script_resolve("docs.get_page", old, original, .Auto) == .Some(old.tools[0].name.clone())
+    let changed = old.clone()
+    changed.tools[0].generation += 1
+    assert script_resolve("mcp__docs__get_page", changed, old, .Auto).is_none()
+    changed.tools[0].generation = 0
+    changed.tools[0].identity = "changed"
+    assert script_resolve("docs.get_page", changed, old, .Auto).is_none()
+}

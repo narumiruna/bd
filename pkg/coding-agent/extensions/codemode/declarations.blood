@@ -1,0 +1,376 @@
+namespace coding_agent
+
+@derive(Copy, Eq)
+priv enum ApiDetail { Full, Summary, Hit }
+
+@derive(Copy, Eq)
+priv enum ApiShape { Full, Input, Output, Tagged, Plain }
+
+priv struct ApiTypes {
+    named: Map<str, str> = Map.new()
+}
+
+priv const API_SCHEMA_BYTES: u64 = 128 * 1024
+priv const API_SCHEMA_WORK: u64 = 32 * API_SCHEMA_BYTES
+
+priv struct ApiSchema {
+    shape: ApiShape
+    resolving: Set<str> = Set.new()
+    expansions: u64 = 0
+    remaining: u64 = API_SCHEMA_WORK
+    nesting: u64 = 0
+}
+
+priv fn api_safe(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if std.text.is_term_hazard(c) || c == '<' || c == '>' || c == '`' || c == '&' {
+            out.push(r"\u")
+            std.text.push_hex_u64(mut out, c.to_u64(), 4)
+        } else { std.text.push_char(mut out, c) }
+    }
+    out.replace("*/", r"*\/")
+}
+
+priv fn api_identifier(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c == '_' || c == '$' || c < 128 && (std.text.is_ascii_alpha(c.to_u8()) || !out.is_empty() && std.text.is_ascii_digit(c.to_u8())) {
+            std.text.push_char(mut out, c)
+        } else { out.push("_") }
+    }
+    if out.is_empty() { "_" } else { move out }
+}
+
+priv fn api_key(name: str) -> str {
+    if api_identifier(name) == name { name.clone() } else { api_safe(std.json.encode(name)) }
+}
+
+priv fn api_words(text: str) -> str {
+    let out = ""
+    let space = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) { space = !out.is_empty(); continue }
+        if space { out.push(" "); space = false }
+        std.text.push_char(mut out, c)
+    }
+    move out
+}
+
+priv fn api_sentence(text: str) -> str {
+    let dot = false
+    for (i, c) in std.text.char_indices(text) {
+        if c == '\n' || c == '\r' || dot && std.text.is_whitespace(c) { return text[..i].trim() }
+        dot = c == '.'
+    }
+    text.trim()
+}
+
+priv fn api_description(text: str, detail: ApiDetail) -> str {
+    let whole = text.trim()
+    if detail == .Full || detail == .Hit && script_units(whole) <= 600 { return move whole }
+    let first = api_sentence(whole)
+    if detail == .Hit && script_units(first) > 598 { return "${script_prefix(first, 598).trim_end()} …" }
+    if first.len() < whole.len() { "$first …" } else { move first }
+}
+
+priv fn api_string(node: std.json.DocNode, key: str) -> str {
+    let field = node.get(key) ?? return ""
+    field.as_str() ?? ""
+}
+
+priv fn api_strings(node: std.json.DocNode, key: str) -> Set<str> {
+    let names = Set.new<str>()
+    let array = node.get(key) ?? return move names
+    let items = array.elems()
+    while items.next(array) is .Some(item) {
+        if item.as_str() is .Some(name) { let _ = names.insert(move name) }
+    }
+    move names
+}
+
+priv fn api_pointer(root: std.json.DocNode, node: std.json.DocNode, parts: [str], depth: u64, mut state: ApiSchema, mut types: ApiTypes) -> str {
+    if parts.is_empty() { return api_type(root, node, depth, mut state, mut types) }
+    let key = ""
+    std.enc.push_percent_decode(mut key, parts[0]) ?? return "unknown"
+    let child = node.get(key.replace("~1", "/").replace("~0", "~")) ?? return "unknown"
+    api_pointer(root, child, parts[1..], depth, mut state, mut types)
+}
+
+priv fn api_reference(root: std.json.DocNode, path: str, depth: u64, mut state: ApiSchema, mut types: ApiTypes) -> str {
+    if state.expansions >= 32 || state.resolving.contains(path) { return "unknown" }
+    let parts: Vec<str> = []
+    if path != "#" {
+        let pointer = path.strip_prefix("#/") ?? return "unknown"
+        for part in pointer.split("/") {
+            if !part.is_empty() { parts.push(part.clone()) }
+        }
+    }
+    let _ = state.resolving.insert(path.clone())
+    state.expansions += 1
+    let text = api_pointer(root, root, parts, depth, mut state, mut types)
+    let _ = state.resolving.remove(path)
+    move text
+}
+
+priv fn api_tag(mut tags: Vec<str>, tag: str) {
+    if script_units(tag) <= 80 && !tags.contains(tag) { tags.push(tag.clone()) }
+}
+
+priv fn api_constraints(node: std.json.DocNode) -> str {
+    let tags: Vec<str> = []
+    let branch = node
+    let options = node.get("anyOf") ?? node.get("oneOf") ?? node
+    if options.is_array() {
+        let items = options.elems()
+        let count = 0u64
+        while items.next(options) is .Some(item) {
+            if api_string(item, "type") != "null" { branch = item; count += 1 }
+        }
+        if count != 1 { branch = node }
+    }
+    if api_string(node, "type") == "integer" || api_strings(node, "type").contains("integer") ||
+        api_string(branch, "type") == "integer" || api_strings(branch, "type").contains("integer") { tags.push("@integer") }
+    for key in ["minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems"] {
+        let a = node.get(key)
+        let b = branch.get(key)
+        if key == "pattern" || key == "format" || key == "multipleOf" {
+            if a is .Some(value) { api_tag(mut tags, "@$key ${value.as_str() ?? value.encode()}") }
+            if b is .Some(value) { api_tag(mut tags, "@$key ${value.as_str() ?? value.encode()}") }
+        } else {
+            let value = a ?? b ?? continue
+            if b is .Some(other) {
+                let lower = key.starts_with("min") || key == "exclusiveMinimum"
+                if ((other.as_f64() ?? 0.0) > (value.as_f64() ?? 0.0)) == lower { value = other }
+            }
+            if value.is_number() { api_tag(mut tags, "@$key ${value.encode()}") }
+        }
+    }
+    for key in ["uniqueItems", "default", "deprecated"] {
+        let other: Option<std.json.DocNode> = if key == "uniqueItems" { branch.get(key) } else { .None }
+        let value = node.get(key) ?? other ?? continue
+        if key == "default" {
+            if !value.is_null() { api_tag(mut tags, "@default ${value.encode()}") }
+        } else if value.as_bool() == .Some(true) { tags.push("@$key") }
+    }
+    api_safe(std.text.join(tags, " "))
+}
+
+priv fn api_note(property: std.json.DocNode, shape: ApiShape) -> str {
+    if shape == .Output { return "" }
+    let description = api_string(property, "description")
+    if shape == .Tagged || shape == .Plain {
+        let lines = ["// ${api_safe(line.trim())}" for line in description.lines() if !line.trim().is_empty()]
+        if shape == .Tagged {
+            let tags = api_constraints(property)
+            if !tags.is_empty() { lines.push("// $tags") }
+        }
+        return std.text.join(lines, "\n")
+    }
+    let note = api_words(description)
+    if note.ends_with(".") { note = note[..note.len() - 1].clone() }
+    if note.is_empty() { return "" }
+    if shape == .Input && script_units(note) > 120 { note = "${script_prefix(note, 119).trim_end()}…" }
+    " /* ${api_safe(note)} */"
+}
+
+priv struct ApiMember { name: str, text: str }
+
+priv fn api_object(root: std.json.DocNode, node: std.json.DocNode, depth: u64, mut state: ApiSchema, mut types: ApiTypes) -> str {
+    let sample = state.shape == .Tagged || state.shape == .Plain
+    let props = node.get("properties")
+    let additional = node.get("additionalProperties")
+    let has_props = if props is .Some(fields) { fields.is_object() && fields.len() > 0 } else { false }
+    if !sample && !has_props {
+        if additional is .Some(value) {
+            if value.is_object() { return "Record<string, ${api_type(root, value, depth + 1, mut state, mut types)}>" }
+            if value.as_bool() == .Some(true) { return "object" }
+        }
+        return if props.is_some() { "{}" } else { "object" }
+    }
+    if state.shape == .Output && depth >= 2 { return "{…}" }
+    let members: Vec<ApiMember> = []
+    let multiline = false
+    if props is .Some(properties) {
+        let required = api_strings(node, "required")
+        let fields = properties.fields()
+        while fields.next(properties) is .Some(field) {
+            let name = field.key_str()
+            let optional = if required.contains(name) { "" } else { "?" }
+            let kind = api_type(root, field.value, depth + 1, mut state, mut types)
+            if state.remaining == 0 { return "unknown" }
+            let note = api_note(field.value, state.shape)
+            let text = "${api_key(name)}$optional: $kind"
+            if sample {
+                if !note.is_empty() { text = "$note\n$text"; multiline = true }
+                text.push(";")
+            } else { text.push(note) }
+            members.push(ApiMember { name, text })
+        }
+    }
+    if sample {
+        members.sort_by { a, b => a.name.cmp(b.name) }
+        if additional is .Some(value) {
+            if value.as_bool() != .Some(false) {
+                let kind = api_type(root, value, depth + 1, mut state, mut types)
+                members.push(ApiMember { name: "", text: "[key: string]: $kind;" })
+            }
+        } else if members.is_empty() { return "{ [key: string]: unknown; }" }
+    }
+    if members.is_empty() { return "{}" }
+    let fields = [member.text.clone() for member in members]
+    if multiline { return "{\n  ${std.text.join(fields, "\n").replace("\n", "\n  ")}\n}" }
+    let text = "{ ${std.text.join(fields, if sample { " " } else { "; " })} }"
+    if !sample && depth > 0 && state.shape != .Output {
+        let title = api_string(node, "title")
+        if !title.is_empty() && api_identifier(title) == title {
+            if types.named.get_view(title) is .Some(existing) {
+                if existing != text { return move text }
+            } else { types.named.insert(title.clone(), move text) }
+            return move title
+        }
+    }
+    move text
+}
+
+priv fn api_compound(text: str) -> bool {
+    let depth = 0u64
+    let quoted = false
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == '"' { quoted = !quoted }
+        else if quoted {
+            if c == '\\' { i += 1 }
+        } else if c == '/' && i < text.len() && text.byte(i) == '*' {
+            i = (text.find_from("*/", i + 1) ?? return false) + 2
+        } else if c == '{' || c == '(' || c == '[' || c == '<' { depth += 1 }
+        else if c == '}' || c == ')' || c == ']' || c == '>' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && (c == '|' || c == '&') { return true }
+    }
+    false
+}
+
+priv fn api_array(root: std.json.DocNode, node: std.json.DocNode, depth: u64, mut state: ApiSchema, mut types: ApiTypes) -> str {
+    let sample = state.shape == .Tagged || state.shape == .Plain
+    if node.get("items") is .Some(items) {
+        if !items.is_array() {
+            let item = api_type(root, items, depth, mut state, mut types)
+            if sample { return "Array<$item>" }
+            if api_compound(item) { return "($item)[]" }
+            return "${item}[]"
+        }
+    }
+    if sample {
+        let tuple = node.get("prefixItems") ?? node.get("items") ?? return "unknown[]"
+        let parts: Vec<str> = []
+        let items = tuple.elems()
+        while items.next(tuple) is .Some(item) { parts.push(api_type(root, item, depth, mut state, mut types)) }
+        if !parts.is_empty() { return "[${std.text.join(parts, ", ")}]" }
+    }
+    "unknown[]"
+}
+
+priv fn api_kind(root: std.json.DocNode, node: std.json.DocNode, kind: str, depth: u64, mut state: ApiSchema, mut types: ApiTypes) -> str {
+    match kind {
+        "boolean" | "null" | "string" => kind.clone()
+        "integer" | "number" => "number"
+        "object" => api_object(root, node, depth, mut state, mut types)
+        "array" => api_array(root, node, depth, mut state, mut types)
+        _ => "unknown"
+    }
+}
+
+priv fn api_type(root: std.json.DocNode, node: std.json.DocNode, depth: u64, mut state: ApiSchema, mut types: ApiTypes) -> str {
+    let cost = node.raw_bytes().len()
+    if state.nesting >= 64 || cost >= state.remaining { state.remaining = 0; return "unknown" }
+    state.remaining -= cost
+    state.nesting += 1
+    defer state.nesting -= 1
+    if node.as_bool() == .Some(false) { return "never" }
+    if !node.is_object() { return "unknown" }
+    if node.get(r"$ref") is .Some(reference) {
+        let path = reference.as_str() ?? return "unknown"
+        return api_reference(root, path, depth, mut state, mut types)
+    }
+    if node.get("const") is .Some(value) { return api_safe(value.encode()) }
+    for key in ["enum", "anyOf", "oneOf", "allOf", "type"] {
+        let choices = node.get(key) ?? continue
+        if !choices.is_array() { continue }
+        let parts = Set.new<str>()
+        let items = choices.elems()
+        while items.next(choices) is .Some(item) {
+            let kind = match key {
+                "enum" => api_safe(item.encode())
+                "type" => api_kind(root, node, item.as_str() ?? "", depth, mut state, mut types)
+                _ => api_type(root, item, depth, mut state, mut types)
+            }
+            if state.remaining == 0 { return "unknown" }
+            if kind == "unknown" {
+                if key == "allOf" { continue }
+                return "unknown"
+            }
+            if key == "allOf" && kind.contains(" | ") { kind = "($kind)" }
+            let _ = parts.insert(move kind)
+        }
+        if parts.len() == 0 { return if key == "allOf" { "unknown" } else { "never" } }
+        return std.text.join(parts.items(), if key == "allOf" { " & " } else { " | " })
+    }
+    let kind = if node.get("type") is .Some(tag) { tag.as_str() ?? "" }
+        else if node.get("properties").is_some() || node.get("additionalProperties").is_some() || node.get("required").is_some() { "object" }
+        else if node.get("items").is_some() || node.get("prefixItems").is_some() { "array" }
+        else { "" }
+    api_kind(root, node, kind, depth, mut state, mut types)
+}
+
+priv fn api_schema(text: str, shape: ApiShape, mut types: ApiTypes) -> str {
+    if text.len() > API_SCHEMA_BYTES { return "unknown" }
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) ?? return "unknown"
+    let state = ApiSchema { shape }
+    let result = api_type(doc.root(), doc.root(), 0, mut state, mut types)
+    if state.remaining == 0 { "unknown" } else { move result }
+}
+
+priv fn api_signature(entry: McpEntry, detail: ApiDetail, mut types: ApiTypes) -> str {
+    let description = api_description(entry.tool.description, detail)
+    let text = ""
+    for line in description.lines() {
+        if !line.trim().is_empty() { text.push("// ${api_safe(line)}\n") }
+    }
+    let input = api_schema(entry.tool.input_schema, if detail == .Full { .Full } else { .Input }, mut types)
+    let output = if entry.tool.output_schema is .Some(schema) {
+        api_schema(schema, if detail == .Full { .Full } else { .Output }, mut types)
+    } else { "unknown" }
+    text.push("tools.${api_identifier(entry.name)}(args: $input): Promise<$output>;")
+    move text
+}
+
+priv fn api_brief(entry: McpEntry) -> str {
+    let params: Vec<str> = []
+    if (try std.json.Doc.parse(entry.tool.input_schema)) is .Ok(doc) {
+        if doc.root().get("properties") is .Some(props) {
+            let required = api_strings(doc.root(), "required")
+            let fields = props.fields()
+            while fields.next(props) is .Some(field) {
+                let key = field.key_str()
+                params.push(if required.contains(key) { api_key(key) } else { "${api_key(key)}?" })
+            }
+        }
+    }
+    "${api_identifier(entry.name)}(${std.text.join(params, ", ")}) — ${api_safe(api_sentence(entry.tool.description.trim()))}"
+}
+
+priv fn script_declaration(entry: McpEntry, full: bool) -> str {
+    let types = ApiTypes {}
+    let input = api_schema(entry.tool.input_schema, .Tagged, mut types)
+    if script_units(input) > 16000 {
+        input = api_schema(entry.tool.input_schema, .Plain, mut types)
+        if script_units(input) > 16000 { input = "unknown" }
+    }
+    let output = if entry.tool.output_schema is .Some(schema) { api_schema(schema, .Tagged, mut types) } else { "unknown" }
+    let description = api_description(entry.tool.description, if full { .Full } else { .Hit })
+    let lines = [api_safe(line) for line in description.lines()]
+    let signature = "${api_identifier(entry.name)}(args: $input): Promise<$output>;"
+    "${std.text.join(lines, "\n")}\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { $signature };\n```"
+}

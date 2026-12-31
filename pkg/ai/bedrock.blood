@@ -31,7 +31,7 @@ priv struct BedrockBlock {
 @derive(std.Json)
 priv struct BedrockMedia {
     @std.Json(omit_empty)
-    text: str = ""
+    text: Option<str> = .None
     @std.Json(omit_empty)
     image: Option<BedrockImage> = .None
 }
@@ -133,7 +133,7 @@ priv fn bedrock_image(image: Image) -> BedrockMedia {
 }
 
 priv fn bedrock_text(move text: str) -> BedrockBlock {
-    BedrockBlock { media: BedrockMedia { text } }
+    BedrockBlock { media: BedrockMedia { text: .Some(move text) } }
 }
 
 priv fn bedrock_add(mut body: BedrockBody, role: Role, move block: BedrockBlock) {
@@ -174,7 +174,7 @@ priv fn bedrock_body(model: Model, input: [Item], tools: [Tool], effort: Option<
         match item {
             .Message(msg) => {
                 if msg.role == .Developer {
-                    if !msg.content.trim().is_empty() { body.system.push(BedrockMedia { text: msg.content.clone() }) }
+                    if !msg.content.trim().is_empty() { body.system.push(BedrockMedia { text: .Some(msg.content.clone()) }) }
                     continue
                 }
                 if !msg.content.trim().is_empty() { bedrock_add(mut body, msg.role, bedrock_text(msg.content.clone())) }
@@ -191,15 +191,25 @@ priv fn bedrock_body(model: Model, input: [Item], tools: [Tool], effort: Option<
             }
             .Output { call_id, output } | .ImageOutput { call_id, output, .. } => {
                 let id = ids.remove(call_id) ?? fail .InvalidResponse
-                if !use_tools {
-                    bedrock_add(mut body, .User, bedrock_text("Tool result $id:\n$output"))
-                    if item is .ImageOutput { image, .. } { bedrock_add(mut body, .User, BedrockBlock { media: bedrock_image(image) }) }
-                    continue
-                }
                 let content: Vec<BedrockMedia> = []
-                if !output.trim().is_empty() { content.push(BedrockMedia { text: output.clone() }) }
-                if item is .ImageOutput { image, .. } { content.push(bedrock_image(image)) }
-                if content.is_empty() { content.push(BedrockMedia { text: "<empty>" }) }
+                if item is .Output { blocks, is_error, .. } && !blocks.is_empty() {
+                    content = tool_parts(blocks, bedrock_image) { text => BedrockMedia { text: .Some(text.clone()) } }
+                    if !use_tools {
+                        let label = if is_error { "Tool result $id (error):" } else { "Tool result $id:" }
+                        bedrock_add(mut body, .User, bedrock_text(move label))
+                        for media in move content { bedrock_add(mut body, .User, BedrockBlock { media }) }
+                        continue
+                    }
+                } else {
+                    if !use_tools {
+                        bedrock_add(mut body, .User, bedrock_text("Tool result $id:\n$output"))
+                        if item is .ImageOutput { image, .. } { bedrock_add(mut body, .User, BedrockBlock { media: bedrock_image(image) }) }
+                        continue
+                    }
+                    if !output.trim().is_empty() { content.push(BedrockMedia { text: .Some(output.clone()) }) }
+                    if item is .ImageOutput { image, .. } { content.push(bedrock_image(image)) }
+                    if content.is_empty() { content.push(BedrockMedia { text: .Some("<empty>") }) }
+                }
                 let result = BedrockResult { tool_use_id: move id, content }
                 if item is .Output { is_error: true, .. } { result.status = "error" }
                 bedrock_add(mut body, .User, BedrockBlock { media: BedrockMedia {}, tool_result: .Some(move result) })

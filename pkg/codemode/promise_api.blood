@@ -24,12 +24,12 @@ priv fn array_length(m: Machine, id: u64) -> u64 fails { Fault } {
     }
 }
 
-priv fn element(mut m: Machine, id: u64, n: u64) -> u64 fails { Fault } {
+priv fn element(mut m: Machine, id: u64, n: u64, profile: Profile) -> u64 fails { Fault } {
     if n >= array_length(m, id)? { return 0 }
     if m.values[id] is .Array(items) { return items[n] }
     let .Scalar(.Strings(items)) = m.values[id] else { fail Fault { code: "type" } }
     let s = items[n].clone()
-    put(mut m, .Scalar(.Text(move s)))?
+    put(mut m, .Scalar(.Text(move s)), profile)?
 }
 
 priv fn field(mut m: Machine, id: u64, key: str) -> u64 fails { Fault } {
@@ -74,6 +74,18 @@ priv fn method_call(p: Program, mut m: Machine, mut t: Turn, method: Method, rec
     if t.sync_array && method is .Then | .Catch | .Finally { return type_error(mut m)? }
     let first = argument(args, 0)
     let target = match method {
+        .Exit => fail Fault { code: "exit" }
+        .Store | .Load => return state_call(mut m, mut t.live_state, method, args)?
+        .JsonParse => return Outcome { value: parse_json(mut m, first)? }
+        .JsonStringify => {
+            let text = encode_data(m, first, .Live)?
+            return Outcome { value: put(mut m, .Scalar(.Text(move text)), .Live)? }
+        }
+        .Slice => return Outcome { value: slice_value(mut m, receiver, args)? }
+        .Text | .Image | .Console => {
+            emit_output(mut m, mut t.output, method, args)?
+            return Outcome {}
+        }
         .Then | .Catch | .Finally => return chain(mut m, mut t, method, receiver, args)?
         .Apply => return invoke(p, mut m, mut t, receiver, args, depth)?
         .WithResolvers => {
@@ -110,13 +122,13 @@ priv fn method_call(p: Program, mut m: Machine, mut t: Turn, method: Method, rec
                 let text = s.clone()
                 let items: Vec<u64> = []
                 for scalar in text.chars() {
-                    if items.len() == MAX_ITEMS { fail Fault { code: "collection_limit" } }
+                    if items.len() == max_items(p.profile) { fail Fault { code: "collection_limit" } }
                     items.push(text_value(mut m, std.text.from_scalar(scalar))?)
                 }
                 combine(mut m, mut t, kind, items)?
             } else if (try array_length(m, first)) is .Ok(n) {
                 let items: Vec<u64> = []
-                for i in 0..n { items.push(element(mut m, first, i)?) }
+                for i in 0..n { items.push(element(mut m, first, i, p.profile)?) }
                 combine(mut m, mut t, kind, items)?
             } else {
                 let id = new_promise(mut m)?
@@ -125,7 +137,7 @@ priv fn method_call(p: Program, mut m: Machine, mut t: Turn, method: Method, rec
                 id
             }
         }
-        .Split | .Replace | .Trim | .JoinText => return string_call(mut m, method, receiver, args)?
+        .Split | .Replace | .Trim | .JoinText => return string_call(mut m, method, receiver, args, p.profile)?
         .Map | .Filter | .Find | .Reduce => return array_call(p, mut m, mut t, method, receiver, args, depth)?
         .Contains => {
             let .Scalar(.Text(text)) = m.values[receiver] else { return type_error(mut m)? }

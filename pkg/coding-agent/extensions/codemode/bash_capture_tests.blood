@@ -1,0 +1,205 @@
+namespace coding_agent
+
+test "tools.bash checks approval again and resolves one failed exit from the pinned project" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-script-shell") { root =>
+            let work = "$root/work"
+            std.sys.Fs.create_dir_mode(work, 0o700)?
+            let project = std.sys.Fs.open(work, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            std.sys.Fs.rename(work, "$root/moved")?
+            std.sys.Fs.create_dir_mode(work, 0o700)?
+            let files = ScriptFiles {}
+            let args = r#"{"reason":"Check","risk":"high","approved":true,"command":"printf x >> ran; if read -r x; then exit 1; fi; printf 'out\\n'; printf 雪 >&2; exit 17"}"#
+            for bad in [
+                r#"{"command":"printf x >> ran"}"#
+                args.replace("Check", " ")
+                args.replace("high", "minimal")
+                args.replace("true", "\"true\"")
+                args.replace("true", "false,\"approved\":true")
+            ] {
+                let (result, inspectable) = script_bash(call("bash", bad), .Auto, project, files, 5_000_000_000)
+                assert result.status == .Error && !inspectable && result.output == INVALID
+            }
+            let skip = call("bash", args.replace("true", "false"))
+            let (skipped, allowed) = script_bash(skip, .Auto, project, files, 5_000_000_000)
+            assert !allowed && skipped.status == .Skipped && skipped.output == "Skipped by model: Check"
+            let (exit, inspectable) = script_bash(call("bash", args), .Auto, project, files, 5_000_000_000)
+            assert inspectable && exit.status == .Error && !exit.truncated && !exit.output.contains("full_output_")
+            let value = std.json.decode<ScriptBashResult>(exit.output)?
+            assert value.exit_code == 17 && value.output == "out\n雪" && value.wall_time_seconds >= 0.0 && !value.truncated
+            assert std.sys.Fs.read_text("$root/moved/ran")? == "x" && !std.sys.Fs.exists("$work/ran")?
+        }?
+    }
+}
+
+test "tools.bash keeps a MiB and saves the exact original when one byte over" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-script-shell-size") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = open_dir(root)?
+            let lease = script_store(dir, dir, true)
+            defer script_close(move lease)
+            let files = ScriptFiles {}
+            script_start(mut files, lease.root)
+            let request = call("bash", r#"{"command":"cat source"}"#)
+            let head = std.text.repeat("A", 512 * 1024)
+            let tail = std.text.repeat("B", 512 * 1024)
+            for body in ["", "$head${tail[1..]}", "$head$tail", "${head}X$tail"] {
+                std.sys.write_text("$root/source", body)?
+                let (result, inspectable) = script_bash(request, .Yolo, project, files, 5_000_000_000)
+                assert inspectable && result.status == .Ok
+                let value = std.json.decode<ScriptBashResult>(result.output)?
+                assert value.exit_code == 0 && value.truncated == result.truncated && value.full_output_error.is_none()
+                if body.len() <= 1024 * 1024 {
+                    assert !value.truncated && !result.output.contains("full_output_") && value.output == body
+                    continue
+                }
+                assert value.truncated && value.output == "$head\n\n[... 1 bytes omitted ...]\n\n$tail"
+                let path = value.full_output_path ?? ""
+                assert path.starts_with("bd-spill://") && path.ends_with(".txt") && !path.contains(root)
+                let restored = ""
+                let offset: u64 = 1
+                while restored.len() < body.len() {
+                    let page = call("read", "{\"path\":\"$path\",\"offset\":$offset,\"limit\":1}")
+                    let part = script_file_tool(files, page, .Yolo) ?? failed("missing reference")
+                    assert part.status == .Ok && !part.truncated && part.output.starts_with("Lines $offset–$offset of ")
+                    let start = part.output.find("\n")? + 1
+                    assert start < part.output.len()
+                    restored.push(part.output[start..])
+                    offset += 1
+                }
+                assert restored == body
+            }
+            script_clear(mut files)
+        }?
+    }
+}
+
+test "tools.bash retains whole scalars on both sides and only the tail on save failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-script-shell-utf8") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = open_dir(root)?
+            let lease = script_store(dir, dir, true)
+            defer script_close(move lease)
+            let files = ScriptFiles {}
+            script_start(mut files, lease.root)
+            let head = std.text.repeat("雪", 174762)
+            let tail = std.text.repeat("本", 174762)
+            let request = call("bash", r#"{"command":"printf x >> ran; cat source >&2"}"#)
+            std.sys.write_text("$root/source", "${head}🍏X雪$tail")?
+            let (saved, ok) = script_bash(request, .Yolo, project, files, 5_000_000_000)
+            let first = std.json.decode<ScriptBashResult>(saved.output)?
+            assert ok && first.truncated && first.full_output_path.is_some() && first.full_output_error.is_none()
+            assert first.output == "$head\n\n[... 8 bytes omitted ...]\n\n$tail"
+            let expired = files.clone()
+            script_clear(mut files)
+            let suffix = std.text.repeat("字", 349525)
+            std.sys.write_text("$root/source", "secret🍏$suffix")?
+            let (fallback, valid) = script_bash(request, .Yolo, project, expired, 5_000_000_000)
+            let second = std.json.decode<ScriptBashResult>(fallback.output)?
+            assert valid && fallback.status == .Ok && second.truncated && !fallback.output.contains("full_output_path")
+            assert second.full_output_error.is_some() && !fallback.output.contains(root)
+            assert second.output == "[... 10 bytes omitted ...]\n\n$suffix"
+            assert std.sys.Fs.read_text("$root/ran")? == "xx"
+        }?
+    }
+}
+
+test "tools.bash drains past the spill cap without publishing partial output or losing the exit" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-script-shell-cap") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = open_dir(root)?
+            let lease = script_store(dir, dir, true)
+            defer script_close(move lease)
+            let files = ScriptFiles {}
+            script_start(mut files, lease.root)
+            let request = call("bash", r#"{"command":"head -c 70254592 /dev/zero | LC_ALL=C tr '\\000' x; printf END >&2; exit 7"}"#)
+            let (result, inspectable) = script_bash(request, .Yolo, project, files, 30_000_000_000)
+            let value = std.json.decode<ScriptBashResult>(result.output)?
+            assert inspectable && result.status == .Error && result.truncated && value.exit_code == 7
+            assert value.full_output_path.is_none() && value.full_output_error is .Some(error) && error.contains("64 MiB")
+            assert value.output == "[... 69206019 bytes omitted ...]\n\n${std.text.repeat("x", 1048573)}END"
+            script_clear(mut files)
+        }?
+    }
+}
+
+test "tools.bash rejects a denied spawn, a signal and expired budgets without an exit value" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        std.r#test.with_temp_dir("bd-script-shell-denied") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let request = call("bash", r#"{"command":"true"}"#)
+            let (result, inspectable) = script_bash(request, .Yolo, project, ScriptFiles {}, 5_000_000_000)
+            assert !inspectable && result.status == .Error && result.output == "Error: bash process I/O failed."
+        }?
+    }
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-script-shell-timeout") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let signal = call("bash", r#"{"command":"kill -TERM $$"}"#)
+            let (killed, inspectable) = script_bash(signal, .Yolo, project, ScriptFiles {}, 5_000_000_000)
+            assert !inspectable && killed.status == .Error && killed.output.contains("signal")
+            let wait = call("bash", r#"{"command":"printf private; exec >/dev/null 2>&1; sleep 10; touch late"}"#)
+            for budget in [0u64, 50_000_000] {
+                let (result, valid) = script_bash(wait, .Yolo, project, ScriptFiles {}, budget)
+                assert !valid && result.status == .Error && result.output == "Error: bash timed out."
+            }
+            assert !std.sys.Fs.exists("$root/late")?
+        }?
+    }
+}
+
+test "tools.bash cancellation interrupts a blocked capture and exposes no partial value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bd-script-shell-stop") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let request = call("bash", r#"{"command":"printf private; touch started; sleep 30; touch late"}"#)
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            scope {
+                let worker = fork { script_bash(request, .Yolo, project, ScriptFiles {}, 30_000_000_000) }
+                errdefer worker.cancel()
+                let stop = std.tasks.scope_token()
+                while !std.sys.Fs.exists("$root/started")? {
+                    assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
+                }
+                stop.cancel()
+                let (result, inspectable) = worker.join_ok()
+                assert !inspectable && result.status == .Interrupted && !result.output.contains("private")
+            }
+            assert std.sys.Clock.now() < deadline && !std.sys.Fs.exists("$root/late")?
+        }?
+    }
+}
+
+test "tools.bash bypasses only the direct and local 2000 line and 50 KiB display budgets" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-script-shell-direct") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let request = call("bash", r#"{"command":"cat source"}"#)
+            for (body, truncated) in [
+                (std.text.repeat("x", 51200 - "Exit status: 0\n".len()), false)
+                (std.text.repeat("x", 51201 - "Exit status: 0\n".len()), true)
+                (std.text.repeat("x\n", 1999), false)
+                (std.text.repeat("x\n", 2000), true)
+            ] {
+                std.sys.write_text("$root/source", body)?
+                let direct = Approval.Yolo.run(request, project, root)
+                let local = local_bash("cat source", project) { text => text.clone() }
+                assert direct.truncated == truncated && local.truncated == truncated && direct.output == local.output
+                assert direct.output.len() <= 51200 && std.bytes.count_byte(direct.output, 10) <= 2000
+                let (result, inspectable) = script_bash(request, .Yolo, project, ScriptFiles {}, 5_000_000_000)
+                assert inspectable && !result.truncated && std.json.decode<ScriptBashResult>(result.output)?.output == body
+            }
+        }?
+    }
+}

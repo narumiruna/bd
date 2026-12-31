@@ -8,6 +8,7 @@ priv struct QueueEvent {
 
 // Local UI metadata only; never sent in the provider's history.
 priv struct ResultInfo {
+    state: Option<ScriptDelta> = .None
     loaded: Vec<str> = []
     at: u64
     status: ToolStatus
@@ -32,6 +33,7 @@ priv struct ModelChoice {
 }
 
 priv struct Journal {
+    state: ScriptState = ScriptState {}
     choice: Option<ModelChoice> = .None
     legacy: bool = false
     usage: SessionUsage = SessionUsage {}
@@ -55,6 +57,13 @@ priv struct Journal {
 priv fn display_prompt(content: str, move command: Option<str>, attachment_at: Option<u64>) -> str {
     if attachment_at is .Some(at) { return content[..at].clone() }
     command ?? content.clone()
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase", deny_unknown_fields)
+priv enum JournalBlock {
+    Text { text: str }
+    Image { image: str }
 }
 
 @derive(std.Json)
@@ -112,8 +121,20 @@ priv enum SessionEntry {
         truncated: bool = false
         @std.Json(omit_empty)
         loaded: Vec<str> = []
+        @std.Json(omit_empty)
+        state: Option<ScriptDelta> = .None
     }
     ImageOutput { call_id: str, output: str, image: str }
+    BlockOutput {
+        version: u64
+        call_id: str
+        output: str
+        status: ToolStatus
+        truncated: bool
+        blocks: Vec<JournalBlock>
+        @std.Json(omit_empty)
+        state: Option<ScriptDelta> = .None
+    }
 }
 
 priv fn image_url(image: ai.Image) -> str {
@@ -122,6 +143,8 @@ priv fn image_url(image: ai.Image) -> str {
 
 priv fn journal_writer(config_dir: str, config_path: str, mut ids: std.uuid.Sequence, mut journal: Journal) -> std.os.Fd
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    if journal.failed { fail .StorageUnavailable }
+    errdefer { journal.failed = true }
     check_config_path(config_dir, config_path)?
     let root = "$config_dir/sessions"
     if journal.file.is_none() {
@@ -153,9 +176,37 @@ priv fn journal_writer(config_dir: str, config_path: str, mut ids: std.uuid.Sequ
     move fd
 }
 
+priv fn journal_script_index(history: [ai.Item], id: str) -> u64 fails { StorageError } {
+    let end = history.len()
+    while end > 0 && history[end - 1] is .Output { .. } | .ImageOutput { .. } { end -= 1 }
+    let start = end
+    while start > 0 && history[start - 1] is .Call(_) { start -= 1 }
+    let index = start + (history.len() - end)
+    if index >= end { fail .StorageUnavailable }
+    for i in start..end {
+        let .Call(call) = history[i] else { fail .StorageUnavailable }
+        if i == index {
+            if call.call_id != id || !block_output_call(call) { fail .StorageUnavailable }
+        } else if call.call_id == id { fail .StorageUnavailable }
+        if i < index {
+            match history[end + (i - start)] {
+                .Output { call_id, .. } | .ImageOutput { call_id, .. } if call_id == call.call_id => {}
+                _ => fail .StorageUnavailable
+            }
+        }
+    }
+    index
+}
+
 priv fn session_entry(session: agent.Session, journal: Journal, skill_commands: Map<u64, str>, cwd: str,
     index: u64, info: Option<ResultInfo> = .None, move choice: Option<ModelChoice> = .None,
-    move meter: Option<Meter> = .None) -> SessionEntry {
+    move meter: Option<Meter> = .None) -> SessionEntry fails { StorageError } {
+    let state: Option<ScriptDelta> = if info is .Some(result) && result.state.is_some() {
+        let .Output { call_id, is_error: false, .. } = session.history[index] else { fail .StorageUnavailable }
+        if result.at != index || result.status != .Ok || !result.loaded.is_empty() { fail .StorageUnavailable }
+        let _ = journal_script_index(session.history[..index], call_id)?
+        result.state.clone()
+    } else { .None }
     match session.history[index] {
         .Message(msg) => {
             let images: Vec<str> = []
@@ -169,11 +220,28 @@ priv fn session_entry(session: agent.Session, journal: Journal, skill_commands: 
             }
         }
         .Call(call) => .Call { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone(), meter }
+        .Output { call_id, output, is_error, blocks } if !blocks.is_empty() => {
+            let .Some(result) = info else { fail .StorageUnavailable }
+            if result.at != index || !result.loaded.is_empty() || is_error != (result.status != .Ok) ||
+                !block_output_matches(blocks, output) { fail .StorageUnavailable }
+            let items: Vec<JournalBlock> = []
+            for block in blocks {
+                match block {
+                    .Text(text) => items.push(.Text { text: text.clone() })
+                    .Image(image) => items.push(.Image { image: image_url(image) })
+                }
+            }
+            .BlockOutput {
+                version: 1, call_id: call_id.clone(), output: output.clone()
+                status: result.status, truncated: result.truncated, blocks: items, state
+            }
+        }
         .Output { call_id, output } => .Output {
             call_id: call_id.clone(), output: output.clone()
             status: if info is .Some(i) { .Some(i.status) } else { .None }
             truncated: if info is .Some(i) { i.truncated } else { false }
             loaded: if info is .Some(i) && i.status == .Ok { i.loaded.clone() } else { [] }
+            state
         }
         .ImageOutput { call_id, output, image } => .ImageOutput {
             call_id: call_id.clone(), output: output.clone(), image: image_url(image)
@@ -185,16 +253,24 @@ priv fn journal_record(entry: SessionEntry) -> str {
     "${std.json.encode(entry)}\n"
 }
 
+priv fn journal_size(journal: Journal, record: str) -> u64 fails { StorageError } {
+    let size = std.u64.checked_add(journal.bytes, record.len()) ?? fail .StorageUnavailable
+    if size > SESSION_LIMIT { fail .StorageUnavailable }
+    size
+}
+
 priv fn write_entry(fd: std.os.Fd, mut journal: Journal, entry: SessionEntry) needs { std.sys.Fs } fails { StorageError } {
     let record = journal_record(entry)
-    if journal.bytes + record.len() > SESSION_LIMIT { fail .StorageUnavailable }
+    let bytes = journal_size(journal, record)?
     std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
-    journal.bytes += record.len()
+    journal.bytes = bytes
 }
 
 priv fn append_session(fd: std.os.Fd, mut journal: Journal, session: agent.Session, skill_commands: Map<u64, str>, cwd: str,
     move choice: Option<ModelChoice> = .None)
     needs { std.sys.Fs } fails { StorageError } {
+    if journal.failed { fail .StorageUnavailable }
+    errdefer { journal.failed = true }
     let initial: Option<ModelChoice> = .None
     if move choice is .Some(active) {
         if journal.saved == 0 { initial = .Some(move active) }
@@ -203,21 +279,30 @@ priv fn append_session(fd: std.os.Fd, mut journal: Journal, session: agent.Sessi
     let events = std.mem.take(mut journal.unsaved)
     let i: u64 = 0
     while journal.saved < session.history.len() || i < events.len() {
-        let entry = if i < events.len() && events[i].at == journal.saved {
+        let index = journal.saved
+        if i < events.len() && events[i].at == index {
+            if !(events[i].entry is .Queued { .. } | .Discard {}) { fail .StorageUnavailable }
+            write_entry(fd, mut journal, events[i].entry)?
             i += 1
-            events[i - 1].entry.clone()
-        } else {
-            let info: Option<ResultInfo> = if journal.results.front() is .Some(r) && r.at == journal.saved {
-                journal.results.pop_front()
-            } else { .None }
-            let index = journal.saved
-            let meter = journal.meters.remove(index)
-            let item = session_entry(session, journal, skill_commands, cwd, index, info, initial.take(), move meter)
-            journal.saved += 1
-            move item
+            continue
         }
+        if index >= session.history.len() { fail .StorageUnavailable }
+        let info: Option<ResultInfo> = if journal.results.front() is .Some(r) && r.at == index {
+            journal.results.pop_front()
+        } else { .None }
+        if journal.results.front() is .Some(r) && r.at <= index { fail .StorageUnavailable }
+        let meter = journal.meters.remove(index)
+        let entry = session_entry(session, journal, skill_commands, cwd, index, info, initial.take(), move meter)?
+        let next: Option<ScriptState> = if info is .Some(result) && result.state is .Some(delta) {
+            let state = journal.state.clone()
+            if !script_apply(mut state, delta) { fail .StorageUnavailable }
+            .Some(move state)
+        } else { .None }
         write_entry(fd, mut journal, entry)?
+        if move next is .Some(state) { journal.state = move state }
+        journal.saved += 1
     }
+    if !journal.results.is_empty() { fail .StorageUnavailable }
     if session.checkpoint is .Some(cp) && cp.generation > journal.generation {
         let meter = journal.summary.take()
         let entry = SessionEntry.Checkpoint {

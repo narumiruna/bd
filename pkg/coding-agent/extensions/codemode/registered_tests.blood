@@ -13,12 +13,12 @@ test "guest discovery returns only tool labels until an exact describe request" 
         registry_request("list_tools", r#"{"namespace":"mcp__docs"}"#)
         registry_request("search_tools", r#"{"query":"page"}"#)
     ] {
-        let text = guest_lookup(request, catalog) ?? ""
+        let text = guest_lookup(request, catalog, .Blood) ?? ""
         assert text.contains("mcp__docs") && !text.contains("delete") && !text.contains("Schema")
     }
-    let page_info = guest_lookup(registry_request("describe_tool", r#"{"name":"mcp__docs__get_page"}"#), catalog) ?? ""
+    let page_info = guest_lookup(registry_request("describe_tool", r#"{"name":"mcp__docs__get_page"}"#), catalog, .Blood) ?? ""
     assert page_info.contains("inputSchema") && page_info.contains("outputSchema") && page_info.contains("integer")
-    let index_info = guest_lookup(registry_request("describe_tool", r#"{"name":"mcp__docs__get_index"}"#), catalog) ?? ""
+    let index_info = guest_lookup(registry_request("describe_tool", r#"{"name":"mcp__docs__get_index"}"#), catalog, .Blood) ?? ""
     assert index_info.contains("inputSchema") && !index_info.contains("outputSchema")
     for request in [
         registry_request("describe_tool", r#"{"name":"mcp__docs__delete_page"}"#)
@@ -26,7 +26,142 @@ test "guest discovery returns only tool labels until an exact describe request" 
         registry_request("search_tools", r#"{"query":"page","query":"index"}"#)
         registry_request("list_tools", r#"{"namespace":null}"#)
         registry_request("mcp__docs__get_page")
-    ] { assert guest_lookup(request, catalog).is_none() }
+    ] {
+        assert guest_lookup(request, catalog, .Blood).is_none()
+        assert guest_lookup(request, catalog, .Script).is_none()
+    }
+}
+
+test "blood-script lists the whole selected namespace and still accepts a legacy offset" {
+    let docs = registry_docs()
+    docs.description = std.text.repeat("雪", 300)
+    let tools = [registry_tool("get_$i", std.text.repeat("\x01", 1500)) for i in 100..130]
+    tools.push(registry_tool("delete_page"))
+    let catalog = mcp_catalog(docs, tools)
+    let request = registry_request("list_tools", r#"{"namespace":"mcp__docs"}"#)
+    assert guest_lookup(request, catalog, .Blood) == .Some(mcp_tools_json(catalog.tools))
+    let ns = registry_request("list_namespaces")
+    assert guest_lookup(ns, catalog, .Blood) == .Some(mcp_namespaces(catalog))
+    let sources = std.json.Cursor.new(guest_lookup(ns, catalog, .Script) ?? "").field("namespaces")?.decode<Vec<McpNamespace>>()?
+    assert sources[0].count == 30 && sources[0].description == docs.description
+    docs.name = "other"
+    let mixed = mcp_catalog(docs, [registry_tool("get_100")])
+    for tool in move catalog.tools { mixed.tools.push(move tool) }
+    let page = guest_lookup(request, mixed, .Script) ?? ""
+    let all = std.json.Cursor.new(page).field("tools")?.decode<Vec<McpToolLabel>>()?
+    assert page.len() > 16384 && !page.contains("nextOffset") && all.len() == 30
+    assert all[0].name == "mcp__docs__get_100" && all[29].name == "mcp__docs__get_129"
+    assert all[29].description == tools[29].description
+    let last = registry_request("list_tools", r#"{"offset":15,"namespace":"mcp__docs"}"#)
+    assert guest_lookup(last, mixed, .Blood).is_none()
+    let tail = guest_lookup(last, mixed, .Script) ?? ""
+    let labels = std.json.Cursor.new(tail).field("tools")?.decode<Vec<McpToolLabel>>()?
+    assert labels.len() == 15 && labels[0].name == "mcp__docs__get_115" && !tail.contains("nextOffset")
+    let end = registry_request("list_tools", r#"{"namespace":"mcp__docs","offset":30}"#)
+    assert guest_lookup(end, mixed, .Script) == .Some(r#"{"tools":[]}"#)
+    for bad in [
+        registry_request("list_tools", r#"{"offset":0}"#)
+        registry_request("list_tools", r#"{"namespace":"mcp__docs","offset":-1}"#)
+        registry_request("list_tools", r#"{"namespace":"mcp__docs","offset":"0"}"#)
+        registry_request("list_tools", r#"{"namespace":"mcp__docs","offset":0,"offset":1}"#)
+        registry_request("search_tools", r#"{"query":"page","offset":0}"#)
+    ] { assert guest_lookup(bad, mixed, .Script).is_none() }
+}
+
+test "blood-script lists all 41 long MCP names once and searches full descriptions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        std.r#test.with_temp_dir("bd-script-catalog") { home =>
+            let app = link_configured_app(home, r#""firecrawl":{"command":"fixture"}"#)?
+            let project = std.sys.Fs.open(app.cwd, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let prefix = std.text.repeat("x", 45)
+            let body = std.text.repeat("雪", 500)
+            let tools = [registry_tool("$prefix${i + 100}", body) for i in 0..41]
+            tools[40].description.push(" scrape")
+            let catalog = mcp_catalog(links[0].server, tools)
+            let names = [entry.name.clone() for entry in catalog.tools]
+            assert names.len() == 41 && names[0].len() == MCP_ALIAS_LIMIT
+            mcp_publish(links[0], move catalog)
+            let snapshot = McpSnapshot { guest: true }
+            let list = r#"return (await Tools.list_tools({namespace:"mcp__firecrawl"})).tools.map(t=>t.name).join(" ")"#
+            let found = run_guest(example_guest(list, "blood-script"), .Auto, project, app.dir, events, app.config_path, snapshot, links, .Script)
+            assert found.status == .Ok && script_body(found).split(" ") == names
+            let code = r#"let hits = (await Tools.search_tools({query:"scrape"})).tools
+let info = await Tools.describe_tool({name:hits[0].name})
+return info.description"#
+            let call = example_guest(code, "blood-script")
+            let result = run_guest(call, .Auto, project, app.dir, events, app.config_path, snapshot, links, .Script)
+            assert result.status == .Ok && script_body(result) == "$body scrape" && events.try_recv().is_err()
+        }?
+    }
+}
+
+test "lowercase project access and discovery work without MCP and preserve Auto approval" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        std.r#test.with_temp_dir("bd-script-project") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = "$root/.bd"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let pool = mcp_links(McpSettings {}, root)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let code = r#"let rows = ALL_TOOLS
+if rows.length != 4 { return "unexpected" }
+let doc = await api("read")
+if !doc.contains("tools.read") { return "missing" }
+await tools.write({path:"test",content:"yes"})
+return await tools.read({path:"test"})"#
+            let result = run_guest(example_guest(code, "blood-script"), .Auto, project, dir, events, dir, McpSnapshot {}, links, .Script)
+            assert result.status == .Ok && script_body(result) == "yes"
+            assert events.len() == 4
+            for script in [
+                r#"return await tools.bash({command:"touch bad"})"#
+                r#"return await tools.agent_spawn({})"#
+                r#"return await tools.codemode({})"#
+                r#"return await tools.write({path:"bad",content:"bad",extra:true})"#
+                r#"return await tools.mcp__hidden__delete({})"#
+            ] {
+                let denied = run_guest(example_guest(script, "blood-script"), .Auto, project, dir, events, dir, McpSnapshot {}, links, .Script)
+                assert denied.status == .Error && events.len() == 4
+            }
+            assert !std.sys.Fs.exists("$root/bad")?
+        }?
+    }
+}
+
+test "script discovery retains complete catalogs including maximum width" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        std.r#test.with_temp_dir("bd-all-tools") { root =>
+            let app = link_configured_app(root, r#""docs":{"command":"fixture"}"#)?
+            let project = std.sys.Fs.open(app.cwd, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            for size in [0u64, 1, 15, 16, 64, 65, 1024] {
+                let pool = mcp_links(app.mcp.settings, app.cwd)
+                defer mcp_release(move pool)
+                let links = pool.view_linear()
+                let items = [registry_tool("tool_${1000 + i}", "description") for i in 0..size]
+                let catalog = mcp_catalog(links[0].server, items)
+                assert catalog.tools.len() == size
+                mcp_publish(links[0], move catalog)
+                let projection = if size == 0 { "return \"empty\"" } else { "return names[${size - 1}].name" }
+                let code = "let names = (await Tools.list_tools({namespace:\"mcp__docs\"})).tools; if names.length == $size { $projection }; return \"wrong\""
+                let result = run_guest(example_guest(code, "blood-script"), .Auto, project, app.dir, events, app.config_path,
+                    McpSnapshot { guest: true }, links, .Script)
+                let expected = if size == 0 { "empty" } else { "mcp__docs__tool_${999 + size}" }
+                assert result.status == .Ok && script_body(result) == expected && events.try_recv().is_err()
+            }
+        }?
+    }
 }
 
 test "guest operations preserve argument bytes and full MCP results within their separate budgets" {
@@ -51,7 +186,11 @@ test "guest operations preserve argument bytes and full MCP results within their
         assert error.status == .Error && error.output.contains(r#""isError":true"#) && !error.output.contains("structuredContent")
         result.content = "[{\"type\":\"text\",\"text\":\"${std.text.repeat("x", 330000)}\"}]"
         let raw = mcp_output(result, guest)
-        let overflow = if guest { guest_payload(1, move raw) } else { move raw }
+        if guest {
+            let live = guest_payload(.Script, 1, raw.clone())
+            assert !live.truncated && live.output.len() > 327680 && live.output.contains("isError")
+        }
+        let overflow = if guest { guest_payload(.Blood, 1, move raw) } else { move raw }
         assert overflow.status == .Error && overflow.truncated
         if guest { assert !overflow.output.contains("isError") }
     }
@@ -70,7 +209,7 @@ test "guest replies count JSON escaping before returning complete results or err
         for is_error in [false, true] {
             let raw = mcp_output(mcp_client.CallResult { content: content.clone(), is_error }, true)
             assert raw.output.len() < 327680 && std.json.str_encoded_len(raw.output) > 327680
-            let result = guest_payload(32, move raw)
+            let result = guest_payload(.Blood, 32, move raw)
             assert result.status == .Error && result.truncated && result.output.contains("Do not retry")
             assert codemode.host.reply_fits(32, .Error, result.output, result.truncated)
         }

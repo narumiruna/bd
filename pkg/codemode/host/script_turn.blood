@@ -1,0 +1,141 @@
+namespace codemode.host
+
+priv const SCRIPT_WINDOW: u64 = 32
+
+priv struct ScriptWindow {
+    pending: Map<u64, u64> = Map.new()
+    free: u64 = PAYLOAD_BYTES
+}
+
+pub linear struct LiveScript {
+    priv instance: Instance
+    priv id: u64
+    priv run: GuestRun
+    priv source: str
+    priv initial: str
+    priv window: ScriptWindow = ScriptWindow {}
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.zeroed(CHUNK)
+    priv budget: OutputBudget = OutputBudget {}
+    priv finished: bool = false
+}
+
+pub struct Settlement { pub run: u64, pub id: u64, pub reply: Reply }
+
+pub enum ScriptTurn { Waiting { run: u64, calls: Vec<Call> }, Finished(Outcome) }
+
+priv fn script_reserve(mut window: ScriptWindow, id: u64, size: u64) fails { GuestFailure } {
+    if window.pending.len() >= SCRIPT_WINDOW || size > window.free {
+        fail GuestFailure { reason: "interpreter request window exceeded" }
+    }
+    window.pending.insert(id, size)
+    window.free -= size
+}
+
+priv fn script_release(mut window: ScriptWindow, id: u64) fails { GuestFailure } {
+    let size = window.pending.remove(id) ?? fail GuestFailure { reason: "invalid script settlement" }
+    window.free += size
+}
+
+priv fn script_resume(mut vm: LiveScript, move settled: Option<Settlement>) -> Frame
+    needs { ScriptEngine, std.sys.Clock } fails { GuestFailure } {
+    let .Some(result) = move settled else {
+        if vm.source.is_empty() { fail GuestFailure { reason: "missing script settlement" } }
+        let source = std.mem.take(mut vm.source)
+        let initial = std.mem.take(mut vm.initial)
+        let kind = if initial.is_empty() { SCRIPT_SOURCE } else { SCRIPT_SOURCE_WITH_STATE }
+        let first = script_frame(mut vm, Frame {}, "")?
+        let next = script_send(mut vm, first, 0, kind, source)?
+        if initial.is_empty() { return next }
+        return script_send(mut vm, next, std.u64.MAX, SCRIPT_INITIAL, initial)?
+    }
+    if !vm.source.is_empty() || result.run != vm.id { fail GuestFailure { reason: "invalid script settlement" } }
+    if result.reply.output.len() > PAYLOAD_BYTES { fail GuestFailure { reason: "reply too large" } }
+    script_release(mut vm.window, result.id)?
+    if result.reply.status == .Skipped { vm.run.saw_skip = true }
+    let status: i32 = match result.reply.status { .Ok => 8, .Error => 9, .Skipped => 10 }
+    if result.reply.truncated { status += 4 }
+    let first = script_frame(mut vm, Frame { id: result.id, kind: SCRIPT_SELECT }, "")?
+    script_send(mut vm, first, result.id, status, result.reply.output)?
+}
+
+priv fn script_exchange(mut vm: LiveScript, mut output: ScriptOutput, move settled: Option<Settlement>) -> ScriptTurn
+    needs { ScriptEngine, std.sys.Clock } fails { GuestFailure } {
+    let calls: Vec<Call> = []
+    let frame = script_resume(mut vm, move settled)?
+    let delta = ""
+    loop {
+        if !delta.is_empty() && frame.kind != 2 && frame.kind != SCRIPT_EMPTY {
+            fail GuestFailure { reason: "invalid interpreter result after state" }
+        }
+        let event = script_event(mut vm, frame)?
+        match event.kind {
+            1 => {
+                let call = script_call(event.id, event.text) ?? fail GuestFailure { reason: "invalid tool request" }
+                calls.push(move call)
+            }
+            2 => {
+                output.items.push(.Text(event.text.clone()))
+                output.returned = true
+                output.delta = move delta
+                return .Finished(.Done(move event.text))
+            }
+            3 => return .Finished(.Error("blood-script: ${event.text}"))
+            4 => return .Finished(.Skipped)
+            kind if kind == SCRIPT_TEXT => output.items.push(.Text(move event.text))
+            kind if kind == SCRIPT_IMAGE => output.items.push(.Image(move event.text))
+            kind if kind == SCRIPT_CONSOLE => output.items.push(.Console(move event.text))
+            kind if kind == SCRIPT_DELTA => delta = move event.text
+            kind if kind == SCRIPT_EMPTY => {
+                output.delta = move delta
+                return .Finished(.Done(""))
+            }
+            kind if kind == SCRIPT_WAIT => return .Waiting { run: vm.id, calls: move calls }
+            _ => fail GuestFailure { reason: "invalid interpreter result" }
+        }
+        frame = script_frame(mut vm, Frame {}, "")?
+    }
+}
+
+pub fn script_next(mut vm: LiveScript, mut output: ScriptOutput, move settled: Option<Settlement>) -> ScriptTurn
+    needs { ScriptEngine, std.sys.Clock } {
+    output.delta = ""
+    if vm.finished { return .Finished(.Aborted("script already finished")) }
+    if !vm.source.is_empty() { output = ScriptOutput {} }
+    let turn = try { script_exchange(mut vm, mut output, move settled)? } catch {
+        GuestFailure { reason } => ScriptTurn.Finished(.Aborted(move reason))
+    }
+    vm.finished = turn is .Finished
+    move turn
+}
+
+pub fn run_script(source: Source, dispatch: (Call, u64) -> Result<Reply, str>) -> Outcome
+    needs { ScriptEngine, std.sys.Clock } {
+    let output = ScriptOutput {}
+    run_script_output(source, mut output, dispatch)
+}
+
+pub fn run_script_output(source: Source, mut output: ScriptOutput, dispatch: (Call, u64) -> Result<Reply, str>) -> Outcome
+    needs { ScriptEngine, std.sys.Clock } {
+    let vm = match open_script(source, std.u64.MAX) {
+        .Ok(script) => move script
+        .Err(outcome) => { output = ScriptOutput {}; return move outcome }
+    }
+    defer close_script(move vm)
+    let ready = std.VecDeque.new<Call>()
+    let settled: Option<Settlement> = .None
+    loop {
+        match script_next(mut vm, mut output, move settled) {
+            .Finished(outcome) => return move outcome
+            .Waiting { run, calls } => {
+                for call in move calls { ready.push_back(move call) }
+                let .Some(call) = ready.pop_front() else { return .Aborted("never_resolving_promise") }
+                if std.tasks.scope_cancelled() { return .Aborted("interrupted") }
+                let reply = match dispatch(call, std.u64.MAX) {
+                    .Ok(value) => move value
+                    .Err(reason) => return .Aborted(move reason)
+                }
+                settled = .Some(Settlement { run, id: call.id, reply: move reply })
+            }
+        }
+    }
+}

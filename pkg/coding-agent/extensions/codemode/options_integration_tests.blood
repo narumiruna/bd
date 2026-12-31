@@ -1,0 +1,128 @@
+namespace coding_agent
+
+priv fn expect_script_activity(events: std.sync.Channel<CodeModeEvent>, id: str, tool: str, status: ToolStatus) {
+    assert events.try_recv() is .Ok(.Start { run: "guest", id: actual, display }) && actual == id && display.tool == tool
+    assert events.try_recv() is .Ok(.Finish { run: "guest", id: actual, status: state, truncated: false }) && actual == id && state == status
+}
+
+test "CodeMode applies the caller's output budget to real reads without suppressing execution" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        parallel_project { root, project, events =>
+            let head = "AB${std.text.repeat("x", 19998)}"
+            let tail = "${std.text.repeat("y", 19998)}YZ"
+            let full = "$head!$tail"
+            std.sys.write_text("$root/large", full)?
+            for budget in ["0", "1", "", "10000", "9007199254740991"] {
+                let directive = if budget.is_empty() { "" } else { " \t// @options: {\"max_output_tokens\":$budget}\r\n" }
+                let code = "${directive}return await tools.read({path:\"large\"})"
+                let result = parallel_guest(code, root, project, events)
+                assert result.status == .Ok
+                expect_script_activity(events, "1", "Read", .Ok)
+                assert events.try_recv().is_err()
+                let body = script_body(result)
+                if budget == "9007199254740991" {
+                    assert !result.truncated && body == full
+                } else {
+                    assert result.truncated && body.contains("original token count: 10001")
+                    if budget == "0" {
+                        assert body.contains("Omitted UTF-16 units: 40001\n\n…10001 tokens truncated…\n")
+                        assert !body.contains("AB") && !body.contains("YZ")
+                    } else if budget == "1" {
+                        assert body.contains("Omitted UTF-16 units: 39997\n\nAB…10000 tokens truncated…YZ\n")
+                    } else {
+                        assert body.contains("Omitted UTF-16 units: 1\n\n$head…1 tokens truncated…$tail\n")
+                    }
+                }
+            }
+        }?
+    }
+}
+
+test "CodeMode refuses a misplaced directive before the preceding write starts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        parallel_project { root, project, events =>
+            let prefix = "await tools.write({path:\"effect\",content:\"秘密\"})\r\n"
+            let code = "${prefix}// @options: {\"max_output_tokens\":0}\r\nreturn 1"
+            let result = parallel_guest(code, root, project, events)
+            assert result.status == .Error && result.output.contains("invalid_options at byte ${prefix.len()}")
+            assert !result.output.contains("秘密") && events.try_recv().is_err() && !std.sys.Fs.exists("$root/effect")?
+        }?
+    }
+}
+
+test "CodeMode timeout_ms charges a pending read and never extends an earlier host deadline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        let code = r#"// @options: {"timeout_ms":5000}
+try { await tools.read({path:"held"}) } catch (reason) { return "caught" }
+return await tools.write({path:"after",content:"done"})"#
+        std.sys.Clock.Test.advance(std.time.millis(17000))
+        for (elapsed, earlier) in [(4000i64, false), (5000, false), (4000, true)] {
+            parallel_project { root, project, events =>
+                provide { CheckScriptAccess, FileBarrier, PausedProjectFile } {
+                    let deadline = if earlier { std.sys.Clock.now() + 4_000_000_000 } else { std.u64.MAX }
+                    let expired = earlier || elapsed == 5000
+                    scope {
+                        let worker = fork { parallel_guest_with(code, root, project, events, deadline) }
+                        errdefer worker.cancel()
+                        assert ScriptBarrier.entered()
+                        std.sys.Clock.Test.advance(std.time.millis(elapsed))
+                        ScriptBarrier.release()
+                        let result = worker.join_ok()
+                        if expired {
+                            assert result.status == .Error && result.output.contains("timed out") && !result.output.contains("caught")
+                            assert events.try_recv() is .Ok(.Start { id: "1", .. }) && events.try_recv() is .Ok(.Finish { id: "1", .. })
+                        } else {
+                            assert result.status == .Ok
+                            expect_script_activity(events, "1", "Read", .Ok)
+                            expect_script_activity(events, "2", "Write", .Ok)
+                        }
+                        assert events.try_recv().is_err()
+                    }
+                    if expired { assert !std.sys.Fs.exists("$root/after")? }
+                    else { assert std.sys.Fs.read_text("$root/after")? == "done" }
+                }
+            }?
+        }
+    }
+}
+
+test "CodeMode exposes script options in Auto and Yolo without changing the compiled Blood envelope" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        std.r#test.with_temp_dir("bd-script-options") { home =>
+            let app = link_configured_app(home, "")?
+            app.codemode = true
+            let project = std.sys.Fs.open(app.cwd, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            for mode in [Approval.Auto, .Yolo] {
+                app.settings.approval = mode
+                app.dialect = .Script
+                let script = available_tools(app).filter { tool => tool.name == "codemode" }
+                assert script.len() == 1 && script[0].parameters == ["language", "code"]
+                for term in ["// @options:", "max_output_tokens", "timeout_ms"] { assert script[0].description.contains(term) }
+                assert script[0].description.contains("approved: bool") == (mode == .Auto)
+                let args = if mode == .Auto { r#"{command:"printf yes",approved:true,reason:"test",risk:"low"}"# }
+                    else { r#"{command:"printf yes"}"# }
+                let code = "// @options: {\"max_output_tokens\":1,\"timeout_ms\":30000}\nreturn (await tools.bash($args)).output"
+                let call = example_guest(code, "blood-script")
+                assert (try ai.validate_call(script, call)).is_ok()
+                let result = run_guest(call, mode, project, app.dir, events, app.config_path, McpSnapshot {}, pool.view_linear(), app.dialect)
+                assert result.status == .Ok && script_body(result) == "yes" && !result.truncated
+                expect_script_activity(events, "1", "Bash", .Ok)
+                assert events.try_recv().is_err()
+                app.dialect = .Blood
+                let compiled = available_tools(app).filter { tool => tool.name == "codemode" }
+                assert compiled.len() == 1 && compiled[0].parameters == ["language", "code"]
+                let help = compiled[0].description
+                assert help.contains("16 KiB") && help.contains("120 s") && help.contains("approved: bool") == (mode == .Auto)
+                assert !help.contains("@options") && !help.contains("timeout_ms") && !help.contains("max_output_tokens")
+                assert (try ai.validate_call(compiled, call)).is_err()
+                let raw = "// @options: {\"timeout_ms\":0}\r\nreturn \"unchanged\""
+                assert guest_source(example_guest(raw), mode, app.dialect) is .Some(source) && source.code == raw && source.auto == (mode == .Auto)
+            }
+        }?
+    }
+}

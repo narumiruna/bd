@@ -1,0 +1,79 @@
+namespace coding_agent
+
+priv const SCRIPT_BASH_LIMIT: u64 = 1024 * 1024
+
+@derive(std.Json)
+priv struct ScriptBashResult {
+    output: str
+    exit_code: u8
+    wall_time_seconds: f64
+    truncated: bool
+    @std.Json(omit_empty)
+    full_output_path: Option<str> = .None
+    @std.Json(omit_empty)
+    full_output_error: Option<str> = .None
+}
+
+priv fn script_bash_preview(data: [u8], total: u64, saved: bool) -> str {
+    let head = if saved { SCRIPT_BASH_LIMIT / 2 } else { 0 }
+    let end = std.bytes.utf8_safe_prefix_len(data, head)
+    let start = data.len() - (SCRIPT_BASH_LIMIT - head)
+    while start < data.len() && (data[start] & 0xc0) == 0x80 { start += 1 }
+    let omitted = total - end - (data.len() - start)
+    let preview = if saved { "${std.text.from_utf8_lossy(data[..end])}\n\n" } else { "" }
+    preview.push("[... $omitted bytes omitted ...]\n\n")
+    preview.push(std.text.from_utf8_lossy(data[start..]))
+    move preview
+}
+
+priv fn script_bash(call: ai.Call, approval: Approval, project: std.os.Fd, files: ScriptFiles, timeout_ns: u64)
+    -> (ToolResult, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return (interrupted(), false) }
+    if call.name != "bash" { return (failed(INVALID.clone()), false) }
+    let args = arguments(call, approval) ?? return (failed(INVALID.clone()), false)
+    if approval == .Auto {
+        let approved = args.get_view("approved") ?? return (failed(INVALID.clone()), false)
+        if approved != "true" {
+            let reason = args.get_view("reason") ?? return (failed(INVALID.clone()), false)
+            return (bounded("Skipped by model: $reason", .Skipped), false)
+        }
+    }
+    let command = args.get_view("command") ?? return (failed(INVALID.clone()), false)
+    let anchor = fd_path(project) ?? return (failed("Error: project directory unavailable."), false)
+    if timeout_ns == 0 { return (failed(bash_error(.TimedOut)), false) }
+    let limit = if files.id.is_some() { SCRIPT_SPILL_LIMIT } else { SCRIPT_BASH_LIMIT }
+    let data = std.bytes.Bytes.new()
+    let total: u64 = 0
+    let started = std.sys.Clock.now()
+    let outcome = try run_bash(command, anchor, std.num.min(timeout_ns, 600_000_000_000)) { chunk =>
+        total = std.u64.saturating_add(total, chunk.len())
+        if total > limit && data.len() >= 2 * SCRIPT_BASH_LIMIT { data.consume(data.len() - SCRIPT_BASH_LIMIT) }
+        data.push_bytes(chunk)
+    }
+    if std.tasks.scope_cancelled() { return (interrupted(), false) }
+    let code = match outcome {
+        .Ok(.Code(code)) => code
+        .Ok(.Signal(number)) => return (failed("Error: killed by signal $number"), false)
+        .Ok(.Unknown) => return (failed("Error: unknown exit status"), false)
+        .Err(.Spawn(kind)) | .Err(.Io(kind)) => return (failed(bash_error(kind)), false)
+        .Err(.Interrupted) => return (interrupted(), false)
+    }
+    let elapsed = std.u64.saturating_sub(std.sys.Clock.now(), started)
+    let result = ScriptBashResult {
+        output: "", exit_code: code, wall_time_seconds: std.f64.round(elapsed.to_f64() / 100_000_000.0) / 10.0
+        truncated: total > SCRIPT_BASH_LIMIT
+    }
+    if result.truncated {
+        if total <= limit { result.full_output_path = script_save(files, data, "txt") }
+        if result.full_output_path.is_none() {
+            result.full_output_error = .Some(if total > SCRIPT_SPILL_LIMIT {
+                "Bash output exceeds the 64 MiB file limit."
+            } else { "Could not save full Bash output." })
+        }
+        result.output = script_bash_preview(data, total, result.full_output_path.is_some())
+    } else { result.output = data.into_str_lossy() }
+    let output = std.json.encode(result)
+    if std.tasks.scope_cancelled() { return (interrupted(), false) }
+    let status: ToolStatus = if code == 0 { .Ok } else { .Error }
+    (ToolResult { output, status, truncated: result.truncated }, true)
+}

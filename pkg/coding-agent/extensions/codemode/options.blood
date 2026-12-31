@@ -1,0 +1,108 @@
+namespace coding_agent
+
+@derive(Copy)
+priv struct ScriptOptions { budget: u64 = 10000, deadline: u64 = std.u64.MAX }
+
+priv const SCRIPT_OPTIONS_PREFIX: str = "// @options:"
+priv const SCRIPT_SAFE_INTEGER: u64 = 9_007_199_254_740_991
+priv const SCRIPT_MAX_TIMEOUT_MS: u64 = 2_147_483_647
+
+priv struct BadScriptOption { at: u64, reason: str }
+
+priv fn script_options_error(at: u64, reason: str) -> str {
+    "invalid_options at byte $at: $reason. Example: // @options: {\"max_output_tokens\":1000,\"timeout_ms\":30000}\nreturn 1"
+}
+
+priv fn script_option_integer(raw: [u8]) -> Option<u64> {
+    let start = if raw[0] == '-' { 1u64 } else { 0u64 }
+    let exponent_at = std.bytes.find_byte2(raw, start, raw.len, 'e', 'E')
+    let end = exponent_at
+    while end > start && (raw[end - 1] == '0' || raw[end - 1] == '.') { end -= 1 }
+    if end == start { return .Some(0) }
+    if start != 0 { return .None }
+    let point = std.bytes.find_byte(raw, 0, exponent_at, '.')
+    let digits = if point < end { end - 1 } else { end }
+    let exponent = if exponent_at < raw.len { std.num.parse_i64_bytes(raw[exponent_at + 1..]) ?? return .None } else { 0i64 }
+    let zeros = std.i64.checked_add(exponent, point.to_i64() - digits.to_i64()) ?? return .None
+    if zeros < 0 || zeros > 15 { return .None }
+    let value = 0u64
+    for digit in raw[..end] {
+        if digit == '.' { continue }
+        value = value * 10 + (digit - '0').to_u64()
+        if value > SCRIPT_SAFE_INTEGER { return .None }
+    }
+    for _ in 0..zeros.to_u64() {
+        value *= 10
+        if value > SCRIPT_SAFE_INTEGER { return .None }
+    }
+    .Some(value)
+}
+
+priv fn script_options_object(json: [u8], start: u64) -> ScriptOptions fails { std.json.Bad, BadScriptOption } {
+    let options = ScriptOptions {}
+    let has_budget = false
+    let has_timeout = false
+    let input = std.json.Pull.with_surrogates(json, .Reject)
+    let scratch = std.bytes.Bytes.new()
+    input.enter_object()?
+    loop {
+        let before = input.offset()
+        let .Some(key) = input.next_field_key_bytes(mut scratch)? else { break }
+        let budget = std.bytes.eq(key, "max_output_tokens")
+        let timeout = std.bytes.eq(key, "timeout_ms")
+        let key_at = std.bytes.find_byte(json, before, input.offset(), '"')
+        if !budget && !timeout { fail BadScriptOption { at: key_at, reason: "unknown option" } }
+        if budget && has_budget || timeout && has_timeout { fail BadScriptOption { at: key_at, reason: "duplicate option" } }
+        let at = input.offset()
+        let value: Option<u64> = if input.peek_kind()? is .Number { script_option_integer(input.read_raw()?) } else { .None }
+        if budget {
+            options.budget = value ?? fail BadScriptOption { at, reason: "max_output_tokens must be an integer from 0 to $SCRIPT_SAFE_INTEGER" }
+            has_budget = true
+        } else if value is .Some(ms) && ms > 0 && ms <= SCRIPT_MAX_TIMEOUT_MS {
+            options.deadline = std.u64.saturating_add(start, ms * 1_000_000)
+            has_timeout = true
+        } else { fail BadScriptOption { at, reason: "timeout_ms must be an integer from 1 to $SCRIPT_MAX_TIMEOUT_MS" } }
+    }
+    if !input.at_end() { fail BadScriptOption { at: std.json.skip_ws(json, input.offset()), reason: "unexpected text after options" } }
+    options
+}
+
+priv fn script_options_body(code: str, start: u64) -> Result<(), str> {
+    let blank = true
+    let quoted = false
+    let escaped = false
+    for (offset, c) in std.text.char_indices(code[start..]) {
+        if blank && (std.text.is_whitespace(c) || c == 0xfeff) { continue }
+        blank = false
+        if escaped { escaped = false }
+        else if c == '"' { quoted = !quoted }
+        else if quoted { escaped = c == '\\' }
+        else if c == '/' && code[start + offset..].starts_with(SCRIPT_OPTIONS_PREFIX) {
+            return .Err(script_options_error(start + offset, "use one options directive on the first line only"))
+        }
+    }
+    if blank { return .Err(script_options_error(code.len(), "expected a nonempty script")) }
+    .Ok(())
+}
+
+priv fn script_options(mut code: str, start: u64) -> Result<ScriptOptions, str> {
+    let indent = std.text.skip_bytes(code, 0) { c => c == ' ' || c == '\t' }
+    if !code[indent..].starts_with(SCRIPT_OPTIONS_PREFIX) {
+        script_options_body(code, indent)?
+        return .Ok(ScriptOptions {})
+    }
+    let first = indent + SCRIPT_OPTIONS_PREFIX.len()
+    let end = std.bytes.find_byte2(code, first, code.len(), '\r', '\n')
+    let body = if code[end..].starts_with("\r\n") { end + 2 }
+        else if code[end..].starts_with("\n") { end + 1 }
+        else { return .Err(script_options_error(end, "follow the options line with LF or CRLF and a script")) }
+    script_options_body(code, body)?
+    let options = script_options_object(code[first..end], start) catch {
+        std.json.Bad { at, .. } => return .Err(script_options_error(first + at, "expected a JSON object"))
+        BadScriptOption { at, reason } => return .Err(script_options_error(first + at, reason))
+    }
+    let masked = std.text.repeat(" ", end)
+    masked.push(code[end..])
+    code = move masked
+    .Ok(options)
+}

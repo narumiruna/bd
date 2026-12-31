@@ -454,9 +454,12 @@ def status_round(t):
     t.start("/mock/project", "-p", "inspect controls")
     codemode_request(t, False, "blood-script")
     script = 'return await Tools.write({path:"not-permitted", content:"unexpected"})'
-    for language, code in [("blood", script), ("blood-script", 'let pad = "' + "β" * 2048 + '"; ' + script)]:
+    for language, code in [("blood", script), ("blood-script", '\0' + script)]:
         output = agent_call(t, "codemode", "denied-" + language, language=language, code=code)
         assert output.startswith("Error:") and not (t.root / "project/not-permitted").exists(), output
+    large = 'let pad = "' + "β" * 2048 + '"; return pad.trim()'
+    output = agent_call(t, "codemode", "long-source", language="blood-script", code=large)
+    assert script_output(output) == "β" * 2048, output
     t.respond(result(call("read", "controls", path="controls"), call("read", "literal", path="literal"),
                      call("read", "missing", path="missing")))
     history = json.loads(t.request()[1])["input"]
@@ -753,7 +756,7 @@ def compaction_round(t):
     assert second["input"][:len(first["input"])] == first["input"]
     assert not (t.root / "summary-request").exists()
     t.respond(result(message("hidden checkpoint")), prefix="summary-")
-    t.expect("Context 0%")
+    t.expect("Context 1%")
     # A foreground reply without usage can reset the percentage before the checkpoint commits.
     t.expect("Auto · Context compacted")
     t.respond(result(message("second foreground reply")))
@@ -1376,9 +1379,14 @@ def check_media_privacy(t, log):
     assert b"private-orbit" not in debug and b".png" not in debug
 
 
+PNG_PIXELS = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPgyqv4DwADZgHws0G8gAAAAABJRU5ErkJggg==",
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoOuHmAAAFMQHRrn7KOwAAAABJRU5ErkJggg==",
+)
+
+
 def imagegen_round(t):
-    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPgyqv4DwADZgHws0G8gAAAAABJRU5ErkJggg=="
-    edited = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoOuHmAAAFMQHRrn7KOwAAAABJRU5ErkJggg=="
+    png, edited = PNG_PIXELS
     project = t.root / "project"
     counts = t.root / "curl-count"
     log = media_login(t)
@@ -2296,7 +2304,7 @@ def agents_round(t):
                      call("bash", "copy", command="cp peer-write peer-copy"),
                      blood_script("verify", 'return await Tools.read({path:"peer-copy"})')), prefix="bob-")
     verified = json.loads(t.request("bob-")[1])["input"][-1]
-    assert verified["call_id"] == "verify" and verified["output"] == "updated", verified
+    assert verified["call_id"] == "verify" and script_output(verified["output"]) == "updated", verified
     assert (t.root / "project/peer-copy").read_text() == "updated"
     t.respond(result(message("Bob-only answer")), prefix="bob-")
     frame = t.chat_frame("✓ main  ✓ Bob", "✓ Answered here", "Main-only answer", "❯ draft for Main")
@@ -3743,6 +3751,16 @@ def blood_script(uid, code):
     return call("codemode", uid, language="blood-script", code=code.strip())
 
 
+def script_output(output, *, failed=False):
+    state = "failed" if failed else "completed"
+    header = re.match(rf"Script {state}\nWall time [0-9]+\.[0-9] seconds\nOutput:\n", output)
+    assert header, output[:300]
+    body = output[header.end():]
+    if failed:
+        assert "Script error:\n" in body, body
+    return body
+
+
 def codemode_schema(tool, language):
     assert tool["parameters"] == {
         "type": "object", "additionalProperties": False, "required": ["language", "code"],
@@ -3759,6 +3777,452 @@ def codemode_request(t, auto, language="blood"):
     assert tool["strict"] and ("approved" in tool["description"]) == auto
     codemode_schema(tool, language)
     return request
+
+
+SPILL_REFERENCE = r"bd-spill://[A-Za-z0-9._-]+"
+
+
+def script_output_round(t):
+    project = t.root / "project"
+    pictures = dict(zip(("first.png", "second.png"), PNG_PIXELS, strict=True))
+    for name, png in pictures.items():
+        (project / name).write_bytes(base64.b64decode(png))
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    t.send("Inspect script output\r")
+    request = codemode_request(t, False, "blood-script")
+    calls = [
+        blood_script("literal", '''
+text("Error: literal β")
+console.log("detail", {n:1})
+console.warn("again", true)
+return {ok:true,items:[1,null,"two"]}'''),
+        blood_script("empty", '''
+exit()
+await tools.write({path:"after-exit",content:"unexpected"})'''),
+        blood_script("pictures", '''
+let first = await tools.read({path:"first.png"})
+text(first.note)
+image(first)
+let second = await tools.read({path:"second.png"})
+text(second.note)
+image(second)'''),
+    ]
+    t.respond(result(*calls))
+    history = json.loads(t.request()[1])["input"]
+    literal, empty, parts = [row["output"] for row in history[-3:]]
+    assert history == request["input"] + tool_items(calls, [literal, empty, parts])
+    assert script_output(literal) == ('==> text 1/2 <==\nError: literal β\n==> text 2/2 <==\n'
+                                      '{"ok":true,"items":[1,null,"two"]}\n'
+                                      '<console_output>\ndetail {"n":1}\nagain true\n</console_output>')
+    assert script_output(empty) == "" and not (project / "after-exit").exists()
+    assert len(parts) == 4, parts
+    blocks, references = [], []
+    for i, (name, png) in enumerate(pictures.items(), 1):
+        label, image = parts[2 * i - 2:2 * i]
+        text = label["text"]
+        assert label == {"type": "input_text", "text": text}
+        body = script_output(text) if i == 1 else text
+        path, = re.findall(SPILL_REFERENCE, body)
+        references.append(path)
+        assert body == (f"==> text {i}/2 <==\nRead image file {name} [image/png]\n"
+                        f"[Image saved to {path} (image/png, 70B)]"), body
+        url = "data:image/png;base64," + png
+        assert image == {"type": "input_image", "image_url": url, "detail": "auto"}
+        blocks.extend([{"type": "text", "text": text}, {"type": "image", "image": url}])
+        (project / name).unlink()
+    assert references[0] != references[1]
+    saved = agent_call(t, "read", "saved-image", path=references[0], offset=None, limit=None)
+    assert saved == [{"type": "input_text", "text": f"Read image file {references[0]} [image/png]"}, parts[1]]
+
+    invalid = agent_call(t, "codemode", "bad-image", language="blood-script", code='''
+text("before")
+image("data:image/png;base64,???")
+await tools.write({path:"after-image",content:"unexpected"})''')
+    assert script_output(invalid, failed=True) == (
+        "before\nScript error:\nError: CodeMode: invalid script image. Changes may have been applied. "
+        "Check before retrying.\n\nNo tool calls were made.")
+    assert not (project / "after-image").exists()
+    failure = blood_script("nonzero", '''
+await tools.write({path:"kept",content:"once"})
+let r = await tools.bash({command:"printf failure-marker; exit 7"})
+return {exit_code:r.exit_code,output:r.output,truncated:r.truncated}''')
+    blocked = call("write", "blocked", path="after-failure", content="unexpected")
+    t.respond(result(failure, blocked))
+    history = json.loads(t.request()[1])["input"]
+    failed = history[-2]["output"]
+    assert script_output(failed, failed=True) == (
+        '{"exit_code":7,"output":"failure-marker","truncated":false}\nScript error:\n'
+        'Error: CodeMode: an action failed. Changes may have been applied. Check before retrying.\n\n'
+        'Tool calls made before the failure (they are not undone): 1. write: ok, 2. bash: failed')
+    skipped = "Skipped: an earlier action failed. Reassess before continuing."
+    assert history[-4:] == tool_items([failure, blocked], [failed, skipped])
+    assert (project / "kept").read_text() == "once" and not (project / "after-failure").exists()
+    t.respond(result(message("Output checked")))
+    t.chat_frame("Output checked")
+    t.close()
+
+    journal, = (log.parent / "sessions").glob("*.jsonl")
+    rows = [json.loads(line) for line in journal.read_text().splitlines()]
+    mixed, = [row for row in rows if row["type"] == "block_output"]
+    assert mixed == {"type": "block_output", "version": 1, "call_id": "pictures", "status": "ok", "truncated": False,
+                     "output": "\n".join(part["text"] for part in parts[::2]), "blocks": blocks}
+    outputs = [r for r in rows if r["type"] == "output"]
+    assert [(r["call_id"], r["status"], r["output"]) for r in outputs[:-1]] == [
+        ("literal", "ok", literal), ("empty", "ok", empty), ("bad-image", "error", invalid), ("nonzero", "error", failed)]
+    assert outputs[-1]["call_id"] == "blocked" and outputs[-1]["output"] == skipped
+    t.start("/mock/project", "-r", journal.stem, "-p", "Check saved output")
+    replay = codemode_request(t, False, "blood-script")["input"]
+    assert replay[1:len(history)] == history[1:]
+    expired = agent_call(t, "read", "expired", path=references[0], offset=None, limit=None)
+    assert expired == "Error: Invalid or expired CodeMode output reference.", expired
+    t.respond(result(message("Replay checked")))
+    t.chat_frame("Replay checked")
+    t.close()
+    entries = check_debug_log(log)
+    assert [r["result"] for r in entries if r["event"] == "tool.finish" and r["tool"] == "codemode"] == [
+        "ok", "ok", "ok", "error", "error"]
+    debug = log.read_text()
+    assert not any(s in debug for s in ("iVBORw0K", "data:image", "bd-spill://", "first.png", "literal β", "failure-marker"))
+    assert b"iVBORw0K" not in t.transcript
+    print("bd CodeMode: text, JSON, console, exit, two images in order, replay, invalid image and nonzero exit passed")
+
+
+def script_spill_round(t):
+    project = t.root / "project"
+    page, half = 48 * 1024, 512 * 1024
+    stdout = "".join(chr(ord("A") + i) * page for i in range(22))[:2 * half + 1]
+    stdout = stdout[:half] + "!" + stdout[-half:]
+    (project / "stdout.txt").write_text(stdout)
+    head, hidden, tail = "📎" + "h" * 19998, "cm-private-hidden", "t" * 19999 + "β"
+    full = head + hidden + tail
+    (project / "long.txt").write_text(full)
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    save_model(t, "openai/gpt-5.4-pro")
+    t.send("Inspect captured output\r")
+    request = codemode_request(t, False, "blood-script")
+    capture = blood_script("capture", '''
+let below = await tools.bash({command:"head -c 1048575 stdout.txt"})
+let exact = await tools.bash({command:"head -c 1048576 stdout.txt"})
+let large = await tools.bash({command:"printf x >> runs; head -c 1048577 stdout.txt"})
+await tools.write({path:"preview.txt",content:large.output})
+return {lengths:[below.output.length,exact.output.length],truncated:[below.truncated,exact.truncated,large.truncated],
+exit_code:large.exit_code,wall_time_seconds:large.wall_time_seconds,full_output_path:large.full_output_path}''')
+    truncate = blood_script("truncate", 'return await tools.read({path:"long.txt"})')
+    t.respond(result(capture, truncate))
+    history = json.loads(t.request(timeout=30)[1])["input"]
+    summary, preview = [row["output"] for row in history[-2:]]
+    assert history == request["input"] + tool_items([capture, truncate], [summary, preview])
+    info = json.loads(script_output(summary))
+    path = info.pop("full_output_path")
+    elapsed = info.pop("wall_time_seconds")
+    assert re.fullmatch(SPILL_REFERENCE, path) and type(elapsed) in (int, float) and elapsed >= 0
+    assert info == {"lengths": [1048575, 1048576], "truncated": [False, False, True], "exit_code": 0}
+    assert (project / "preview.txt").read_text() == stdout[:half] + "\n\n[... 1 bytes omitted ...]\n\n" + stdout[-half:]
+    reference, = re.findall(SPILL_REFERENCE, preview)
+    assert script_output(preview) == (
+        "Warning: truncated output (original token count: 10005)\nTotal output lines: 1\nOmitted UTF-16 units: 17\n\n"
+        f"{head}…5 tokens truncated…{tail}\n\n[Full output: {reference} (read with offset/limit)]")
+    journal, = (log.parent / "sessions").glob("*.jsonl")
+    saved = journal.read_text()
+    assert hidden not in saved and stdout[:64] not in saved
+    assert [(r["status"], r["truncated"]) for r in map(json.loads, saved.splitlines()) if r["type"] == "output"] == [
+        ("ok", False), ("ok", True)]
+    files = [p for p in (log.parent / "spills").rglob("*") if p.is_file()]
+    assert len(files) == 2 and all(f.stat().st_mode & 0o7777 == 0o600 for f in files)
+    pages = [stdout[start:start + page] for start in range(0, len(stdout), page)]
+    reads = [call("read", "full", path=reference, offset=1, limit=1)]
+    outputs = ["Lines 1–1 of 1\n" + full]
+    for i, chunk in enumerate(pages, 1):
+        reads.append(call("read", f"page-{i}", path=path, offset=i, limit=1))
+        outputs.append(f"Lines {i}–{i} of {len(pages)}\n{chunk}")
+    t.respond(result(*reads))
+    assert json.loads(t.request(timeout=30)[1])["input"] == history + tool_items(reads, outputs)
+    t.respond(result(message("Captures checked")))
+    t.chat_frame("Captures checked")
+    t.close()
+    assert (project / "runs").read_bytes() == b"x" and not any(f.exists() for f in files)
+    entries = check_debug_log(log)
+    assert [(r["result"], r["truncated"]) for r in entries if r["event"] == "tool.finish" and r["tool"] == "codemode"] == [
+        ("ok", False), ("ok", True)]
+    debug = log.read_text()
+    assert not any(s in debug for s in (hidden, head[-64:], stdout[:64], "stdout.txt", "preview.txt", "bd-spill://"))
+    print(f"bd CodeMode: 1 MiB ±1 Bash capture, {len(pages)} exact read pages, private full text and cleanup passed")
+
+
+def script_login(t, prompt, *, auto=False):
+    termios.tcsetwinsize(t.slave, (42, 130))
+    t.start(private=True)
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    if auto:
+        enable_auto(t)
+    t.send(prompt + "\r")
+    return log, codemode_request(t, auto, "blood-script")
+
+
+def script_barrier(t, events, count):
+    deadline = time.monotonic() + 10
+    while True:
+        seen = events()
+        if len(seen) >= count:
+            return seen
+        if (t.root / "request").exists():
+            raise AssertionError(("script returned before barrier", seen, json.loads(t.request()[1])["input"][-1]))
+        assert time.monotonic() < deadline, ("missing barrier", count, seen)
+        t.read(0.02)
+
+
+def script_marks(t, name, count):
+    path = t.root / "project" / name
+    return script_barrier(t, lambda: path.read_text().splitlines() if path.exists() else [], count)
+
+
+def script_reply(t, item, *, failed=False):
+    history = json.loads(t.request(timeout=15)[1])["input"]
+    output = history[-1]["output"]
+    assert history[-2:] == tool_items([item], [output]), history[-2:]
+    return script_output(output, failed=failed)
+
+
+def script_exchange(t, uid, code, *, failed=False):
+    item = call("codemode", uid, language="blood-script", code=code)
+    t.respond(result(item))
+    return script_reply(t, item, failed=failed)
+
+
+def bash_gate(path):
+    return f"until test -s {path}; do (( SECONDS < 20 )) || exit 99; sleep .02; done"
+
+
+def script_schedule_round(t):
+    project = t.root / "project"
+    log, _ = script_login(t, "Race the gated commands")
+    first = f"echo 'start(1)' >> trace; {bash_gate('one')}; echo 'finish(1)' >> trace; printf 1"
+    second = f"{bash_gate('trace')}; echo 'start(2)' >> trace; {bash_gate('two')}; echo 'finish(2)' >> trace; printf 2"
+    race = blood_script("race", f'''
+let a = tools.bash({{command:"{first}"}})
+let b = tools.bash({{command:"{second}"}})
+let any = Promise.any([a,b])
+let winner = await Promise.race([a,b])
+if winner.output != "2" {{ return "wrong winner" }}
+let next = ["echo 'resume(",winner.output,")' >> trace; echo 'start(3)' >> trace; echo 'finish(3)' >> trace; printf 3"].join("")
+let c = tools.bash({{command:next}})
+let ordered = Promise.all([a,b,c])
+let loser = await a
+return [winner.output,(await any).output,loser.output,(await ordered).map(r=>r.output)]''')
+    t.respond(result(race))
+    trace = ["start(1)", "start(2)"]
+    assert script_marks(t, "trace", 2) == trace
+    t.chat_frame("CodeMode · 2 tools", "Esc stop")
+    (project / "two").write_text("go")
+    trace.extend(["finish(2)", "resume(2)", "start(3)", "finish(3)"])
+    assert script_marks(t, "trace", 6) == trace
+    (project / "one").write_text("go")
+    assert json.loads(script_reply(t, race)) == ["2", "2", "1", ["1", "2", "3"]]
+
+    ids = [str(i) for i in range(1, 37)]
+    commands = [f"echo +{i} >> batch; {bash_gate('release')}; echo -{i} >> batch; printf {i}" for i in ids]
+    batch = blood_script("batch", f'''
+let calls = {json.dumps(commands)}.map(cmd => tools.bash({{command:cmd}}))
+return (await Promise.all(calls)).map(r=>r.output)''')
+    t.respond(result(batch))
+    assert sorted(script_marks(t, "batch", 4)) == ["+1", "+2", "+3", "+4"]
+    t.chat_frame("CodeMode · 4 tools", "Esc stop")
+    (project / "release").write_text("go")
+    assert json.loads(script_reply(t, batch)) == ids
+    t.respond(result(message("Scheduling checked")))
+    t.chat_frame("Scheduling checked", "Ask bd to work")
+    t.close()
+    assert (project / "trace").read_text().splitlines() == trace + ["finish(1)"]
+    events = (project / "batch").read_text().splitlines()
+    assert sorted(events) == sorted(sign + i for i in ids for sign in "+-"), events
+    active = set()
+    for event in events:
+        if event.startswith("+"):
+            active.add(event[1:])
+            assert len(active) <= 4, events
+        else:
+            active.remove(event[1:])
+    assert not active
+    assert [e["result"] for e in check_debug_log(log) if e["event"] == "tool.finish"] == ["ok", "ok"]
+    print("bd CodeMode:", *trace, "before release(1); loser awaited, ordered all, 36 actions once, peak 4")
+
+
+def script_failure_round(t):
+    project = t.root / "project"
+    log, _ = script_login(t, "Check failed actions in flight", auto=True)
+    commands = [f"echo {i} >> started; {bash_gate('release')}; printf x >> kept" for i in range(1, 4)]
+    commands.extend([f"echo 4 >> started; {bash_gate('fail')}; exit 7", "touch denied"])
+    item = blood_script("latch", f'''
+let skip = await tools.bash({{command:"touch declined",reason:"Skip",risk:"low",approved:false}}).catch(e=>"declined")
+let calls = {json.dumps(commands)}.map(cmd=>tools.bash({{command:cmd,reason:"Check",risk:"low",approved:true}}))
+let rows = await Promise.allSettled(calls)
+let later = await tools.write({{path:"late",content:"no"}}).catch(e=>"blocked")
+return [skip,rows.map(r=>r.status),rows[3].value.exit_code,later,await tools.read({{path:"kept"}})]''')
+    t.respond(result(item))
+    assert sorted(script_marks(t, "started", 4)) == ["1", "2", "3", "4"]
+    t.chat_frame("CodeMode · 4 tools", "Esc stop")
+    (project / "fail").write_text("go")
+    t.chat_frame("! Tool · Bash", "CodeMode · 3 tools", "Esc stop")
+    (project / "release").write_text("go")
+    body = script_reply(t, item, failed=True)
+    value, error = body.split("\nScript error:\n")
+    assert json.loads(value) == ["declined", ["fulfilled"] * 4 + ["rejected"], 7, "blocked", "xxx"], body
+    assert "an action failed" in error, error
+    outcomes = ["bash: skipped", *["bash: ok"] * 3, "bash: failed", "bash: skipped", "write: skipped", "read: ok"]
+    for i, status in enumerate(outcomes, 1):
+        assert error.count(f"{i}. {status}") == 1, error
+    t.respond(result(message("Failure latch checked")))
+    t.chat_frame("Failure latch checked", "Ask bd to work")
+    t.close()
+    assert (project / "kept").read_text() == "xxx"
+    assert not any((project / name).exists() for name in ("declined", "denied", "late"))
+    assert [e["result"] for e in check_debug_log(log) if e["event"] == "tool.finish"] == ["error"]
+    print("bd CodeMode: Auto refusal, overlapping exit 7, three in-flight results, queued and caught actions blocked")
+
+
+def script_cancel_round(t):
+    project = t.root / "project"
+    log, _ = script_login(t, "Interrupt pending commands")
+
+    def locked(name):
+        with (project / name).open() as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+
+    wait = blood_script("pending", '''
+await tools.bash({command:"printf x >> saved"})
+let a = tools.bash({command:"exec 3>>normal; flock -n 3 || exit 1; echo normal >> started; exec sleep 30"})
+let b = tools.bash({command:"(trap '' TERM; exec 3>>child; flock -n 3 || exit 1; echo child >> started; exec sleep 30) & wait"})
+await Promise.all([a,b])
+return await tools.write({path:"late",content:"no"})''')
+    t.respond(result(wait, call("write", "later", path="later", content="no")))
+    assert sorted(script_marks(t, "started", 2)) == ["child", "normal"]
+    t.chat_frame("CodeMode · 2 tools", "Esc stop")
+    assert locked("normal") and locked("child")
+    t.send(ESC)
+    stopped = "Stopped. Already completed actions are not undone."
+    frame = t.chat_frame(stopped, "! Interrupted Tool · CodeMode", "Ask bd to work")
+    assert frame.count("! Interrupted Tool · Bash") == 2, frame
+    assert not locked("normal") and not locked("child") and not (t.root / "request").exists()
+
+    t.send("Interrupt computation\r")
+    codemode_request(t, False, "blood-script")
+    t.respond(result(blood_script("spin", '''
+fn spin() { Promise.resolve().then(spin); return 0 }
+spin()
+return await Promise.race([])''')))
+    t.chat_frame("Running CodeMode", "Esc stop")
+    t.send("compute probe")
+    t.chat_frame("Running CodeMode", "❯ compute probe", "Esc stop")
+    t.send(CLEAR + ESC)
+    t.chat_frame(stopped, "! Interrupted Tool · CodeMode", "Ask bd to work")
+    assert not (t.root / "request").exists()
+
+    t.send("Check recovery\r")
+    codemode_request(t, False, "blood-script")
+    lost = agent_call(t, "codemode", "lost", language="blood-script", code="return await Promise.race([])")
+    assert "never_resolving_promise" in script_output(lost, failed=True), lost
+    fresh = agent_call(t, "codemode", "fresh", language="blood-script", code='return await tools.read({path:"saved"})')
+    assert script_output(fresh) == "x", fresh
+    t.respond(result(message("Recovery checked")))
+    t.chat_frame("Recovery checked", "Ask bd to work")
+    t.close()
+    assert sorted((project / "started").read_text().splitlines()) == ["child", "normal"]
+    assert (project / "saved").read_text() == "x" and not any((project / name).exists() for name in ("late", "later"))
+    journal, = (log.parent / "sessions").glob("*.jsonl")
+    rows = [json.loads(line) for line in journal.read_text().splitlines()]
+    outputs = [r for r in rows if r["type"] == "output"]
+    assert [r["call_id"] for r in outputs] == ["pending", "later", "spin", "lost", "fresh"]
+    assert [r["output"] for r in outputs[:3]] == ["Interrupted. Side effects may have occurred. Do not retry."] * 3
+    assert [r["status"] for r in outputs if r["call_id"] != "later"] == ["interrupted", "interrupted", "error", "ok"]
+    print("bd CodeMode: Esc stopped two pending commands, TERM-resistant child and compute; dead wait failed, fresh read passed")
+
+
+def script_options_round(t):
+    project = t.root / "project"
+    full = "L" * 40_001
+    (project / "large.txt").write_text(full)
+    log, _ = script_login(t, "Check script budgets and deadlines")
+    previews = [(0, "\n", 12, "…3 tokens truncated…"), (1, "\r\n", 8, "📎…2 tokens truncated…βZ")]
+    for budget, eol, omitted, preview in previews:
+        code = eol.join([f'  // @options: {{"max_output_tokens": {budget}}}',
+                         f'await tools.bash({{command:"printf {budget} >> budget-runs"}})',
+                         'return "📎withheldβZ"'])
+        body = script_exchange(t, f"budget-{budget}", code)
+        reference, = re.findall(SPILL_REFERENCE, body)
+        assert body == ("Warning: truncated output (original token count: 3)\nTotal output lines: 1\n"
+                        f"Omitted UTF-16 units: {omitted}\n\n{preview}\n\n[Full output: {reference} (read with offset/limit)]")
+        saved = script_exchange(t, f"spill-{budget}", f'return await tools.read({{path:"{reference}"}})')
+        assert saved == "📎withheldβZ"
+    assert (project / "budget-runs").read_text() == "01"
+    maximum = script_exchange(t, "maximum", '''// @options: {"max_output_tokens": 9007199254740991, "timeout_ms": 2147483647}
+return await tools.read({path:"large.txt"})''')
+    assert maximum == full
+
+    timed = script_exchange(t, "deadline", f'''// @options: {{"timeout_ms": 1000}}
+text("before waiting")
+await tools.bash({{command:"printf x >> started; {bash_gate('release')}"}})
+return await tools.write({{path:"late",content:"unexpected"}})''', failed=True)
+    assert timed.startswith("before waiting\nScript error:\n") and "timed out" in timed and timed.count("1. bash: ") == 1
+    fresh = script_exchange(t, "fresh", 'return "// @options: " + (await tools.read({path:"started"}))')
+    assert fresh == "// @options: x" and not (project / "late").exists()
+    t.respond(result(message("Options checked")))
+    t.chat_frame("Options checked", "Ask bd to work")
+    t.close()
+    entries = check_debug_log(log)
+    assert [(e["result"], e["truncated"]) for e in entries if e["event"] == "tool.finish"] == [
+        ("ok", True), ("ok", False), ("ok", True), ("ok", False), ("ok", False), ("error", False), ("ok", False)]
+    debug = log.read_text()
+    assert not any(s in debug for s in ("withheld", "budget-runs", "bd-spill://", full[:64], "before waiting"))
+    print("bd CodeMode: zero and one token previews, full spills, maximum options, partial output on timeout and fresh run passed")
+
+
+def script_diagnostics_round(t):
+    project = t.root / "project"
+    log, _ = script_login(t, "Check script errors before and after a call")
+    write = 'await tools.write({path:"preflight",content:"β"})\r\n'
+    directive = '// @options: {"timeout_ms": 60000}\r\n'
+    prefix = directive + write
+    example = '// @options: {"max_output_tokens":'
+    cases = [
+        ("invalid", '// @options: {"timeout_ms":0}\n' + write, b"0", "invalid_options", example),
+        ("unknown", '// @options: {"timeout":1}\n' + write, b'"timeout"', "invalid_options", example),
+        ("misplaced", write + directive + "return 1", b"//", "invalid_options", example),
+        ("pop", prefix + "return [1].pop()", b"pop", "unknown_method", "items.slice(-1)[0]"),
+        ("loop", prefix + "for (let t of tools) { text(t) }", b"(let", "syntax", "for t in tools { ... }"),
+        ("callback", prefix + "return [].map(items => items.pop())", b"pop", "unknown_method", "items.slice(-1)[0]"),
+    ]
+    for uid, code, token, reason, correction in cases:
+        body = script_exchange(t, uid, code, failed=True)
+        offset = code.encode().index(token)
+        assert re.search(rf"\b{reason} at byte {offset}\b", body) and correction in body, uid
+        assert body.endswith("No tool calls were made.") and not (project / "preflight").exists(), uid
+
+    read = 'read({path:"absent-marker"})'
+    failed = script_exchange(t, "uncaught", f'''await tools.bash({{command:"printf x >> prior"}})
+text("before read")
+return await tools.{read}''', failed=True)
+    assert failed.startswith("before read\nScript error:\n") and failed.endswith("1. bash: ok, 2. read: failed")
+    assert (project / "prior").read_text() == "x" and "absent-marker" not in failed
+    caught = script_exchange(t, "caught", f"return await tools.{read}.catch(e=>e)")
+    assert caught == "tool_error: tools.read failed: file or parent directory not found; check the path" and caught in failed
+    assert script_exchange(t, "legacy", f"return await Tools.{read}.catch(e=>e)") == "tool_error"
+    t.respond(result(message("Diagnostics checked")))
+    t.chat_frame("Diagnostics checked", "Ask bd to work")
+    t.close()
+    results = [e["result"] for e in check_debug_log(log) if e["event"] == "tool.finish"]
+    assert results == ["error"] * (len(cases) + 1) + ["ok", "ok"]
+    debug = log.read_text()
+    assert not any(s in debug for s in ("preflight", "absent-marker", "before read", "printf x", caught))
+    print("bd CodeMode: invalid options and UTF-8 preflight offsets with no writes, safe read diagnostics and legacy catch passed")
 
 
 def wat_requests(t, *requests):
@@ -4133,8 +4597,9 @@ def mcp_guest(t, mode):
                      ("call_tool", {"name": MCP_SEARCH, "arguments": {"query": "guest"}}),
                      ("call_tool", {"name": MCP_INDEX, "arguments": MCP_FILTERS}))
     lookup = blood_script("lookup", MCP_SCRIPT) if mode == "bundled" else blood("lookup", MCP_GUEST)
-    tools, outputs = mcp_exchange(t, lookup, timeout=60)
-    assert outputs == ["verified"] and MCP_PAGE not in tools and MCP_SEARCH not in tools, outputs
+    tools, (output,) = mcp_exchange(t, lookup, timeout=60)
+    verified = script_output(output) if mode == "bundled" else output
+    assert verified == "verified" and MCP_PAGE not in tools and MCP_SEARCH not in tools, output
     assert mcp_calls(t) == [("docs", "search", {"query": "guest"}), ("docs", "get_index", MCP_FILTERS)]
     if wat:
         replies = [json.loads(line) for line in (t.root / "wat-replies").read_text().splitlines()]
@@ -4636,16 +5101,429 @@ let tool = await Tools.describe_tool({name:hits[0].name})
 if tool.inputSchema.properties.id.type != "string" { return "bad schema" }
 let reply = await Tools.call_tool({name:tool.name,arguments:{id:"ok"}})
 return reply.structuredContent.text'''
-    _, outputs = mcp_exchange(t, blood_script("valid", code))
-    assert outputs == ["draft lookup: ok"], outputs
+    _, (output,) = mcp_exchange(t, blood_script("valid", code))
+    assert script_output(output) == "draft lookup: ok", output
     for i, args in enumerate(['{}', '{id:1}', '{id:"ok",extra:true}']):
         invalid = 'return await Tools.call_tool({name:"mcp__draft__lookup",arguments:' + args + '})'
-        _, outputs = mcp_exchange(t, blood_script(f"invalid-{i}", invalid))
-        assert "an action failed" in outputs[0], outputs
+        _, (output,) = mcp_exchange(t, blood_script(f"invalid-{i}", invalid))
+        assert "an action failed" in script_output(output, failed=True), output
     assert mcp_calls(t) == [("draft", "lookup", {"id": "ok"})]
     t.respond(result(message("Draft check done")))
     t.chat_frame("Draft check done")
     t.close()
+
+
+def mcp_firecrawl_limits(t):
+    sizes = (0, 1, 15, 16, 64, 65, 1024)
+    servers = {f"edge{n}": mcp_fixture(f"firecrawl-{n}") for n in (*sizes, 1025)}
+    write_mcp_settings(t, servers)
+    t.start()
+    t.expect("/login to sign in")
+    t.send("/mcp\r")
+    for n in sizes:
+        t.expect(f"edge{n}  ·  connected  ·  user  ·  {n} tool", timeout=15)
+    t.expect("edge1025  ·  failed", timeout=15)
+    t.send(ESC)
+    t.chat_frame("/login to sign in")
+    t.close()
+    listed = {r["server"] for r in mcp_events(t) if r["event"] == "tools/list"}
+    assert listed == {f"firecrawl-{n}" for n in (*sizes, 1025)} and not mcp_calls(t)
+
+
+def mcp_script_results(t):
+    write_mcp_settings(t, {"docs": mcp_fixture("docs"), "large": mcp_fixture("firecrawl-oversized")})
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.send("Check structured failures and large values\r")
+    mcp_request(t)
+    code = '''
+let x = await tools.docs.get_index({case:"error"})
+text(x.isError)
+text(x.structuredContent.text)
+return await tools.write({path:"denied",content:"x"})'''
+    _, (failed,) = mcp_exchange(t, blood_script("refused", code))
+    body = script_output(failed, failed=True)
+    for part in ["true", "Fixture refused", "get_index: failed", "write: skipped"]:
+        assert part in body, body
+    _, (answer,) = mcp_exchange(t, blood_script("large", '''
+let r = await tools.large.firecrawl_scrape({url:"test"})
+return [r.content[0].text.length,r.structuredContent.text.length]'''))
+    assert script_output(answer) == "[1048576,1048576]", answer[:200]
+    assert mcp_calls(t) == [("docs", "get_index", {"case": "error"}),
+                            ("firecrawl-oversized", "firecrawl_scrape", {"url": "test"})]
+    t.respond(result(message("Script results checked")))
+    t.chat_frame("Script results checked")
+    t.close()
+
+
+def mcp_schedule_round(t):
+    servers = {name: mcp_fixture(name) for name in ("docs", "archive")}
+    servers["slow"] = mcp_fixture("firecrawl-delayed")
+    write_mcp_settings(t, servers)
+    log, request = script_login(t, "Interrupt a connecting namespace")
+    assert "mcp__slow" in check_agent_prompt(request)
+    t.respond(result(blood_script("connecting", '''
+await tools.bash({command:"printf x >> waiting"})
+await api("slow")
+return await tools.slow.firecrawl_scrape({url:"late"})''')))
+    t.chat_frame("✓ Tool · Bash", "Running CodeMode", "Esc stop")
+    assert any(r["server"] == "firecrawl-delayed" and r["event"] == "tools/list" for r in mcp_events(t))
+    t.send(ESC)
+    t.chat_frame("! Interrupted Tool · CodeMode", "Stopped. Already completed actions are not undone.", "Ask bd to work")
+    assert not mcp_calls(t) and not (t.root / "request").exists()
+    (t.root / "mcp.release").touch()
+    t.send("Check independent servers\r")
+    codemode_request(t, False, "blood-script")
+    item = blood_script("servers", '''
+let a = tools.docs.search({query:"schedule-gate"})
+let b = tools.archive.search({query:"schedule-gate"})
+let winner = await Promise.race([a,b])
+let c = tools.archive.search({query:winner.structuredContent.server})
+let d = tools.docs.search({query:"queued"})
+return (await Promise.all([a,b,c,d])).map(r=>r.structuredContent.text)''')
+    t.respond(result(item))
+    gates = [(name, "search", {"query": "schedule-gate"}) for name in ("archive", "docs")]
+    assert sorted(script_barrier(t, lambda: mcp_calls(t), 2)) == gates
+    (t.root / "mcp.archive.release").touch()
+    calls = script_barrier(t, lambda: mcp_calls(t), 3)
+    assert calls[2:] == [("archive", "search", {"query": "archive"})], calls
+    (t.root / "mcp.docs.release").touch()
+    assert json.loads(script_reply(t, item)) == ["docs search: schedule-gate", "archive search: schedule-gate",
+                                                 "archive search: archive", "docs search: queued"]
+    t.respond(result(message("Servers checked")))
+    t.chat_frame("Servers checked", "Ask bd to work")
+    t.close()
+    assert mcp_calls(t) == calls + [("docs", "search", {"query": "queued"})]
+    assert not any(r["event"] == "pipelined" for r in mcp_events(t))
+    assert (t.root / "project/waiting").read_text() == "x"
+    assert [e["result"] for e in check_debug_log(log) if e["event"] == "tool.finish"] == ["cancelled", "ok"]
+    print("bd CodeMode: connecting lookup cancelled, independent MCP calls overlapped, same-server calls serialized")
+
+
+def mcp_firecrawl_pending(t):
+    servers = {"slow": mcp_fixture("firecrawl-delayed"), "other": mcp_fixture("firecrawl-duplicate")}
+    write_mcp_settings(t, servers)
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.send("Check connecting catalogs\r")
+    request, tools = mcp_request(t)
+    assert list(tools) == MAIN_TOOLS
+    prompt = check_agent_prompt(request)
+    assert "connecting:" in prompt and "mcp__slow" in prompt, prompt
+    _, (preview,) = mcp_exchange(t, blood_script("broad", 'return await api({query:"nonesuch"})'))
+    preview = script_output(preview)
+    assert "connecting" in preview and "mcp__slow" in preview and not mcp_calls(t), preview
+    named = blood_script("delayed", 'return await api("slow")')
+    t.respond(result(named))
+    t.expect("Running CodeMode")
+    (t.root / "mcp.release").touch()
+    ready, offered = mcp_request(t)
+    assert offered == tools
+    assert "mcp__slow__firecrawl_scrape" in script_output(ready["input"][-1]["output"])
+    _, (ambiguous,) = mcp_exchange(t, blood_script("ambiguous", 'return await tools.firecrawl_scrape({url:"x"})'))
+    assert "Error:" in script_output(ambiguous, failed=True), ambiguous
+    assert not mcp_calls(t)
+    _, (explicit,) = mcp_exchange(t, blood_script("explicit", '''
+let r = await tools.SLOW.firecrawl_scrape({url:"x"})
+return r.structuredContent.server'''))
+    assert script_output(explicit) == "firecrawl-delayed", explicit
+    assert mcp_calls(t) == [("firecrawl-delayed", "firecrawl_scrape", {"url": "x"})]
+    t.respond(result(message("Connecting catalogs checked")))
+    t.chat_frame("Connecting catalogs checked")
+    t.close()
+
+
+def mcp_firecrawl(t):
+    server = mcp_fixture("firecrawl")
+    server.update(exposure="codemode", toolExposure={"firecrawl_hidden": "hidden"})
+    write_mcp_settings(t, {"firecrawl": server})
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    t.send("/mcp\r")
+    t.expect("41 tools · 1 unsupported", timeout=15)
+    t.send(ENTER)
+    t.expect("Skipped · dialect: 1")
+    t.send(ESC + ESC)
+    t.chat_frame("Ask bd to work")
+    t.send("Inspect the offline catalog\r")
+    request, initial = mcp_request(t)
+    assert list(initial) == MAIN_TOOLS, initial.keys()
+    codemode_schema(initial["codemode"], "blood-script")
+    prompt = check_agent_prompt(request)
+    assert "firecrawl" in prompt and "firecrawl_task_" not in prompt and "quartzneedle" not in prompt
+    excluded = ("firecrawl_hidden", "firecrawl_unsupported")
+    assert not any(name in str(request) for name in excluded)
+    prefix = "mcp__firecrawl__"
+    scrape = prefix + "firecrawl_scrape"
+    expected = [scrape] + [f"{prefix}firecrawl_task_{i:04d}" for i in range(1, 41)]
+    actions = []
+    scripts = []
+
+    def run_script(uid, code):
+        tools, (output,) = mcp_exchange(t, blood_script(uid, code), timeout=60)
+        assert tools == initial, (uid, tools.keys())
+        assert mcp_calls(t) == actions, (uid, mcp_calls(t))
+        assert not any(name in output for name in excluded), (uid, output)
+        scripts.append(uid)
+        return script_output(output)
+
+    index = run_script("index", 'return await api("firecrawl")')
+    guidance, _, names = index.rstrip().rpartition("\n")
+    assert "tools." + prefix in guidance and "api(" in guidance, index
+    expanded = [prefix + name.strip() for name in names.split(",")]
+    assert sorted(expanded) == expected, expanded
+    listed = run_script("list", '''
+return (await Tools.list_tools({namespace:"mcp__firecrawl"})).tools.map(t=>t.name).join(" ")''')
+    assert listed.split() == expected, listed
+    first = run_script("first", 'return (await Tools.list_tools({namespace:"mcp__firecrawl"})).tools[0].name')
+    assert first == scrape, first
+    found = run_script("search", 'return (await Tools.search_tools({query:"scrape"})).tools.map(t=>t.name).join(" ")')
+    assert found == scrape, found
+    projected = run_script("project", '''// @options: {"max_output_tokens": 2000, "timeout_ms": 60000}
+let hits = await searchTools("scrape", {namespace:"firecrawl"})
+return JSON.stringify(hits.slice(0, 3).map(t => "tool: " + t.name))''')
+    assert projected == json.dumps(["tool: " + scrape]), projected
+    description = run_script("long-keyword", '''
+let rows = (await Tools.list_tools({namespace:"mcp__firecrawl"})).tools
+let hits = (await Tools.search_tools({query:"quartzneedle"})).tools
+if hits.length != 1 || hits[0].name != rows[0].name { return "bad search" }
+let info = await Tools.describe_tool({name:hits[0].name})
+if info.inputSchema.properties.url.type != "string" { return "bad schema" }
+if info.description != hits[0].description || info.description != rows[0].description { return "short description" }
+return info.description''')
+    assert description.encode().find(b"quartzneedle") > 1024, description
+    assert '"café"' in description and "β\\archive" in description, description
+    ready = run_script("ready", 'return ALL_TOOLS.map(t=>t.name).join(" ")')
+    assert sorted(ready.split()) == sorted(["read", "write", "edit", "bash", *expected]), ready
+    space = run_script("namespace", 'return (await describeNamespace("firecrawl")).tools.join(" ")')
+    assert sorted(space.split()) == expected, space
+    hits = run_script("ranked", '''
+let hits = await searchTools("quartzneedle", {namespace:"firecrawl", limit:2})
+if hits.length != 1 || !hits[0].description.contains("url") { return "bad declaration" }
+return hits[0].name''')
+    assert hits == scrape, hits
+    for uid, code in [("describe", 'return await describeTool("mcp__firecrawl__firecrawl_scrape")'),
+                      ("exact", 'return await api("Firecrawl.firecrawl_scrape")')]:
+        declaration = run_script(uid, code)
+        assert all(part in declaration for part in (scrape, "quartzneedle", "url")), declaration
+    actions.append(("firecrawl", "firecrawl_scrape", {"url": "https://fixture.invalid/page"}))
+    reply = run_script("invoke", '''
+let reply = await tools.mcp__firecrawl__firecrawl_scrape({url:"https://fixture.invalid/page"})
+return reply.structuredContent.text''')
+    assert reply == "firecrawl_scrape: https://fixture.invalid/page", reply
+    t.respond(result(message("Catalog checked")))
+    t.chat_frame("Catalog checked")
+    t.close()
+    journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
+    rows = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert [(r["name"], r["call_id"]) for r in rows if r["type"] == "call"] == [("codemode", uid) for uid in scripts]
+    outputs = [r for r in rows if r["type"] == "output"]
+    assert [r["call_id"] for r in outputs] == scripts and all(r["status"] == "ok" and not r.get("loaded") for r in outputs)
+    lists = sum(row["event"] == "tools/list" for row in mcp_events(t))
+    assert lists >= 1 and mcp_calls(t) == actions
+    print(f"bd CodeMode: 41/41 names, {len(scripts)} scripts, {lists} tools/list, {len(actions)} tools/call, no promotions")
+
+
+def script_state_round(t):
+    servers = {name: dict(mcp_fixture(name), exposure="codemode") for name in ("firecrawl", "docs", "archive")}
+    servers["firecrawl"]["toolExposure"] = {"firecrawl_hidden": "hidden"}
+    write_mcp_settings(t, servers)
+    project = t.root / "project"
+    padding = "p" * 20_000
+    (project / "padding").write_text(padding)
+    halves = [os.urandom(12).hex() for _ in range(2)]
+    marker = "".join(halves)
+    for path, part in zip(("left.txt", "right.txt"), halves, strict=True):
+        (project / path).write_text(part)
+    log, initial = script_login(t, "Inspect and save the next page", auto=True)
+    termios.tcsetwinsize(t.slave, (70, 150))
+    calls = []
+
+    def checked_history(body):
+        assert body["tools"] == initial["tools"]
+        payload = json.dumps(body)
+        assert not any(part in payload for part in halves)
+        return body["input"]
+
+    history = checked_history(initial)
+
+    def request():
+        return checked_history(mcp_request(t)[0])
+
+    def submit(uid, code, status="ok"):
+        item = blood_script(uid, code)
+        calls.append((uid, status))
+        t.respond(result(item))
+        return item
+
+    def receive(item):
+        nonlocal history
+        following = request()
+        output = following[-1]["output"]
+        assert following[1:] == history[1:] + tool_items([item], [output]), item["call_id"]
+        history = following
+        return output
+
+    def run_script(uid, code, status="ok"):
+        return script_output(receive(submit(uid, code, status)), failed=status != "ok")
+
+    def finish(reply):
+        t.respond(result(message(reply)))
+        t.chat_frame(reply, "Ask bd to work")
+        t.close()
+
+    def restart(option, prompt):
+        nonlocal history
+        t.start("/mock/project", option, source.stem, "-p", prompt, private=True)
+        replay = request()
+        assert replay[1:len(history)] == history[1:]
+        history = replay
+
+    prefix = "mcp__firecrawl__"
+    scrape = prefix + "firecrawl_scrape"
+    index = run_script("catalog", 'return await api("firecrawl")')
+    guidance, _, names = index.rstrip().rpartition("\n")
+    assert "tools." + prefix in guidance
+    assert sorted(prefix + name.strip() for name in names.split(",")) == [
+        scrape, *(f"{prefix}firecrawl_task_{i:04d}" for i in range(1, 41))]
+    schema = run_script("schema", '''
+await api("docs")
+await api("archive")
+let hits = await searchTools("scrape", {namespace:"firecrawl"})
+let tool = await Tools.describe_tool({name:hits[0].name})
+return [tool.name,tool.inputSchema]''')
+    strings = {"type": "array", "items": {"type": "string"}}
+    assert json.loads(schema) == [scrape, {"type": "object", "required": ["url"], "additionalProperties": False,
+        "properties": {"url": {"type": "string", "description": "A dummy address in the offline archive. No network request is made."},
+                       "preferred_language": {"type": "string"}, "include_page_metadata": {"type": "boolean"},
+                       "follow_archive_links": {"type": "boolean"}, "wait_for_selector": {"type": "string"},
+                       "extract_selected_sections": strings, "exclude_matching_elements": strings}}]
+    assert not mcp_calls(t)
+    reads = submit("pages", '''// @options: {"max_output_tokens": 16}
+let replies = await Promise.all([tools.docs.search({query:"schedule-gate"}),tools.archive.search({query:"schedule-gate"})])
+let pad = await tools.read({path:"padding"})
+return pad + "https://fixture.invalid/" + replies.map(r=>r.structuredContent.server).join("-") + pad''')
+    gates = [(name, "search", {"query": "schedule-gate"}) for name in ("archive", "docs")]
+    assert sorted(script_barrier(t, lambda: mcp_calls(t), 2)) == gates
+    for server, _, _ in gates:
+        (t.root / f"mcp.{server}.release").touch()
+    preview = script_output(receive(reads))
+    reference, = re.findall(SPILL_REFERENCE, preview)
+    url = "https://fixture.invalid/docs-archive"
+    assert "Warning: truncated output" in preview and url not in preview
+    spill, = [p for p in (log.parent / "spills").rglob("*") if p.is_file()]
+    assert spill.stat().st_mode & 0o7777 == 0o600 and spill.read_text() == padding + url + padding
+    saved = run_script("save", f'''
+let body = await tools.read({{path:"{reference}"}})
+let parts = await Promise.all([tools.read({{path:"left.txt"}}),tools.read({{path:"right.txt"}})])
+store("cursor",{{url:body.slice(20000,-20000),tag:parts.join("")}})
+return [body.length,load("cursor").url]''')
+    assert json.loads(saved) == [40_000 + len(url), url]
+    t.send(b"\x0f")
+    frame = t.chat_frame("▎ ✓ Tool · Read", "left.txt", "right.txt", "padding", reference)
+    paths = re.findall(r"▎ ✓ Tool · Read[^\r\n]*\r\n▎   ([^\r\n]+?)[│┃]?\r\n", frame)
+    assert sorted(paths) == sorted(["padding", reference, "left.txt", "right.txt"]), paths
+    image = "data:image/png;base64," + PNG_PIXELS[0]
+    label, picture = receive(submit("mixed", f'''
+let cursor = load("cursor")
+store("proof",{{tag:cursor.tag,spill:"{reference}"}})
+text(cursor.url)
+image("{image}")'''))
+    assert label["type"] == "input_text" and script_output(label["text"]).startswith(url + "\n[Image saved to bd-spill://")
+    assert picture == {"type": "input_image", "image_url": image, "detail": "auto"}
+    finish("Cursor saved")
+    assert not spill.exists()
+    for path in ("padding", "left.txt", "right.txt"):
+        (project / path).unlink()
+    sessions = log.parent / "sessions"
+    source, = sessions.glob("*.jsonl")
+    restart("-r", "Use the saved cursor")
+    resumed = run_script("resume", '''
+let cursor = load("cursor")
+let proof = load("proof")
+let expired = await Tools.read({path:proof.spill}).catch(e=>e)
+let result = await tools.firecrawl.firecrawl_scrape({url:cursor.url})
+return [cursor.tag == proof.tag,expired,result.structuredContent.text]''')
+    assert json.loads(resumed) == [True, "tool_error", "firecrawl_scrape: " + url]
+    hidden = run_script("hidden", 'return await tools.firecrawl.firecrawl_hidden({url:load("cursor").url})', "error")
+    assert "denied" in hidden and hidden.endswith("No tool calls were made.")
+    skip = run_script("skip", '''
+store("cursor","skipped")
+await tools.bash({command:"echo skip >> actions",approved:false,reason:"Decline",risk:"low"})''', "skipped")
+    assert "skipped by model" in skip and skip.endswith("1. bash: skipped")
+    failed = run_script("fail", '''
+store("cursor","failed")
+let result = await tools.bash({command:"echo fail >> actions; exit 7",approved:true,reason:"Fail",risk:"low"})
+await tools.write({path:"blocked",content:"no"}).catch(e=>"blocked")
+return result.exit_code''', "error")
+    assert failed.startswith("7\nScript error:\n") and failed.endswith("1. bash: failed, 2. write: skipped")
+    timed = run_script("timeout", f'''// @options: {{"timeout_ms": 1000}}
+store("cursor","timed out")
+await tools.bash({{command:"echo timeout >> actions; {bash_gate('release')}",approved:true,reason:"Wait",risk:"low"}})''', "error")
+    assert "timed out" in timed and timed.count("1. bash: ") == 1
+    submit("cancel", f'''
+store("cursor","cancelled")
+await tools.bash({{command:"echo cancel >> actions; {bash_gate('release')}",approved:true,reason:"Wait",risk:"low"}})''', "interrupted")
+    actions = ["fail", "timeout", "cancel"]
+    assert script_marks(t, "actions", 3) == actions
+    t.chat_frame("CodeMode · Bash", "Esc stop")
+    t.send(ESC)
+    t.chat_frame("Stopped. Already completed actions are not undone.", "! Interrupted Tool · CodeMode", "Ask bd to work")
+    assert not (t.root / "request").exists()
+    t.send("Check the original cursor\r")
+    history = request()
+    check = 'let cursor = load("cursor"); return [cursor.url,cursor.tag == load("proof").tag,cursor.tag.length]'
+    assert json.loads(run_script("live", check)) == [url, True, len(marker)]
+    finish("Original cursor retained")
+    restart("-r", "Check after restart")
+    assert json.loads(run_script("fresh", check)) == [url, True, len(marker)]
+    finish("Original cursor recovered")
+
+    def delta(key, value):
+        return {"version": 1, "changes": [{"key": key, "value": json.dumps(value, separators=(",", ":"))}]}
+
+    deltas = {"save": delta("cursor", {"url": url, "tag": marker}), "mixed": delta("proof", {"tag": marker, "spill": reference})}
+
+    def check_journal(path):
+        assert path.stat().st_mode & 0o7777 == 0o600
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        assert [(r["name"], r["call_id"]) for r in rows if r["type"] == "call"] == [("codemode", uid) for uid, _ in calls]
+        outputs = [r for r in rows if r["type"] in ("output", "block_output")]
+        assert [(r["call_id"], r["status"]) for r in outputs] == calls
+        assert [r["call_id"] for r in outputs if "state" in r] == list(deltas)
+        assert all("state" not in r for r in rows if r["type"] not in ("output", "block_output"))
+        for row in outputs:
+            if "state" in row:
+                assert row.pop("state") == deltas[row["call_id"]]
+            assert not row.get("loaded") and row["truncated"] == (row["call_id"] == "pages")
+        assert marker not in json.dumps(rows)
+        mixed, = [r for r in outputs if r["type"] == "block_output"]
+        assert mixed == {"type": "block_output", "version": 1, "call_id": "mixed", "status": "ok", "truncated": False,
+                         "output": label["text"], "blocks": [{"type": "text", "text": label["text"]}, {"type": "image", "image": image}]}
+
+    check_journal(source)
+    original = source.read_bytes()
+    restart("--fork", "Start with the original cursor")
+    assert json.loads(run_script("inherited", check)) == [url, True, len(marker)]
+    assert run_script("delete", 'store("cursor",undefined); return load("cursor") == undefined') == "true"
+    assert run_script("deleted", 'return load("cursor") == undefined') == "true"
+    finish("Removed cursor on fork")
+    child, = set(sessions.glob("*.jsonl")) - {source}
+    deltas["delete"] = {"version": 1, "changes": [{"key": "cursor"}]}
+    check_journal(child)
+    assert source.read_bytes() == original
+    assert (project / "actions").read_text().splitlines() == actions and not (project / "blocked").exists()
+    assert sorted(mcp_calls(t)) == gates + [("firecrawl", "firecrawl_scrape", {"url": url})]
+    lists = sum(r["event"] == "tools/list" for r in mcp_events(t))
+    entries = check_debug_log(log)
+    assert [r["tool"] for r in entries if r["event"] == "tool.start"] == ["codemode"] * len(calls)
+    results = [(r["tool"], r["result"]) for r in entries if r["event"] == "tool.finish"]
+    assert results == [("codemode", "cancelled" if status == "interrupted" else status) for _, status in calls]
+    assert marker not in log.read_text() and marker.encode() not in t.transcript
+    print(f"bd CodeMode: 41 names and schema, {lists} tools/list, 3 tools/call, {len(calls)} scripts, spill, private plain and mixed state, rollback, resume and fork passed")
 
 
 def mcp_malformed_content(t):
@@ -4780,8 +5658,8 @@ def mcp_round(t, mode="bundled"):
             hidden = blood_script("hidden-guest", '''
 await Tools.call_tool({name:"mcp__docs__delete_page", arguments:{page:"intro"}})
 return "unexpected"''')
-            _, outputs = mcp_exchange(t, hidden)
-            assert outputs[0].startswith("Error:") and mcp_calls(t) == expected, outputs
+            _, (output,) = mcp_exchange(t, hidden)
+            assert "Error:" in script_output(output, failed=True) and mcp_calls(t) == expected, output
         mcp_failures(t, wat, expected)
         t.respond(result(message("MCP checks complete")))
         t.chat_frame("MCP checks complete")
@@ -4818,7 +5696,8 @@ return "unexpected"''')
     assert calls == [row["call_id"] for row in outputs] and len(set(calls)) == len(calls)
     by_id = {row["call_id"]: row for row in outputs}
     assert by_id["load"]["loaded"] and by_id["too-early"]["status"] == "error"
-    assert by_id["lookup"]["output"] == "verified" and not by_id["lookup"].get("loaded")
+    lookup = by_id["lookup"]["output"]
+    assert (script_output(lookup) if bundled else lookup) == "verified" and not by_id["lookup"].get("loaded")
     assert calls[:5] == ["lookup", "direct", "load", "too-early", "page"]
     if mode != "Blood":
         assert by_id["error"]["status"] == "error" and by_id["wait"]["status"] == "interrupted"
@@ -5002,7 +5881,8 @@ return "no"'''
         call_row, output = after[-2:]
         item, = call_row["tool_calls"]
         assert item["id"] == uid and item["function"]["name"] == "codemode"
-        assert output == {"role": "tool", "tool_call_id": uid, "content": expected}, output
+        actual = {**output, "content": script_output(output["content"])}
+        assert actual == {"role": "tool", "tool_call_id": uid, "content": expected}, output
         frame = t.chat_frame(f"Checked {uid}", "✓ Tool · CodeMode", "▎   blood-script", target)
         steps.extend(["index.txt", target])
         assert re.findall(r"▎ ✓ Tool · Read[^\r\n]*\r\n▎   ([^\r\n]+?)[│┃]?\r\n", frame) == steps, frame
@@ -5052,7 +5932,7 @@ return await Tools.write({path:"late", content:"unexpected"})''')
                      ("write", "later"), ("read", "direct")], calls
     outputs = [r for r in rows if r["type"] == "output"]
     assert [r["call_id"] for r in outputs] == [uid for _, uid in calls]
-    assert [r["output"] for r in outputs[:2]] == ["yes", "no"]
+    assert [script_output(r["output"]) for r in outputs[:2]] == ["yes", "no"]
     interrupted = "Interrupted. Side effects may have occurred. Do not retry."
     assert outputs[2]["status"] == "interrupted" and [r["output"] for r in outputs[2:4]] == [interrupted] * 2
     print("Esc: one completed write, pending Bash reaped, no later actions or replay; direct read and journal passed")
@@ -5200,7 +6080,20 @@ def default_smoke():
     smoke(moved_project_reload)
     smoke(mcp_edit_empty_project)
     smoke(mcp_initial_review)
+    smoke(script_output_round)
+    smoke(script_spill_round)
+    smoke(script_schedule_round)
+    smoke(script_failure_round)
+    smoke(script_cancel_round)
+    smoke(script_options_round)
+    smoke(script_diagnostics_round)
+    smoke(mcp_schedule_round)
     smoke(mcp_draft07)
+    smoke(mcp_firecrawl_limits)
+    smoke(mcp_script_results)
+    smoke(mcp_firecrawl_pending)
+    smoke(mcp_firecrawl)
+    smoke(script_state_round)
     smoke(mcp_malformed_content)
     smoke(mcp_reconnect_error)
     smoke(mcp_manage)

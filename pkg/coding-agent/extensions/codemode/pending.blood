@@ -1,0 +1,101 @@
+namespace coding_agent
+
+priv const NAMESPACE_WAIT_NS: u64 = 60_000_000_000
+
+priv fn script_named_arg(mut names: Vec<str>, arg: std.json.Cursor, accept_name: bool) {
+    if (try arg.kind()) is .Ok(.Object) {
+        if (arg.opt_str("namespace") ?? .None) is .Some(ns) { names.push(move ns) }
+    } else if accept_name && (try arg.as_str()) is .Ok(name) { names.push(move name) }
+}
+
+priv fn script_names(request: codemode.host.Call, deadline: u64) -> Vec<str>
+    needs { std.sys.Clock } fails { mcp_client.Error } {
+    if request.name.starts_with("tools.") { return [request.name[6..].clone()] }
+    let input = std.json.Cursor.new(request.args_json)
+    if request.name == "list_tools" { return [(input.opt_str("namespace") ?? .None) ?? ""] }
+    if request.name == "describe_tool" || request.name == "call_tool" { return [(input.opt_str("name") ?? .None) ?? ""] }
+    if request.name == "list_namespaces" || request.name == "search_tools" || request.name == "ALL_TOOLS" { return [] }
+    let names: Vec<str> = []
+    let args = input.field("arguments") ?? return []
+    let index = 0u64
+    while (args.next_elem() ?? return []) is .Some(arg) {
+        mcp_auth_check(deadline)?
+        if request.name == "api" && (try arg.kind()) is .Ok(.Array) {
+            let items = arg
+            while (items.next_elem() ?? return []) is .Some(item) {
+                mcp_auth_check(deadline)?
+                script_named_arg(mut names, item, true)
+            }
+        } else { script_named_arg(mut names, arg, request.name != "searchTools" && (request.name == "api" || index == 0)) }
+        index += 1
+    }
+    move names
+}
+
+priv fn script_sources(links: [McpLink]) -> Vec<str> {
+    let sources: Vec<str> = []
+    for i in 0..links.len() {
+        let server = links[i].server
+        sources.push(if mcp_may_publish(server) { "mcp__${mcp_component(server.name, MCP_SOURCE_COMPONENT_LIMIT)}" } else { "" })
+    }
+    move sources
+}
+
+priv fn script_exact_source(name: str, sources: Vec<str>) -> Option<str> {
+    if !name.starts_with("mcp__") { return .None }
+    let end = name.find_sub_in(5, name.len(), "__") ?? name.len()
+    if sources.contains(name[..end]) { .Some(name[..end].clone()) } else { .None }
+}
+
+priv fn script_named(name: str, server: str, source: str, sources: Vec<str>) -> bool {
+    if name.is_empty() || name.len() > 4096 { return false }
+    if script_exact_source(name, sources) is .Some(exact) { return source == exact }
+    let prefix = script_spelling(name)
+    let label = source[5..].lower()
+    for candidate in [server.lower(), label] {
+        if prefix == candidate { return true }
+        for separator in ["__", ".", "/"] {
+            if prefix.starts_with("$candidate$separator") { return true }
+        }
+    }
+    let alias = script_alias(name)
+    if alias.is_empty() { return false }
+    if alias == script_alias(server) || alias == script_alias(source) { return true }
+    for separator in ["__", ".", "/"] {
+        let parts = prefix.split_views(separator.clone())
+        if parts.len() > 1 {
+            let first = script_alias(parts[0])
+            if !first.is_empty() && (first == script_alias(server) || first == script_alias(source)) { return true }
+        }
+    }
+    false
+}
+
+priv fn script_wait(request: codemode.host.Call, links: [McpLink], deadline: u64) -> Vec<str>
+    needs { std.sys.Clock } fails { mcp_client.Error } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .Timeout }
+    let end = now + std.num.min(NAMESPACE_WAIT_NS, deadline - now)
+    let names = script_names(request, end)?
+    let sources = script_sources(links)
+    let pending: Vec<str> = []
+    for i in 0..links.len() {
+        let source = sources[i]
+        if source.is_empty() { continue }
+        let named = for name in names {
+            mcp_auth_check(end)?
+            if script_named(name, links[i].server.name, source, sources) { break true }
+        } else { false }
+        loop {
+            mcp_auth_check(end)?
+            let (serial, failed) = links[i].report.with { mut report => (report.serial, !report.problem.is_empty()) }
+            if serial != 0 {
+                if named && failed { fail .Unavailable }
+                break
+            }
+            if !named { pending.push(source.clone()); break }
+            std.tasks.fiber_sleep(5_000_000)
+        }
+    }
+    move pending
+}

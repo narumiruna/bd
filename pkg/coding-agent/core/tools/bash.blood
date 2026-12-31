@@ -19,20 +19,40 @@ priv fn bash_output(header: str, out: [u8], status: ToolStatus) -> ToolResult {
     bounded("$header\n${std.text.from_utf8_lossy(out)}", status)
 }
 
-priv fn bash(command: str, root: str, timeout_ns: u64) -> ToolResult needs { std.sys.Process } {
-    if command.is_empty() || command.contains("\u{0}") { return failed(INVALID.clone()) }
+@derive(Copy)
+priv enum BashFailure {
+    Spawn { kind: std.sys.IoKind }
+    Io { kind: std.sys.IoKind }
+    Interrupted
+}
+
+priv fn run_bash(command: str, root: str, timeout_ns: u64, receive: [u8] -> ()) -> std.sys.Exit
+    needs { std.sys.Process } fails { BashFailure } {
     let cmd = std.sys.argv_command(["/bin/bash", "-c", "--", command.clone()])
     cmd.cwd = root.clone()
     cmd.timeout_ns = timeout_ns
     let options = std.sys.SpawnOptions.piped() // Own process group; abort kills the group and reaps the child.
     options.stdin = .Null
     options.stderr = .MergeStdout
-    if std.tasks.scope_cancelled() { return interrupted() }
-    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => return failed(bash_error(e.kind)) }
+    if std.tasks.scope_cancelled() { fail .Interrupted }
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail .Spawn(e.kind) }
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let count = child.read_stdout_some(mut chunk) catch { e => { child.abort(); fail .Io(e.kind) } }
+        if count == 0 { break }
+        if std.tasks.scope_cancelled() { child.abort(); fail .Interrupted }
+        receive(chunk)
+        chunk.clear()
+    }
+    child.wait() catch { e => fail .Io(e.kind) }
+}
+
+priv fn bash(command: str, root: str, timeout_ns: u64) -> ToolResult needs { std.sys.Process } {
+    if command.is_empty() || command.contains("\u{0}") { return failed(INVALID.clone()) }
     let out = std.bytes.Bytes.new()
-    try {
-        while child.read_stdout_some(mut out)? > 0 {
-            if std.tasks.scope_cancelled() { child.abort(); return interrupted() }
+    let status = try {
+        run_bash(command, root, timeout_ns) { chunk =>
+            out.push_bytes(chunk)
             // Drain both streams to completion. Compact in batches, keeping
             // enough on either side for bounded() to trim at UTF-8 boundaries.
             if out.len() > 2 * OUTPUT_LIMIT {
@@ -40,14 +60,12 @@ priv fn bash(command: str, root: str, timeout_ns: u64) -> ToolResult needs { std
                 out.copy_within(keep, out.len() - keep, keep)
                 out.truncate(2 * keep)
             }
-        }
+        }?
     } catch {
-        e => {
-            child.abort()
-            return bash_output(bash_error(e.kind), out, .Error)
-        }
+        BashFailure.Spawn(kind) => return failed(bash_error(kind))
+        BashFailure.Io(kind) => return bash_output(bash_error(kind), out, .Error)
+        BashFailure.Interrupted => return interrupted()
     }
-    let status = try { child.wait()? } catch { e => return bash_output(bash_error(e.kind), out, .Error) }
     let header = match status {
         .Code(0) => "Exit status: 0"
         .Code(code) => "Error: exit status: $code"

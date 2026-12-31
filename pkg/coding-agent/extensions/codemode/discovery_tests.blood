@@ -1,0 +1,218 @@
+namespace coding_agent
+
+priv fn script_lookup(request: codemode.host.Call, catalog: McpCatalog, pending: [str]) -> Option<str> {
+    provide { std.sys.Clock.Test } {
+        script_lookup_until(request, catalog, pending, std.u64.MAX) ?? return .None
+    }
+}
+
+priv fn script_rank(catalog: McpCatalog, query: str, source: str, limit: u64) -> Vec<McpEntry> {
+    provide { std.sys.Clock.Test } {
+        script_rank_until(catalog, query, source, limit, std.u64.MAX) ?? return []
+    }
+}
+
+priv fn discovery_call(name: str, args: str) -> codemode.host.Call {
+    codemode.host.Call { id: 1, name: name.clone(), args_json: "{\"arguments\":$args}" }
+}
+
+test "script catalog includes four approved helpers and only callable registered MCP metadata" {
+    let server = registry_docs()
+    server.config.env = ["TOKEN=private"]
+    let invalid = mcp_client.Tool { name: "invalid", input_schema: r#"{"type":"string"}"# }
+    let registered = mcp_catalog(server, [registry_tool("get_index"), registry_tool("get_page"), registry_tool("search"),
+        registry_tool("delete_all"), invalid, registry_tool("withdrawn")], ["unsupported"])
+    assert registered.tools.len() == 4 && registered.rejected.len() == 2
+    registered.tools[0].generation = 7
+    registered.tools[3].exposure = .Hidden
+    let catalog = script_catalog(registered, .Auto)
+    assert catalog.tools.len() == 7 && catalog.rejected.is_empty()
+    for i in 0..3 { assert catalog.tools[4 + i] == registered.tools[i] }
+    let project = tools(.Auto)
+    for i in 0..4 {
+        let entry = catalog.tools[i]
+        assert entry.source.is_empty() && entry.identity.is_empty() && entry.server.is_empty()
+        assert entry.name == project[i].name && entry.tool.name == entry.name
+        assert entry.tool.input_schema == project[i].input_schema()
+        if entry.name == "bash" {
+            assert entry.tool.description.contains("1 MiB") && (entry.tool.output_schema ?? "").contains("exit_code")
+        } else if entry.name == "read" {
+            assert entry.tool.description.contains("image") && (entry.tool.output_schema ?? "").contains("mimeType")
+        } else { assert entry.tool.description == project[i].description }
+    }
+    let automatic = std.json.Cursor.new(catalog.tools[3].tool.input_schema)
+    assert automatic.field("required")?.decode<Vec<str>>()? == ["reason", "risk", "approved", "command"]
+    assert automatic.field("properties")?.field("approved")?.field("type")?.as_str()? == "boolean"
+    let yolo = script_catalog(McpCatalog {}, .Yolo)
+    assert std.json.Cursor.new(yolo.tools[3].tool.input_schema).field("required")?.decode<Vec<str>>()? == ["command"]
+    let raw = script_lookup(discovery_call("ALL_TOOLS", "[]"), catalog, ["mcp__pending"]) ?? ""
+    let labels = std.json.decode<Vec<McpToolLabel>>(raw)?
+    assert labels.len() == catalog.tools.len()
+    for i in 0..labels.len() {
+        assert labels[i].name == catalog.tools[i].name && labels[i].description == catalog.tools[i].tool.description
+    }
+    for absent in ["pending", "withdrawn", "delete_all", "invalid", "unsupported", "private", "fixture-id", registered.tools[0].identity.clone()] {
+        assert !raw.contains(absent)
+    }
+    for absent in ["codemode", "agent_spawn", "tool_search", "withdrawn", "invalid", "delete_all", "unsupported"] {
+        assert script_matches(catalog, absent).is_empty()
+    }
+}
+
+test "script aliases resolve registered raw names and hashed components without splitting on tool punctuation" {
+    let server = McpServer { name: "Git-Hub", identity: "fixture" }
+    let original = "${std.text.repeat("long_", 15)}get__page.v2"
+    let catalog = mcp_catalog(server, [registry_tool(original), registry_tool("send-mail.now")])
+    let entry = catalog.tools[0]
+    let local = entry.name.strip_prefix("${entry.source}__")?
+    assert entry.source.contains("_h") && local.contains("_h") && entry.tool.name == original
+    assert script_alias("  MCP__Git-Hub  ") == "github"
+    for alias in ["git-hub", "GitHub", "MCP__GIT_HUB", entry.source.clone()] {
+        assert script_namespace(catalog, alias) == [entry.source.clone()]
+    }
+    for alias in [original.clone(), local.clone(), entry.name.clone(), "MCP.GitHub.$original", "Git-Hub/$local", "${entry.source}__$original"] {
+        assert script_matches(catalog, alias) == [0]
+    }
+    for alias in ["sendMailNow", "Git-Hub.send-mail.now", "MCP__GIT_HUB__SEND_MAIL_NOW", "gItHuB/sendMail.now"] {
+        assert script_matches(catalog, alias) == [1]
+    }
+    for alias in ["", "__", "page.v2", "send-mail", "fake.sendMailNow", "mcp__Git_Hub__get_page_v2"] {
+        assert script_matches(catalog, alias).is_empty()
+    }
+}
+
+test "script exact tools take priority while aliases keep every ambiguous authorized identity" {
+    let all = McpCatalog {}
+    for server in ["docs", "Docs", "other", "four", "five", "six"] {
+        let current = mcp_catalog(McpServer { name: server.clone(), identity: "fixture" }, [registry_tool("read"), registry_tool("list_all")])
+        for entry in move current.tools { all.tools.push(move entry) }
+    }
+    let catalog = script_catalog(all, .Yolo)
+    assert script_matches(catalog, "read") == [0]
+    assert script_matches(catalog, "READ").len() == 7
+    assert script_matches(catalog, "mcp__docs__read") == [5]
+    assert script_matches(catalog, "MCP__DOCS__READ") == [5, 7]
+    assert script_matches(catalog, "Docs.read") == [5, 7]
+    assert script_matches(catalog, "list-all") == [4, 6, 8, 10, 12, 14]
+    assert script_namespace(catalog, "DOCS") == ["mcp__docs", "mcp__Docs"]
+    assert script_matches(catalog, "other/listAll") == [8]
+    let ambiguous = discovery_call("describeTool", r#"["listAll"]"#)
+    assert script_lookup(ambiguous, catalog, []) == .Some("null")
+    let exact = discovery_call("describeTool", r#"["mcp__docs__read"]"#)
+    assert script_lookup(exact, catalog, []) == .Some(std.json.encode(script_declaration(catalog.tools[5], true)))
+    let collision = mcp_catalog(registry_docs(), [registry_tool("get-page"), registry_tool("Get.Page"), registry_tool("get_page")])
+    assert script_matches(collision, "getPage").len() == 3
+    assert script_matches(collision, "docs.get-page").len() == 3
+    assert script_matches(collision, "mcp__docs__get_page").len() == 1
+}
+
+test "script namespace descriptions contain public names and omit unavailable metadata" {
+    let catalog = script_catalog(mcp_catalog(registry_docs(), [registry_tool("get_page"), registry_tool("delete_page")]), .Auto)
+    let request = discovery_call("describeNamespace", r#"["DOCS"]"#)
+    let text = script_lookup(request, catalog, []) ?? ""
+    assert text == r#"{"name":"mcp__docs","description":"Documentation reference","tools":["mcp__docs__get_page"]}"#
+    assert script_lookup(request, McpCatalog {}, ["mcp__docs"]) == .Some(r#"{"name":"mcp__docs","tools":[]}"#)
+    for name in ["describeTool", "describeNamespace"] {
+        assert script_lookup(discovery_call(name, r#"["unknown"]"#), catalog, []) == .Some("null")
+    }
+    let alias = discovery_call("describeTool", r#"["docs.get-page"]"#)
+    let raw = script_lookup(alias, catalog, []) ?? ""
+    assert std.json.decode<str>(raw)? == script_declaration(catalog.tools[4], true)
+    let api = discovery_call("api", r#"[["docs.get-page",{"namespace":"docs"}]]"#)
+    assert script_lookup(api, catalog, []) == script_api(catalog, [], [r#"["docs.get-page",{"namespace":"docs"}]"#])
+}
+
+test "script search defaults to eight declarations and finds unabridged descriptions beyond byte 1024" {
+    let items = [registry_tool("item_$i", "Marker for the collection.") for i in 0..10]
+    items[9].description.push(" ${std.text.repeat("雪", 500)} lateKeyword")
+    let catalog = mcp_catalog(registry_docs(), items)
+    for args in [r#"["marker"]"#, r#"["marker",{}]"#, r#"["marker",{"namespace":null,"limit":null}]"#] {
+        let raw = script_lookup(discovery_call("searchTools", args), catalog, []) ?? ""
+        let hits = std.json.decode<Vec<McpToolLabel>>(raw)?
+        assert hits.len() == 8
+        for i in 0..8 {
+            assert hits[i].name == catalog.tools[i].name && hits[i].description == script_declaration(catalog.tools[i], false)
+        }
+    }
+    let limited = discovery_call("searchTools", r#"["markers",{"namespace":"DOCS","limit":2}]"#)
+    assert std.json.decode<Vec<McpToolLabel>>(script_lookup(limited, catalog, []) ?? "")?.len() == 2
+    let late = discovery_call("searchTools", r#"["late_keyword"]"#)
+    let hits = std.json.decode<Vec<McpToolLabel>>(script_lookup(late, catalog, []) ?? "")?
+    assert hits.len() == 1 && hits[0].name == "mcp__docs__item_9"
+    let full = discovery_call("describeTool", r#"["item_9"]"#)
+    assert (script_lookup(full, catalog, []) ?? "").contains("lateKeyword")
+    let api = discovery_call("api", r#"[{"query":"marker"}]"#)
+    let raw = script_lookup(api, catalog, []) ?? ""
+    assert raw.contains("mcp__docs__item_5") && !raw.contains("mcp__docs__item_6")
+}
+
+test "script BM25 scopes before ranking, omits shared namespace text and keeps catalog order on ties" {
+    let z = McpServer { name: "zzz", identity: "one", description: "shared guides" }
+    let a = McpServer { name: "aaa", identity: "two", description: "shared guides" }
+    let mixed = mcp_catalog(z, [registry_tool("z", "common"), registry_tool("zz", "common")])
+    let second = mcp_catalog(a, [registry_tool("aa", "common"), registry_tool("ab", "common")])
+    for entry in second.tools { mixed.tools.push(entry.clone()) }
+    assert script_rank(mixed, "common common", "", 10) == mixed.tools
+    assert script_rank(mixed, "common", "AAA", 1) == [second.tools[0].clone()]
+    assert script_rank(mixed, "common", "mcp__aaa", 10) == second.tools
+    assert script_rank(mixed, "common", "missing", 1).is_empty()
+    assert script_rank(mixed, "common", "", 0).is_empty()
+    assert script_rank(mixed, "guide", "", 10) == mixed.tools
+    assert script_rank(mixed, "guide", "aaa", 10).is_empty()
+    assert mcp_find(mixed, "common")[0].source == "mcp__aaa"
+}
+
+test "script BM25 prioritizes exact names, coverage, local names and normalized frequency" {
+    let catalog = mcp_catalog(registry_docs(), [
+        registry_tool("window", "window")
+        registry_tool("capture", "window screenshot")
+        registry_tool("report", std.text.repeat("window ", 40))
+        registry_tool("screenshot_window", "unrelated")
+        registry_tool("app", "an unrelated description with many different words")
+        registry_tool("app_list", "list available programs")
+        registry_tool("a", "topic and many other irrelevant words to dilute the match")
+        registry_tool("b", "topic")
+        registry_tool("c", "topic topic")
+    ])
+    for query in ["screenshot-window", "docs__screenshot_window", "MCP__DOCS__SCREENSHOT_WINDOW"] {
+        assert script_rank(catalog, query, "", 1)[0].tool.name == "screenshot_window"
+    }
+    let ranked = script_rank(catalog, "window screenshot", "", 9)
+    assert ranked.len() == 4 && ranked[0].tool.name == "screenshot_window" && ranked[1].tool.name == "capture"
+    assert ranked[2].tool.name == "window" && ranked[3].tool.name == "report"
+    assert script_rank(catalog, "docs app", "", 1)[0].tool.name == "app"
+    let topic = script_rank(catalog, "topics", "", 9)
+    assert [entry.tool.name.clone() for entry in topic] == ["c", "b", "a"]
+    for query in ["", "...", "this is the", "unknown"] { assert script_rank(catalog, query, "", 3).is_empty() }
+}
+
+test "script search reads nested input parameters and only referenced schema definitions" {
+    let tool = registry_tool("lookup", "CAFÉ queries")
+    tool.input_schema = r##"{"type":"object","properties":{"HTTPStatus":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/name"},{"type":"string"}]}},"tag":{"$ref":"#/$defs/name"}},"$defs":{"name":{"description":"categories and searches"},"unused":{"description":"invisible"}}}"##
+    tool.output_schema = .Some(r#"{"type":"object","description":"ignored"}"#)
+    let catalog = mcp_catalog(registry_docs(), [tool])
+    assert catalog.tools.len() == 1
+    for query in ["café", "query", "HTTP", "status", "category", "search"] {
+        assert script_rank(catalog, query, "", 10) == catalog.tools
+    }
+    for query in ["invisible", "ignored", "unused"] { assert script_rank(catalog, query, "", 10).is_empty() }
+    assert mcp_find(catalog, "category").is_empty()
+}
+
+test "script lookup rejects malformed envelopes, arities and search options" {
+    let catalog = script_catalog(McpCatalog {}, .Auto)
+    for json in ["{}", "[]", r#"{"arguments":{}}"#, r#"{"arguments":[],"extra":0}"#, r#"{"arguments":[],"arguments":[]}"#, r#"{"arguments":[]} {}"#] {
+        let request = codemode.host.Call { id: 1, name: "ALL_TOOLS", args_json: json.clone() }
+        assert script_lookup(request, catalog, []).is_none()
+    }
+    for args in ["[]", "[null]", "[42]", r#"["query",null]"#, r#"["query",{},{}]"#, r#"["query",{"limit":0}]"#,
+        r#"["query",{"limit":-1}]"#, r#"["query",{"limit":1.5}]"#, r#"["query",{"limit":"1"}]"#, r#"["query",{"namespace":false}]"#,
+        r#"["query",{"namespace":"a","namespace":"b"}]"#, r#"["query",{"limit":1,"limit":2}]"#, r#"["query",{"other":true}]"#] {
+        assert script_lookup(discovery_call("searchTools", args), catalog, []).is_none()
+    }
+    for name in ["describeTool", "describeNamespace"] {
+        for args in ["[]", "[{}]", r#"["a","b"]"#] { assert script_lookup(discovery_call(name, args), catalog, []).is_none() }
+    }
+    assert script_lookup(discovery_call("ALL_TOOLS", "[1]"), catalog, []).is_none()
+    assert script_lookup(discovery_call("other", "[]"), catalog, []).is_none()
+}

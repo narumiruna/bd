@@ -1,0 +1,104 @@
+namespace codemode
+
+@derive(Eq)
+pub enum Emission { Text(str), Image(str), Console(str) }
+
+priv const OUTPUT_ITEMS: u64 = 100000
+priv const OUTPUT_UNITS: u64 = 16777216
+priv const OUTPUT_BYTES: u64 = 64 * 1024 * 1024
+
+@derive(Copy)
+priv struct OutputBudget { bytes: u64, units: u64 = std.u64.MAX }
+
+priv struct LiveRejection { message: str, skipped: bool }
+
+priv struct LiveOutput {
+    items: Vec<Emission> = []
+    rejections: Map<u64, LiveRejection> = Map.new()
+    count: u64 = 0
+    left: OutputBudget = OutputBudget { bytes: OUTPUT_BYTES, units: OUTPUT_UNITS }
+}
+
+pub fn Run.take_output(mut r: Run) -> Vec<Emission> { std.mem.take(mut r.output.items) }
+
+priv fn next_budget(out: LiveOutput) -> OutputBudget fails { Fault } {
+    if out.count >= OUTPUT_ITEMS { fail Fault { code: "output_limit" } }
+    out.left
+}
+
+priv fn output_units(text: str) -> u64 {
+    if std.text.is_ascii(text) { return text.len() }
+    let units = 0u64
+    for scalar in text.chars() { units += if scalar > 0xffff { 2 } else { 1 } }
+    units
+}
+
+priv fn charge_output(mut left: OutputBudget, bytes: u64, text: str = "") fails { Fault } {
+    if bytes > left.bytes { fail Fault { code: "output_limit" } }
+    if left.units != std.u64.MAX {
+        let units = bytes - text.len() + output_units(text)
+        if units > left.units { fail Fault { code: "output_limit" } }
+        left.units -= units
+    }
+    left.bytes -= bytes
+}
+
+priv fn output_text(m: Machine, id: u64, mut left: OutputBudget) -> str fails { Fault } {
+    match m.values[id] {
+        .Scalar(.Text(text)) => { charge_output(mut left, text.len(), text)?; text.clone() }
+        .Scalar(.None) => { charge_output(mut left, 9)?; "undefined" }
+        _ => {
+            let out = JsonOutput { writer: std.json.Writer.new(), profile: .Live, tool: false, budget: left }
+            encode_item(m, mut out, id)?
+            left = out.budget
+            out.writer.finish()
+        }
+    }
+}
+
+priv fn base64_units(value: str, url: bool) -> u64 fails { Fault } {
+    if value.len() >= 5 && value.is_char_boundary(5) && std.text.eq_ignore_ascii_case(value[..5], "data:") {
+        let comma = value.find(",") ?? fail Fault { code: "type" }
+        return output_units(value[comma + 1..])
+    }
+    if url { fail Fault { code: "type" } }
+    output_units(value)
+}
+
+priv fn image_units(mut m: Machine, id: u64) -> u64 fails { Fault } {
+    if m.values[id] is .Scalar(.Text(url)) { return base64_units(url, true)? }
+    if !(m.values[id] is .Object) { fail Fault { code: "type" } }
+    let url = field(mut m, id, "image_url")?
+    if url != 0 { return base64_units(required_text(m.values, url)?, true)? }
+    let kind = field(mut m, id, "type")?
+    if required_text(m.values, kind)? != "image" { fail Fault { code: "type" } }
+    let data = field(mut m, id, "data")?
+    base64_units(required_text(m.values, data)?, false)?
+}
+
+priv fn emit_output(mut m: Machine, mut output: LiveOutput, method: Method, args: Vec<u64>) fails { Fault } {
+    let left = next_budget(output)?
+    let item: Emission = if method is .Image {
+        let units = image_units(mut m, args[0])?
+        if units > left.units { fail Fault { code: "output_limit" } }
+        left.units -= units
+        let out = JsonOutput { writer: std.json.Writer.new(), profile: .Live, tool: false, budget: OutputBudget { bytes: left.bytes } }
+        encode_item(m, mut out, args[0])?
+        left.bytes = out.budget.bytes
+        .Image(out.writer.finish())
+    } else {
+        let line = ""
+        for i in 0..args.len() {
+            if i == 0 { line = output_text(m, args[i], mut left)? }
+            else {
+                charge_output(mut left, 1)?
+                line.push(" ")
+                line.push(output_text(m, args[i], mut left)?)
+            }
+        }
+        if method is .Console { .Console(move line) } else { .Text(move line) }
+    }
+    output.left = left
+    output.count += 1
+    output.items.push(move item)
+}

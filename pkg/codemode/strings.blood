@@ -2,8 +2,8 @@ namespace codemode
 
 // Preview the exact scalar cost before allocating. put charges it once when
 // the result enters the graph. Only a split adds per-string headers.
-priv fn string_budget(mut state: State, bytes: u64, visits: u64 = 0, parts: u64 = 0) fails { Fault } {
-    if bytes > MAX_STRING { fail Fault { code: "string_limit" } }
+priv fn string_budget(mut state: State, profile: Profile, bytes: u64, visits: u64 = 0, parts: u64 = 0) fails { Fault } {
+    if bytes > max_string(profile) { fail Fault { code: "string_limit" } }
     let used = state.used
     charge(mut used, state.limits, 8 + parts * 8 + bytes)?
     if visits > state.limits.steps - state.steps { fail Fault { code: "step_limit" } }
@@ -16,27 +16,63 @@ priv fn required_text(values: Vec<Item>, id: u64) -> view str fails { Fault } {
     text
 }
 
-priv fn split_text(mut state: State, text: str, sep: str) -> Value fails { Fault } {
+priv fn live_add(mut m: Machine, left: u64, right: u64) -> u64 fails { Fault } {
+    let .Scalar(a) = m.values[left] else { fail Fault { code: "type" } }
+    let .Scalar(b) = m.values[right] else { fail Fault { code: "type" } }
+    let result: Value = if a is .Text(x) && b is .Text(y) {
+        let size = std.u64.checked_add(x.len(), y.len()) ?? fail Fault { code: "string_limit" }
+        string_budget(mut m.state, .Live, size)?
+        let out = std.text.Builder.with_capacity(size)
+        out.push_str(x)
+        out.push_str(y)
+        .Text(out.finish())
+    } else { add(a, b)? }
+    put(mut m, .Scalar(move result), .Live)?
+}
+
+priv fn scalar_boundary(text: str, index: i64) -> u64 {
+    if index >= text.len().to_i64() { return text.len() }
+    if index <= -text.len().to_i64() { return 0 }
+    if index < 0 {
+        let at = text.len()
+        for _ in 0..(-index).to_u64() {
+            if at == 0 { break }
+            at = std.text.char_start_before(text, at)
+        }
+        return at
+    }
+    let at = 0u64
+    for _ in 0..index.to_u64() {
+        if at == text.len() { break }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    at
+}
+
+priv fn split_text(mut state: State, profile: Profile, text: str, sep: str) -> Value fails { Fault } {
     let matches = std.text.count(text, sep)
     let count = if sep.is_empty() { std.text.char_count(text) } else { matches + 1 }
-    if count > MAX_ITEMS { fail Fault { code: "collection_limit" } }
-    string_budget(mut state, text.len() - matches * sep.len(), count, count)?
+    if count > max_items(profile) { fail Fault { code: "collection_limit" } }
+    if count > LIVE_BYTES / 24 { fail Fault { code: "memory_limit" } }
+    string_budget(mut state, profile, text.len() - matches * sep.len(), count, count)?
     if !sep.is_empty() { return .Strings(text.split(sep)) }
     let parts = Vec.with_capacity<str>(count)
     for scalar in text.chars() { parts.push(std.text.from_scalar(scalar)) }
     .Strings(move parts)
 }
 
-priv fn replace_text(mut state: State, text: str, needle: str, replacement: str) -> Value fails { Fault } {
+priv fn replace_text(mut state: State, profile: Profile, text: str, needle: str, replacement: str) -> Value fails { Fault } {
     if needle.is_empty() { fail Fault { code: "type" } }
     // count and replace both consume non-overlapping matches left to right.
     let matches = std.text.count(text, needle)
-    let size = text.len() - matches * needle.len() + matches * replacement.len()
-    string_budget(mut state, size, matches)?
+    let kept = text.len() - matches * needle.len()
+    let added = std.u64.checked_mul(matches, replacement.len()) ?? fail Fault { code: "string_limit" }
+    let size = std.u64.checked_add(kept, added) ?? fail Fault { code: "string_limit" }
+    string_budget(mut state, profile, size, matches)?
     .Text(text.replace(needle, replacement))
 }
 
-priv fn trim_text(mut state: State, text: str) -> Value fails { Fault } {
+priv fn trim_text(mut state: State, profile: Profile, text: str) -> Value fails { Fault } {
     // std.text.trim_view strips only ASCII whitespace. Keep the byte span
     // from the first through the last non-White_Space Unicode scalar.
     let start = 0u64
@@ -47,7 +83,7 @@ priv fn trim_text(mut state: State, text: str) -> Value fails { Fault } {
         if end == 0 { start = at }
         end = at + std.text.scalar_len(text.byte(at))
     }
-    string_budget(mut state, end - start)?
+    string_budget(mut state, profile, end - start)?
     .Text(text[start..end].clone())
 }
 
@@ -61,13 +97,16 @@ priv fn join_part(values: Vec<Item>, receiver: u64, i: u64) -> view str fails { 
     }
 }
 
-priv fn join_text(mut m: Machine, receiver: u64, separator: u64) -> Value fails { Fault } {
+priv fn join_text(mut m: Machine, profile: Profile, receiver: u64, separator: u64) -> Value fails { Fault } {
     let sep = required_text(m.values, separator)?
     let count = array_length(m, receiver)?
-    if count > MAX_ITEMS { fail Fault { code: "collection_limit" } }
-    let size = if count == 0 { 0u64 } else { (count - 1) * sep.len() }
-    for i in 0..count { size = size + join_part(m.values, receiver, i)?.len() }
-    string_budget(mut m.state, size, count)?
+    if count > max_items(profile) { fail Fault { code: "collection_limit" } }
+    let separators = if count == 0 { 0u64 } else { count - 1 }
+    let size = std.u64.checked_mul(separators, sep.len()) ?? fail Fault { code: "string_limit" }
+    for i in 0..count {
+        size = std.u64.checked_add(size, join_part(m.values, receiver, i)?.len()) ?? fail Fault { code: "string_limit" }
+    }
+    string_budget(mut m.state, profile, size, count)?
     let out = std.text.Builder.with_capacity(size)
     for i in 0..count {
         if i > 0 { out.push_str(sep) }
@@ -76,25 +115,20 @@ priv fn join_text(mut m: Machine, receiver: u64, separator: u64) -> Value fails 
     .Text(out.finish())
 }
 
-priv fn owned_text(values: Vec<Item>, id: u64) -> str fails { Fault } {
-    let .Scalar(.Text(text)) = values[id] else { fail Fault { code: "type" } }
-    text.clone()
-}
-
-priv fn string_call(mut m: Machine, method: Method, receiver: u64, args: Vec<u64>) -> Outcome fails { Fault } {
+priv fn string_call(mut m: Machine, method: Method, receiver: u64, args: Vec<u64>, profile: Profile) -> Outcome fails { Fault } {
     let first = argument(args, 0)
-    let result = if method is .JoinText { join_text(mut m, receiver, first)? } else {
-        let text = owned_text(m.values, receiver)?
+    let result = if method is .JoinText { join_text(mut m, profile, receiver, first)? } else {
+        let .Scalar(.Text(text)) = m.values[receiver] else { fail Fault { code: "type" } }
         match method {
-            .Trim => trim_text(mut m.state, text)?
-            .Split => split_text(mut m.state, text, owned_text(m.values, first)?)?
+            .Trim => trim_text(mut m.state, profile, text)?
+            .Split => split_text(mut m.state, profile, text, required_text(m.values, first)?)?
             .Replace => {
-                let needle = owned_text(m.values, first)?
-                let replacement = owned_text(m.values, argument(args, 1))?
-                replace_text(mut m.state, text, needle, replacement)?
+                let needle = required_text(m.values, first)?
+                let replacement = required_text(m.values, argument(args, 1))?
+                replace_text(mut m.state, profile, text, needle, replacement)?
             }
             _ => fail Fault { code: "instruction" }
         }
     }
-    Outcome { value: put(mut m, .Scalar(move result))? }
+    Outcome { value: put(mut m, .Scalar(move result), profile)? }
 }

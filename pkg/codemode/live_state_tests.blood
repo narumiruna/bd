@@ -1,0 +1,176 @@
+namespace codemode
+
+priv fn saved_entry(key: str, json: str) -> str {
+    "{\"key\":${std.json.encode(key)},\"value\":${std.json.encode(json)}}"
+}
+
+priv fn saved_delta(changes: str) -> str { "{\"version\":1,\"changes\":[$changes]}" }
+
+priv fn saved_run(code: str, initial: str = "") -> (Run, Event) fails { Fault } {
+    start_script(compile_script(code, [])?, initial)?
+}
+
+test "live state loads independent copies and stores exact compact JSON without emitting it" {
+    let json = r#"{"v":[true,false,null,-0,-0.00,18446744073709551615,-9223372036854775808,9.00719925474099300E+15,1e-10000],"🍎":"\n\"\\\u0000"}"#
+    let initial = "[${saved_entry("cursor", json)},{\"value\":\"null\",\"key\":\"old\"}]"
+    let code = r#"let a = load("cursor")
+let b = load("cursor")
+let wasNull = load("old") == null
+let result = store("copy", a)
+store("old", undefined)
+store("", null)
+return [wasNull,load("old")==undefined,load("")==null,load("missing")==undefined,result==undefined,a==b,a.v==b.v,load("copy")==a]"#
+    let (run, event) = saved_run(code, initial)?
+    assert event == Event.Done(.Json("[true,true,true,true,true,false,false,false]"))
+    let expected = saved_delta("${saved_entry("copy", json)},{\"key\":\"old\"},${saved_entry("", "null")}")
+    assert run.state_changes() == expected && run.state_changes() == expected
+    assert run.call_id() == 0 && run.take_output().is_empty()
+    let (fresh, event) = script_run(r#"return load("copy")"#)?
+    assert event == Event.Done(.None) && fresh.state_changes().is_empty()
+    let (copy, event) = saved_run(r#"return JSON.stringify(load("copy"))"#, "[${saved_entry("copy", json)}]")?
+    assert event == Event.Done(.Text(move json)) && copy.state_changes().is_empty()
+}
+
+test "live state coalesces rewrites, reversals and no-op deletions" {
+    let initial = r#"[{"key":"saved","value":"1"}]"#
+    let names = std.json.encode(["item$i" for i in 0..1024])
+    let code = "let names = $names; for k in names { store(k,0); store(k,undefined); store(k,undefined) }"
+    let reset = r#"store("saved",undefined); store("saved",2); store("saved",1); return load("saved")"#
+    let (run, event) = saved_run("$code; $reset", initial)?
+    assert event == Event.Done(.Int(1)) && run.state_changes().is_empty()
+    let overwrite = r#"store("saved",2); store("saved",3); store("saved",3); store("missing",undefined); exit()"#
+    let (run, event) = saved_run(overwrite, initial)?
+    assert event == Event.Done(.None) && run.state_changes() == saved_delta(saved_entry("saved", "3"))
+    let (run, event) = saved_run(r#"let i=1; store("saved",[() => 0][i]); return load("saved")"#, initial)?
+    assert event == Event.Done(.None) && run.state_changes() == saved_delta(r#"{"key":"saved"}"#)
+}
+
+test "live state is synchronous in predicates and reducers and survives await without a snapshot" {
+    let code = r#"let xs = [1,2,3].filter(n => { store("last",n); return load("last")==n })
+let sum = xs.reduce((a,b) => { store("sum",a+b); return load("sum") },0)
+let answer = await Tools.lookup(load("sum")).then(x => { store("sum",x); return load("sum") })
+return [sum,load("last"),answer,load("sum")]"#
+    let (run, event) = start_script(compile_script(code, lookup_tools())?, "")?
+    assert event == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(6) }])
+    assert run.state_changes().is_empty() && codec_error(try run.dump()) == "profile"
+    assert run.resume(1, .Ok(.Int(42)))? == Event.Done(.Json("[6,3,42,42]"))
+    assert run.state_changes() == saved_delta(r#"{"key":"last","value":"3"},{"key":"sum","value":"42"}"#)
+}
+
+test "live state discards failures, cancellation and caught skips but keeps a successful caught read" {
+    let code = r#"store("key",1); try { await tools.read({}) } catch(e) { store("key",2) }; return load("key")"#
+    for skipped in [false, true] {
+        let (run, event) = saved_run(code)?
+        assert event is .Waiting && run.state_changes().is_empty()
+        assert run.reject_live(1, "", skipped)? == Event.Done(.Int(2))
+        let expected = if skipped { "" } else { saved_delta(saved_entry("key", "2")) }
+        assert run.state_changes() == expected
+    }
+    let (cancel, _) = saved_run(code)?
+    assert cancel.resume(1, .Cancel)? == Event.Failed("cancelled") && cancel.state_changes().is_empty()
+    let (failed, _) = saved_run(r#"store("x",3); return await tools.read({})"#)?
+    assert failed.reject_live(1, "", false)? == Event.Failed("tool_error") && failed.state_changes().is_empty()
+    let (failed, event) = saved_run(r#"store("x",3); throw 1"#)?
+    assert event == Event.Failed("unhandled_rejection") && failed.state_changes().is_empty()
+}
+
+test "live state names yield to locals and are unavailable to workers and sessions" {
+    let code = r#"fn store(k,v) { return k+v }; let load=x=>x+1; let apply=(load,store)=>store(2,load(3)); return apply(load,store)"#
+    let (run, event) = saved_run(code)?
+    assert event == Event.Done(.Int(6)) && run.state_changes().is_empty()
+    let session = open_session(1, [])?
+    for expr in [r#"load("k")"#, r#"store("k",3)"#] {
+        assert codec_error(try compile("return $expr", [])) == "unknown_name"
+        assert codec_error(try session.eval(1, expr)) == "unknown_name"
+    }
+    for expr in ["load()", "load(1,2)", "store()", "store(1)", "store(1,2,3)"] {
+        assert codec_error(try compile_script(expr, [])) == "arity"
+    }
+}
+
+test "live state rejects non-string keys, handles and nested undefined before changing state" {
+    for expr in ["load(1)", "store(null,1)", r#"store("x",[undefined])"#, r#"store("x",{f:() => 1})"#,
+        r#"store("x",Promise.resolve(1))"#, r#"store("x",Promise.withResolvers())"#] {
+        let code = "await Tools.lookup(1); let unused=()=> $expr"
+        assert codec_error(try compile_script(code, lookup_tools())) == "argument_type"
+    }
+    let prefix = r#"store("x",1); let read=k=>load(k); let write=(k,v)=>store(k,v);"#
+    for expr in ["read(null)", "write(1,2)", r#"write("x",[undefined])"#, r#"write("x",() => 1)"#,
+        r#"write("x",Promise.resolve(1))"#, r#"write("x",Promise.withResolvers().resolve)"#] {
+        let (run, event) = saved_run("$prefix $expr")?
+        assert event == Event.Failed("argument_type") && run.state_changes().is_empty()
+    }
+    let state = initial_state(r#"[{"key":"x","value":"0"}]"#)?
+    let m = codec_machine()
+    let key = text_value(mut m, "x")?
+    let id = decode_data(mut m, "null")?
+    let _ = state_call(mut m, mut state, .Store, [key,id])?
+    let bad = put(mut m, .Settled(Outcome {}))?
+    assert codec_error(try state_call(mut m, mut state, .Store, [key,bad])) == "argument_type"
+    let loaded = state_call(mut m, mut state, .Load, [key])?
+    assert m.values[loaded.value] is .Null && state.units == 5 && state.changes.len() == 1
+}
+
+test "live state validates every initial record and compact JSON value before dispatch" {
+    for initial in ["null", "{}", "[null]", "[] []", "[{}]", r#"[{"key":"x"}]"#, r#"[{"value":"0"}]"#,
+        r#"[{"key":1,"value":"0"}]"#, r#"[{"key":"x","value":null}]"#, r#"[{"key":"x","value":1}]"#,
+        r#"[{"key":"x","value":"0","extra":false}]"#, r#"[{"key":"x","k\u0065y":"y","value":"0"}]"#,
+        r#"[{"key":"x","value":"1","value":"2"}]"#, r#"[{"key":"x","value":"1"},{"key":"\u0078","value":"2"}]"#,
+        r#"[{"key":"\ud800","value":"1"}]"#] {
+        assert codec_error(try saved_run("await tools.read({})", initial)) == "invalid_state"
+    }
+    for json in ["", "0 ", "[1, 2]", "[1,]", "false true", r#"{"a":0,"\u0061":1}"#, r#""\ud800""#,
+        "18446744073709551616", "-9223372036854775809", "1e999", "1e-10001", "1.${std.text.repeat("0", 1023)}"] {
+        assert codec_error(try saved_run("return 1", "[${saved_entry("x", json)}]")) == "invalid_state"
+    }
+    let deep = "${std.text.repeat("[", 32)}0${std.text.repeat("]", 32)}"
+    let code = r#"store("copy",load("x")); return load("copy")"#
+    let initial = "[${saved_entry("x", deep)}]"
+    let (run, event) = saved_run(code, initial)?
+    assert event == Event.Done(.Json(deep.clone())) && run.state_changes() == saved_delta(saved_entry("copy", deep))
+    assert codec_error(try saved_run(code, "[${saved_entry("x", "[$deep]")}]")) == "invalid_state"
+    let (failed, event) = saved_run(r#"store("copy",[load("x")])"#, initial)?
+    assert event == Event.Failed("depth_limit") && failed.state_changes().is_empty()
+}
+
+test "live state value quota counts compact UTF-16 with quotes and escapes before envelope quoting" {
+    let base = "${std.text.repeat("🙂", 131067)}雪\n\"\\"
+    let tools: Vec<Tool> = [Tool { name: "read", input: .None, output: .Str }]
+    let code = r#"store("x",await Tools.read()); return load("x").length"#
+    for tail in ["", "x", "xx"] {
+        let text = "$base$tail"
+        let json = std.json.encode(text)
+        let (run, _) = start_script(compile_script(code, tools)?, "")?
+        let event = run.resume(1, .Ok(.Text(text.clone())))?
+        let initial = "[${saved_entry("x", json)}]"
+        if tail == "xx" {
+            assert event == Event.Failed("state_value_limit") && run.state_changes().is_empty()
+            assert codec_error(try saved_run("return 1", initial)) == "state_value_limit"
+        } else {
+            assert event == Event.Done(.Int(text.len().to_i32()))
+            assert run.state_changes() == saved_delta(saved_entry("x", json))
+            let (read, event) = saved_run(r#"return load("x").length"#, initial)?
+            assert event == Event.Done(.Int(text.len().to_i32())) && read.state_changes().is_empty()
+        }
+    }
+}
+
+test "live state branch quota subtracts deletion and replacement and counts unescaped key units" {
+    let json = std.json.encode(std.text.repeat("x", 262141))
+    let first = std.text.join([saved_entry(k, json) for k in ["a", "b", "c"]], ",")
+    let full = "[$first,${saved_entry("d", json)}]"
+    for key in ["", "\n", "🙂"] {
+        let initial = "[$first,${saved_entry(key, json)}]"
+        let code = "store(\"d\",1); store(\"d\",load(\"a\")); store(\"b\",undefined); store(${std.json.encode(key)},load(\"c\"))"
+        let (run, event) = saved_run(code, full)?
+        if key == "🙂" {
+            assert event == Event.Failed("state_limit") && run.state_changes().is_empty()
+            assert codec_error(try saved_run("return 1", initial)) == "state_limit"
+        } else {
+            assert event == Event.Done(.None)
+            assert run.state_changes() == saved_delta("{\"key\":\"b\"},${saved_entry(key, json)}")
+            let (read, event) = saved_run("return 1", initial)?
+            assert event == Event.Done(.Int(1)) && read.state_changes().is_empty()
+        }
+    }
+}

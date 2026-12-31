@@ -1,0 +1,144 @@
+namespace coding_agent
+
+priv const JOURNAL_GIF: str = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+priv const JOURNAL_PNG: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+priv fn mixed_result(status: ToolStatus = .Ok, truncated: bool = false) -> ToolResult fails { StorageError } {
+    let blocks: Vec<ai.ToolBlock> = [
+        .Text("Error: literal 字"), .Image(decode_image(JOURNAL_PNG)?)
+        .Text("after\u{1b}private"), .Image(decode_image(JOURNAL_GIF)?)
+    ]
+    ToolResult { output: script_projection(blocks), blocks, status, truncated }
+}
+
+priv fn mixed_item(item: ai.Item, failed: bool = false) -> bool {
+    let .Output { call_id: "guest", output, is_error, blocks } = item else { return false }
+    is_error == failed && blocks.len() == 4 && output == script_projection(blocks) && !output.contains("\u{1b}") &&
+        blocks[0] is .Text("Error: literal 字") && blocks[1] is .Image(png) && image_url(png) == JOURNAL_PNG &&
+        blocks[2] is .Text("after\u{1b}private") && blocks[3] is .Image(gif) && image_url(gif) == JOURNAL_GIF
+}
+
+priv fn mixed_entry(status: ToolStatus = .Ok, truncated: bool = false) -> SessionEntry fails { StorageError } {
+    let session = agent.Session.new("prompt")
+    let _ = session.submit("inspect", false)
+    session.reply(ai.Completion { text: "", calls: [example_guest("return 1", "blood-script")], usage: .None })
+    let result = mixed_result(status, truncated)?
+    session.result_with_status(move result.output, status != .Ok, move result.blocks)
+    let info = ResultInfo { at: 3, status, truncated }
+    session_entry(session, Journal {}, Map.new(), "", 3, .Some(info))?
+}
+
+priv fn mixed_call() -> SessionEntry {
+    let call = example_guest("return 1", "blood-script")
+    .Call { call_id: move call.call_id, name: move call.name, arguments: move call.arguments }
+}
+
+test "block_output restores the registered status and truncation without interpreting projected text" {
+    for status in [ToolStatus.Ok, .Error, .Skipped, .Interrupted] {
+        for truncated in [false, true] {
+            let record = journal_record(mixed_entry(status, truncated)?)
+            assert record.contains(r#""type":"block_output""#) && !record.contains("loaded")
+            let entry = std.json.decode<SessionEntry>(record)?
+            assert entry is .BlockOutput { version: 1, blocks, .. } && blocks.len() == 4 &&
+                blocks[0] is .Text { .. } && blocks[1] is .Image { image } && image == JOURNAL_PNG &&
+                blocks[2] is .Text { .. } && blocks[3] is .Image { image: gif } && gif == JOURNAL_GIF
+            let restored = replay_chat("prompt", [mixed_call(), move entry])?
+            assert restored.saved == 3 && restored.session.next() is .Idle
+            assert mixed_item(restored.session.history[2], status != .Ok)
+            assert restored.recovery.results.pop_front() is .Some(info) && info.at == 2 &&
+                info.status == status && info.truncated == truncated && restored.recovery.results.is_empty()
+        }
+    }
+}
+
+test "block_output follows the selected branch, fork prefix and checkpoint as one result" {
+    let entries: Vec<SessionEntry> = [
+        .Message { role: .Developer, content: "original", images: [] }
+        .Message { role: .User, content: "inspect", images: [] }
+        mixed_call()
+        .Call { call_id: "next", name: "read", arguments: "{}" }
+        mixed_entry(.Error, true)?
+        .Output { call_id: "next", output: "plain", status: .Some(.Ok) }
+        .Checkpoint { version: 1, generation: 1, boundary: 6, summary: "handoff", usage: .None }
+        .Branch { parent: 1 }
+        .Message { role: .User, content: "different", images: [] }
+    ]
+    let (nodes, tip) = tree_nodes(entries)?
+    assert nodes[tip].line == 8 && nodes[2].line == 5 && nodes[2].label == "Tool: codemode, read"
+    let other = replay_chat("prompt", session_path(entries.clone()))?
+    assert other.saved == 3 && other.session.generation() == 0 && other.recovery.results.is_empty()
+    for line in [5u64, 6] {
+        let branch = entries.clone()
+        branch.push(.Branch { parent: line })
+        let path = session_path(move branch)
+        let copy = fork_prefix(entries[0], mut path)
+        assert !copy.contains("different") && copy.lines().len() == line + 1
+        let paths: Vec<Vec<SessionEntry>> = [move path, session_path(decode_journal(copy)?)]
+        for selected in move paths {
+            let restored = replay_chat("prompt", move selected)?
+            assert restored.saved == 6 && restored.session.next() is .Idle && mixed_item(restored.session.history[4], true)
+            assert restored.recovery.results.front() is .Some(info) && info.at == 4 && info.status == .Error && info.truncated
+            assert restored.session.history[5] is .Output { call_id: "next", output: "plain" }
+            let context = restored.session.context()
+            if line == 5 { assert context.len() == 6 && mixed_item(context[4], true) }
+            else { assert restored.session.generation() == 1 && context.len() == 2 }
+        }
+    }
+}
+
+test "block_output rejects missing metadata, invalid shapes, projections and mismatched pending calls" {
+    let result = mixed_entry()?
+    let record = journal_record(result)
+    for field in [r#""version":1,"#, r#""status":"ok","#, r#""truncated":false,"#] {
+        assert record.contains(field) && (try std.json.decode<SessionEntry>(record.replace(field, ""))).is_err()
+    }
+    let duplicate = record.replace(r#""version":1"#, r#""version":1,"version":1"#)
+    let unsupported = record.replace(r#""type":"text""#, r#""type":"audio""#)
+    let ambiguous = record.replace(r#""type":"image""#, r#""type":"image","text":"hidden""#)
+    let unexpected = record.replace(r#""version":1"#, r#""version":1,"loaded":[]"#)
+    assert (try std.json.decode<SessionEntry>(duplicate)).is_err()
+    assert (try std.json.decode<SessionEntry>(unsupported)).is_err()
+    assert (try std.json.decode<SessionEntry>(ambiguous)).is_err()
+    let prefix = journal_record(.Message { role: .Developer, content: "old", images: [] })
+    prefix.push(journal_record(.Message { role: .User, content: "inspect", images: [] }))
+    prefix.push(journal_record(mixed_call()))
+    assert (try decode_journal("$prefix$record")).is_ok()
+    assert (try decode_journal("$prefix$unexpected")) is .Err(.StorageUnavailable)
+    let compiled = example_guest("return 1")
+    let wrong = SessionEntry.Call { call_id: "guest", name: "read", arguments: "{}" }
+    let other = SessionEntry.Call { call_id: "other", name: "codemode", arguments: compiled.arguments.clone() }
+    let legacy = SessionEntry.Call { call_id: "guest", name: "codemode", arguments: move compiled.arguments }
+    let paths: Vec<Vec<SessionEntry>> = [
+        [result.clone()], [move wrong, result.clone()], [move legacy, result.clone()],
+        [move other, mixed_call(), result.clone()], [mixed_call(), result.clone(), result]
+    ]
+    for path in move paths {
+        assert (try replay_chat("prompt", move path)) is .Err(.StorageUnavailable)
+    }
+    let image = JournalBlock.Image { image: JOURNAL_GIF.clone() }
+    let malformed: Vec<(u64, str, Vec<JournalBlock>)> = [
+        (2, "", [image.clone()]), (1, "", []), (1, "visible", [.Text { text: "visible" }]),
+        (1, "mismatch", [image.clone()]), (1, "", [.Text { text: "hidden" }, image])
+    ]
+    for (version, output, blocks) in move malformed {
+        let invalid = SessionEntry.BlockOutput { version, call_id: "guest", output, status: .Ok, truncated: false, blocks }
+        assert (try replay_chat("prompt", [mixed_call(), invalid])) is .Err(.StorageUnavailable)
+    }
+    let session = agent.Session.new("prompt")
+    session.history.push(.Output { call_id: "guest", output: "", blocks: [.Image(decode_image(JOURNAL_GIF)?)] })
+    assert (try session_entry(session, Journal {}, Map.new(), "", 1)) is .Err(.StorageUnavailable)
+}
+
+test "block_output validates each distinct static image and rejects noncanonical or oversized data URLs" {
+    let valid = JournalBlock.Image { image: JOURNAL_GIF.clone() }
+    let blocks = restore_blocks([valid.clone(), valid.clone()], "")?
+    assert blocks.len() == 2 && blocks[0] is .Image(a) && blocks[1] is .Image(b) && a.data == b.data
+    for url in [
+        "https://invalid.example/image", "data:image/png;base64,", "data:image/png;base64,?", "data:image/png;base64,AQID",
+        JOURNAL_GIF.replace("gif", "png"), JOURNAL_GIF.replace("Ow==", "Ox=="), JOURNAL_GIF.replace("Ow==", "OwA="),
+        JOURNAL_PNG.replace("AQU", "BQU"), "data:image/png;base64,${std.text.repeat("A", SCRIPT_IMAGE_BASE64 + 4)}"
+    ] {
+        let bad = JournalBlock.Image { image: url.clone() }
+        assert (try restore_blocks([valid.clone(), move bad], "")) is .Err(.StorageUnavailable)
+    }
+}

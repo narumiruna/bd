@@ -1,0 +1,189 @@
+namespace codemode
+
+priv const OUTPUT_GIF: str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+
+priv fn script_run(code: str) -> (Run, Event) fails { Fault } {
+    start_live(compile_script(code, [])?)
+}
+
+test "embedded returns preserve typed scalars, lists, decimal spelling and compact JSON" {
+    for (code, expected) in [
+        (r#"return """#, Value.Text(""))
+        (r#"return "雪\n🍎""#, .Text("雪\n🍎"))
+        ("return -123", .Int(-123))
+        ("return 18446744073709551615", .Count(std.u64.MAX))
+        ("return 1.20e-5", .Json("1.20e-5"))
+        ("return false", .Json("false"))
+        ("return null", .Json("null"))
+        (r#"return "a,b".split(",")"#, .Strings(["a", "b"]))
+        (r#"return { rows: [true, null, "a\n", 4], extra: {} }"#, .Json(r#"{"rows":[true,null,"a\n",4],"extra":{}}"#))
+        ("return {absent:undefined, present:null, values:[undefined]}", .Json(r#"{"present":null,"values":[null]}"#))
+    ] {
+        let (run, event) = script_run(code)?
+        assert event == Event.Done(expected.clone()) && run.take_output().is_empty()
+    }
+}
+
+test "the embedded bridge alone suppresses implicit final values including awaited tool data" {
+    for code in ["42", "let x = 42", "return", "return;", "return undefined", "if true { return }", "fn f() {}; return f()"] {
+        let (run, event) = script_run(code)?
+        assert event == Event.Done(.None) && run.take_output().is_empty()
+    }
+    for code in ["await tools.read({})", "tools.read({})", "let secret = await tools.read({}); secret"] {
+        let (run, event) = script_run(code)?
+        assert event is .Waiting && run.pending_ids() == [1]
+        assert run.resume(1, .Ok(.Json(r#""secret""#)))? == Event.Done(.None)
+        assert run.take_output().is_empty()
+    }
+    assert live_result("42")? == Event.Done(.Int(42))
+    let (_, worker) = start(compile("Promise.resolve(42)", [])?)
+    assert worker == Event.Done(.Int(42))
+}
+
+test "live helpers obey local bindings and arities and stay out of workers and sessions" {
+    let session = open_session(1, [])?
+    for helper in ["text(1)", "image({})", "console.log()", "exit()"] {
+        assert codec_error(try compile("return $helper", [])) == "unknown_name"
+        assert codec_error(try session.eval(1, helper)) == "unknown_name"
+    }
+    for invalid in ["text()", "text(1,2)", "image()", "image(1,2)", "exit(1)"] {
+        assert codec_error(try compile_script("return 1; $invalid", [])) == "arity"
+    }
+    assert codec_error(try compile_script("console.table(1)", [])) == "unknown_method"
+    let (run, event) = script_run(r#"fn text(x) { return x }; let exit = text; return exit("console.log(1)")"#)?
+    assert event == Event.Done(.Text("console.log(1)")) && run.take_output().is_empty()
+}
+
+test "emissions drain in order around real waits without taking IDs or replaying items" {
+    let code = r#"text("before")
+console.info("next", {ok:true})
+let page = await tools.read({path:"a"})
+page.rows.filter(x => { text(x); return true }).reduce((sum,x) => { console.log(x); return sum+x }, 0)
+let tail = await tools.read({path:"b"}).then(t => { text(t); return t })
+return {first:page.rows[0], last:tail}"#
+    let (run, first) = script_run(code)?
+    assert first == Event.Waiting([Call { id: 1, name: "tools.read", arg: .Json(r#"{"path":"a"}"#) }])
+    assert run.take_output() == [.Text("before"), .Console(r#"next {"ok":true}"#)]
+    assert run.take_output().is_empty()
+    let second = run.resume(1, .Ok(.Json(r#"{"rows":[1,2]}"#)))?
+    assert second == Event.Waiting([Call { id: 2, name: "tools.read", arg: .Json(r#"{"path":"b"}"#) }])
+    assert run.take_output() == [.Text("1"), .Text("2"), .Console("1"), .Console("2")]
+    assert run.resume(2, .Ok(.Json(r#""done""#)))? == Event.Done(.Json(r#"{"first":1,"last":"done"}"#))
+    assert run.take_output() == [.Text("done")] && run.call_id() == 2
+}
+
+test "console calls keep empty lines, raw strings and JSON arguments separate from text and images" {
+    let url = "data:image/gif;base64,$OUTPUT_GIF"
+    let wrapped = "{\"image_url\":\"$url\"}"
+    let block = "{\"type\":\"image\",\"data\":\"$OUTPUT_GIF\",\"mimeType\":\"image/gif\",\"note\":\"GIF\"}"
+    let code = "console.log(); text(\"\"); image(\"$url\"); console.info(\"a\\nb\",0,false); image($wrapped);"
+    code.push("console.warn([1,2],null,undefined); image($block); console.error(\"\",\"\"); console.debug(\"🍎\");")
+    code.push("text({x:[true]}); text(null); text(undefined)")
+    let (run, event) = script_run(code)?
+    assert event == Event.Done(.None) && run.call_id() == 0
+    assert run.take_output() == [
+        .Console(""), .Text(""), .Image(std.json.encode(url)), .Console("a\nb 0 false"), .Image(wrapped)
+        .Console("[1,2] null undefined"), .Image(block), .Console(" "), .Console("🍎")
+        .Text(r#"{"x":[true]}"#), .Text("null"), .Text("undefined")
+    ]
+}
+
+test "live output rejects internal handles, including nested ones, without emitting a partial item" {
+    for value in ["Promise.resolve(1)", "Promise.withResolvers()", "Promise.withResolvers().resolve", "() => 42"] {
+        let (run, event) = script_run("text(1); return {hidden:[$value]}")?
+        assert event == Event.Failed("type") && run.take_output() == [.Text("1")]
+        for helper in ["text({hidden:[$value]})", "console.log(1,$value)", "image({image_url:\"data:image/gif;base64,$OUTPUT_GIF\",note:$value})"] {
+            let (caught, result) = script_run("try { $helper } catch (e) { return e }; return 0")?
+            assert result == Event.Done(.Text("TypeError")) && caught.take_output().is_empty()
+        }
+    }
+}
+
+test "exit unwinds synchronous callbacks and pending jobs without issuing an unreachable tool" {
+    let code = r#"text("start")
+Promise.resolve(1).then(x => tools.write({}))
+try { [1,2].map(x => { text(x); exit(); text(3) }) } catch (e) { text("caught") }
+await tools.write({})
+return "late""#
+    let (run, event) = script_run(code)?
+    assert event == Event.Done(.None) && run.call_id() == 0
+    assert run.take_output() == [.Text("start"), .Text("1")]
+}
+
+test "tool rejection, invalid replies and unhandled throws preserve accepted output" {
+    for reply in [Reply.Error, Reply.Cancel, Reply.Ok(.Json("bad"))] {
+        let (run, first) = script_run(r#"text("before"); await tools.read({}); text("late")"#)?
+        assert first is .Waiting && run.take_output() == [.Text("before")]
+        assert run.resume(1, reply.clone())? is .Failed && run.take_output().is_empty()
+    }
+    let (run, _) = script_run(r#"await tools.read({}); text("after"); console.error(null); throw "no""#)?
+    assert run.resume(1, .Ok(.Json("null")))? == Event.Failed("unhandled_rejection")
+    assert run.take_output() == [.Text("after"), .Console("null")]
+}
+
+test "UTF-16 output quota includes visible JSON escapes, console separators and only base64 image data" {
+    let code = "text(await tools.read({})); console.log(\"雪\",\"🍎\"); image(\"data:image/gif;base64,$OUTPUT_GIF\"); return {a:\"🍎\\n\"}"
+    let answer = r#"{"a":"🍎\n"}"#
+    let fixed = 4 + OUTPUT_GIF.len() + 12
+    for total in OUTPUT_UNITS - 1..=OUTPUT_UNITS + 1 {
+        let (run, first) = script_run(code)?
+        assert first is .Waiting
+        let text = std.text.repeat("x", total - fixed)
+        let event = run.resume(1, .Ok(.Json(std.json.encode(text))))?
+        if total <= OUTPUT_UNITS { assert event == Event.Done(.Json(answer.clone())) }
+        else { assert event == Event.Failed("output_limit") }
+        let items = run.take_output()
+        assert items.len() == 3 && items[0] is .Text(value) && value == text && items[1] is .Console("雪 🍎")
+    }
+}
+
+test "draining an exact character budget does not let a catch handler or subsequent action bypass it" {
+    let code = r#"text(await tools.read({})); await tools.read({})
+try { text("🍎") } catch (e) { return "caught" }
+await tools.write({})"#
+    let (run, _) = script_run(code)?
+    let payload = std.text.repeat("a", OUTPUT_UNITS)
+    assert run.resume(1, .Ok(.Json(std.json.encode(payload))))? is .Waiting
+    assert run.take_output().len() == 1
+    assert run.resume(2, .Ok(.Json("null")))? == Event.Failed("output_limit")
+    assert run.call_id() == 2 && run.take_output().is_empty()
+}
+
+test "live item quota counts empty emissions across drains and includes an explicit empty return" {
+    let code = r#"let rows = (await tools.read({})).split("")
+for row in rows { console.log() }
+await tools.read({})
+return """#
+    for total in OUTPUT_ITEMS - 1..=OUTPUT_ITEMS + 1 {
+        let (run, _) = script_run(code)?
+        let rows = std.text.repeat("x", total - 1)
+        assert run.resume(1, .Ok(.Json(std.json.encode(rows))))? is .Waiting
+        assert run.take_output().len() == total - 1
+        let event = run.resume(2, .Ok(.Json("null")))?
+        if total <= OUTPUT_ITEMS { assert event == Event.Done(.Text("")) }
+        else { assert event == Event.Failed("output_limit") }
+    }
+}
+
+test "the first excess emission bypasses Promise.try and keeps earlier output from that turn" {
+    let code = r#"let rows = (await tools.read({})).split("")
+for row in rows { text("") }
+await tools.read({})
+try { await Promise.try(() => { console.info(); text(1) }) } catch (e) { exit() }
+await tools.write({})"#
+    let (run, _) = script_run(code)?
+    let rows = std.text.repeat("x", OUTPUT_ITEMS - 1)
+    assert run.resume(1, .Ok(.Json(std.json.encode(rows))))? is .Waiting
+    assert run.take_output().len() == OUTPUT_ITEMS - 1
+    assert run.resume(2, .Ok(.Json("null")))? == Event.Failed("output_limit")
+    assert run.call_id() == 2 && run.take_output() == [.Console("")]
+}
+
+test "image metadata uses the encoded byte allowance even when it is not display text" {
+    let block = "{\"type\":\"image\",\"data\":\"$OUTPUT_GIF\",\"mimeType\":\"image/gif\",\"note\":\"雪\"}"
+    let (run, _) = script_run("await tools.read({}); image($block); try { text(1) } catch (e) { exit() }")?
+    run.output.left.bytes = block.len()
+    assert run.resume(1, .Ok(.Json("null")))? == Event.Failed("output_limit")
+    assert run.take_output() == [.Image(move block)]
+    assert run.output.left.units == OUTPUT_UNITS - OUTPUT_GIF.len() && run.output.left.bytes == 0
+}

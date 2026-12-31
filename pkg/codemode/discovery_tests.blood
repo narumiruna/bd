@@ -1,0 +1,72 @@
+namespace codemode
+
+test "discovery globals do not change worker compilation, sessions or restored signatures" {
+    let session = open_session(1, [])?
+    for expr in [r#"api("docs")"#, "ALL_TOOLS", r#"searchTools("read")"#, r#"describeTool("read")"#,
+        r#"describeNamespace("docs")"#, "tools.read({})", "tools.docs.fetch({})"] {
+        let src = "return $expr"
+        assert codec_error(try compile(src, [])) == "unknown_name"
+        assert codec_error(try session.eval(1, src)) == "unknown_name"
+    }
+    assert session.eval(1, "let tools = [42]; tools[0]")? == Event.Done(.Int(42))
+    let declared: Vec<Tool> = [Tool { name: "describeTool", input: .Array, output: .Json }]
+    let src = "return await Tools.describeTool([42])"
+    let (worker, first) = start(compile(src, declared)?)
+    assert first == Event.Waiting([Call { id: 1, name: "describeTool", arg: .Json("[42]") }])
+    let resumed = restore(compile(src, declared)?, worker.dump()?)?
+    assert resumed.resume(1, .Ok(.Json("null")))? == Event.Done(.Json("null"))
+    let (live, next) = start_live(compile_live(src, declared)?)
+    assert next == first
+    assert live.resume(1, .Ok(.Json("null")))? == Event.Done(.Json("null"))
+    assert codec_error(try compile_live("await api(); return Tools.api([])", [])) == "unknown_tool"
+}
+
+test "live discovery checks static calls even after unreachable code and rejects invalid dynamic data before issuing" {
+    for expr in ["ALL_TOOLS()", "searchTools()", r#"searchTools("x",{},1)"#, "describeTool()",
+        r#"describeNamespace("a","b")"#, "tools.read()", "tools.docs.fetch({},{})"] {
+        assert codec_error(try compile_live("return 1; $expr", [])) == "arity"
+    }
+    for expr in ["api", "searchTools", "describeTool", "describeNamespace", "tools.read", "tools.docs.fetch"] {
+        assert codec_error(try compile_live("$expr(42)", [])) == "argument_type"
+        let src = "async fn call(x) { return $expr(x) }; return call(42)"
+        let (run, event) = start_live(compile_live(src, [])?)
+        assert event == Event.Failed("argument_type") && run.call_id() == 0
+    }
+    for expr in [r#"searchTools("x",[])"#, r#"api({query:Promise.resolve("x")})"#, "api(undefined)",
+        "tools.read({path:api()})", "tools.read(null)", "tools.read([])"] {
+        assert codec_error(try compile_live(expr, [])) == "argument_type"
+    }
+    assert codec_error(try compile_live("fn f() { return ALL_TOOLS }", [])) == "await"
+}
+
+test "live api and action calls are promises while description and search helpers yield data" {
+    let src = r#"async fn first(q) {
+    let hits = searchTools(q)
+    let name = hits[0].name
+    return api(name).then(s => s.trim())
+}
+return await first("read")"#
+    let (run, event) = start_live(compile_live(src, [])?)
+    assert event == Event.Waiting([Call { id: 1, name: "searchTools", arg: .Json(r#"["read"]"#) }])
+    assert run.reply_kind(1)? == Kind.Array
+    let next = run.resume(1, .Ok(.Json(r#"[{"name":"Docs.Read"}]"#)))?
+    assert next == Event.Waiting([Call { id: 2, name: "api", arg: .Json(r#"["Docs.Read"]"#) }])
+    assert run.reply_kind(2)? == Kind.Str
+    assert run.resume(2, .Ok(.Text("  docs  ")))? == Event.Done(.Text("docs"))
+    let (_, packed) = start_live(compile_live(r#"return api(["read",{namespace:"docs"}])"#, [])?)
+    assert packed == Event.Waiting([Call { id: 1, name: "api", arg: .Json(r#"[["read",{"namespace":"docs"}]]"#) }])
+    let (action, call) = start_live(compile_live("return tools.Docs.Read({}).then(v => v == null)", [])?)
+    assert call == Event.Waiting([Call { id: 1, name: "tools.Docs.Read", arg: .Json("{}") }])
+    assert action.reply_kind(1)? == Kind.Json
+    assert action.resume(1, .Ok(.Json("null")))? == Event.Done(.Json("true"))
+}
+
+test "live discovery rejects incorrect reply shapes and catches rejected lookups" {
+    for expr in ["ALL_TOOLS", r#"searchTools("x")"#, r#"describeNamespace("x")"#, r#"describeTool("x")"#] {
+        let code = "try { return $expr } catch (e) { return e }"
+        let (bad, _) = start_live(compile_live(code, [])?)
+        assert bad.resume(1, .Ok(.Json("42")))? == Event.Failed("reply_type")
+        let (rejected, _) = start_live(compile_live(code, [])?)
+        assert rejected.resume(1, .Error)? == Event.Done(.Text("tool_error"))
+    }
+}

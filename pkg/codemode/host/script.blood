@@ -1,6 +1,17 @@
 namespace codemode.host
 
-pub const SCRIPT_BYTES: u64 = 4096
+pub const SCRIPT_BYTES: u64 = 8 * 1024 * 1024
+priv const PAYLOAD_BYTES: u64 = 64 * 1024 * 1024
+priv const CHUNK: u64 = 65536
+priv const VM_WAIT_NS: u64 = 60_000_000_000
+priv const SCRIPT_READ: i32 = 5
+priv const SCRIPT_CLOSED: i32 = 6
+priv const SCRIPT_SOURCE: i32 = 7
+priv const SCRIPT_WAIT: i32 = 19
+priv const SCRIPT_SELECT: i32 = 20
+priv const SCRIPT_SOURCE_WITH_STATE: i32 = 21
+priv const SCRIPT_INITIAL: i32 = 22
+priv const SCRIPT_DELTA: i32 = 23
 
 @repr(transparent)
 @derive(Copy)
@@ -8,43 +19,158 @@ priv struct Instance { priv raw: u64 }
 
 @repr(C)
 @derive(Copy)
-priv struct Step { kind: i32, len: u32 }
-
-pub shareable extern service ScriptEngine {
-    priv fn open(code: [u8]) -> Option<Instance> = "bd_script_open"
-    priv fn step(instance: Instance, reply: [u8], mut out: [u8]) -> Step = "bd_script_step"
-    priv fn close(instance: Instance) = "bd_script_close"
+priv struct Frame {
+    id: u64 = 0
+    kind: i32 = 0
+    offset: u32 = 0
+    total: u32 = 0
+    len: u32 = 0
 }
 
-pub fn run_script(source: Source, dispatch: (Call, u64) -> Result<Reply, str>) -> Outcome
+priv struct ScriptEvent { kind: i32, id: u64, text: str }
+
+pub shareable extern service ScriptEngine {
+    priv fn open() -> Option<Instance> = "bd_script_open_v2"
+    priv fn id(instance: Instance) -> u64 = "bd_script_id_v2"
+    priv fn admit(instance: Instance) -> i32 = "bd_script_admit_v2"
+    priv fn step(instance: Instance, mut frame: Frame, data: [u8], mut out: [u8]) -> i32 = "bd_script_step_v2"
+    priv fn close(instance: Instance) = "bd_script_close_v2"
+}
+
+pub fn open_script(source: Source, deadline: u64, initial: str = "") -> Result<LiveScript, Outcome>
     needs { ScriptEngine, std.sys.Clock } {
-    if source.code.is_empty() || source.code.len() > SCRIPT_BYTES { return .Aborted("invalid source length") }
-    let run = GuestRun { deadline: std.sys.Clock.now() + TIMEOUT_NS }
-    let .Some(instance) = ScriptEngine.open(source.code) else { return .Unavailable }
-    defer ScriptEngine.close(instance)
-    script_exchange(mut run, instance, dispatch) catch {
-        GuestFailure { reason } => .Aborted(move reason)
+    if source.code.is_empty() || source.code.len() > SCRIPT_BYTES { return .Err(.Aborted("invalid source length")) }
+    if initial.len() > PAYLOAD_BYTES { return .Err(.Aborted("script state too large")) }
+    if std.tasks.scope_cancelled() { return .Err(.Aborted("interrupted")) }
+    let start = std.sys.Clock.now()
+    if start >= deadline { return .Err(.Aborted("timed out")) }
+    let run = GuestRun { deadline }
+    let .Some(instance) = ScriptEngine.open() else { return .Err(.Unavailable) }
+    let admitted = try script_admit(run, start) { ScriptEngine.admit(instance) }
+    if admitted is .Ok(true) {
+        let id = ScriptEngine.id(instance)
+        if id != 0 { return .Ok(LiveScript { instance, id, run, source: source.code.clone(), initial: initial.clone() }) }
+    }
+    ScriptEngine.close(instance)
+    if move admitted is .Err(error) { return .Err(.Aborted(move error.reason)) }
+    .Err(.Unavailable)
+}
+
+pub fn close_script(move vm: LiveScript) needs { ScriptEngine } {
+    let LiveScript { instance, .. } = move vm
+    ScriptEngine.close(instance)
+}
+
+priv fn script_admit(run: GuestRun, start: u64, admit: () -> i32) -> bool needs { std.sys.Clock } fails { GuestFailure } {
+    let until = start + std.num.min(VM_WAIT_NS, std.u64.MAX - start)
+    loop {
+        let left = guest_budget(run)?
+        let now = run.deadline - left
+        if now >= until { fail GuestFailure { reason: "interpreter wait timed out" } }
+        let status = admit()
+        if status != 0 {
+            let _ = guest_budget(run)?
+            return status == 1
+        }
+        let pause = std.num.min(left, std.num.min(until - now, 1_000_000))
+        std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() })
     }
 }
 
-priv fn script_exchange(mut run: GuestRun, instance: Instance, dispatch: (Call, u64) -> Result<Reply, str>) -> Outcome
+priv fn script_step(mut vm: LiveScript, mut frame: Frame, data: [u8])
     needs { ScriptEngine, std.sys.Clock } fails { GuestFailure } {
-    let buffer = Vec.filled<u8>(32768, 0)
-    let reply = ""
+    let _ = guest_budget(vm.run)?
+    let status = ScriptEngine.step(vm.instance, mut frame, data, mut vm.buffer.slice_mut(0, CHUNK))
+    let _ = guest_budget(vm.run)?
+    if status == -2 { fail GuestFailure { reason: "memory_limit: 256 MiB Wasm memory exhausted; reduce the data held by the script" } }
+    if status == -3 { fail GuestFailure { reason: "stack_limit: Wasm stack exhausted; reduce nesting and recursion" } }
+    if status != 0 { fail GuestFailure { reason: "interpreter trap" } }
+    if (frame.kind == 0 || frame.kind == SCRIPT_CLOSED || frame.kind == SCRIPT_WAIT) &&
+        (frame.id != 0 || frame.offset != 0 || frame.total != 0 || frame.len != 0) {
+        fail GuestFailure { reason: "invalid interpreter control" }
+    }
+}
+
+priv fn script_frame(mut vm: LiveScript, first: Frame, data: [u8]) -> Frame
+    needs { ScriptEngine, std.sys.Clock } fails { GuestFailure } {
+    let frame = first
+    script_step(mut vm, mut frame, data)?
+    while frame.kind == 0 { script_step(mut vm, mut frame, "")? }
+    frame
+}
+
+priv fn script_send(mut vm: LiveScript, first: Frame, id: u64, kind: i32, input: [u8]) -> Frame
+    needs { ScriptEngine, std.sys.Clock } fails { GuestFailure } {
+    let read = first
+    let sent = 0u64
     loop {
-        let _ = guest_budget(run)?
-        let step = ScriptEngine.step(instance, reply, mut buffer.items.slice_mut(0, buffer.len()))
-        reply = ""
-        let _ = guest_budget(run)?
-        if step.kind == 0 { continue }
-        if step.kind == -2 { return .Aborted("instruction limit") }
-        if step.kind < 0 || step.len.to_u64() > buffer.len() { return .Aborted("interpreter trap") }
-        let text = std.text.from_utf8_slice(buffer.view_of()[..step.len.to_u64()]) ?? return .Aborted("invalid interpreter text")
-        if step.kind == 2 { return .Done(move text) }
-        if step.kind == 3 { return .Error("blood-script: $text") }
-        if step.kind == 4 && run.last == .Skipped && text.is_empty() { return .Skipped }
-        let .Some(.Call(call)) = guest_message(text, run) else { return .Aborted("invalid tool request") }
-        if step.kind != 1 { return .Aborted("invalid interpreter result") }
-        reply = dispatch_reply(mut run, call, dispatch)?
+        if read.kind != SCRIPT_READ || read.id != id || read.offset.to_u64() != sent || read.total != 0 || read.len != 0 {
+            fail GuestFailure { reason: "invalid interpreter read" }
+        }
+        let n = std.num.min(CHUNK, input.len() - sent)
+        let frame = Frame { id, kind, offset: sent.to_u32(), total: input.len().to_u32(), len: n.to_u32() }
+        read = script_frame(mut vm, frame, input[sent..sent + n])?
+        sent += n
+        if sent == input.len() { return read }
+    }
+}
+
+priv fn script_emission(kind: i32) -> bool {
+    kind == SCRIPT_TEXT || kind == SCRIPT_IMAGE || kind == SCRIPT_CONSOLE
+}
+
+priv fn script_header(run: GuestRun, frame: Frame, mut budget: OutputBudget) fails { GuestFailure } {
+    if frame.total.to_u64() > PAYLOAD_BYTES { fail GuestFailure { reason: "invalid interpreter frame" } }
+    if frame.kind == 1 {
+        if run.calls >= std.u64.MAX - 1 || frame.id != run.calls + 1 || frame.total == 0 {
+            fail GuestFailure { reason: "invalid tool request" }
+        }
+        return
+    }
+    if frame.id == 0 {
+        if frame.kind == 2 || script_emission(frame.kind) { reserve_output(mut budget, frame.total.to_u64())?; return }
+        if frame.kind == 3 { return }
+        if frame.kind == SCRIPT_DELTA && frame.total != 0 && !run.saw_skip { return }
+        if frame.total == 0 && (frame.kind == SCRIPT_EMPTY || (frame.kind == 4 && run.saw_skip)) { return }
+    }
+    fail GuestFailure { reason: "invalid interpreter result" }
+}
+
+priv fn script_event(mut vm: LiveScript, first: Frame) -> ScriptEvent
+    needs { ScriptEngine, std.sys.Clock } fails { GuestFailure } {
+    if first.kind == SCRIPT_WAIT {
+        if vm.window.pending.is_empty() { fail GuestFailure { reason: "never_resolving_promise" } }
+        return ScriptEvent { kind: SCRIPT_WAIT, id: 0, text: "" }
+    }
+    let frame = first
+    let message = std.bytes.Bytes.new()
+    loop {
+        let total = frame.total.to_u64()
+        if frame.offset.to_u64() != message.len() || message.len() > total ||
+            frame.len.to_u64() != std.num.min(CHUNK, total - message.len()) {
+            fail GuestFailure { reason: "invalid interpreter frame" }
+        }
+        if message.is_empty() {
+            script_header(vm.run, frame, mut vm.budget)?
+            if frame.kind == 1 {
+                script_reserve(mut vm.window, frame.id, total)?
+                vm.run.calls = frame.id
+            }
+            message = std.bytes.Bytes.with_capacity(total)
+        } else if frame.id != first.id || frame.kind != first.kind || frame.total != first.total {
+            fail GuestFailure { reason: "invalid interpreter continuation" }
+        }
+        message.push_bytes(vm.buffer.view_of()[..frame.len.to_u64()])
+        if message.len() == total {
+            if frame.kind != 1 && frame.kind != SCRIPT_DELTA && !script_emission(frame.kind) {
+                let exit = script_frame(mut vm, Frame {}, "")?
+                if exit.kind != SCRIPT_CLOSED { fail GuestFailure { reason: "invalid interpreter exit" } }
+            }
+            let text = std.bytes.Bytes.into_str(move message) ?? fail GuestFailure { reason: "invalid interpreter text" }
+            if frame.kind == 2 || script_emission(frame.kind) { charge_output(mut vm.budget, frame.kind, text)? }
+            let _ = guest_budget(vm.run)?
+            return ScriptEvent { id: frame.id, kind: frame.kind, text }
+        }
+        frame = script_frame(mut vm, Frame {}, "")?
     }
 }

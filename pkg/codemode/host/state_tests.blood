@@ -1,0 +1,132 @@
+namespace codemode.host
+
+test "private state crosses UTF-8 chunks and one settlement without spending output budget" {
+    provide { std.sys.Host, ScriptEngine } {
+        let prefix = r#"[{"key":"cursor","value":"\""#
+        let text = "${std.text.repeat("x", CHUNK - prefix.len() - 1)}🍎\n雪"
+        let value = std.json.encode(std.json.encode(text))
+        let initial = "[{\"key\":\"cursor\",\"value\":$value}]"
+        assert initial.byte(CHUNK - 1) == 240
+        let body = r#"text("before"); store("copy",load("cursor")); return await Tools.read({path:"f"})"#
+        let vm = test_script("$body${std.text.repeat(" ", CHUNK)}", std.u64.MAX, initial)?
+        defer close_script(move vm)
+        vm.budget = OutputBudget { bytes: 8, units: 8, items: 2 }
+        let output = ScriptOutput { delta: "stale" }
+        let .Waiting { run, calls } = script_next(mut vm, mut output, .None) else { assert false; return }
+        assert calls.len() == 1 && calls[0].id == 1 && calls[0].args_json == r#"{"path":"f"}"#
+        assert vm.initial.is_empty() && output.delta.is_empty() && !output.returned
+        assert output.items.len() == 1 && output.items[0] is .Text("before")
+        let done = script_next(mut vm, mut output, settle(run, 1, script_ok("ok")))
+        assert done is .Finished(.Done("ok")) && output.returned
+        assert output.items.len() == 2 && output.items[1] is .Text("ok")
+        assert vm.budget.bytes == 0 && vm.budget.units == 0 && vm.budget.items == 0
+        assert output.delta == "{\"version\":1,\"changes\":[{\"key\":\"copy\",\"value\":$value}]}"
+        assert script_next(mut vm, mut output, .None) is .Finished(.Aborted("script already finished"))
+        assert output.delta.is_empty() && output.items.len() == 2
+    }
+}
+
+test "private state keeps null, deletion and exact numeric tokens separate from each fresh VM's return" {
+    provide { std.sys.Host, ScriptEngine } {
+        let initial = r#"[{"key":"k","value":"null"}]"#
+        let number = r#"[{"key":"n","value":"1.2300e+2"}]"#
+        let output = ScriptOutput {}
+        for (code, state, answer, returned, delta) in [
+            (r#"store("k",null); exit()"#, "", "", false, r#"{"version":1,"changes":[{"key":"k","value":"null"}]}"#)
+            (r#"return load("k") == undefined"#, "", "true", true, "")
+            (r#"return load("k")"#, initial.clone(), "null", true, "")
+            (r#"store("k",undefined)"#, initial, "", false, r#"{"version":1,"changes":[{"key":"k"}]}"#)
+            (r#"store("k",undefined)"#, "", "", false, "")
+            (r#"store("k",load("n")); return JSON.stringify(load("k"))"#, number, "1.2300e+2", true,
+                r#"{"version":1,"changes":[{"key":"k","value":"1.2300e+2"}]}"#)
+        ] {
+            let vm = test_script(code, std.u64.MAX, state)?
+            defer close_script(move vm)
+            let done = script_next(mut vm, mut output, .None)
+            assert done is .Finished(.Done(text)) && text == answer
+            assert output.returned == returned && output.delta == delta
+            if returned { assert output.items.len() == 1 && output.items[0] is .Text(text) && text == answer }
+            else { assert output.items.is_empty() }
+        }
+    }
+}
+
+test "private state rejects malformed initial entries before emissions or dispatch" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"text("late"); return await Tools.read({path:"f"})"#
+        for bad in [
+            r#"[{"key":"k","value":null}]"#
+            r#"[{"key":"k","value":"1","extra":true}]"#
+            r#"[{"key":"k","value":"1"},{"key":"k","value":"2"}]"#
+        ] {
+            let vm = test_script(code, std.u64.MAX, bad)?
+            defer close_script(move vm)
+            let output = ScriptOutput {}
+            let done = script_next(mut vm, mut output, .None)
+            assert done is .Finished(.Error(reason)) && reason.contains("invalid_state")
+            assert output.delta.is_empty() && output.items.is_empty() && !output.returned
+        }
+    }
+}
+
+test "private state discards changes but keeps prior emissions on failure, skip, timeout and rejected terminal output" {
+    provide { std.sys.Clock.Test, ScriptEngine } {
+        let code = r#"store("k",1); text("before"); return await Tools.read({path:"f"})"#
+        for mode in ["error", "skip", "timeout", "output"] {
+            let vm = test_script(code, std.sys.Clock.now() + 1_000_000)?
+            defer close_script(move vm)
+            let output = ScriptOutput {}
+            let .Waiting { run, .. } = script_next(mut vm, mut output, .None) else { assert false; return }
+            assert output.delta.is_empty()
+            if mode == "timeout" { std.sys.Clock.Test.advance(std.time.millis(1)) }
+            if mode == "output" { vm.budget.items = 0 }
+            let reply = match mode {
+                "error" => Reply { status: .Error, output: "bad" }
+                "skip" => Reply { status: .Skipped, output: "" }
+                _ => script_ok("late")
+            }
+            let done = script_next(mut vm, mut output, settle(run, 1, move reply))
+            match mode {
+                "error" => { assert done is .Finished(.Error(_)) }
+                "skip" => { assert done is .Finished(.Skipped) }
+                "timeout" => { assert done is .Finished(.Aborted("timed out")) }
+                _ => { assert done is .Finished(.Aborted("script output limit exceeded")) }
+            }
+            assert output.delta.is_empty() && !output.returned
+            assert output.items.len() == 1 && output.items[0] is .Text("before")
+        }
+    }
+}
+
+test "private state survives a caught read error but not a caught skip even after a later success" {
+    provide { std.sys.Host, ScriptEngine } {
+        let code = r#"store("k",2); await Tools.read({path:"a"}).catch(e => e); return await Tools.read({path:"b"})"#
+        let source = Source { code, auto: false }
+        let output = ScriptOutput {}
+        for status in [Status.Error, .Skipped] {
+            let result = run_script_output(source, mut output) { call, _ =>
+                if call.id == 1 { return .Ok(Reply { status, output: "" }) }
+                assert call.id == 2
+                .Ok(script_ok("recovered"))
+            }
+            assert result is .Done("recovered") && output.returned && output.items.len() == 1
+            if status == .Error { assert output.delta == r#"{"version":1,"changes":[{"key":"k","value":"2"}]}"# }
+            else { assert output.delta.is_empty() }
+        }
+    }
+}
+
+test "private state headers require a nonempty bounded delta with no call id" {
+    let run = GuestRun { deadline: std.u64.MAX }
+    let budget = OutputBudget { bytes: 0, units: 0, items: 0 }
+    script_header(run, Frame { kind: SCRIPT_DELTA, total: PAYLOAD_BYTES.to_u32() }, mut budget)?
+    for frame in [
+        Frame { kind: SCRIPT_DELTA }
+        Frame { kind: SCRIPT_DELTA, id: 1, total: 1 }
+        Frame { kind: SCRIPT_DELTA, total: PAYLOAD_BYTES.to_u32() + 1 }
+        Frame { kind: SCRIPT_SOURCE_WITH_STATE, total: 1 }
+        Frame { kind: SCRIPT_INITIAL, id: std.u64.MAX, total: 1 }
+    ] { assert (try script_header(run, frame, mut budget)).is_err() }
+    run.saw_skip = true
+    assert (try script_header(run, Frame { kind: SCRIPT_DELTA, total: 1 }, mut budget)).is_err()
+}

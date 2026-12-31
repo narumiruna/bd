@@ -1,0 +1,284 @@
+namespace coding_agent
+
+priv fn spill_request(files: ScriptFiles, path: str, extra: str = "") -> ToolResult needs { std.sys.Fs } {
+    let read = call("read", "{\"path\":${std.json.encode(path)}$extra}")
+    script_file_tool(files, read, .Auto) ?? ToolResult { status: .Skipped, output: "" }
+}
+
+priv fn spill_test_dir(files: ScriptFiles) -> str {
+    "${files.root.config}/spills/${files.root.name}/${files.name}"
+}
+
+test "spill references are read-only, opaque, scoped to one chat and invalidated at teardown" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let config = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move config)
+        let lease = script_store("${directory_path(config)?}/.", dir, true)
+        defer script_close(move lease)
+        let files = ScriptFiles {}
+        let peer = ScriptFiles {}
+        script_start(mut files, lease.root)
+        script_start(mut peer, lease.root)
+        assert files.id.is_some() && peer.id.is_some() && files.id != peer.id
+        let .Some(path) = script_save(files, "Hello\n世界\nend", "txt") else { assert false; return }
+        assert path.starts_with("bd-spill://") && path.ends_with(".txt") && !path.contains(dir) && !path.contains(files.name)
+        let folder = spill_test_dir(files)
+        check_dir(std.sys.Fs.lstat("$dir/spills")?)?
+        check_dir(std.sys.Fs.lstat("$dir/spills/${files.root.name}")?)?
+        check_dir(std.sys.Fs.lstat(folder)?)?
+        let entries = std.sys.Fs.list(folder)?
+        assert entries.len() == 1 && !path.contains(entries[0].name)
+        check_private(std.sys.Fs.lstat("$folder/${entries[0].name}")?)?
+        script_start(mut files, lease.root)
+        assert spill_request(files, path).output == "Hello\n世界\nend"
+        assert spill_request(files, path, ",\"offset\":2,\"limit\":1").output == "Lines 2–2 of 3\n世界\n"
+        assert spill_request(files, path, ",\"offset\":4").output == "No lines at offset 4 (3 lines total)."
+        assert spill_request(peer, path).status == .Error
+        assert spill_request(ScriptFiles {}, path).status == .Error
+        assert spill_request(files, "bd-spill:ordinary").status == .Skipped
+        assert spill_request(files, "project.txt").status == .Skipped
+        let write = call("write", "{\"path\":\"$path\",\"content\":\"replaced\"}")
+        let edit = call("edit", "{\"path\":\"$path\",\"old_text\":\"Hello\",\"new_text\":\"Oops\"}")
+        for request in [write, edit] {
+            let .Some(result) = script_file_tool(files, request, .Yolo) else { assert false; return }
+            assert result.status == .Error && result.output.contains("read-only")
+        }
+        for forged in ["$path/../other", "$path\u{0}", "bd-spill://$dir/auth.json", "bd-spill://../x", path.replace(".txt", ".jpg"),
+            "bd-spill://${std.text.repeat("0", 64)}${path[SPILL_PREFIX.len() + 64..]}", "bd-spill://${std.text.repeat("☃", 22)}.0.txt"] {
+            assert spill_request(files, forged).status == .Error
+        }
+        let old = files.clone()
+        script_clear(mut files)
+        assert !std.sys.Fs.exists(folder)? && spill_request(old, path).status == .Error
+        assert script_save(files, "closed", "txt").is_none()
+        script_start(mut files, lease.root)
+        assert files.id.is_some() && files.key != old.key && spill_request(files, path).status == .Error
+        script_clear(mut files)
+        script_clear(mut peer)
+        assert std.sys.Fs.list("$dir/spills/${lease.root.name}")?.is_empty()
+    }
+}
+
+test "spill reads preserve UTF-8 and all bytes across long lines, chunks, page boundaries and empty text" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let lease = script_store(dir, dir, true)
+        defer script_close(move lease)
+        let files = ScriptFiles {}
+        script_start(mut files, lease.root)
+        let body = "${std.text.repeat("x", SPILL_LINE - 1)}🌍${std.text.repeat("雪🍏", 25000)}\nfinal"
+        let .Some(path) = script_save(files, body, "txt") else { assert false; return }
+        let page = spill_request(files, path)
+        assert page.truncated && page.output.len() <= OUTPUT_LIMIT && page.output.contains("offset=2.")
+        let all = ""
+        for n in 1..=6 {
+            let part = spill_request(files, path, ",\"offset\":$n,\"limit\":1")
+            assert !part.truncated && part.status == .Ok && part.output.len() <= OUTPUT_LIMIT
+            all.push(part.output.strip_prefix("Lines $n–$n of 6\n")?)
+        }
+        assert all == body
+        let lines = std.text.repeat("x\r\n", LINE_LIMIT)
+        let .Some(many) = script_save(files, "${lines}end", "txt") else { assert false; return }
+        let first = spill_request(files, many)
+        assert first.truncated && first.output.contains("offset=2001.") && first.output.ends_with(lines)
+        assert spill_request(files, many, ",\"offset\":2001").output == "Lines 2001–2001 of 2001\nend"
+        for text in ["", "GIF89a text, not an image", std.text.repeat("x", OUTPUT_LIMIT)] {
+            let .Some(ref) = script_save(files, text, "txt") else { assert false; return }
+            let full = spill_request(files, ref)
+            assert full.output == text && !full.truncated && full.status == .Ok && full.image.is_none()
+        }
+    }
+}
+
+test "spill images are retrieved byte-for-byte through normal image validation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let lease = script_store(dir, dir, true)
+        defer script_close(move lease)
+        let files = ScriptFiles {}
+        script_start(mut files, lease.root)
+        let image = image.png_encode(image.Image { w: 1, h: 1, pixels: [1, 2, 3, 255] })?
+        assert script_save(files, image, "jpg").is_none()
+        let .Some(path) = script_save(files, image, "png") else { assert false; return }
+        let result = spill_request(files, path)
+        assert result.status == .Ok && result.output == "Read image file $path [image/png]"
+        let .Some(pic) = result.image else { assert false; return }
+        assert pic.format == .Png && pic.data == image
+    }
+}
+
+test "spill storage rejects links, replaced files, moved chat directories and unsafe permissions" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let base = "$dir/spills"
+        let outside = home.join("outside")?
+        std.sys.Fs.create_dir_mode(outside, 0o700)?
+        std.sys.Fs.symlink(outside, base)?
+        let unsafe = script_store(dir, dir, true)
+        assert unsafe.root.id.is_none()
+        script_close(move unsafe)
+        assert std.sys.Fs.list(outside)?.is_empty()
+        std.sys.Fs.remove(base)?
+        let lease = script_store(dir, dir, true)
+        defer script_close(move lease)
+        let files = ScriptFiles {}
+        script_start(mut files, lease.root)
+        let .Some(path) = script_save(files, "safe", "txt") else { assert false; return }
+        let chat = spill_test_dir(files)
+        let name = std.sys.Fs.list(chat)?[0].name
+        let leaf = "$chat/$name"
+        let target = "$outside/other"
+        std.sys.write_text(target, "private")?
+        change_mode(leaf, 0o644)?
+        assert spill_request(files, path).status == .Error
+        change_mode(leaf, 0o600)?
+        std.sys.Fs.remove(leaf)?
+        std.sys.Fs.symlink(target, leaf)?
+        assert spill_request(files, path).status == .Error && script_save(files, "write", "txt").is_none()
+        std.sys.Fs.remove(leaf)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(leaf))?
+        assert spill_request(files, path).status == .Error && script_save(files, "write", "txt").is_none()
+        std.sys.Fs.remove(leaf)?
+        std.sys.write_text(leaf, "evil")?
+        assert spill_request(files, path).status == .Error
+        std.sys.Fs.rename(chat, "$chat-old")?
+        std.sys.Fs.symlink(outside, chat)?
+        assert script_save(files, "write", "txt").is_none() && spill_request(files, path).status == .Error
+        script_clear(mut files)
+        assert std.sys.Fs.read_text(target)? == "private" && std.sys.Fs.list(outside)?.len() == 1
+    }
+}
+
+priv layer SpillPartialWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[..bytes.len() / 2])?
+        fail std.sys.io(.Denied, "private error")
+    }
+    ..
+}
+
+priv layer SpillPause: std.sys.Fs needs { std.sys.Fs, std.tasks.Tasks } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.tasks.sleep(std.time.Duration { ns: 5_000_000_000 }) ?? return
+    }
+    ..
+}
+
+test "spill write failure, lock contention and cancellation do not invalidate prior or peer references" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let disabled = script_store(dir, dir, false)
+        assert disabled.root.id.is_none()
+        script_close(move disabled)
+        assert !std.sys.Fs.exists("$dir/spills")?
+        let lease = script_store(dir, dir, true)
+        defer script_close(move lease)
+        let files = ScriptFiles {}
+        script_start(mut files, lease.root)
+        let folder = spill_test_dir(files)
+        for suffix in ["", "txt/../../file", ".txt", "TXT", "txt\u{0}", "png", "json"] {
+            assert script_save(files, "no", suffix).is_none()
+        }
+        assert script_save(files, [255], "txt").is_none()
+        provide { SpillPartialWrite } { assert script_save(files, "partial", "txt").is_none() }
+        assert std.sys.Fs.list(folder)?.is_empty()
+        let .Some(kept) = script_save(files, "prior", "txt") else { assert false; return }
+        let peer = ScriptFiles {}
+        script_start(mut peer, lease.root)
+        scope {
+            let worker = fork { provide { SpillPause } { script_save(files, "cancel", "txt") } }
+            errdefer worker.cancel()
+            let stop = std.tasks.scope_token()
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            while std.sys.Fs.list(folder)?.len() == 1 {
+                assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
+            }
+            assert script_save(files, "contending", "txt").is_none()
+            assert spill_request(files, kept).output == "prior"
+            assert script_save(peer, "independent", "txt").is_some()
+            stop.cancel()
+            assert worker.join_ok().is_none()
+        }
+        assert std.sys.Fs.list(folder)?.len() == 1 && spill_request(files, kept).output == "prior"
+        assert script_save(files, "ok", "txt").is_some()
+    }
+}
+
+test "spill admission enforces per-file, aggregate and entry ceilings before creating the file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let lease = script_store(dir, dir, true)
+        defer script_close(move lease)
+        let files = ScriptFiles {}
+        script_start(mut files, lease.root)
+        let folder = spill_test_dir(files)
+        assert spill_room(folder, SCRIPT_SPILL_LIMIT - 1) && spill_room(folder, SCRIPT_SPILL_LIMIT)
+        assert !spill_room(folder, SCRIPT_SPILL_LIMIT + 1)
+        for i in 0..4 {
+            let file = std.path.OsPath.from_str("$folder/${spill_leaf(files, "$i.txt")}")
+            let fd = std.sys.Fs.open_mode_os(file, .ReadWriteCreateNew, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, if i == 3 { SCRIPT_SPILL_LIMIT - 1 } else { SCRIPT_SPILL_LIMIT })?
+        }
+        assert script_save(files, "no", "txt").is_none()
+        assert script_save(files, "y", "txt").is_some()
+        assert !spill_room(folder, 1)
+        for i in 5..255 {
+            let file = std.path.OsPath.from_str("$folder/${spill_leaf(files, "$i.txt")}")
+            let fd = std.sys.Fs.open_mode_os(file, .ReadWriteCreateNew, 0o600)?
+            std.sys.Fs.close(move fd)?
+        }
+        assert script_save(files, "", "txt").is_some()
+        assert script_save(files, "", "txt").is_none() && std.sys.Fs.list(folder)?.len() == 256
+    }
+}
+
+test "spill startup reaps abandoned processes without deleting live, linked or unrelated entries" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let base = "$dir/spills"
+        let active = script_store(dir, dir, true)
+        defer script_close(move active)
+        let live = ScriptFiles {}
+        script_start(mut live, active.root)
+        let .Some(path) = script_save(live, "retained", "txt") else { assert false; return }
+        let abandoned = script_store(dir, dir, true)
+        let old = ScriptFiles {}
+        script_start(mut old, abandoned.root)
+        assert script_save(old, "forgotten", "txt").is_some()
+        let stale = "$base/${old.root.name}"
+        let ScriptLease { pin, .. } = move abandoned
+        if move pin is .Some(fd) { std.sys.Fs.close(move fd)? }
+        assert std.sys.Fs.exists(stale)?
+        let decoy = "$base/process-${std.text.repeat("a", 32)}"
+        std.sys.Fs.symlink("$base/${live.root.name}", decoy)?
+        std.sys.write_text("$base/keep", "keep")?
+        let next = script_store(dir, dir, true)
+        let other = ScriptFiles {}
+        script_start(mut other, next.root)
+        assert other.id.is_some() && spill_request(other, path).status == .Error
+        let value = script_save(other, "next", "txt")
+        script_close(move next)
+        let .Some(ref) = value else { assert false; return }
+        assert !std.sys.Fs.exists(stale)? && !std.sys.Fs.exists("$base/${other.root.name}")?
+        assert script_save(old, "stale", "txt").is_none() && spill_request(other, ref).status == .Error
+        assert std.sys.Fs.read_text("$base/keep")? == "keep" && std.sys.Fs.lstat(decoy)?.kind == .Symlink
+        assert spill_request(live, path).output == "retained"
+    }
+}

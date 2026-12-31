@@ -1,6 +1,9 @@
 namespace codemode
 
-priv enum TurnInput { Start { frame: Frame }, Resume { id: u64, reply: Reply } }
+priv enum TurnInput {
+    Start { frame: Frame }
+    Resume { id: u64, reply: Reply, rejection: Option<LiveRejection> }
+}
 
 // Setup faults are retryable in a session. Once the frame starts, even a
 // failed event consumes the turn.
@@ -16,21 +19,30 @@ priv fn async_start(mut r: Run) -> Event fails { Fault } {
 }
 
 priv fn async_turn(mut r: Run, move input: TurnInput) -> Event {
-    let t = Turn { ready: std.VecDeque.new<Job>(), unhandled: Set.new<u64>() }
+    let t = Turn {
+        ready: std.VecDeque.new<Job>(), unhandled: Set.new<u64>()
+        output: std.mem.replace(mut r.output, LiveOutput {})
+        live_state: std.mem.replace(mut r.live_state, LiveState {})
+        live_pending: std.mem.replace(mut r.live_pending, std.OrderedMap.new())
+    }
     r.first = r.machine.state.pc
     let event = try { pump(r.program, mut r.machine, mut t, move input)? } catch {
+        Fault { code, .. } if code == "exit" => Event.Done(.None)
         Fault { code, .. } => Event.Failed(code.clone())
     }
     if t.first is .Some(first) { r.first = first }
-    if event is .Waiting && !fits(r.machine) { return .Failed("snapshot_limit") }
+    r.output = move t.output
+    if event is .Waiting && r.program.profile == .Worker && !fits(r.machine) { return .Failed("snapshot_limit") }
     r.waiting = event is .Waiting
+    if r.waiting { r.live_pending = move t.live_pending }
+    if r.waiting || (event is .Done && !t.live_state.skipped) { r.live_state = move t.live_state }
     event
 }
 
 priv fn pump(p: Program, mut m: Machine, mut t: Turn, move input: TurnInput) -> Event fails { Fault } {
     match move input {
         .Start(frame) => run_frame(p, mut m, mut t, move frame, 0)?
-        .Resume { id, reply } => deliver(p, mut m, mut t, id, move reply)?
+        .Resume { id, reply, rejection } => deliver(p, mut m, mut t, id, move reply, move rejection)?
     }
     while t.ready.pop_front() is .Some(job) {
         tick(mut m)?
@@ -38,27 +50,47 @@ priv fn pump(p: Program, mut m: Machine, mut t: Turn, move input: TurnInput) -> 
     }
     // Handlers installed by another ready job count before a turn ends.
     for pending_id in t.unhandled.items_view() {
-        if m.promises[pending_id].result is .Some(result) { return finish(m, result)? }
+        if m.promises[pending_id].result is .Some(result) { return finish(m, result, p.profile, t.output)? }
     }
-    if m.promises[0].result is .Some(result) { return finish(m, result)? }
+    if m.promises[0].result is .Some(result) { return finish(m, result, p.profile, t.output)? }
+    if p.profile == .Live && t.live_pending.is_empty() { return .Failed("never_resolving_promise") }
     .Waiting(std.mem.take(mut t.calls))
 }
 
-priv fn deliver(p: Program, mut m: Machine, mut t: Turn, id: u64, move reply: Reply) fails { Fault } {
+priv fn take_call(profile: Profile, mut m: Machine, mut t: Turn, id: u64) -> Pending fails { Fault } {
+    if profile == .Live { return t.live_pending.remove(id) ?? fail Fault { code: "stale_reply" } }
     for i in 0..m.pending.len() {
-        if m.pending[i].id != id { continue }
-        let call = m.pending.remove(i) ?? fail Fault { code: "stale_reply" }
-        let result = match move reply {
-            .Cancel => fail Fault { code: "cancelled" }
-            .Error => Outcome { rejected: true, value: text_value(mut m, "tool_error")? }
-            .Ok(v) => {
-                Outcome { value: host_result(mut m, p.tools[call.tool].output, move v)? }
-            }
-        }
-        resolve(mut m, mut t, call.target, result)?
-        return
+        if m.pending[i].id == id { return m.pending.remove(i) ?? fail Fault { code: "stale_reply" } }
     }
     fail Fault { code: "stale_reply" }
+}
+
+priv fn deliver(p: Program, mut m: Machine, mut t: Turn, id: u64, move reply: Reply,
+    move rejection: Option<LiveRejection>) fails { Fault } {
+    let call = take_call(p.profile, mut m, mut t, id)?
+    let result = match move reply {
+        .Cancel => fail Fault { code: "cancelled" }
+        .Error => {
+            let value = if move rejection is .Some(failure) {
+                if failure.skipped { t.live_state.skipped = true }
+                let reason = if call.tool < p.declared { text_value(mut m, "tool_error")? }
+                    else { text_value(mut m, failure.message)? }
+                t.output.rejections.insert(reason, move failure)
+                reason
+            } else { text_value(mut m, "tool_error")? }
+            Outcome { rejected: true, value }
+        }
+        .Ok(v) => {
+            let sig = p.tools[call.tool]
+            let value = host_result(mut m, sig.output, move v, p.profile)?
+            if call.tool >= p.declared && discovery(sig.name) is .Some(helper) && helper.optional {
+                if m.values[value] is .Null { value = 0 }
+                else if !matches_kind(helper.result, m.values[value]) { fail Fault { code: "reply_type" } }
+            }
+            Outcome { value }
+        }
+    }
+    resolve(mut m, mut t, call.target, result)?
 }
 
 priv fn react(p: Program, mut m: Machine, mut t: Turn, move job: Job) fails { Fault } {
@@ -154,13 +186,24 @@ priv fn issue(p: Program, mut m: Machine, mut t: Turn, mut f: Frame, tool: u64) 
     if m.state.calls >= m.state.limits.calls { fail Fault { code: "call_limit" } }
     let sig = p.tools[tool]
     let arg = if sig.input == .None { Value.None } else {
-        host_argument(m, f.pop()?, sig.input)?
+        let value = f.pop()?
+        if tool >= p.declared && sig.input == .Array {
+            let .Array(items) = m.values[value] else { fail Fault { code: "argument_type" } }
+            for i in 0..items.len() {
+                if !(discovery_argument(sig.name, i) { kind => matches_kind(kind, m.values[items[i]]) }) {
+                    fail Fault { code: "argument_type" }
+                }
+            }
+        }
+        host_argument(m, value, sig.input, p.profile)?
     }
-    spend(mut m, 24 + cost(arg)?)?
+    spend(mut m, 24 + cost(arg, p.profile)?)?
     let target = new_promise(mut m)?
     let id = m.state.calls + 1
     m.state.calls = id
-    m.pending.push(Pending { id, tool, target })
+    let call = Pending { id, tool, target }
+    if p.profile == .Live { t.live_pending.insert(id, call) }
+    else { m.pending.push(call) }
     t.calls.push(Call { id, name: sig.name.clone(), arg })
     f.stack.push(put(mut m, .Promise(target))?)
 }
@@ -203,7 +246,7 @@ priv fn interpret(p: Program, mut m: Machine, mut t: Turn, mut f: Frame, depth: 
         f.pc = pc + 1
         m.state.pc = f.pc
         match p.code[pc] {
-            .Push(v) => f.stack.push(put(mut m, .Scalar(v.clone()))?)
+            .Push(v) => f.stack.push(put(mut m, .Scalar(v.clone()), p.profile)?)
             .Load(i) => {
                 let value = binding_value(m, f, i)?
                 f.stack.push(value)
@@ -219,6 +262,7 @@ priv fn interpret(p: Program, mut m: Machine, mut t: Turn, mut f: Frame, depth: 
             .Add => {
                 let right = f.pop()?
                 let left = f.pop()?
+                if p.profile == .Live { f.stack.push(live_add(mut m, left, right)?); continue }
                 let .Scalar(x) = m.values[left] else { return .Some(type_error(mut m)?) }
                 let .Scalar(y) = m.values[right] else { return .Some(type_error(mut m)?) }
                 let sum = add(x, y)?
@@ -232,7 +276,7 @@ priv fn interpret(p: Program, mut m: Machine, mut t: Turn, mut f: Frame, depth: 
                 let array = binding_value(m, f, list)?
                 if cursor >= array_length(m, array)? { f.pc = end }
                 else {
-                    let value = element(mut m, array, cursor)?
+                    let value = element(mut m, array, cursor, p.profile)?
                     bind_cell(mut m, mut f, item, value)?
                     let next = put(mut m, .Scalar(.Count(cursor + 1)))?
                     m.cells[cell] = next
@@ -240,10 +284,10 @@ priv fn interpret(p: Program, mut m: Machine, mut t: Turn, mut f: Frame, depth: 
             }
             .Call(tool) => issue(p, mut m, mut t, mut f, tool)?
             .Async(command) => match command {
-                .Data(item) => f.stack.push(put(mut m, item.clone())?)
+                .Data(item) => f.stack.push(put(mut m, item.clone(), p.profile)?)
                 .Record(keys) => {
                     let ids = f.args(keys.len())?
-                    f.stack.push(make_record(mut m, keys, ids)?)
+                    f.stack.push(make_record(mut m, keys, ids, p.profile)?)
                 }
                 .Compare(kind) => {
                     let right = f.pop()?
@@ -285,7 +329,7 @@ priv fn interpret(p: Program, mut m: Machine, mut t: Turn, mut f: Frame, depth: 
                 .Invoke { method, count } => {
                     let args = f.args(count)?
                     let receiver = match method {
-                        .Then | .Catch | .Finally | .Apply | .Map | .Filter | .Find | .Reduce | .Contains | .Split | .Replace | .Trim | .JoinText => f.pop()?
+                        .Then | .Catch | .Finally | .Apply | .Map | .Filter | .Find | .Reduce | .Contains | .Split | .Replace | .Trim | .JoinText | .Slice => f.pop()?
                         _ => 0u64
                     }
                     let result = method_call(p, mut m, mut t, method, receiver, args, depth)?
@@ -299,7 +343,7 @@ priv fn interpret(p: Program, mut m: Machine, mut t: Turn, mut f: Frame, depth: 
                 .Index => {
                     let idx = f.pop()?
                     let array = f.pop()?
-                    let value = subscript(mut m, array, idx)?
+                    let value = subscript(mut m, array, idx, p.profile)?
                     f.stack.push(value)
                 }
                 .Field(key) => {

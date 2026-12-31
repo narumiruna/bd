@@ -1,0 +1,125 @@
+namespace codemode
+
+priv const STATE_VALUE_UNITS: u64 = 262_144
+priv const STATE_UNITS: u64 = 1_048_576
+
+priv struct LiveState {
+    initial: Map<str, str> = Map.new()
+    changes: Map<str, str> = Map.new()
+    units: u64 = 0
+    skipped: bool = false
+}
+
+priv fn LiveState.current(s: LiveState, key: str) -> view str {
+    if s.changes.get_view(key) is .Some(value) { return value }
+    s.initial.get_view(key) ?? ""
+}
+
+priv fn state_units(units: u64, key: str, old: str, value: str) -> u64 fails { Fault } {
+    let key_units = output_units(key)
+    let next = units
+    if !old.is_empty() {
+        next = std.u64.checked_sub(next, key_units) ?? fail Fault { code: "invalid_state" }
+        next = std.u64.checked_sub(next, output_units(old)) ?? fail Fault { code: "invalid_state" }
+    }
+    if value.is_empty() { return next }
+    let size = output_units(value)
+    if size > STATE_VALUE_UNITS { fail Fault { code: "state_value_limit" } }
+    if key_units > STATE_UNITS - next || size > STATE_UNITS - next - key_units { fail Fault { code: "state_limit" } }
+    next + key_units + size
+}
+
+priv fn initial_entry(mut input: std.json.Pull) -> (str, str) fails { Fault, std.json.Bad } {
+    input.enter_object()?
+    let key: Option<str> = .None
+    let value: Option<str> = .None
+    while input.next_field_key()? is .Some(raw) {
+        match std.json.key_str(raw)? {
+            "key" if key.is_none() => key = .Some(input.read_str()?)
+            "value" if value.is_none() => value = .Some(input.read_str()?)
+            _ => fail Fault { code: "invalid_state" }
+        }
+    }
+    let .Some(name) = move key else { fail Fault { code: "invalid_state" } }
+    let .Some(json) = move value else { fail Fault { code: "invalid_state" } }
+    (move name, move json)
+}
+
+priv fn read_state(initial: str) -> LiveState fails { Fault, std.json.Bad } {
+    let state = LiveState {}
+    let input = std.json.Pull.with_surrogates(initial, .Reject)
+    let scratch = Machine { state: State { limits: live_limits() } }
+    input.enter_array()?
+    while input.next_elem_kind()?.is_some() {
+        let (key, json) = initial_entry(mut input)?
+        if state.initial.contains(key) { fail Fault { code: "invalid_state" } }
+        state.units = state_units(state.units, key, "", json)?
+        let id = decode_data(mut scratch, json, .Live, true) ?? fail Fault { code: "invalid_state" }
+        if encode_data(scratch, id, .Live)? != json { fail Fault { code: "invalid_state" } }
+        scratch.values.clear()
+        state.initial.insert(move key, move json)
+    }
+    if !input.at_end() { fail Fault { code: "invalid_state" } }
+    move state
+}
+
+priv fn initial_state(initial: str) -> LiveState fails { Fault } {
+    if initial.is_empty() { return LiveState {} }
+    read_state(initial) catch {
+        std.json.Bad { .. } => fail Fault { code: "invalid_state" }
+        _ => ?
+    }
+}
+
+priv fn state_value(m: Machine, id: u64) -> str fails { Fault } {
+    if m.values[id] is .Scalar(.None) { return "" }
+    let budget = OutputBudget { bytes: std.u64.MAX, units: STATE_VALUE_UNITS }
+    let out = JsonOutput { writer: std.json.Writer.new(), profile: .Live, tool: true, budget }
+    encode_item(m, mut out, id) catch {
+        Fault { code, .. } if code == "output_limit" => fail Fault { code: "state_value_limit" }
+        _ => ?
+    }
+    out.writer.finish()
+}
+
+priv fn LiveState.store(mut s: LiveState, m: Machine, key: str, id: u64) fails { Fault } {
+    let json = state_value(m, id)?
+    let old = s.current(key)
+    if json == old { return }
+    let units = state_units(s.units, key, old, json)?
+    if json == (s.initial.get_view(key) ?? "") { let _ = s.changes.remove(key) }
+    else { s.changes.insert(key.clone(), move json) }
+    s.units = units
+}
+
+priv fn state_call(mut m: Machine, mut state: LiveState, method: Method, args: Vec<u64>) -> Outcome fails { Fault } {
+    let .Scalar(.Text(key)) = m.values[args[0]] else { fail Fault { code: "argument_type" } }
+    if method is .Store {
+        state.store(m, key, args[1])?
+        return Outcome {}
+    }
+    let json = state.current(key).to_owned()
+    if json.is_empty() { return Outcome {} }
+    let value = decode_data(mut m, json, .Live, true)?
+    Outcome { value }
+}
+
+pub fn Run.state_changes(r: Run) -> str {
+    if r.waiting || r.live_state.changes.is_empty() { return "" }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.key("version")
+    out.u64(1)
+    out.key("changes")
+    out.begin_array()
+    r.live_state.changes.for_each { key, json =>
+        out.begin_object()
+        out.key("key")
+        out.str(key)
+        if !json.is_empty() { out.key("value"); out.str(json) }
+        out.end_object()
+    }
+    out.end_array()
+    out.end_object()
+    out.finish()
+}

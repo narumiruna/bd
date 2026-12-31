@@ -111,13 +111,17 @@ priv fn mcp_perform(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, writ
     if std.tasks.scope_cancelled() { fail .Cancelled }
     if std.sys.Clock.now() >= deadline { fail .Timeout }
     let entry = mcp_target(snapshot, call, writer, guest) ?? return failed(INVALID.clone())
+    let result = mcp_perform_known(links, entry, call.arguments, dir, path, deadline) { true } catch {
+        mcp_client.Error.InvalidArguments => return message_error(mcp_problem(.InvalidArguments))
+        _ => ?
+    }
+    mcp_output(result, guest)
+}
+
+priv fn mcp_perform_known(links: [McpLink], entry: McpEntry, arguments: str, dir: str, path: str, deadline: u64, allowed: () -> bool)
+    -> mcp_client.CallResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     for i in 0..links.len() {
-        if links[i].server.name != entry.server { continue }
-        let result = mcp_invoke(links[i], entry, call.arguments, dir, path, deadline) catch {
-            mcp_client.Error.InvalidArguments => return message_error(mcp_problem(.InvalidArguments))
-            _ => ?
-        }
-        return mcp_output(result, guest)
+        if links[i].server.name == entry.server { return mcp_invoke_checked(links[i], entry, arguments, dir, path, deadline, allowed)? }
     }
     fail .Unavailable
 }

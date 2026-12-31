@@ -79,6 +79,13 @@ priv fn future_hint(mut p: Parser, value: Hint, reason: Hint = .Dynamic) -> Hint
     .Future(index)
 }
 
+priv fn discovery_hint(mut p: Parser, helper: Discovery) -> Hint {
+    let value = if helper.optional { alternatives(mut p, [.Plain(helper.result), .Undefined]) }
+        else { Hint.Plain(helper.result) }
+    if helper.promise { return future_hint(mut p, value, .Plain(.Str)) }
+    normal_hint(mut p, Outcomes { value, reason: .Plain(.Str) })
+}
+
 priv fn combine_outcomes(mut p: Parser, paths: Vec<Outcomes>) -> Outcomes {
     let value = alternatives(mut p, [path.value for path in paths])
     let reason = alternatives(mut p, [path.reason for path in paths])
@@ -143,6 +150,22 @@ priv fn check_pair(mut p: Parser, left: Hint, right: Hint, ordered: bool) {
     let rb = compatible(p, right, b)
     if (la.no || ra.no) && (lb.no || rb.no) { let _ = type_error_hint(mut p) }
     if !(la.yes && ra.yes || lb.yes && rb.yes) { p.reachable = false }
+}
+
+priv fn concat_hint(mut p: Parser, left: Hint, right: Hint) -> Option<Hint> {
+    if left == .Never || right == .Never { return .Some(.Never) }
+    let a = compatible(p, left, .Str)
+    let b = compatible(p, right, .Str)
+    if !a.yes || !b.yes { return .None }
+    if a.no || b.no { let _ = type_error_hint(mut p) }
+    if a.no && b.no {
+        for kind in [Kind.I32, Kind.U64] {
+            if compatible(p, left, kind).yes && compatible(p, right, kind).yes {
+                return .Some(alternatives(mut p, [.Integer, .Plain(.Str)]))
+            }
+        }
+    }
+    .Some(.Plain(.Str))
 }
 
 priv fn truth_hint(p: Parser, item: Hint) -> Hint {
@@ -278,8 +301,7 @@ priv fn index_hint(mut p: Parser, receiver: Hint, key: Hint) -> Hint {
         if !(key is .Dynamic | .Plain(.Json)) { return type_error_hint(mut p) }
         let _ = type_error_hint(mut p)
     }
-    // No concrete array can contain a position at or beyond MAX_ITEMS.
-    if key == .LargeIndex || (key is .Index(n) && n.to_u64() >= MAX_ITEMS) {
+    if key == .LargeIndex || (key is .Index(n) && n.to_u64() >= max_items(p.program.profile)) {
         if receiver is .Dynamic | .Plain(.Json) { return type_error_hint(mut p, .Undefined) }
         if receiver is .Literal { kind: .Array, .. } | .List | .Plain(.Array) | .Plain(.Strings) { return .Undefined }
         return type_error_hint(mut p)
@@ -414,13 +436,18 @@ priv fn aggregate_hint(mut p: Parser, errors: Hint) -> Hint {
 priv fn array_sources(mut p: Parser, index: u64) -> Vec<Hint> {
     let options = p.shapes[index].items.clone()
     if options.len() <= MAX_ITEMS { return move options }
-    let fixed: Vec<Vec<u64>> = [[] for _ in 0..MAX_ITEMS + 1]
+    let fixed: Vec<Vec<u64>> = []
     let items: Vec<Hint> = []
     let sources: Vec<Hint> = []
     let nonempty = true
     for option in options {
         if option is .Literal { kind: .Array, index: i } {
-            fixed[p.shapes[i].items.len()].push(i)
+            let n = p.shapes[i].items.len()
+            if fixed.len() <= n {
+                fixed.reserve(n + 1 - fixed.len())
+                while fixed.len() <= n { fixed.push([]) }
+            }
+            fixed[n].push(i)
         } else if option is .List | .Plain(.Array) | .Plain(.Strings) {
             nonempty = nonempty && !can_be_empty(p, option)
             items.push(item_hint(mut p, option))
@@ -465,7 +492,11 @@ priv fn group_hint(mut p: Parser, kind: Join, source: Hint) -> Hint {
     // the same bounded positions as a literal array of those strings.
     if source is .Text(pc) && p.program.code[pc] is .Push(.Text(text)) {
         let count = std.text.char_count(text)
-        if count > MAX_ITEMS { return future_hint(mut p, .Never, .Never) }
+        if count > max_items(p.program.profile) { return future_hint(mut p, .Never, .Never) }
+        if count > MAX_ITEMS {
+            let chars = list_hint(mut p, .Plain(.Str), true)
+            return group_hint(mut p, kind, chars)
+        }
         let chars = literal_hint(mut p, .Array, [Hint.Plain(.Str) for _ in 0..count])
         return group_hint(mut p, kind, chars)
     }
@@ -514,6 +545,38 @@ priv fn group_hint(mut p: Parser, kind: Join, source: Hint) -> Hint {
             aggregate_hint(mut p, errors)
         } else { alternatives(mut p, reasons) }
     future_hint(mut p, value, reason)
+}
+
+priv fn fixed_bound(args: Vec<Hint>, pos: u64, len: u64) -> Option<u64> {
+    if pos >= args.len() { return .Some(if pos == 0 { 0 } else { len }) }
+    if args[pos] is .Index(i) { return .Some(array_bound(i.to_i64(), len)) }
+    if args[pos] == .LargeIndex { return .Some(len) }
+    .None
+}
+
+priv fn slice_hint(mut p: Parser, receiver: Hint, args: Vec<Hint>) -> Hint {
+    if receiver is .Choice { index, .. } {
+        let results: Vec<Hint> = []
+        for item in array_sources(mut p, index) { results.push(slice_hint(mut p, item, args)) }
+        return alternatives(mut p, results)
+    }
+    for arg in args {
+        if arg is .Index | .LargeIndex | .Plain(.I32) | .Plain(.U64) | .Integer { continue }
+        if !compatible(p, arg, .Number).yes { return type_error_hint(mut p) }
+        let _ = type_error_hint(mut p)
+    }
+    if receiver is .Text | .Plain(.Str) { return .Plain(.Str) }
+    if receiver is .Plain(.Strings) | .Plain(.Array) { return receiver }
+    if receiver is .Dynamic | .Plain(.Json) { return type_error_hint(mut p, receiver) }
+    if receiver is .Literal { kind: .Array, index } {
+        let items = p.shapes[index].items
+        if fixed_bound(args, 0, items.len()) is .Some(start) && fixed_bound(args, 1, items.len()) is .Some(end) {
+            let selected = items.slice(start, std.num.max(start, end))
+            return literal_hint(mut p, .Array, move selected)
+        }
+    } else if !(receiver is .List) { return type_error_hint(mut p) }
+    let item = item_hint(mut p, receiver)
+    list_hint(mut p, item)
 }
 
 priv fn text_hint(mut p: Parser, receiver: Hint, method: Method, args: Vec<Hint>) -> Hint {

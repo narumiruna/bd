@@ -1,0 +1,234 @@
+namespace codemode.host
+
+priv const READ_PAIR: str = r#"let a = Tools.read({path:"a"}); let b = Tools.read({path:"b"}); "#
+
+priv fn test_script(code: str, deadline: u64 = std.u64.MAX, initial: str = "") -> LiveScript
+    needs { ScriptEngine, std.sys.Clock } fails { GuestFailure } {
+    match open_script(Source { code: code.clone(), auto: false }, deadline, initial) {
+        .Ok(vm) => move vm
+        .Err(_) => fail GuestFailure { reason: "failed to open test script" }
+    }
+}
+
+priv fn read_pair(mut vm: LiveScript, mut output: ScriptOutput) -> u64 needs { ScriptEngine, std.sys.Clock } {
+    let .Waiting { run, calls } = script_next(mut vm, mut output, .None) else { assert false; return 0 }
+    assert run != 0 && calls.len() == 2
+    assert calls[0].id == 1 && calls[0].name == "read" && calls[0].args_json == r#"{"path":"a"}"#
+    assert calls[1].id == 2 && calls[1].name == "read" && calls[1].args_json == r#"{"path":"b"}"#
+    run
+}
+
+priv fn settle(run: u64, id: u64, move reply: Reply) -> Option<Settlement> {
+    .Some(Settlement { run, id, reply: move reply })
+}
+
+test "live Promise joins deliver one completion at a time and preserve input order" {
+    provide { std.sys.Host, ScriptEngine } {
+        let rejected = Reply { status: .Error, output: "missing" }
+        let records = r#"[{"status":"fulfilled","value":"A"},{"status":"rejected","reason":"tool_error"}]"#
+        let errors = "any([a.catch(() => {throw 3}), b.catch(() => {throw 9})]).catch(e => [e.name,e.errors])"
+        for (expr, first, second, expected) in [
+            ("all([a,b,a])", script_ok("A"), script_ok("B"), r#"["A","B","A"]"#)
+            ("allSettled([a,b])", script_ok("A"), rejected.clone(), records)
+            ("any([a,b])", script_ok("A"), rejected.clone(), "A")
+            (errors, rejected.clone(), move rejected, r#"["AggregateError",[3,9]]"#)
+        ] {
+            let vm = test_script("${READ_PAIR}return await Promise.$expr")?
+            defer close_script(move vm)
+            let output = ScriptOutput {}
+            let run = read_pair(mut vm, mut output)
+            let next = script_next(mut vm, mut output, settle(run, 2, second.clone()))
+            assert next is .Waiting { run: same, calls } && same == run && calls.is_empty()
+            let done = script_next(mut vm, mut output, settle(run, 1, first.clone()))
+            assert done is .Finished(.Done(value)) && value == expected
+        }
+    }
+}
+
+test "live race can still await its loser and retains emissions through an empty wait" {
+    provide { std.sys.Host, ScriptEngine } {
+        let tail = r#"let winner = await Promise.race([a,b]); text(winner); return [winner,await a]"#
+        let vm = test_script("text(\"start\"); $READ_PAIR$tail")?
+        defer close_script(move vm)
+        let output = ScriptOutput {}
+        let run = read_pair(mut vm, mut output)
+        assert output.items.len() == 1 && output.items[0] is .Text("start")
+        let next = script_next(mut vm, mut output, settle(run, 2, script_ok("B")))
+        assert next is .Waiting { run: same, calls } && same == run && calls.is_empty()
+        assert !output.returned && output.items.len() == 2 && output.items[1] is .Text("B")
+        let done = script_next(mut vm, mut output, settle(run, 1, script_ok("A")))
+        assert done is .Finished(.Done(r#"["B","A"]"#))
+        assert output.returned && output.items.len() == 3 && output.items[2] is .Text(r#"["B","A"]"#)
+    }
+}
+
+test "live chunked requests and selected replies keep their own ids and exact byte counts" {
+    provide { std.sys.Host, ScriptEngine } {
+        let large = "${std.text.repeat("x", CHUNK - 1)}🍎"
+        let args = "{\"path\":\"$large\"}"
+        let code = "return await Promise.all([Tools.read($args),Tools.read({path:\"b\"})])"
+        let vm = test_script(code)?
+        defer close_script(move vm)
+        let output = ScriptOutput {}
+        let .Waiting { run, calls } = script_next(mut vm, mut output, .None) else { assert false; return }
+        assert calls.len() == 2 && calls[0].id == 1 && calls[0].args_json == args && calls[1].id == 2
+        let bytes = "{\"name\":\"read\",\"args\":$args}".len()
+        let next = script_next(mut vm, mut output, settle(run, 2, script_ok("")))
+        assert next is .Waiting { calls: fresh, .. } && fresh.is_empty()
+        assert vm.window.free == PAYLOAD_BYTES - bytes
+        let done = script_next(mut vm, mut output, settle(run, 1, script_ok(large)))
+        assert done is .Finished(.Done(text)) && text == "[\"$large\",\"\"]"
+    }
+}
+
+test "empty joins settle or report a wait with no producer without dispatch" {
+    provide { std.sys.Host, ScriptEngine } {
+        for name in ["all", "allSettled"] {
+            assert script_fixture("return await Promise.$name([])", []) is .Done("[]")
+        }
+        expect_script_error(script_fixture("return await Promise.any([])", []), "aggregate_error")
+        for expr in ["Promise.race([])", "Promise.withResolvers().promise"] {
+            expect_script_error(script_fixture("return await $expr", []), "never_resolving_promise")
+        }
+        let code = r#"await Tools.read({path:"a"}); return await Promise.race([])"#
+        let result = script_fixture(code, [("read", r#"{"path":"a"}"#, script_ok("ok"))])
+        expect_script_error(result, "never_resolving_promise")
+    }
+}
+
+test "normal return, exit and exception end a run with outstanding calls and reject late completions" {
+    provide { std.sys.Host, ScriptEngine } {
+        for tail in ["return winner", "exit()", "throw 1"] {
+            let vm = test_script("${READ_PAIR}let winner = await Promise.race([a,b]); $tail")?
+            defer close_script(move vm)
+            let output = ScriptOutput {}
+            let run = read_pair(mut vm, mut output)
+            let done = script_next(mut vm, mut output, settle(run, 2, script_ok("B")))
+            if tail == "exit()" { assert done is .Finished(.Done("")) && !output.returned }
+            else if tail == "throw 1" { assert done is .Finished(.Error(_)) }
+            else { assert done is .Finished(.Done("B")) }
+            let late = script_next(mut vm, mut output, settle(run, 1, script_ok("A")))
+            assert late is .Finished(.Aborted("script already finished"))
+        }
+        assert script_fixture("return 5", []) is .Done("5")
+    }
+}
+
+test "live settlements reject stale runs, unknown or consumed ids and out of sequence polls before stepping" {
+    provide { std.sys.Clock.Test, ScriptEngine } {
+        let code = "${READ_PAIR}return await Promise.all([a,b])"
+        let output = ScriptOutput {}
+        let prior = test_script(code)?
+        let stale = read_pair(mut prior, mut output)
+        close_script(move prior)
+        let early = test_script(code)?
+        let unexpected = settle(early.id, 1, script_ok("a"))
+        assert script_next(mut early, mut output, move unexpected) is .Finished(.Aborted("invalid script settlement"))
+        close_script(move early)
+        for bad in ["run", "zero", "unknown", "duplicate", "missing"] {
+            let vm = test_script(code, std.sys.Clock.now() + 1_000_000)?
+            defer close_script(move vm)
+            let run = read_pair(mut vm, mut output)
+            assert run > stale
+            if bad == "duplicate" {
+                assert script_next(mut vm, mut output, settle(run, 1, script_ok("a"))) is .Waiting
+            }
+            let available = vm.window.free
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let id = if bad == "zero" { 0u64 } else if bad == "unknown" { 3u64 } else { 1u64 }
+            let result: Option<Settlement> = if bad == "missing" { .None } else { settle(if bad == "run" { stale } else { run }, id, script_ok("x")) }
+            let turn = script_next(mut vm, mut output, move result)
+            if bad == "missing" { assert turn is .Finished(.Aborted("missing script settlement")) }
+            else { assert turn is .Finished(.Aborted("invalid script settlement")) }
+            assert vm.window.free == available && output.items.is_empty()
+        }
+    }
+}
+
+test "live guest refills the 32 call window FIFO on each selected reply, not on batch completion" {
+    provide { std.sys.Host, ScriptEngine } {
+        let reads = ["Tools.read({path:\"$id\"})" for id in 1..=65]
+        let code = "return await Promise.all([${std.text.join(reads, ",")}])"
+        let vm = test_script(code)?
+        defer close_script(move vm)
+        let output = ScriptOutput {}
+        let turn = script_next(mut vm, mut output, .None)
+        let issued = 0u64
+        for completed in 0..65 {
+            let .Waiting { run, calls } = move turn else { assert false; return }
+            let count = if completed == 0 { 32u64 } else if completed <= 33 { 1u64 } else { 0u64 }
+            assert calls.len() == count
+            for call in calls {
+                issued += 1
+                assert call.id == issued && call.args_json == "{\"path\":\"$issued\"}"
+            }
+            let id = if completed <= 33 { 32 + completed } else { 65 - completed }
+            turn = script_next(mut vm, mut output, settle(run, id, script_ok("value-$id")))
+        }
+        let expected = std.json.encode(["value-$id" for id in 1..=65])
+        assert issued == 65 && turn is .Finished(.Done(answer)) && answer == expected
+        assert vm.window.free == PAYLOAD_BYTES && vm.window.pending.is_empty()
+    }
+}
+
+test "native request accounting checks monotone ids, count and encoded size independently" {
+    let budget = OutputBudget {}
+    let run = GuestRun { deadline: std.u64.MAX, calls: 32 }
+    for id in [0u64, 1, 32, 34] {
+        assert (try script_header(run, Frame { kind: 1, id, total: 1 }, mut budget)).is_err()
+    }
+    script_header(run, Frame { kind: 1, id: 33, total: 1 }, mut budget)?
+    run.calls = std.u64.MAX
+    assert (try script_header(run, Frame { kind: 1, id: 1, total: 1 }, mut budget)).is_err()
+    let window = ScriptWindow {}
+    script_reserve(mut window, 1, PAYLOAD_BYTES - 1)?
+    script_reserve(mut window, 2, 1)?
+    assert (try script_reserve(mut window, 3, 1)).is_err()
+    script_release(mut window, 2)?
+    assert (try script_release(mut window, 2)).is_err()
+    assert (try script_reserve(mut window, 3, 2)).is_err()
+    script_reserve(mut window, 3, 1)?
+    script_release(mut window, 1)?
+    for id in 4..=34 { script_reserve(mut window, id, 1)? }
+    assert (try script_reserve(mut window, 35, 1)).is_err()
+    script_release(mut window, 12)?
+    script_reserve(mut window, 35, 1)?
+    assert window.free == PAYLOAD_BYTES - 32
+}
+
+test "script admission admits at 59999 ms but never calls the engine at 60000 ms or an earlier deadline" {
+    provide { std.sys.Clock.Test } {
+        for wait in [59_999i64, 60_000, 5] {
+            let start = std.sys.Clock.now()
+            let deadline = if wait == 5 { start + 5_000_000 } else { std.u64.MAX }
+            let attempts = 0u64
+            let result = try script_admit(GuestRun { deadline }, start) {
+                attempts += 1
+                if attempts == 1 { std.sys.Clock.Test.advance(std.time.millis(wait - 1)); 0i32 } else { 1i32 }
+            }
+            assert std.sys.Clock.now() == start + wait.to_u64() * 1_000_000
+            if wait == 59_999 { assert result is .Ok(true) && attempts == 2 }
+            else {
+                let expected = if wait == 5 { "timed out" } else { "interpreter wait timed out" }
+                assert result is .Err(error) && error.reason == expected && attempts == 1
+            }
+        }
+    }
+}
+
+test "failed script initialization releases its ticket before the next script opens" {
+    provide { std.sys.Clock.Test, ScriptEngine } {
+        for _ in 0..3 {
+            let deadline = std.sys.Clock.now() + 3
+            std.sys.Clock.Test.set_step(std.time.nanos(2))
+            match open_script(Source { code: "return 1", auto: false }, deadline) {
+                .Err(outcome) => { assert outcome is .Aborted("timed out") }
+                .Ok(vm) => { close_script(move vm); assert false }
+            }
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+        }
+        let first = test_script("return 1")?
+        defer close_script(move first)
+        assert script_fixture("return 2", []) is .Done("2")
+    }
+}

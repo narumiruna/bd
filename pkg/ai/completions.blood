@@ -59,7 +59,7 @@ priv fn completions_reasoning(mut w: std.json.Writer, compat: CompletionsCompat,
     }
 }
 
-priv fn completions_user(mut w: std.json.Writer, text: str, images: [Image]) {
+priv fn completions_user(mut w: std.json.Writer, text: str, images: [Image], markers: [str] = []) {
     w.object { mut msg =>
         msg.field("role", "user")
         if images.is_empty() { msg.field("content", text); return }
@@ -67,10 +67,13 @@ priv fn completions_user(mut w: std.json.Writer, text: str, images: [Image]) {
             if !text.is_empty() {
                 parts.object { mut part => part.field("type", "text"); part.field("text", text) }
             }
-            for image in images {
+            for i in 0..images.len() {
+                if !markers.is_empty() && !markers[i].is_empty() {
+                    parts.object { mut part => part.field("type", "text"); part.field("text", markers[i]) }
+                }
                 parts.object { mut part =>
                     part.field("type", "image_url")
-                    part.field_object("image_url") { mut url => url.field("url", image_url(image)) }
+                    part.field_object("image_url") { mut url => url.field("url", image_url(images[i])) }
                 }
             }
         }
@@ -100,23 +103,36 @@ priv fn completions_assistant(mut w: std.json.Writer, text: str, turn: [Item], r
         }
     }
     let images: Vec<Image> = []
+    let markers: Vec<str> = []
+    if w.len() > LIMIT { fail .RequestTooLarge }
+    let marker_budget = LIMIT - w.len()
     for item in turn {
         match item {
             .Output { call_id, output } | .ImageOutput { call_id, output, .. } => {
-                let has_image = item is .ImageOutput { .. }
-                if item is .ImageOutput { image, .. } { images.push(image.clone()) }
                 w.object { mut msg =>
                     msg.field("role", "tool")
                     msg.field("tool_call_id", call_id)
-                    if !output.trim().is_empty() { msg.field("content", output) }
-                    else if has_image { msg.field("content", "(see attached image)") }
-                    else { msg.field("content", "(no tool output)") }
+                    if item is .Output { blocks, .. } && !blocks.is_empty() {
+                        let projected = projected_output(call_id, blocks, mut marker_budget) { marker, image =>
+                            markers.push(marker.clone())
+                            images.push(image.clone())
+                        }?
+                        msg.field("content", projected)
+                    } else {
+                        if item is .ImageOutput { image, .. } {
+                            markers.push("")
+                            images.push(image.clone())
+                        }
+                        if !output.trim().is_empty() { msg.field("content", output) }
+                        else if item is .ImageOutput { .. } { msg.field("content", "(see attached image)") }
+                        else { msg.field("content", "(no tool output)") }
+                    }
                 }
             }
             _ => {}
         }
     }
-    if !images.is_empty() { completions_user(mut w, "Attached image(s) from tool result:", images) }
+    if !images.is_empty() { completions_user(mut w, "Attached image(s) from tool result:", images, markers) }
 }
 
 priv fn completions_messages(mut w: std.json.Writer, input: [Item], reasoning_content: bool) fails { Error } {

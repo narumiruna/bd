@@ -1,0 +1,303 @@
+namespace coding_agent
+
+priv fn cursor_delta(move value: Option<str>) -> Option<ScriptDelta> {
+    .Some(ScriptDelta { version: 1, changes: [ScriptChange { key: "cursor", value }] })
+}
+
+priv fn request_cursor(mut app: App, prompt: str, code: str = "return 1")
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    submit(mut app, prompt, false)
+    let call = example_guest(code, "blood-script")
+    call.call_id = prompt.clone()
+    receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [move call] }))
+    schedule(mut app)
+    assert app.chat.job is .Some(.Tool { .. })
+    save_session(mut app)
+}
+
+priv fn stage_cursor(mut app: App, prompt: str, move value: Option<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    request_cursor(mut app, prompt)
+    let _ = app.chat.job.take()
+    assert receive(mut app, .Tool(ToolResult { output: "ok" }), 0, [], cursor_delta(move value)) is .Ok
+}
+
+priv fn finish_cursor(mut app: App, answer: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    receive(mut app, .Model(ai.Completion { text: answer.clone(), usage: .None }))
+    schedule(mut app)
+    save_session(mut app)
+    assert !chat_busy(app.chat)
+}
+
+test "CodeMode mixed state commits only on save and follows /reload, /new, /resume and restart" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.codemode = true
+        app.home = home.path().clone()
+        app.cwd = home.path().clone()
+        request_cursor(mut app, "guest")
+        let _ = app.chat.job.take()
+        let marker = std.json.encode("state-only-sentinel")
+        assert receive(mut app, .Tool(mixed_result(.Ok, true)?), 0, [], cursor_delta(.Some(marker.clone()))) is .Ok
+        assert app.chat.journal.results.front() is .Some(info) && info.at == 3 && info.state.is_some()
+        schedule(mut app)
+        let input = take_model(mut app)
+        assert input.len() == 4 && mixed_item(input[3]) && script_initial(app.chat.journal.state).is_empty()
+        for item in input {
+            if item is .Message(m) { assert !m.content.contains("state-only-sentinel") }
+            if item is .Call(call) { assert !call.arguments.contains("state-only-sentinel") }
+        }
+        finish_cursor(mut app, "done")
+        assert app.chat.journal.saved == 5 && app.chat.journal.state.values.get("cursor")? == marker
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        let path = "${app.dir}/sessions/$id.jsonl"
+        let text = std.sys.Fs.read_text(path)?
+        assert text.lines().len() == 5 && text.split("state-only-sentinel").len() == 2
+        assert decode_journal(text)?[3] is .BlockOutput { status: .Ok, truncated: true, state: .Some(_), .. }
+        assert !app.chat.transcript.contains("state-only-sentinel")
+        let pins = SkillPins.new()
+        defer pins.close()
+        submit(mut app, "/reload", false)
+        assert app.lifecycle is .Reload { .. }
+        rebuild(mut app, mut pins, home.path().clone(), false)
+        assert app.chat.journal.state.values.get("cursor")? == marker && app.chat.journal.name == "$id.jsonl"
+        submit(mut app, "/new", false)
+        assert app.chat.journal.state.units == 0 && script_initial(app.chat.journal.state).is_empty()
+        submit(mut app, "/resume", false)
+        on_key(mut app, .Enter)
+        assert app.chat.journal.state.values.get("cursor")? == marker && mixed_item(app.chat.session.history[3])
+        assert !app.chat.transcript.contains("state-only-sentinel") && std.sys.Fs.read_text(path)? == text
+        let restarted = open_recovery_app(home.path())?
+        resume_by_id(mut restarted, id)?
+        assert restarted.chat.journal.state.values.get("cursor")? == marker && restarted.chat.session.next() is .Idle
+    }
+}
+
+test "CodeMode state follows selected /tree ancestry, prefix /fork and whole-journal --fork across deletion" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.codemode = true
+        stage_cursor(mut app, "base", .Some("1"))
+        finish_cursor(mut app, "shared tip")
+        stage_cursor(mut app, "left", .Some("2"))
+        finish_cursor(mut app, "left tip")
+        assert app.chat.journal.state.values.get("cursor")? == "2"
+        submit(mut app, "/tree", false)
+        on_key(mut app, .Text("shared tip"))
+        on_key(mut app, .Enter)
+        assert app.chat.journal.state.values.get("cursor")? == "1" && app.chat.sent == ["base"]
+        stage_cursor(mut app, "right", .None)
+        assert app.chat.journal.state.values.get("cursor")? == "1"
+        finish_cursor(mut app, "right tip")
+        assert script_initial(app.chat.journal.state).is_empty() && app.chat.journal.state.units == 0
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        let root = "${app.dir}/sessions"
+        let source = std.sys.Fs.read_text("$root/$id.jsonl")?
+        let copy = compaction_app(home.path())?
+        fork_by_id(mut copy, id)?
+        assert script_initial(copy.chat.journal.state).is_empty() && copy.chat.sent == ["base", "right"]
+        assert copy.chat.journal.name != "$id.jsonl" && std.sys.Fs.read_text("$root/${copy.chat.journal.name}")? == source
+        submit(mut copy, "/tree", false)
+        on_key(mut copy, .Text("left tip"))
+        on_key(mut copy, .Enter)
+        assert copy.chat.journal.state.values.get("cursor")? == "2" && copy.chat.sent == ["base", "left"]
+        submit(mut app, "/fork", false)
+        on_key(mut app, .Text("left"))
+        on_key(mut app, .Enter)
+        assert app.chat.editor.text == "left" && app.chat.sent == ["base"]
+        assert app.chat.journal.state.values.get("cursor")? == "1"
+        let prefix = std.sys.Fs.read_text("$root/${app.chat.journal.name}")?
+        assert prefix.split("\"state\":").len() == 2 && !prefix.contains("left tip") && !prefix.contains("right tip")
+        let child = app.chat.journal.name.strip_suffix(".jsonl")?
+        on_key(mut app, .Interrupt)
+        stage_cursor(mut app, "child", .Some("3"))
+        finish_cursor(mut app, "child tip")
+        resume_by_id(mut app, id)?
+        assert script_initial(app.chat.journal.state).is_empty() && std.sys.Fs.read_text("$root/$id.jsonl")? == source
+        resume_by_id(mut app, child)?
+        assert app.chat.journal.state.values.get("cursor")? == "3" && app.chat.sent == ["base", "child"]
+    }
+}
+
+test "a background script updates only its own cursor and reusing the agent name and lane starts empty" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.codemode = true
+        app.home = home.path().clone()
+        stage_cursor(mut app, "main", .Some("10"))
+        finish_cursor(mut app, "main tip")
+        add_agent(mut app, "Worker")
+        let id = app.chat.id
+        let slot = app.chat.lane
+        assert id != MAIN_ID && script_initial(app.chat.journal.state).is_empty()
+        stage_cursor(mut app, "peer", .Some("20"))
+        finish_cursor(mut app, "peer tip")
+        let journal = app.chat.journal.name.strip_suffix(".jsonl")?
+        let dir = app.dir.clone()
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        let lane: view Lane = slots[slot]
+        let gate = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move gate)
+        let links = mcp_links(McpSettings {}, dir)
+        defer mcp_release(move links)
+        request_cursor(mut app, "increment", r#"store("cursor", load("cursor") + 1); return load("cursor")"#)
+        let .Some(job) = app.chat.job.take() else { assert false; return }
+        start_job(mut app, slots, project, move job)?
+        focus_agent(mut app, MAIN_ID)
+        scope {
+            let worker = fork { run_lane(lane, project, dir, dir, gate, links.view_linear()) }
+            defer worker.cancel()
+            let finished = lane.replies.recv()?
+            assert finished.reply is .Tool(result) && result.status == .Ok && script_body(result) == "21"
+            assert lane.replies.try_send(move finished).is_ok()
+            let .Some(i) = peer_index(app, id) else { assert false; return }
+            swap_chat(mut app, i)
+            assert poll_job(mut app, lane, false)? && app.chat.journal.state.values.get("cursor")? == "20"
+            finish_cursor(mut app, "incremented")
+            swap_chat(mut app, i)
+        }
+        assert app.chat.id == MAIN_ID && app.chat.journal.state.values.get("cursor")? == "10"
+        assert app.peers[0].journal.state.values.get("cursor")? == "21" && !app.chat.transcript.contains("incremented")
+        let pins = SkillPins.new()
+        defer pins.close()
+        submit(mut app, "/reload", false)
+        assert app.lifecycle is .Reload { .. }
+        rebuild(mut app, mut pins, home.path().clone(), false)
+        assert app.peers[0].journal.state.values.get("cursor")? == "21" && app.chat.journal.state.values.get("cursor")? == "10"
+        close_agent(mut app, .Some(id))
+        add_agent(mut app, "Worker")
+        assert app.chat.id != id && app.chat.lane == slot && app.chat.journal.name.is_empty()
+        assert script_initial(app.chat.journal.state).is_empty() && app.peers[0].journal.state.values.get("cursor")? == "10"
+        resume_by_id(mut app, journal)?
+        assert app.chat.journal.state.values.get("cursor")? == "21" && app.chat.session.next() is .Idle
+    }
+}
+
+test "CodeMode errors, skips, interrupts, unsupported images and invalid replies discard staged changes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.codemode = true
+        stage_cursor(mut app, "prior", .Some("1"))
+        finish_cursor(mut app, "saved")
+        for (name, status) in [("failure", ToolStatus.Error), ("skip", .Skipped), ("interrupted", .Interrupted), ("nonvision", .Ok)] {
+            request_cursor(mut app, name)
+            let _ = app.chat.job.take()
+            let result = if status == .Ok {
+                app.settings = Settings { provider: "deepseek", model: "deepseek-v4-pro" }
+                mixed_result()?
+            } else { ToolResult { status, output: "incomplete" } }
+            let outcome = receive(mut app, .Tool(move result), 0, [], cursor_delta(.Some("2")))
+            assert !(outcome is .Ok)
+            assert app.chat.journal.results.front() is .Some(info) && info.status != .Ok && info.state.is_none()
+            finish_cursor(mut app, "continue")
+            assert !app.chat.journal.failed && app.chat.journal.state.values.get("cursor")? == "1"
+        }
+        assert app.chat.transcript.contains("cannot accept images")
+        request_cursor(mut app, "invalid")
+        let _ = app.chat.job.take()
+        let result = mixed_result()?
+        result.output = "incorrect projection"
+        assert receive(mut app, .Tool(move result), 0, [], cursor_delta(.Some("3"))) is .ToolError
+        assert app.chat.transcript.contains("Invalid CodeMode result") && app.chat.journal.results.is_empty()
+        save_session(mut app)
+        let text = std.sys.Fs.read_text("${app.dir}/sessions/${app.chat.journal.name}")?
+        assert text.split("\"state\":").len() == 2 && reopen(app.dir).chat.journal.state.values.get("cursor")? == "1"
+    }
+}
+
+test "state cannot accompany direct or compiled calls, loaded tools or a legacy image result" {
+    provide { std.sys.MemFs } {
+        for kind in ["direct", "compiled", "loaded", "image"] {
+            let app = sample_app()
+            app.codemode = true
+            let _ = app.chat.session.submit("inspect", false)
+            let call = if kind == "direct" { recovery_read(1) } else if kind == "compiled" { example_guest("return 1") }
+                else { example_guest("return 1", "blood-script") }
+            app.chat.session.reply(ai.Completion { text: "", usage: .None, calls: [move call] })
+            let result = ToolResult { output: "unexpected output" }
+            if kind == "image" { result.image = .Some(decode_image(JOURNAL_PNG)?) }
+            let loaded: Vec<str> = if kind == "loaded" { [std.text.repeat("a", 64)] } else { [] }
+            assert receive(mut app, .Tool(move result), 0, loaded, cursor_delta(.Some("1"))) is .ToolError
+            assert app.chat.session.next() is .Idle && !app.chat.transcript.contains("unexpected output")
+            assert app.chat.journal.results.is_empty() && app.chat.journal.loaded.is_empty() && app.chat.journal.state.values.is_empty()
+        }
+    }
+}
+
+test "locked and partial result writes warn for each lost CodeMode change and never retry an append" {
+    provide { std.sys.Host, std.os.Libc } {
+        for partial in [false, true] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = compaction_app(home.path())?
+            app.codemode = true
+            stage_cursor(mut app, "prior", .Some("1"))
+            finish_cursor(mut app, "saved")
+            stage_cursor(mut app, "lost", .Some("2"))
+            let path = "${app.dir}/sessions/${app.chat.journal.name}"
+            let bytes = app.chat.journal.bytes
+            let saved = app.chat.journal.saved
+            if partial {
+                provide { SpillPartialWrite } { save_session(mut app) }
+            } else {
+                let lock = std.sys.Fs.open(path, .Read)?
+                defer std.sys.Fs.close_quiet(move lock)
+                std.sys.Fs.lock(lock, .SharedNonBlocking)?
+                save_session(mut app)
+            }
+            let after = std.sys.Fs.read_text(path)?
+            assert (after.len() > bytes) == partial && after.ends_with("\n") != partial
+            assert app.chat.journal.failed && app.chat.journal.saved == saved && app.chat.journal.results.is_empty()
+            assert app.chat.journal.state.values.get("cursor")? == "1" && resume_command(app).is_none()
+            assert app.chat.transcript.contains("Continuing without saving") && app.chat.transcript.contains("CodeMode state changes were not saved")
+            finish_cursor(mut app, "continue")
+            stage_cursor(mut app, "unsaved", .None)
+            assert app.chat.transcript.render_scrollable(100, 36).split("CodeMode state changes were not saved").len() == 3
+            finish_cursor(mut app, "done")
+            request_cursor(mut app, "unchanged")
+            let _ = app.chat.job.take()
+            assert receive(mut app, .Tool(ToolResult { output: "ok" })) is .Ok
+            finish_cursor(mut app, "read only")
+            assert app.chat.transcript.render_scrollable(100, 36).split("CodeMode state changes were not saved").len() == 3
+            assert app.chat.journal.results.is_empty() && app.chat.journal.state.values.get("cursor")? == "1"
+            assert std.sys.Fs.read_text(path)? == after && app.chat.journal.saved == saved
+        }
+    }
+}
+
+priv layer RefuseCursorCheckpoint: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if (std.text.from_utf8_slice(bytes) ?? "").contains(r#""type":"checkpoint""#) { fail std.sys.io(.Denied, "") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "a checkpoint failure after a complete CodeMode result keeps its state without a false loss warning" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.codemode = true
+        stage_cursor(mut app, "checkpoint", .Some("42"))
+        assert app.chat.session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 4, summary: "summary" })
+        provide { RefuseCursorCheckpoint } { save_session(mut app) }
+        assert app.chat.journal.failed && app.chat.journal.saved == 4 && app.chat.journal.generation == 0
+        assert app.chat.journal.state.values.get("cursor")? == "42"
+        assert app.chat.transcript.contains("Continuing without saving") && !app.chat.transcript.contains("CodeMode state changes were not saved")
+        let restored = reopen(app.dir)
+        assert restored.chat.session.generation() == 0 && restored.chat.journal.state.values.get("cursor")? == "42"
+    }
+}

@@ -1,0 +1,154 @@
+namespace coding_agent
+
+priv fn state_write(key: str, value: str) -> ScriptChange {
+    ScriptChange { key: key.clone(), value: .Some(value.clone()) }
+}
+
+priv fn state_delta(move changes: Vec<ScriptChange>) -> ScriptDelta {
+    ScriptDelta { version: 1, changes }
+}
+
+test "script state distinguishes null data, missing keys and deletion in both directions" {
+    let state = ScriptState {}
+    assert script_initial(state) == ""
+    let .Some(first) = script_delta(r#"{"version":1,"changes":[{"key":"cursor","value":"null"}]}"#) else { assert false; return }
+    assert script_apply(mut state, first)
+    assert script_initial(state) == r#"[{"key":"cursor","value":"null"}]"#
+    assert state.units == 10
+    let branch = state.clone()
+    let raw = r#"{"version":1,"changes":[{"key":"cursor"},{"key":"","value":"\"null\""}]}"#
+    let .Some(delta) = script_delta(raw) else { assert false; return }
+    assert std.json.encode(delta.clone()) == raw
+    assert script_apply(mut branch, delta)
+    assert branch.values.len() == 1 && branch.values.get("")? == r#""null""# && branch.units == 6
+    assert state.values.get("cursor")? == "null" && state.units == 10
+    assert script_apply(mut branch, state_delta([ScriptChange { key: "" }]))
+    assert script_initial(branch) == "" && branch.units == 0
+}
+
+test "script state preserves escaped keys, nested values and exact numeric tokens" {
+    let key = "🍏\n\"\\\u{0}"
+    let doc = r#"{"z":[true,false,null,{},[],"雪\n\"\\\u0000"],"n":[-0,-0.00,18446744073709551615,-9223372036854775808,9.00719925474099300E+15,1.7976931348623157e308,1e-10000,0E+10000]}"#
+    let token = "1.${std.text.repeat("0", 1022)}"
+    let changes = state_delta([state_write(key, doc), state_write("__proto__", token)])
+    let .Some(delta) = script_delta(std.json.encode(changes)) else { assert false; return }
+    let state = ScriptState {}
+    assert script_apply(mut state, delta)
+    assert state.units == 6 + script_units(doc) + 9 + 1024
+    let rows = std.json.decode<Vec<ScriptChange>>(script_initial(state))?
+    assert rows.len() == 2 && rows[0].key != rows[1].key
+    for row in rows {
+        if row.key == key { assert row.value == .Some(doc.clone()) }
+        else { assert row.key == "__proto__" && row.value == .Some(token.clone()) }
+    }
+}
+
+test "script state rejects malformed versions, extra fields and ambiguous operations" {
+    for json in [
+        "", " ", "{}", "[]", "null", "true", r#"{"version":1}"#, r#"{"changes":[{"key":"a"}]}"#
+        r#"{"version":1,"changes":[]}"#, r#"{"version":1,"changes":null}"#, r#"{"version":1,"changes":{}}"#
+        r#"{"version":1,"changes":[{"key":"a"}],"other":false}"#, r#"{"version":1,"changes":[{"key":"a"}]}{}"#
+        r#"{"version":1,"version":1,"changes":[{"key":"a"}]}"#, r#"{"version":1,"changes":[],"changes":[{"key":"a"}]}"#
+    ] { assert script_delta(json).is_none() }
+    for version in ["null", "true", "0", "2", "-1", "1.0", "1e0", "\"1\"", "18446744073709551616"] {
+        assert script_delta("{\"version\":$version,\"changes\":[{\"key\":\"a\"}]}").is_none()
+    }
+    for rows in [
+        "null", "[]", "{}", r#"{"value":"0"}"#, r#"{"key":null}"#, r#"{"key":false}"#, r#"{"key":1}"#, r#"{"key":"\ud800"}"#
+        r#"{"key":"a","value":null}"#, r#"{"key":"a","value":false}"#, r#"{"key":"a","value":1}"#, r#"{"key":"a","value":{}}"#
+        r#"{"key":"a","value":[]}"#, r#"{"key":"a","value":""}"#, r#"{"key":"a","other":null}"#, r#"{"key":"a","key":"b"}"#
+        r#"{"key":"a","value":"0","value":"1"}"#, r#"{"key":"a"},{"key":"a","value":"1"}"#, r#"{"key":"a"},{"key":"\u0061"}"#
+    ] { assert script_delta("{\"version\":1,\"changes\":[$rows]}").is_none() }
+}
+
+test "script state validates compact JSON, decoded object keys and supported numeric bounds" {
+    for value in [
+        "", " ", " 1", "[1, 2]", "{}\n", "undefined", "true false", "{}[]", "[1,]", "[1 2]", "{", "[", "[0,01]"
+        r#""\ud800""#, r#"["\udc00"]"#, r#""\q""#, r#"{"a":1,"a":2}"#, r#"[{"a":1,"\u0061":2}]"#
+        "NaN", "Infinity", "+1", "01", ".1", "1.", "1e", "-9223372036854775809", "18446744073709551616", "1e999"
+        "1.7976931348623159e308", "[0e10001]", "1e-10001", "1e-2147483648", "0e3000000000", "1.${std.text.repeat("0", 1023)}"
+    ] {
+        let delta = state_delta([state_write("a", value)])
+        assert script_delta(std.json.encode(delta)).is_none()
+        let state = ScriptState {}
+        assert !script_apply(mut state, delta) && state.units == 0 && state.values.is_empty()
+    }
+}
+
+test "script state permits 32 containers independently of envelope depth" {
+    let inside = "${std.text.repeat("[", 31)}{}${std.text.repeat("]", 31)}"
+    let delta = state_delta([state_write("nested", inside)])
+    assert script_delta(std.json.encode(delta)).is_some()
+    for deep in ["[$inside]", "{\"x\":$inside}"] {
+        assert script_delta(std.json.encode(state_delta([state_write("a", deep)]))).is_none()
+    }
+}
+
+test "script state counts encoded value quotes and escapes but not envelope escaping at 262144 units" {
+    let prefix = "${std.text.repeat("🍏", 131_068)}\n\""
+    let state = ScriptState {}
+    for n in 1u64..=3 {
+        let value = std.json.encode("$prefix${std.text.repeat("x", n)}")
+        let delta = state_delta([state_write("🍏\n", value)])
+        assert script_delta(std.json.encode(delta)).is_some() == (n <= 2)
+        assert script_apply(mut state, delta) == (n <= 2)
+        if n <= 2 { assert state.units == 3 + 262_142 + n && state.values.get("🍏\n")? == value }
+    }
+    assert state.units == 262_147 && state.values.get("🍏\n")? == std.json.encode("${prefix}xx")
+}
+
+test "script state counts key units at the 1048576 branch limit and checks the final total in either order" {
+    let state = ScriptState {}
+    let key = "${std.text.repeat("🍏", 524_284)}\n"
+    assert script_apply(mut state, state_delta([state_write(key, "0"), state_write("old", "12")]))
+    assert state.units == 1_048_575
+    assert script_apply(mut state, state_delta([state_write("old", "123")]))
+    assert state.units == 1_048_576
+    let over = state_delta([state_write("old", "1234")])
+    assert !script_apply(mut state, over)
+    assert state.units == 1_048_576 && state.values.get("old")? == "123"
+    for delta in [
+        state_delta([state_write("🍏", "null"), ScriptChange { key: "old" }])
+        state_delta([ScriptChange { key: "old" }, state_write("🍏", "null")])
+    ] {
+        let branch = state.clone()
+        assert script_apply(mut branch, delta)
+        assert branch.units == 1_048_576 && branch.values.get("🍏")? == "null" && !branch.values.contains("old")
+        assert script_apply(mut branch, state_delta([ScriptChange { key: key.clone() }]))
+        assert branch.units == 6 && branch.values.len() == 1
+    }
+}
+
+test "script state rejects a batch over the branch limit even when each value fits" {
+    let value = std.json.encode(std.text.repeat("x", 262_141))
+    let batch = state_delta([state_write("a", value), state_write("b", value), state_write("c", value), state_write("d", value)])
+    assert script_delta(std.json.encode(batch)).is_some()
+    let state = ScriptState {}
+    assert script_apply(mut state, batch) && state.units == 1_048_576
+    batch.changes.push(state_write("", "0"))
+    assert script_delta(std.json.encode(batch)).is_none()
+    let fresh = ScriptState {}
+    assert !script_apply(mut fresh, batch) && fresh.values.is_empty() && fresh.units == 0
+}
+
+test "script state rejects invalid typed deltas and arithmetic errors without partial mutation" {
+    let state = ScriptState {}
+    assert script_apply(mut state, state_delta([state_write("a", "1"), state_write("b", "2")]))
+    let before = script_initial(state)
+    for delta in [
+        ScriptDelta { version: 2, changes: [ScriptChange { key: "a" }] }, state_delta([])
+        state_delta([state_write("a", "3"), ScriptChange { key: "missing" }])
+        state_delta([ScriptChange { key: "b" }, state_write("a", "1e999")])
+        state_delta([ScriptChange { key: "b" }, state_write("b", "4")])
+        state_delta([state_write("c", "true"), state_write("c", "false")])
+    ] {
+        assert !script_apply(mut state, delta)
+        assert state.units == 4 && script_initial(state) == before
+    }
+    state.units = 1
+    assert !script_apply(mut state, state_delta([ScriptChange { key: "a" }]))
+    assert state.units == 1 && script_initial(state) == before
+    state.units = std.u64.MAX
+    assert !script_apply(mut state, state_delta([state_write("c", "3")]))
+    assert state.units == std.u64.MAX && script_initial(state) == before
+}

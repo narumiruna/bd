@@ -90,33 +90,146 @@ test "live and resumed CodeMode labels use the recorded dialect, not the current
     }
 }
 
-test "CodeMode reports file changes without adding intermediate data to the conversation" {
+priv fn activity_app(language: str = "blood-script") -> App {
     let app = sample_app()
+    let call = example_guest("return \"ok\"", language)
+    app.chat.active = .Some(activity(call, .Auto))
+    app.chat.inner.run = .Some(call.call_id.clone())
+    move app
+}
+
+priv fn write_event(id: str, path: str, run: str = "guest") -> CodeModeEvent {
+    let call = ai.Call { name: "write", call_id: id.clone(), arguments: "{\"path\":${std.json.encode(path)},\"content\":\"privatemessage\"}" }
+    guest_start(call, .Auto, run)
+}
+
+priv fn finish_event(id: str, status: ToolStatus = .Ok, truncated: bool = false) -> CodeModeEvent {
+    .Finish { run: "guest", id: id.clone(), status, truncated }
+}
+
+test "CodeMode reports file changes without adding intermediate data to the conversation" {
+    let app = activity_app()
     let before = app.chat.session.history.len()
     let events = codemode_events()
     defer std.sync.Channel.release(move events)
-    let call = ai.Call { name: "write", call_id: "1", arguments: r#"{"path":"out/f","content":"privatemessage"}"# }
-    assert events.try_send(.Start { call, approval: .Auto }).is_ok()
-    assert events.try_send(.Finish { status: .Ok, truncated: false }).is_ok()
-    assert collect_inner(mut app, events) && app.chat.inner.is_none()
+    assert events.try_send(write_event("1", "out/f")).is_ok()
+    assert events.try_send(finish_event("1")).is_ok()
+    assert collect_inner(mut app, events) && app.chat.inner.pending.is_empty()
     assert app.chat.changed.contains("out/f") && app.chat.session.history.len() == before
     assert !app.chat.transcript.contains("privatemessage")
 }
 
 test "transcript lines preserve the live CodeMode command and Auto decision" {
-    let app = sample_app()
-    app.chat.active = .Some(activity(example_guest("return \"ok\""), .Auto))
+    let app = activity_app("blood")
     let events = codemode_events()
     defer std.sync.Channel.release(move events)
     let detail = "Bash   sleep 10  [Auto: approved · Wait]"
     let call = ai.Call { name: "bash", call_id: "1", arguments: r#"{"command":"sleep 10","risk":"low","reason":"Wait","approved":true}"# }
-    assert events.try_send(.Start { call, approval: .Auto }).is_ok()
+    assert events.try_send(guest_start(call, .Auto, "guest")).is_ok()
     assert collect_inner(mut app, events) && app.chat.transcript.contains(detail)
     app.chat.transcript.toggle_tools()
     line(mut app, "  ↗ ", "Bob  check the tests")
     assert app.chat.transcript.contains("Bob  check the tests") && app.chat.transcript.contains(detail)
-    assert events.try_send(.Finish { status: .Ok, truncated: false }).is_ok()
+    assert events.try_send(finish_event("1")).is_ok()
     assert collect_inner(mut app, events) && app.chat.transcript.contains("CodeMode   blood")
+    assert app.chat.refresh_branch && app.chat.working == "Running CodeMode"
+}
+
+test "CodeMode previews four calls and attributes reverse finishes without exposing edit or write bodies" {
+    let app = activity_app()
+    let events = codemode_events()
+    defer std.sync.Channel.release(move events)
+    let edit = ai.Call { name: "edit", call_id: "3", arguments: r#"{"path":"patch","edits":[{"old_text":"private-old","new_text":"private-new"}]}"# }
+    let bash = ai.Call { name: "bash", call_id: "4", arguments: r#"{"command":"sleep 1","risk":"low","reason":"Wait","approved":false}"# }
+    assert events.try_send(write_event("1", "keep")).is_ok()
+    assert events.try_send(write_event("2", "fail")).is_ok()
+    assert events.try_send(guest_start(edit, .Auto, "guest")).is_ok()
+    assert events.try_send(guest_start(bash, .Auto, "guest")).is_ok()
+    assert collect_inner(mut app, events) && app.chat.inner.pending.len() == GROUP_LIMIT
+    assert program_status(app) == .Working && app.chat.working == "CodeMode · 4 tools"
+    let compact = plain_screen(app.chat.transcript.render(110, 12))
+    assert compact.contains("Writing keep, Writing fail, Editing patch, Bash · Skipping")
+    app.chat.transcript.toggle_tools()
+    line(mut app, "  ↗ ", "Bob  check the tests")
+    let expanded = plain_screen(app.chat.transcript.render(80, 16))
+    assert expanded.contains("Write  keep") && expanded.contains("Write  fail") && expanded.contains("Edit   patch")
+    assert expanded.contains("Bash   sleep 1  [Auto: skip · Wait]") && !expanded.contains("private")
+    assert events.try_send(finish_event("4", .Skipped)).is_ok()
+    assert events.try_send(finish_event("3")).is_ok()
+    assert collect_inner(mut app, events) && app.chat.working == "CodeMode · 2 tools"
+    assert !app.chat.refresh_branch && app.chat.changed.contains("patch")
+    assert events.try_send(finish_event("2", .Error)).is_ok()
+    assert collect_inner(mut app, events) && app.chat.working == "CodeMode · Write"
+    assert app.chat.transcript.contains("… Write  keep") && app.chat.transcript.contains("! Write  fail")
+    assert events.try_send(finish_event("1", .Ok, true)).is_ok()
+    assert collect_inner(mut app, events) && app.chat.inner.pending.is_empty()
+    assert app.chat.changed.len() == 2 && app.chat.changed.contains("keep")
+    assert app.chat.transcript.contains("skip Bash") && app.chat.transcript.contains("Skipped by model")
+    assert app.chat.transcript.contains("✓ Edit   patch") && app.chat.transcript.contains("! Warning Write  keep")
+    assert app.chat.transcript.contains("CodeMode   blood-script") && !app.chat.transcript.contains("private")
+    assert program_status(app) == .Working && app.chat.working == "Running CodeMode"
+}
+
+test "CodeMode ignores stale run IDs, duplicate activity and unmatched finishes" {
+    let app = activity_app()
+    let events = codemode_events()
+    defer std.sync.Channel.release(move events)
+    assert events.try_send(write_event("9", "old", "other")).is_ok()
+    assert events.try_send(finish_event("9")).is_ok()
+    assert !collect_inner(mut app, events) && app.chat.transcript.is_empty()
+    assert events.try_send(write_event("9", "first")).is_ok()
+    assert events.try_send(write_event("2", "second")).is_ok()
+    assert events.try_send(write_event("9", "duplicate")).is_ok()
+    assert events.try_send(.Finish { run: "other", id: "9", status: .Error, truncated: false }).is_ok()
+    assert events.try_send(finish_event("09", .Error)).is_ok()
+    assert collect_inner(mut app, events) && app.chat.inner.pending.len() == 2
+    assert events.try_send(finish_event("9")).is_ok()
+    assert events.try_send(finish_event("2", .Error)).is_ok()
+    assert collect_inner(mut app, events) && app.chat.changed.len() == 1 && app.chat.changed.contains("first")
+    assert events.try_send(write_event("9", "replay")).is_ok()
+    assert events.try_send(finish_event("9")).is_ok()
+    assert events.try_send(finish_event("2")).is_ok()
+    assert !collect_inner(mut app, events, true) && app.chat.inner.run.is_none()
+    assert events.try_send(write_event("1", "late")).is_ok()
+    assert !collect_inner(mut app, events) && events.len() == 0
+    app.chat.transcript.toggle_tools()
+    let view = plain_screen(app.chat.transcript.render(80, 16))
+    assert view.split_views("first").len() == 2 && view.split_views("second").len() == 2
+    assert !view.contains("old") && !view.contains("duplicate") && !view.contains("replay") && !view.contains("late")
+    assert app.chat.changed.len() == 1 && !chat_busy(app.chat)
+}
+
+test "CodeMode drains a full queue on slow polls and a closed consumer releases the producer" {
+    provide { std.tasks.PoolTasks } {
+        let app = activity_app()
+        let events = codemode_events()
+        defer std.sync.Channel.release(move events)
+        let per_poll = CODEMODE_EVENTS / 2
+        let overflow = "${3 * per_poll + 1}"
+        for batch in 0..3 {
+            for i in 0..per_poll {
+                let id = "${batch * per_poll + i + 1}"
+                assert events.try_send(write_event(id, "file-$id")).is_ok()
+                assert events.try_send(finish_event(id)).is_ok()
+            }
+            assert events.try_send(write_event(overflow, "overflow")) is .Err(.Full { .. })
+            if batch < 2 { assert collect_inner(mut app, events) && events.len() == 0 }
+        }
+        let ready = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let producer = fork {
+                let _ = ready.try_send(true)
+                events.send(write_event(overflow, "overflow")).is_err()
+            }
+            assert (try ready.recv()) is .Ok(true)
+            std.sync.Channel.close(events)
+            assert producer.join_ok()
+        }
+        assert collect_inner(mut app, events) && app.chat.inner.recent.len() == CODEMODE_EVENTS
+        assert events.len() == 0 && app.chat.changed.len() == 3 * per_poll && !app.chat.transcript.contains("overflow")
+        assert !collect_inner(mut app, events, true) && app.chat.inner.recent.is_empty()
+    }
 }
 
 test "cancel joins the guest before draining completed Bash activity or starting another write" {
@@ -125,6 +238,7 @@ test "cancel joins the guest before draining completed Bash activity or starting
         defer std.r#test.TempDir.close_quiet(move home)
         let app = compaction_app(home.path())?
         app.codemode = true
+        app.dialect = .Blood
         let project = std.sys.Fs.open(home.path(), .Read)?
         defer std.sys.Fs.close_quiet(move project)
         let lanes = new_lanes()
@@ -138,8 +252,9 @@ test "cancel joins the guest before draining completed Bash activity or starting
         let .Some(job) = app.chat.job.take() else { assert false; return }
         start_job(mut app, slots, project, move job)?
         let call = ai.Call { name: "bash", call_id: "1", arguments: r#"{"command":"true"}"# }
-        assert lane.events.try_send(.Start { call, approval: .Yolo }).is_ok()
-        assert lane.events.try_send(.Finish { status: .Ok, truncated: false }).is_ok()
+        assert app.chat.inner.run == .Some("guest")
+        assert lane.events.try_send(guest_start(call, .Yolo, "guest")).is_ok()
+        assert lane.events.try_send(finish_event("1")).is_ok()
         scope {
             let worker = fork {
                 let cancelled = (lane.finish.recv() ?? true) == false
@@ -151,7 +266,92 @@ test "cancel joins the guest before draining completed Bash activity or starting
             assert worker.join_ok() && stopped is .Ok(true)
         }
         assert lane.events.len() == 0 && app.chat.transcript.contains("✓ Bash")
+        assert app.chat.inner.run.is_none() && app.chat.active.is_none() && app.chat.working.is_empty()
         assert app.chat.session.history[4] is .Output { call_id: "guest", output } && output == agent.INTERRUPTED
         assert !std.sys.Fs.exists("${home.path()}/late")?
+    }
+}
+
+priv fn dispatch_activity(mut app: App, slots: [Lane], project: std.os.Fd)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc } fails { StorageError } {
+    submit(mut app, "run", false)
+    receive(mut app, .Model(ai.Completion { text: "", usage: .None, calls: [example_guest("return 1", "blood-script")] }))
+    schedule(mut app)
+    let .Some(job) = app.chat.job.take() else { assert false; return }
+    start_job(mut app, slots, project, move job)?
+}
+
+test "matching CodeMode IDs stay isolated across chats and normal completion closes leftover previews" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.codemode = true
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        for i in 0..2 {
+            if i == 1 { add_agent(mut app, "Bob") }
+            dispatch_activity(mut app, slots, project)?
+            let lane: view Lane = slots[app.chat.lane]
+            assert lane.events.try_send(write_event("1", app.chat.name)).is_ok()
+            assert poll_job(mut app, lane, false)? && app.chat.inner.pending.len() == 1
+        }
+        let bob = app.chat.id
+        for id in [MAIN_ID, bob] {
+            focus_agent(mut app, id)
+            let lane: view Lane = slots[app.chat.lane]
+            let .Ok(batch) = lane.start.try_recv() else { assert false; return }
+            if id == MAIN_ID { assert lane.events.try_send(finish_event("1")).is_ok() }
+            reply_on_lane(lane, move batch, .Tool(ToolResult { output: "ok" }))
+            assert poll_job(mut app, lane, false)? && lane.finish.try_recv() is .Ok(true)
+            assert app.chat.inner.run.is_none() && app.chat.inner.pending.is_empty() && app.chat.active.is_none()
+            assert app.chat.working.is_empty() && !app.chat.transcript.contains("… Write")
+            if id == MAIN_ID { assert app.chat.changed.len() == 1 && app.chat.changed.contains(app.chat.name) }
+            else { assert app.chat.changed.is_empty() && app.chat.transcript.contains("! Interrupted Write  Bob") }
+            receive(mut app, .Model(ai.Completion { text: "done", usage: .None }))
+            schedule(mut app)
+            assert !chat_busy(app.chat) && program_status(app) == (if id == MAIN_ID { .Working } else { .Done })
+        }
+    }
+}
+
+test "controller cancellation drains a background CodeMode run and interrupts only its unfinished calls" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.codemode = true
+        add_agent(mut app, "Bob")
+        let bob = app.chat.id
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        let lane: view Lane = slots[app.chat.lane]
+        dispatch_activity(mut app, slots, project)?
+        let .Ok(batch) = lane.start.try_recv() else { assert false; return }
+        assert app.chat.inner.run == .Some("guest") && batch.codemode == .Some(.Script)
+        assert lane.events.try_send(write_event("1", "waiting")).is_ok()
+        assert lane.events.try_send(write_event("2", "saved")).is_ok()
+        assert poll_job(mut app, lane, false)? && app.chat.inner.pending.len() == 2
+        focus_agent(mut app, MAIN_ID)
+        assert program_status(app) == .Working && !chat_busy(app.chat)
+        assert lane.events.try_send(write_event("3", "unfinished")).is_ok()
+        assert lane.events.try_send(finish_event("2")).is_ok()
+        assert lane.joined.try_send(move batch).is_ok()
+        assert control_agents(mut app, agent_control("agent_cancel", [bob]), slots)?.status == .Ok
+        assert lane.finish.try_recv() is .Ok(false) && lane.events.len() == 0
+        assert program_status(app) == .Idle && !app.chat.transcript.contains("waiting")
+        focus_agent(mut app, bob)
+        assert !agent_active(app.chat) && !app.chat.paused && app.chat.active.is_none()
+        assert app.chat.inner.run.is_none() && app.chat.inner.pending.is_empty() && app.chat.working.is_empty()
+        assert app.chat.changed.len() == 1 && app.chat.changed.contains("saved")
+        assert app.chat.transcript.contains("✓ Write  saved") && app.chat.transcript.contains("! Interrupted Write  waiting")
+        assert app.chat.transcript.contains("! Interrupted Write  unfinished") && !app.chat.transcript.contains("… Write")
+        assert app.chat.transcript.contains("Cancelled by") && !app.chat.transcript.contains("private")
     }
 }

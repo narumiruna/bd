@@ -1,0 +1,141 @@
+namespace codemode
+
+test "live unsupported methods and JS iteration fail at the offending byte before dispatch" {
+    let prefix = "await Tools.lookup(1);\r\nlet unused = t => { let s = \"猫🙂\"; "
+    for pair in [("t.pop()", "pop"), ("t.  pop()", "pop"), ("t.slice().remove()", "remove"),
+        ("JSON. read(t)", "read"), ("Promise. wait(t)", "wait"), ("console.  out(t)", "out"), ("for (let t of tools) {}", "(")] {
+        let src = "$prefix${pair.0} }"
+        let .Err(error) = try compile_script(src, lookup_tools()) else { assert false; return }
+        assert error.code == (if pair.1 == "(" { "syntax" } else { "unknown_method" })
+        assert error.at == prefix.len() + pair.0.find(pair.1)?
+    }
+    for expr in ["t.slice(0, 1, 2)", "JSON.parse()", "JSON.stringify(t,t)"] {
+        assert codec_error(try compile_script("$prefix$expr }", lookup_tools())) == "arity"
+    }
+}
+
+test "live slices clamp either bound and copy only the selected array positions" {
+    let src = r#"let a = [1,2,3,4]
+return [a.slice(), a.slice(1), a.slice(1,3), a.slice(-3,-1), a.slice(-9,9), a.slice(8), a.slice(3,1),
+        a.slice(0,-8), a.slice(-2,2), [].slice(-1), a.slice(1).slice(0,1), a, a.slice() == a]"#
+    assert live_result(src)? == Event.Done(.Json("[[1,2,3,4],[2,3,4],[2,3],[2,3],[1,2,3,4],[],[],[],[],[],[2],[1,2,3,4],false]"))
+    assert live_result("return [1].slice(-2147483648,18446744073709551615)")? == Event.Done(.Json("[1]"))
+    assert live_result("return [1,2].slice(-9223372036854775808, -1)")? == Event.Done(.Json("[1]"))
+    assert live_result(r#"return "a,b,,c".split(",").slice(1,-1).join(":")"#)? == Event.Done(.Text("b:"))
+    let (list, _) = start_live(compile_script(r#"return (await Tools.list()).slice(-2).map(s => s.trim()).join("-")"#, files())?)
+    assert list.resume(1, .Ok(.Strings(["a", " b", "c "])))? == Event.Done(.Text("b-c"))
+    let src = "let xs = [Promise.resolve(3),2]; return await Tools.lookup(xs.slice(-1)[0])"
+    let (_, call) = start_live(compile_script(src, lookup_tools())?)
+    assert call == Event.Waiting([Call { id: 1, name: "lookup", arg: .Int(2) }])
+    assert codec_error(try compile_script(src.replace("slice(-1)", "slice(0)"), lookup_tools())) == "argument_type"
+}
+
+test "live string slices use Unicode scalar offsets while length stays in bytes" {
+    let src = r#"let s = "a🙂猫e\u0301"
+return [s.slice(),s.slice(1,3),s.slice(-4,-2),s.slice(-2),s.slice(3,-1),s.slice(-1).length,
+        s.slice(-99,99),s.slice(2,1),s.slice(0,-8),s.slice(7),"".slice(-1),s.length,s]"#
+    let accent = std.text.from_scalar(769)
+    assert live_result(src)? == Event.Done(.Json("[\"a🙂猫e$accent\",\"🙂猫\",\"🙂猫\",\"e$accent\",\"e\",2,\"a🙂猫e$accent\",\"\",\"\",\"\",\"\",11,\"a🙂猫e$accent\"]"))
+    let tools: Vec<Tool> = [Tool { name: "read", input: .None, output: .Str }]
+    let (run, _) = start_live(compile_script(r#"let s = await Tools.read(); return s.slice(0,1) + s.slice(-2)"#, tools)?)
+    let text = "🙂${std.text.repeat("中", 350000)}尾!"
+    assert run.resume(1, .Ok(.Text(move text)))? == Event.Done(.Text("🙂尾!"))
+}
+
+test "live slice receiver and bounds are checked without coercion" {
+    for expr in ["{}.slice()", "true.slice()", "[].slice(undefined)", "[].slice(null)", "[1].slice(false)",
+        r#""a".slice("1")"#, r#""a".slice(0,1.5)"#, "[1].slice(1e0)", "[].slice({})", "[].slice([])"] {
+        let src = "try { return $expr } catch(e) { return e.name }"
+        assert live_result(src)? == Event.Done(.Text("TypeError"))
+    }
+}
+
+test "live discovery example projects sliced records to exact JSON text" {
+    let src = r#"let hits = await searchTools("scrape", {namespace:"firecrawl"})
+return JSON.stringify(hits.slice(0, 3).map(t => "tool: " + t.name))"#
+    let (run, first) = start_live(compile_script(src, [])?)
+    assert first == Event.Waiting([Call { id: 1, name: "searchTools", arg: .Json(r#"["scrape",{"namespace":"firecrawl"}]"#) }])
+    let doc = r#"[{"name":"a"},{"name":"b"},{"name":"猫"},{"name":"c"}]"#
+    assert run.resume(1, .Ok(.Json(move doc)))? == Event.Done(.Text(r#"["tool: a","tool: b","tool: 猫"]"#))
+    assert run.call_id() == 1
+}
+
+test "live text addition handles literals, variables, dynamic and awaited data without conversion" {
+    let src = r#"let a = "a"; let b = "β"; let sum = (x,y) => x+y+"!"
+return [a+b, ("a"+b)=="aβ", ""+"", sum(a,b), a+await Promise.resolve(b), b+a+"!"]"#
+    assert live_result(src)? == Event.Done(.Json(r#"["aβ",true,"","aβ!","aβ","βa!"]"#))
+    let block = std.text.repeat("雪", 500)
+    let src = "let rows=[\"$block\",\"$block\"]; return rows.join(\"-\") + await api()"
+    let (run, _) = start_live(compile_script(src, [])?)
+    assert run.resume(1, .Ok(.Text("!")))? == Event.Done(.Text("$block-$block!"))
+    let expr = r#"let x = JSON.parse("\"cat\""); return [x+"!", "!"+x, x+x+"!"]"#
+    assert live_result(expr)? == Event.Done(.Json(r#"["cat!","!cat","catcat!"]"#))
+    for mixed in [r#""1"+1"#, r#"1+"1""#, r#""a"+null"#, r#"true+"a""#] {
+        let .Err(error) = try compile_script(mixed, []) else { assert false; return }
+        assert error.code == "type" && error.at == mixed.find("+")?
+    }
+    assert live_result(r#"let add = (x,y) => x+y; try { return add("a",2) } catch(e) { return e.name }"#)? == Event.Done(.Text("TypeError"))
+}
+
+test "live checked integer addition retains widths, overflow and precedence" {
+    assert live_result("let n:u64=1; return [n+2, 1+2==3, 3>1+1]")? == Event.Done(.Json("[3,true,true]"))
+    assert live_result("return 2147483647+1")? == Event.Failed("overflow")
+    assert live_result("let n:u64=18446744073709551615; return n+1")? == Event.Failed("overflow")
+    let src = r#"let n=JSON.parse("3000000000"); let x:u64=1; let sum=n+n; sum=sum+x; return [(n+n)+x,x+(n+n),sum]"#
+    assert live_result(src)? == Event.Done(.Json("[6000000001,6000000001,6000000001]"))
+    assert codec_error(try compile_script("return 1.0+2", [])) == "type"
+}
+
+test "live JSON decodes keys and escapes, preserves numeric spelling and distinguishes null from missing" {
+    let doc = r#" { "z" : [true, false, null, -0, -0.00, 18446744073709551615,-9223372036854775808,9.00719925474099300E+15,1e-10000], "\u0061":"\ud83c\udf4e", "q\"\\":"\n\t\u0000", "":null } "#
+    let compact = r#"{"z":[true,false,null,-0,-0.00,18446744073709551615,-9223372036854775808,9.00719925474099300E+15,1e-10000],"a":"🍎","q\"\\":"\n\t\u0000","":null}"#
+    let src = "let raw = ${std.json.encode(doc)}; let parsed=JSON.parse(raw); return JSON.stringify(parsed)"
+    assert live_result(src)? == Event.Done(.Text(move compact))
+    let src = r#"let o=JSON.parse("{\"v\":null}"); return [o.v==null,o.v==undefined,o.missing==undefined,o.missing==null,JSON.stringify(o.v)]"#
+    assert live_result(src)? == Event.Done(.Json(r#"[true,false,true,false,"null"]"#))
+    assert live_result(r#"return JSON.stringify("a\n\"b\\")"#)? == Event.Done(.Text(r#""a\n\"b\\""#))
+    let key = std.text.repeat("雪", 500)
+    let raw = "{\"$key\":\"${std.text.repeat("y", 20000)}\"}"
+    let large = "let s=${std.json.encode(raw)}; let result=JSON.stringify(JSON.parse(s)); return s==result"
+    assert live_result(large)? == Event.Done(.Json("true"))
+}
+
+test "live JSON rejects malformed data, duplicates, unsupported numbers and capabilities" {
+    for pair in [("", "json"), ("true false", "json"), ("[1,]", "json"), (r#""\ud800""#, "json"),
+        (r#"{"a":0,"\u0061":1}"#, "duplicate"), (r#"[{"🍎":0,"\ud83c\udf4e":1}]"#, "duplicate"),
+        ("1e999", "number"), ("1e-10001", "number"), ("18446744073709551616", "number"), ("-9223372036854775809", "number")] {
+        let src = "return JSON.parse(${std.json.encode(pair.0)})"
+        assert live_result(src)? == Event.Failed(pair.1.clone())
+    }
+    for expr in ["undefined", "{}.missing", "() => 2", "Promise.resolve(1)", "Promise.withResolvers()", "Promise.withResolvers().resolve"] {
+        let src = "await Tools.lookup(1); let unused=() => JSON.stringify({key:[$expr]})"
+        assert codec_error(try compile_script(src, lookup_tools())) == "argument_type"
+        let dynamic = "let encode=x=>JSON.stringify({v:[x]}); return encode($expr)"
+        assert live_result(dynamic)? == Event.Failed("argument_type")
+    }
+    assert codec_error(try compile_script("JSON.parse(1)", [])) == "argument_type"
+    assert live_result("let decode=x=>JSON.parse(x); return decode(1)")? == Event.Failed("argument_type")
+}
+
+test "live JSON parse and stringify enforce depth independently of worker size gates" {
+    let doc = "${std.text.repeat("[", MAX_DEPTH)}0${std.text.repeat("]", MAX_DEPTH)}"
+    let src = "let x=JSON.parse(\"$doc\"); return JSON.stringify(x)"
+    assert live_result(src)? == Event.Done(.Text(doc.clone()))
+    assert live_result(src.replace(doc, "[$doc]"))? == Event.Failed("depth_limit")
+    assert live_result(src.replace("stringify(x)", "stringify([x])"))? == Event.Failed("depth_limit")
+    let many = "[${std.text.repeat("1,",MAX_DATA_NODES)}1]"
+    assert live_result(src.replace(doc, many))? == Event.Done(.Text(many.clone()))
+}
+
+test "JSON locals take precedence and worker programs and sessions keep the old language" {
+    assert live_result("let JSON={parse:1,stringify:2}; return JSON.parse+JSON.stringify")? == Event.Done(.Int(3))
+    assert live_result("let f=JSON=>JSON; return f(1)")? == Event.Done(.Int(1))
+    assert codec_error(try compile_script("let JSON={}; return JSON.stringify(1)", [])) == "unknown_method"
+    let session = open_session(1, [])?
+    for pair in [("return [1].slice()", "unknown_method"), (r#"return "a".slice()"#, "unknown_method"),
+        (r#"return "a"+"b""#, "type"), ("return JSON.stringify(1)", "unknown_name"), (r#"return JSON.parse("1")"#, "unknown_name")] {
+        assert codec_error(try compile(pair.0, [])) == pair.1
+        assert codec_error(try session.eval(1, pair.0)) == pair.1
+    }
+    assert result_of(r#"let add=(a,b)=>a+b; return add("x","y")"#)? == Event.Failed("unhandled_rejection")
+}

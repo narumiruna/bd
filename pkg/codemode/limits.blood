@@ -5,6 +5,23 @@ pub const MAX_DEPTH: u64 = 32
 pub const MAX_STRING: u64 = 1024
 pub const MAX_ITEMS: u64 = 64
 
+priv const LIVE_BYTES: u64 = 256 * 1024 * 1024
+
+@derive(Copy, Eq)
+priv enum Profile { Worker, Live }
+
+priv fn max_string(profile: Profile) -> u64 {
+    if profile == .Live { LIVE_BYTES } else { MAX_STRING }
+}
+
+priv fn max_items(profile: Profile) -> u64 {
+    if profile == .Live { LIVE_BYTES / 8 } else { MAX_ITEMS }
+}
+
+priv fn max_document(profile: Profile) -> u64 {
+    if profile == .Live { LIVE_BYTES } else { MAX_SNAPSHOT }
+}
+
 @derive(Copy, std.Json)
 pub struct Limits {
     steps: u64 = 10000
@@ -19,8 +36,9 @@ priv fn valid_limits(l: Limits) -> bool {
 }
 
 /// Count delimiters outside JSON-style strings before recursive parsing.
-priv fn preflight(src: str) fails { Fault } {
-    if src.len() > MAX_SOURCE { fail Fault { code: "source_limit" } }
+priv fn preflight(src: str, profile: Profile = .Worker) fails { Fault } {
+    let max_source = if profile == .Live { LIVE_BYTES } else { MAX_SOURCE }
+    if src.len() > max_source { fail Fault { code: "source_limit" } }
     let depth = 0u64
     let quoted = false
     let start = 0u64
@@ -35,7 +53,7 @@ priv fn preflight(src: str) fails { Fault } {
             start = i + 1
             has_escape = false
         } else if quoted {
-            if !has_escape && i - start >= MAX_STRING { fail Fault { code: "string_limit", at: start } }
+            if !has_escape && i - start >= max_string(profile) { fail Fault { code: "string_limit", at: start } }
         } else if c == '(' || c == '{' || c == '[' {
             depth = depth + 1
             if depth > MAX_DEPTH { fail Fault { code: "depth_limit", at: i } }
@@ -47,20 +65,20 @@ priv fn preflight(src: str) fails { Fault } {
     if depth != 0 || quoted { fail Fault { code: "syntax", at: src.len() } }
 }
 
-priv fn string_cost(s: str) -> u64 fails { Fault } {
-    if s.len() > MAX_STRING { fail Fault { code: "string_limit" } }
+priv fn string_cost(s: str, profile: Profile = .Worker) -> u64 fails { Fault } {
+    if s.len() > max_string(profile) { fail Fault { code: "string_limit" } }
     8 + s.len()
 }
 
 /// Logical bytes produced, not allocator capacity or process RSS. Moves are free.
-priv fn cost(v: Value) -> u64 fails { Fault } {
+priv fn cost(v: Value, profile: Profile = .Worker) -> u64 fails { Fault } {
     match v {
-        .Text(s) => string_cost(s)?
+        .Text(s) => string_cost(s, profile)?
         .Json(text) => 8 + text.len()
         .Strings(items) => {
-            if items.len() > MAX_ITEMS { fail Fault { code: "collection_limit" } }
+            if items.len() > max_items(profile) { fail Fault { code: "collection_limit" } }
             let total = 8u64
-            for s in items { total = total + string_cost(s)? }
+            for s in items { total = total + string_cost(s, profile)? }
             total
         }
         _ => 8

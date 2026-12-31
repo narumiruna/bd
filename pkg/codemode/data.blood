@@ -22,46 +22,49 @@ priv fn matches_kind(kind: Kind, item: Item) -> bool {
         (kind == .Array && got == .Strings)
 }
 
-priv fn host_argument(m: Machine, id: u64, kind: Kind) -> Value fails { Fault } {
+priv fn host_argument(m: Machine, id: u64, kind: Kind, profile: Profile) -> Value fails { Fault } {
     if kind == .Strings && m.values[id] is .Array(items) {
         let texts: Vec<str> = []
+        let remaining = LIVE_BYTES
         for item in items {
             let .Scalar(.Text(text)) = m.values[item] else { fail Fault { code: "argument_type" } }
+            if text.len() > remaining { fail Fault { code: "memory_limit" } }
+            remaining -= text.len()
             texts.push(text.clone())
         }
         return .Strings(move texts)
     }
     if !matches_kind(kind, m.values[id]) { fail Fault { code: "argument_type" } }
-    if structured(kind) { return .Json(encode_data(m, id)?) }
+    if structured(kind) { return .Json(encode_data(m, id, profile)?) }
     let .Scalar(v) = m.values[id] else { fail Fault { code: "argument_type" } }
     v.clone()
 }
 
-priv fn host_result(mut m: Machine, kind: Kind, move v: Value) -> u64 fails { Fault } {
+priv fn host_result(mut m: Machine, kind: Kind, move v: Value, profile: Profile) -> u64 fails { Fault } {
     if structured(kind) {
         let .Json(text) = v else { fail Fault { code: "reply_type" } }
-        let id = decode_data(mut m, text)?
+        let id = decode_data(mut m, text, profile)?
         if !matches_kind(kind, m.values[id]) { fail Fault { code: "reply_type" } }
         return id
     }
     if value_kind(v) != kind { fail Fault { code: "reply_type" } }
-    put(mut m, .Scalar(move v))?
+    put(mut m, .Scalar(move v), profile)?
 }
 
-priv fn make_record(mut m: Machine, keys: Vec<str>, ids: Vec<u64>) -> u64 fails { Fault } {
+priv fn make_record(mut m: Machine, keys: Vec<str>, ids: Vec<u64>, profile: Profile) -> u64 fails { Fault } {
     let fields: Vec<Entry> = []
     for i in 0..keys.len() { fields.push(Entry { key: keys[i].clone(), value: ids[i] }) }
-    put(mut m, .Object(move fields))?
+    put(mut m, .Object(move fields), profile)?
 }
 
-priv fn subscript(mut m: Machine, id: u64, idx: u64) -> u64 fails { Fault } {
+priv fn subscript(mut m: Machine, id: u64, idx: u64, profile: Profile) -> u64 fails { Fault } {
     match m.values[idx] {
         .Scalar(.Text(key)) => {
             let name = key.clone()
             field(mut m, id, name)?
         }
-        .Scalar(.Int(n)) => if n < 0 { 0u64 } else { element(mut m, id, n.to_u64())? }
-        .Scalar(.Count(n)) => element(mut m, id, n)?
+        .Scalar(.Int(n)) => if n < 0 { 0u64 } else { element(mut m, id, n.to_u64(), profile)? }
+        .Scalar(.Count(n)) => element(mut m, id, n, profile)?
         _ => fail Fault { code: "type" }
     }
 }

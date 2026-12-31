@@ -1,0 +1,72 @@
+namespace coding_agent
+
+priv fn script_name(request: codemode.host.Call, resolved: str) -> str {
+    if request.name.starts_with("tools.") {
+        if !resolved.is_empty() { return "tools.$resolved" }
+        return "tools"
+    }
+    if script_helper(request.name) { return request.name.clone() }
+    if request.name == "call_tool" && !resolved.is_empty() { return "Tools.call_tool ($resolved)" }
+    "Tools.${request.name}"
+}
+
+priv fn script_rejection(name: str, result: ToolResult) -> str {
+    let prefix = "bd-diagnostic:tool_error: $name"
+    if result.status == .Skipped {
+        if result.output == agent.SKIP_FAILED { return "$prefix skipped: an earlier action failed" }
+        return "$prefix skipped: the command was not approved"
+    }
+    if result.truncated { return "$prefix truncated: use a smaller range or the lower-case tools API" }
+    if result.output == INVALID { return "$prefix denied: check the public name and required fields with api" }
+    let detail = match result.output {
+        "Error: file or parent directory not found." => "file or parent directory not found; check the path"
+        "Error: permission denied." | "Error: path outside the project or in the protected bd directory." => "access denied; use a permitted project path"
+        "Error: bash timed out." => "command timed out; check for effects before retrying"
+        "Error: CodeMode supports text only." => "use image(await tools.read({path:\"plot.png\"})) for an image"
+        _ => if name.ends_with("read") { "check the project path, file type and read range" }
+            else if name.ends_with("bash") { "check the command status and approval; use tools.bash to inspect exit_code" }
+            else { "check arguments with api and inspect completed actions" }
+    }
+    "$prefix failed: $detail"
+}
+
+priv fn script_advice(reason: str) -> str {
+    let error = reason.strip_prefix("blood-script: ") ?? reason
+    let code = (error.split_once(" ") ?? return script_runtime_advice(error)).before
+    match code {
+        "unknown_method" => "Use a supported method. For the last item without mutation, use items.slice(-1)[0]."
+        "unknown_name" => "Declare a value with let or use a built-in such as api(\"read\")."
+        "syntax" => "Use Blood syntax, for example for t in tools { ... }, not JavaScript for-of."
+        "argument_count" | "arity" => "Check the signature with api(\"read\"). Pass one object to a tool, for example await tools.read({path:\"notes.txt\"})."
+        "not_callable" => "Call a function, for example items.map(t => t.name)."
+        "await" => "Use await at top level or in an async fn."
+        _ => script_runtime_advice(code)
+    }
+}
+
+priv fn script_runtime_advice(code: str) -> str {
+    match code {
+        "argument_type" => "Use the expected argument type. For example, await tools.read({path:\"notes.txt\"}). JSON.parse needs text; JSON.stringify needs JSON data without undefined, functions or promises."
+        "type" => "Use values of the expected type. For example, add two strings or two matching integers."
+        "json" | "duplicate" | "number" | "duplicate_key" => "Use valid JSON with unique keys and supported numbers, for example JSON.parse(\"[1,2]\")."
+        "depth_limit" => "Use less nesting. For example, project one level with items.map(t => t.name)."
+        "output_limit" | "memory_limit" | "request_limit" => "Reduce the data before sending it, for example return items.slice(0, 10)."
+        "state_value_limit" => "Save a smaller JSON value (at most 262144 UTF-16 units)."
+        "state_limit" => "Delete unused entries with store(key, undefined). Keys and JSON values share 1048576 UTF-16 units."
+        "invalid_state" => "Check the saved conversation. Do not retry earlier actions."
+        "never_resolving_promise" => "Await a pending operation, not an empty race."
+        "unhandled_rejection" => "Catch a rejection with try { return await task } catch (reason) { return reason }."
+        _ => ""
+    }
+}
+
+priv fn script_terminal(move outcome: codemode.host.Outcome, failed: bool) -> ToolResult {
+    if outcome is .Done && !failed { return ToolResult { output: "" } }
+    if outcome is .Error(reason) {
+        let advice = script_advice(reason)
+        let message = if failed { "an action failed; $reason" } else { reason.clone() }
+        if !advice.is_empty() { message.push(". ${advice.strip_suffix(".") ?? advice}") }
+        return codemode_failure(message)
+    }
+    guest_result(move outcome, failed)
+}

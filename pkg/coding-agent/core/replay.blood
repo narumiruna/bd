@@ -11,6 +11,25 @@ priv fn decode_image(url: str) -> ai.Image fails { StorageError } {
     fail .StorageUnavailable
 }
 
+priv fn restore_blocks(move items: Vec<JournalBlock>, output: str) -> Vec<ai.ToolBlock> fails { StorageError } {
+    let blocks: Vec<ai.ToolBlock> = []
+    let validated = Set.new<str>()
+    for item in move items {
+        match move item {
+            .Text { text } => blocks.push(.Text(move text))
+            .Image { image: url } => {
+                let picture = script_data_url(url) ?? fail .StorageUnavailable
+                if image_url(picture) != url { fail .StorageUnavailable }
+                let digest = std.enc.hex_32(std.hash.blake3(picture.data))
+                if validated.insert(move digest) && !script_image_valid(picture) { fail .StorageUnavailable }
+                blocks.push(.Image(move picture))
+            }
+        }
+    }
+    if !block_output_matches(blocks, output) { fail .StorageUnavailable }
+    move blocks
+}
+
 priv struct ReviewInput {
     content: str
     follow: bool
@@ -20,8 +39,8 @@ priv struct ReviewInput {
 
 // Indices preserve submission order even though steers dispatch before follow-ups.
 priv struct Recovery {
+    state: ScriptState = ScriptState {}
     loaded: Vec<str> = []
-    mcp_calls: Map<str, str> = Map.new()
     choice: Option<ModelChoice> = .None
     usage: SessionUsage = SessionUsage {}
     received: Set<u64> = Set.new()
@@ -33,23 +52,47 @@ priv struct Recovery {
     followups: std.VecDeque<u64> = std.VecDeque.new()
 }
 
+priv fn decode_record(line: str, optional_checkpoint: bool) -> SessionEntry fails { StorageError } {
+    let fields = std.json.Cursor.new(line)
+    let state = false
+    let output_fields = true
+    let block_fields = true
+    while (fields.next_field() ?? fail .StorageUnavailable) is .Some(field) {
+        match field.key_str() ?? fail .StorageUnavailable {
+            "type" | "call_id" | "output" | "status" | "truncated" => {}
+            "state" => {
+                let raw = std.text.from_utf8_slice(field.value.raw() ?? fail .StorageUnavailable) ?? fail .StorageUnavailable
+                if state || script_delta(raw).is_none() { fail .StorageUnavailable }
+                state = true
+            }
+            "loaded" => block_fields = false
+            "version" | "blocks" => output_fields = false
+            _ => { block_fields = false; output_fields = false }
+        }
+    }
+    if !fields.at_end() { fail .StorageUnavailable }
+    let entry = std.json.decode<SessionEntry>(line) ?? {
+        // Unknown checkpoint formats are optional, unlike raw history.
+        if state || !optional_checkpoint { fail .StorageUnavailable }
+        let tag = std.json.Cursor.new(line).field("type") ?? fail .StorageUnavailable
+        if (tag.as_str() ?? fail .StorageUnavailable) != "checkpoint" { fail .StorageUnavailable }
+        SessionEntry.Checkpoint { version: 0, generation: 0, boundary: 0, summary: "", usage: .None }
+    }
+    if entry is .BlockOutput { .. } && !block_fields { fail .StorageUnavailable }
+    if state && !(entry is .BlockOutput { status: .Ok, state: .Some(_), .. } ||
+        output_fields && entry is .Output { status: .Some(.Ok), state: .Some(_), .. }) { fail .StorageUnavailable }
+    move entry
+}
+
 priv fn decode_journal(text: str) -> Vec<SessionEntry> fails { StorageError } {
     let lines = text.lines()
     if lines.len() < 2 { fail .StorageUnavailable }
     // Keep current instructions rather than loading an old developer prompt.
-    let first = std.json.decode<SessionEntry>(lines[0]) ?? fail .StorageUnavailable
+    let first = decode_record(lines[0], false)?
     if !(first is .Message { role: .Developer, .. }) { fail .StorageUnavailable }
     let entries: Vec<SessionEntry> = [move first]
     for i in 1..lines.len() {
-        let entry = std.json.decode<SessionEntry>(lines[i]) ?? {
-            // Unknown checkpoint formats are optional, unlike raw history.
-            let doc = std.json.Cursor.new(lines[i])
-            doc.skip_value() ?? fail .StorageUnavailable
-            if i <= 1 || !doc.at_end() { fail .StorageUnavailable }
-            let tag = std.json.Cursor.new(lines[i]).field("type") ?? fail .StorageUnavailable
-            if (tag.as_str() ?? fail .StorageUnavailable) != "checkpoint" { fail .StorageUnavailable }
-            SessionEntry.Checkpoint { version: 0, generation: 0, boundary: 0, summary: "", usage: .None }
-        }
+        let entry = decode_record(lines[i], i > 1)?
         // A user can submit input after a peer wakes a new tab but before the first dispatch.
         if i == 1 && !(entry is .Queued { .. } | .Message { role: .User, .. } | .Message { role: .Assistant, peer: .Some(true), .. }) {
             fail .StorageUnavailable
@@ -80,7 +123,7 @@ priv struct Playback {
 
 priv fn replay_chat(prompt: str, move path: Vec<SessionEntry>) -> Playback fails { StorageError } {
     let session = agent.Session.new(prompt)
-    let pending: std.VecDeque<str> = std.VecDeque.new()
+    let pending: std.VecDeque<u64> = std.VecDeque.new()
     let recovery = Recovery {}
     for entry in move path {
         restore_entry(mut session, mut pending, mut recovery, move entry)?
@@ -89,8 +132,10 @@ priv fn replay_chat(prompt: str, move path: Vec<SessionEntry>) -> Playback fails
     // validated journal prefix; persist the synthetic results on the next save.
     let saved = session.history.len()
     if !pending.is_empty() || !recovery.steers.is_empty() || !recovery.followups.is_empty() {
-        while pending.pop_front() is .Some(call_id) {
-            let is_error = recovery.mcp_calls.remove(call_id).is_some()
+        while pending.pop_front() is .Some(index) {
+            let .Call(call) = session.history[index] else { fail .StorageUnavailable }
+            let is_error = mcp_action(call.name)
+            let call_id = call.call_id.clone()
             session.history.push(.Output { call_id, output: agent.INTERRUPTED.clone(), is_error })
         }
         session.history.push(.Message(ai.Message { role: .Developer, content: agent.STOP_NOTICE.clone() }))
@@ -102,8 +147,19 @@ priv fn valid_attachment(content: str, at: u64) -> bool {
     at > 0 && at < content.len() && content.is_char_boundary(at) && content[at..].starts_with("\n\n$SHELL_DATA\n")
 }
 
-priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>, mut recovery: Recovery, move entry: SessionEntry) fails { StorageError } {
+priv fn restore_call(session: agent.Session, mut pending: std.VecDeque<u64>, id: str) -> view ai.Call from { session } fails { StorageError } {
+    let index = pending.pop_front() ?? fail .StorageUnavailable
+    let .Call(call) = session.history[index] else { fail .StorageUnavailable }
+    if call.call_id != id { fail .StorageUnavailable }
+    call
+}
+
+priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<u64>, mut recovery: Recovery, move entry: SessionEntry) fails { StorageError } {
     if entry is .Branch { .. } && !pending.is_empty() { fail .StorageUnavailable }
+    if entry is .Output { call_id, state: .Some(_), .. } | .BlockOutput { call_id, state: .Some(_), .. } {
+        let expected = pending.front() ?? fail .StorageUnavailable
+        if journal_script_index(session.history, call_id)? != expected { fail .StorageUnavailable }
+    }
     match move entry {
         .Selection { choice } => recovery.choice = .Some(move choice)
         .Usage { meter } => add_usage(mut recovery.usage, meter, true)
@@ -181,25 +237,32 @@ priv fn restore_entry(mut session: agent.Session, mut pending: std.VecDeque<str>
                 !(session.history[session.history.len() - 1] is .Message(m) && m.role == .Assistant)) {
                 add_usage(mut recovery.usage, Meter {}, false)
             }
-            if mcp_action(name) { recovery.mcp_calls.insert(call_id.clone(), name.clone()) }
-            pending.push_back(call_id.clone())
+            pending.push_back(session.history.len())
             session.history.push(.Call(ai.Call { call_id, name, arguments }))
         }
-        .Output { call_id, output, status, truncated, loaded } => {
-            if pending.pop_front() != .Some(call_id.clone()) { fail .StorageUnavailable }
-            let action = recovery.mcp_calls.remove(call_id)
-            if action == .Some("tool_search") && status == .Some(.Ok) && !truncated {
+        .Output { call_id, output, status, truncated, loaded, state } => {
+            let call = restore_call(session, mut pending, call_id)?
+            if state is .Some(delta) && (status != .Some(.Ok) || !loaded.is_empty() ||
+                !script_apply(mut recovery.state, delta)) { fail .StorageUnavailable }
+            if call.name == "tool_search" && status == .Some(.Ok) && !truncated {
                 mcp_remember(mut recovery.loaded, loaded)
             }
             if status is .Some(kind) {
                 recovery.results.push_back(ResultInfo { at: session.history.len(), status: kind, truncated })
             }
-            let is_error = action.is_some() && status != .Some(.Ok)
+            let is_error = mcp_action(call.name) && status != .Some(.Ok)
             session.history.push(.Output { call_id, output, is_error })
         }
+        .BlockOutput { version, call_id, output, status, truncated, blocks, state } => {
+            let call = restore_call(session, mut pending, call_id)?
+            if version != 1 || state.is_none() && !block_output_call(call) { fail .StorageUnavailable }
+            let items = restore_blocks(move blocks, output)?
+            if state is .Some(delta) && (status != .Ok || !script_apply(mut recovery.state, delta)) { fail .StorageUnavailable }
+            recovery.results.push_back(ResultInfo { at: session.history.len(), status, truncated })
+            session.history.push(.Output { call_id, output, is_error: status != .Ok, blocks: items })
+        }
         .ImageOutput { call_id, output, image } => {
-            if pending.pop_front() != .Some(call_id.clone()) { fail .StorageUnavailable }
-            let _ = recovery.mcp_calls.remove(call_id)
+            let _ = restore_call(session, mut pending, call_id)?
             // Only successful reads carry images. Their filenames are not status markers.
             recovery.results.push_back(ResultInfo { at: session.history.len(), status: .Ok, truncated: false })
             session.history.push(.ImageOutput { call_id, output, image: decode_image(image)? })

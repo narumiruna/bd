@@ -5,6 +5,7 @@ priv struct GuestRun {
     deadline: u64
     calls: u64 = 0
     last: Status = .Ok
+    saw_skip: bool = false
 }
 
 priv struct GuestFailure { reason: str }
@@ -62,6 +63,28 @@ priv fn guest_message(line: str, run: GuestRun) -> Option<GuestMessage> {
     .None
 }
 
+priv fn script_call(id: u64, text: str) -> Option<Call> {
+    if id == 0 { return .None }
+    let cursor = std.json.Cursor.new(text)
+    let name = ""
+    let args = ""
+    while (cursor.next_field() ?? return .None) is .Some(field) {
+        match field.key_str() ?? return .None {
+            "name" if name.is_empty() => {
+                name = field.value.as_str() ?? return .None
+                if name.is_empty() { return .None }
+            }
+            "args" if args.is_empty() => {
+                if (field.value.kind() ?? return .None) != .Object { return .None }
+                args = std.text.from_utf8_slice(field.value.raw() ?? return .None) ?? return .None
+            }
+            _ => return .None
+        }
+    }
+    if !cursor.at_end() || name.is_empty() || args.is_empty() { return .None }
+    .Some(Call { id, name, args_json: args })
+}
+
 priv fn guest_budget(run: GuestRun) -> u64 needs { std.sys.Clock } fails { GuestFailure } {
     if std.tasks.scope_cancelled() { fail GuestFailure { reason: "interrupted" } }
     let now = std.sys.Clock.now()
@@ -82,8 +105,9 @@ priv fn next_guest_message(run: GuestRun, mut child: std.sys.IoChild) -> GuestMe
     fail GuestFailure { reason: "runner disconnected" }
 }
 
-priv fn dispatch_reply(mut run: GuestRun, call: Call, dispatch: (Call, u64) -> Result<Reply, str>) -> str
+priv fn dispatch_guest(mut run: GuestRun, call: Call, dispatch: (Call, u64) -> Result<Reply, str>) -> Reply
     needs { std.sys.Clock } fails { GuestFailure } {
+    let _ = guest_budget(run)?
     run.calls = call.id
     let result = match dispatch(call, run.deadline) {
         .Ok(reply) => move reply
@@ -91,6 +115,12 @@ priv fn dispatch_reply(mut run: GuestRun, call: Call, dispatch: (Call, u64) -> R
     }
     let _ = guest_budget(run)?
     run.last = result.status
+    move result
+}
+
+priv fn dispatch_reply(mut run: GuestRun, call: Call, dispatch: (Call, u64) -> Result<Reply, str>) -> str
+    needs { std.sys.Clock } fails { GuestFailure } {
+    let result = dispatch_guest(mut run, call, dispatch)?
     let reply = GuestReply { id: call.id, status: result.status, output: move result.output, truncated: result.truncated }
     let line = std.json.encode(reply)
     if line.len() > MAX_REPLY_BYTES { fail GuestFailure { reason: "reply too large" } }

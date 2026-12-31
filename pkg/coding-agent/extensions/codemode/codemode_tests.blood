@@ -1,10 +1,34 @@
 namespace coding_agent
 
+priv fn run_guest(call: ai.Call, approval: Approval, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>,
+    config_path: str, snapshot: McpSnapshot, links: [McpLink], dialect: codemode.host.Dialect, files: ScriptFiles = ScriptFiles {},
+    deadline: u64 = std.u64.MAX) -> ToolResult
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, codemode.host.ScriptEngine, std.tasks.Tasks } {
+    let (result, _) = provide { CheckScriptAccess } {
+        evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files, "", deadline)
+    }
+    move result
+}
+
+priv fn guest_action(mut run: GuestRun, call: ai.Call, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>)
+    -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let gate = std.sync.Mutex.new(ScriptGate { failed: run.failed })
+    defer std.sync.Mutex.into_inner(move gate)
+    provide { CheckScriptAccess } { guest_project(mut run, call, project, dir, events, false, gate) }
+}
+
+priv fn script_body(result: ToolResult) -> str {
+    let parts = result.output.split_once("\nOutput:\n") ?? return ""
+    parts.after.clone()
+}
+
 priv fn example_guest(code: str, language: str = "blood") -> ai.Call {
     ai.Call { name: "codemode", call_id: "guest", arguments: "{\"language\":\"$language\",\"code\":${std.json.encode(code)}}" }
 }
 
 test "CodeMode validates the guest language, source limit and approval mode" {
+    let help = codemode_tool(.Auto, .Script).description
+    assert help.contains("256 MiB") && help.contains("60 s") && help.contains("Promise.all") && !help.contains("120 s")
     assert codemode_tool(.Auto, .Blood).description.contains("approved: bool")
     assert !codemode_tool(.Yolo, .Blood).description.contains("approved: bool")
     assert guest_source(example_guest("${std.text.repeat("三", 5461)}x"), .Auto, .Blood) is .Some(s) && s.auto
@@ -13,7 +37,7 @@ test "CodeMode validates the guest language, source limit and approval mode" {
     let forged = example_guest("return 0")
     forged.arguments = r#"{"language":"wat","code":"forged"}"#
     assert guest_source(forged, .Yolo, .Blood).is_none()
-    provide { std.sys.Host, codemode.host.ScriptEngine } {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
         std.r#test.with_temp_dir("bd-guest-language") { root =>
             let project = std.sys.Fs.open(root, .Read)?
             defer std.sys.Fs.close_quiet(move project)
@@ -28,8 +52,57 @@ test "CodeMode validates the guest language, source limit and approval mode" {
     }
 }
 
+test "CodeMode activity retains the file and approval but not large argument payloads" {
+    let body = std.text.repeat("private", 10000)
+    let write = inner_call("write", "{\"path\":\"f\",\"content\":\"$body\"}")
+    assert guest_start(write, .Yolo) is .Start { display, .. } && display.file == "f" && !display.literal.contains("private")
+    let bash = inner_call("bash", "{\"command\":\"$body\",\"reason\":\"Wait\",\"risk\":\"low\",\"approved\":false}")
+    assert guest_start(bash, .Auto) is .Start { display, .. } && display.skip && display.reason == "Wait" && !display.literal.contains("private")
+}
+
+test "CodeMode activity waits for a slow consumer and stops on disconnect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bd-guest-events") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = std.sync.Channel.new<CodeModeEvent>(2)
+            defer std.sync.Channel.release(move events)
+            std.sys.write_text("$root/f", "ok")?
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            scope {
+                let worker = fork {
+                    let run = GuestRun { approval: .Yolo, deadline }
+                    let read = inner_call("read", r#"{"path":"f"}"#)
+                    let count: u64 = 0
+                    for i in 0..65 {
+                        read.call_id = "$i"
+                        if guest_action(mut run, read, project, "$root/.bd", events).status != .Ok { break }
+                        count += 1
+                    }
+                    count
+                }
+                errdefer worker.cancel()
+                while events.len() < 2 {
+                    assert std.sys.Clock.now() < deadline
+                    std.tasks.fiber_sleep(1_000_000)
+                }
+                for i in 0..65 {
+                    assert events.recv_timeout(1_000_000_000) is .Ok(.Start { id, .. }) && id == "$i"
+                    assert events.recv_timeout(1_000_000_000) is .Ok(.Finish { status: .Ok, .. })
+                }
+                assert worker.join_ok() == 65
+            }
+            std.sync.Channel.close(events)
+            let run = GuestRun { approval: .Yolo, deadline }
+            let write = inner_call("write", r#"{"path":"late","content":"bad"}"#)
+            assert guest_action(mut run, write, project, "$root/.bd", events).status == .Interrupted
+            assert !std.sys.Fs.exists("$root/late")?
+        }?
+    }
+}
+
 test "bundled scripts use project policy, approval and ordered activity without fallback" {
-    provide { std.sys.Host, codemode.host.ScriptEngine } {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
         std.r#test.with_temp_dir("bd-script-policy") { root =>
             let project = std.sys.Fs.open(root, .Read)?
             defer std.sys.Fs.close_quiet(move project)
@@ -59,9 +132,9 @@ test "bundled scripts use project policy, approval and ordered activity without 
 }
 return "unexpected""#
             let result = run_guest(example_guest(code, "blood-script"), .Auto, project, dir, events, dir, snapshot, links, .Script)
-            assert result.status == .Ok && result.output == "ok" && !std.sys.Fs.exists("$root/bad")?
+            assert result.status == .Ok && script_body(result) == "ok" && !std.sys.Fs.exists("$root/bad")?
             for (name, status) in [("read", ToolStatus.Error), ("bash", .Skipped), ("write", .Ok), ("read", .Ok)] {
-                assert events.try_recv() is .Ok(.Start { call, approval: .Auto }) && call.name == name
+                assert events.try_recv() is .Ok(.Start { display, .. }) && display.tool.lower() == name
                 assert events.try_recv() is .Ok(.Finish { status: actual, .. }) && actual == status
             }
             assert events.try_recv().is_err()
@@ -71,6 +144,36 @@ return "unexpected""#
 return "done""#
             let outer = run_guest(example_guest(failed, "blood-script"), .Yolo, project, dir, events, dir, snapshot, links, .Script)
             assert outer.status == .Error && outer.output.contains("an action failed") && !std.sys.Fs.exists("$root/bad")?
+        }?
+    }
+}
+
+test "lowercase Bash data remains inspectable but failed actions block writes and preserve reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        std.r#test.with_temp_dir("bd-script-actions") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let dir = "$root/.bd"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let pool = mcp_links(McpSettings {}, root)
+            defer mcp_release(move pool)
+            let code = r#"await tools.write({path:"test",content:"old"})
+await tools.edit({path:"test",edits:[{old_text:"old",new_text:"kept"}]})
+let result = await tools.bash({command:"printf confidential; exit 7",approved:true,reason:"test",risk:"low"})
+text(result.exit_code)
+try { await tools.write({path:"bad",content:"no"}) } catch (err) {
+    return await tools.read({path:"test"})
+}
+return "unexpected""#
+            let answer = run_guest(example_guest(code, "blood-script"), .Auto, project, dir, events, dir, McpSnapshot {}, pool.view_linear(), .Script)
+            assert answer.status == .Error && answer.output.starts_with("Script failed\n")
+            for part in ["==> text 1/2 <==\n7", "==> text 2/2 <==\nkept", "an action failed", "bash: failed", "write: skipped"] {
+                assert answer.output.contains(part)
+            }
+            assert !answer.output.contains("confidential") && !std.sys.Fs.exists("$root/bad")?
+            assert events.len() == 10
         }?
     }
 }
@@ -157,8 +260,8 @@ test "CodeMode reports ordered activity and stops later actions after failure" {
             assert guest_action(mut run, read, project, dir, events).output == "two three" && run.failed
             for (expected, status) in [("bash", ToolStatus.Skipped), ("bash", .Ok), ("write", .Ok),
                 ("edit", .Ok), ("edit", .Error), ("write", .Skipped), ("read", .Ok)] {
-                assert events.try_recv() is .Ok(.Start { call, approval: .Auto }) && call.name == expected
-                assert events.try_recv() is .Ok(.Finish { status: actual, truncated: false }) && actual == status
+                assert events.try_recv() is .Ok(.Start { display, .. }) && display.tool.lower() == expected
+                assert events.try_recv() is .Ok(.Finish { status: actual, truncated: false, .. }) && actual == status
             }
             assert events.try_recv().is_err()
             let fresh = GuestRun { approval: .Yolo, deadline: run.deadline }

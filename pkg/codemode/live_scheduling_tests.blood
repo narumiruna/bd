@@ -1,0 +1,100 @@
+namespace codemode
+
+test "live race routes a winning reply, appends new work and keeps the loser usable" {
+    let code = r#"let a = tools.read({path:"a"})
+let b = api("docs")
+text("before")
+let winner = await Promise.race([a,b])
+text(winner)
+let next = await tools.read({path:winner})
+console.log(next)
+return [winner,next,await a]"#
+    let (run, first) = script_run(code)?
+    assert first == Event.Waiting([
+        Call { id: 1, name: "tools.read", arg: .Json(r#"{"path":"a"}"#) }
+        Call { id: 2, name: "api", arg: .Json(r#"["docs"]"#) }
+    ])
+    assert run.take_output() == [.Text("before")]
+    assert run.reply_kind(1)? == .Json && run.reply_kind(2)? == .Str
+    let second = run.resume(2, .Ok(.Text("b")))?
+    assert second == Event.Waiting([Call { id: 3, name: "tools.read", arg: .Json(r#"{"path":"b"}"#) }])
+    assert run.take_output() == [.Text("b")]
+    for id in [0u64, 2, 4, std.u64.MAX] {
+        assert codec_error(try run.resume(id, .Error)) == "stale_reply"
+        assert codec_error(try run.reply_kind(id)) == "stale_reply"
+        assert run.pending_ids() == [1,3] && run.take_output().is_empty()
+    }
+    assert run.resume(3, .Ok(.Json("42")))? == Event.Waiting([])
+    assert run.pending_ids() == [1] && run.take_output() == [.Console("42")]
+    assert run.resume(1, .Ok(.Json("true")))? == Event.Done(.Json(r#"["b",42,true]"#))
+    assert run.pending_ids().is_empty() && run.take_output().is_empty()
+}
+
+test "live all retains input order through wide batches and individually settled calls" {
+    let code = r#"let rows = await tools.read({})
+return await Promise.all(rows.map(path => tools.read({path:path})))"#
+    let rows = ["$i" for i in 0..1025]
+    let (run, _) = script_run(code)?
+    let batch = run.resume(1, .Ok(.Json(std.json.encode(rows))))?
+    let .Waiting(calls) = batch else { assert false; return }
+    assert calls.len() == rows.len() && run.pending_ids() == [i + 2 for i in 0..rows.len()]
+    for i in 0..rows.len() {
+        assert calls[i] == Call { id: i + 2, name: "tools.read", arg: .Json("{\"path\":\"$i\"}") }
+        let index = if i % 2 == 0 { i / 2 } else { rows.len() - 1 - i / 2 }
+        let event = run.resume(index + 2, .Ok(.Json(std.json.encode(rows[index]))))?
+        if i + 1 == rows.len() { assert event == Event.Done(.Json(std.json.encode(rows))) }
+        else { assert event == Event.Waiting([]) }
+        assert !run.accepts(index + 2)
+    }
+    assert run.pending_ids().is_empty() && run.call_id() == rows.len() + 1
+}
+
+test "live any and allSettled observe individual failures and order their records by input" {
+    let code = r#"let calls = [tools.read({}),tools.read({})]
+let any = Promise.any(calls)
+let settled = Promise.allSettled(calls)
+return [await any,await settled]"#
+    let (run, _) = script_run(code)?
+    assert run.resume(2, .Error)? == Event.Waiting([])
+    let expected = r#"[7,[{"status":"fulfilled","value":7},{"status":"rejected","reason":"tool_error"}]]"#
+    assert run.resume(1, .Ok(.Json("7")))? == Event.Done(.Json(expected))
+    let failed = r#"let a = tools.read({}).catch(() => { throw 1 })
+let b = tools.read({}).catch(() => { throw 2 })
+return Promise.any([a,b]).catch(e => e.errors)"#
+    let (rejected, _) = script_run(failed)?
+    assert rejected.resume(2, .Error)? == Event.Waiting([])
+    assert rejected.resume(1, .Error)? == Event.Done(.Json("[1,2]"))
+}
+
+test "live waits fail only after the last possible producer and all ready jobs are gone" {
+    for expr in ["Promise.race([])", "Promise.withResolvers().promise", "new Promise(() => 1)"] {
+        let (run, event) = script_run("text(1); return await $expr")?
+        assert event == Event.Failed("never_resolving_promise") && run.take_output() == [.Text("1")]
+    }
+    let (run, _) = script_run("await tools.read({}); text(2); return Promise.race([])")?
+    assert run.resume(1, .Ok(.Json("null")))? == Event.Failed("never_resolving_promise")
+    assert run.take_output() == [.Text("2")] && !run.accepts(1)
+    let code = "let d = Promise.withResolvers(); tools.read({}).then(d.resolve); return d.promise"
+    let (resolved, _) = script_run(code)?
+    assert resolved.resume(1, .Ok(.Json("42")))? == Event.Done(.Int(42))
+    let (_, empty) = script_run("return [await Promise.all([]),await Promise.allSettled([]),await Promise.any([]).catch(e => e.errors)]")?
+    assert empty == Event.Done(.Json("[[],[],[]]"))
+}
+
+test "live terminal events discard unsubmitted work and stop accepting every outstanding reply" {
+    let (_, ignored) = script_run("tools.write({}); return 42")?
+    assert ignored == Event.Done(.Int(42))
+    for (tail, expected) in [("return 7", Event.Done(.Int(7))), ("exit()", .Done(.None)),
+        ("throw 1", .Failed("unhandled_rejection")), ("return [a]", .Failed("type"))] {
+        let code = "let a = tools.read({}); await Promise.race([a,tools.read({})]); text(1); tools.write({}); $tail"
+        let (run, _) = script_run(code)?
+        assert run.resume(2, .Ok(.Json("2")))? == expected
+        assert run.call_id() == 3 && run.take_output() == [.Text("1")]
+        for id in 1u64..=3 { assert codec_error(try run.resume(id, .Error)) == "stale_reply" }
+    }
+    for (reply, code) in [(Reply.Error, "tool_error"), (.Cancel, "cancelled"), (.Ok(.Json("?")), "json")] {
+        let (run, _) = script_run("text(0); return Promise.all([tools.read({}),tools.read({})])")?
+        assert run.resume(2, reply.clone())? == Event.Failed(code.clone())
+        assert run.take_output() == [.Text("0")] && !run.accepts(1)
+    }
+}
