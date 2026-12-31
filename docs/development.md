@@ -110,7 +110,11 @@ After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` on Linux 
 
 ## MCP client and offline tests
 
-The [MCP client](../pkg/mcp/) lives in `pkg/mcp` but imports as `mcp_client`. Blood already supplies an `mcp` server package. The client depends on Blood's `jsonrpc` and `regex`, not on the application, agent loop, UI or CodeMode. The application owns the connection pool and credentials. See [server configuration and trust](bd.md#mcp-servers).
+Import the [bd MCP client](../pkg/mcp/) as `mcp_client`. Its runtime dependencies are Blood's `jsonrpc` and `regex`. The application owns the connection pool and credentials. See [server configuration and trust](bd.md#mcp-servers).
+
+Blood's `mcp`, `mcp.client` and `mcp.testing` are **test-only** dependencies. The [compatibility test](../pkg/mcp/compatibility_tests.blood) records replies from an in-memory `mcp.testing.Pair` and replays them through bd's stdio client. It checks the requests that bd sends, including the page cursor and tool arguments. Keep the [malformed frame tests](../pkg/mcp/protocol_tests.blood) and the stdio and HTTP fixtures: the pair cannot simulate every invalid reply or transport failure.
+
+bd handles OAuth discovery, challenges and callbacks. Preserve trailing slashes in the protected resource path and remove at most one trailing slash when building issuer metadata URLs. Require the full redirect URL, not just its query string. The [loopback tests](../pkg/coding-agent/extensions/mcp/auth_tests.blood) check the exact request sequence and that cancellation stops before token exchange.
 
 - Probe `server/discover` for protocol `2026-07-28`. For a compatible legacy response, initialize `2025-11-25` instead. No tool call is a probe.
 - Use `mcp_client.connect(config, deadline)`, then `client.list_tools(deadline)` before `client.call(name, arguments, deadline)`. Pass absolute monotonic nanoseconds. Consume the client with `client.close(deadline)` or `client.abort(deadline)`. Cleanup uses the time left, at most 50 ms for a stdio child to exit or 500 ms for an HTTP DELETE. The client always reaps a child. On normal shutdown, the application shares a 500 ms budget across servers and sends DELETE only for legacy HTTP sessions with valid settings and credentials. Abort closes stdin without sending a subscription cancellation and skips DELETE. A failed handshake also aborts without sending a DELETE.

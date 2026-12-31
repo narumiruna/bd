@@ -1,0 +1,93 @@
+namespace mcp_client
+
+priv fn record_reply(mut pair: mcp.testing.Pair, mut replies: Vec<str>) -> mcp.client.Event fails { Error, std.Malformed } {
+    let frames = pair.server.take_outbound()
+    if frames.len() != 1 { fail .Protocol }
+    let bytes = frames[0].bytes
+    replies.push(bytes.to_str()?)
+    pair.client.feed(bytes) ?? fail .Protocol
+}
+
+priv fn blood_session() -> mcp.Session fails { mcp.Error } {
+    let schema = r#"{"type":"object","properties":{"q":{"type":"string"}}}"#
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: [mcp.Tool.new("info", "Info", mcp.Schema.parse(schema)?), mcp.Tool.new("search", "Search", mcp.Schema.parse(schema)?)]
+        tools_page_size: .Some(1)
+    })?
+    mcp.Session.new(mcp.Session.Config.new("docs", "1"), move catalog)?
+}
+
+test "MCP replays Blood discovery, two tool pages and a call through the bd stdio client" {
+    let args = r#"{"q":"snow"}"#
+    let server = blood_session()?
+    let reference = mcp.client.Client.new(mcp.client.Client.Config.new("bd", "1"))?
+    let pair = mcp.testing.Pair.new(move reference, move server)
+    let replies: Vec<str> = []
+    assert pair.client.start()?.is_some()
+    assert pair.pump_client_to_server().is_empty()
+    assert record_reply(mut pair, mut replies)? is .Ready { version: "2026-07-28", .. }
+    let cursor: Option<str> = .None
+    let expected: Vec<Tool> = []
+    for name in ["info", "search"] {
+        let _ = pair.client.list_tools_page(cursor)?
+        assert pair.pump_client_to_server().is_empty()
+        let .Response { response: .Tools { page }, .. } = record_reply(mut pair, mut replies)? else { assert false; return }
+        assert page.skipped.is_empty() && page.tools.len() == 1 && page.tools[0].name == name
+        let tool = page.tools.pop()?
+        expected.push(Tool {
+            name: tool.name.clone(), description: tool.description ?? "", input_schema: tool.input_schema.as_str().to_owned()
+        })
+        if name == "info" {
+            assert page.next_cursor.is_some()
+            cursor = page.next_cursor.clone()
+        } else { assert page.next_cursor.is_none() }
+    }
+    let _ = pair.client.call_tool("search", .Some(mcp.JsonObject.parse(args)?))?
+    let calls = pair.pump_client_to_server()
+    assert calls.len() == 1
+    let .CallTool { call } = calls[0] else { assert false; return }
+    assert call.name == "search" && call.arguments_raw == args
+    let reply = mcp.Tool.Result { content: [.Text { text: "snow" }], structured: .Some(mcp.JsonValue.parse("null")?) }
+    assert pair.server.reply_tool(call.id, move reply) is .Queued
+    let event = record_reply(mut pair, mut replies)?
+    let .Response { response: .CallTool { outcome: .Complete { result } }, .. } = event else { assert false; return }
+    assert !result.is_error && result.content == [.Text { text: "snow" }]
+    assert result.structured is .Some(value) && value.as_str() == "null"
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer home.close_quiet()
+        let log = home.join("requests")?
+        let replay = r#"
+while IFS= read -r request; do
+    printf '%s\n' "$request" >> "$0" || exit 1
+    printf '%s\n' "$1"
+    shift
+done
+"#
+        let config = Config { command: "/bin/sh", args: ["-c", replay, log.clone()] }
+        config.args.append_move(move replies)
+        let deadline = stdio_deadline()
+        let client = connect(config, deadline)?
+        defer client.close()
+        assert client.list_tools(deadline)? == expected
+        let actual = client.call("search", args, deadline)?
+        assert !actual.is_error && actual.content == r#"[{"type":"text","text":"snow"}]"# && actual.structured_content == .Some("null")
+        let requests = std.sys.Fs.read_text(log)?.lines()
+        let methods = ["server/discover", "tools/list", "tools/list", "tools/call"]
+        assert requests.len() == methods.len()
+        for i in 0..requests.len() {
+            let msg = std.json.Cursor.new(requests[i])
+            assert msg.field("id")?.as_u64()? == i + 1 && msg.field("method")?.as_str()? == methods[i]
+            let params = msg.field("params")?
+            let meta = params.field("_meta")?
+            assert meta.field("io.modelcontextprotocol/protocolVersion")?.as_str()? == "2026-07-28"
+            if i > 0 { assert meta.field("progressToken")?.as_u64()? == i }
+            if i == 1 { assert params.get_field("cursor")?.is_none() }
+            if i == 2 { assert cursor == .Some(params.field("cursor")?.as_str()?) }
+            if i == 3 {
+                assert params.field("name")?.as_str()? == call.name
+                assert std.bytes.eq(params.field("arguments")?.raw()?, call.arguments_raw)
+            }
+        }
+    }
+}

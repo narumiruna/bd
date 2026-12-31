@@ -35,7 +35,7 @@ test "MCP accepts only an unambiguous pending JSON-RPC reply and consumes it onc
     provide { std.sys.Clock.Fixed } {
         let protocol = Protocol {}
         let request = Exchange { method: "tools/list" }
-        let _ = rpc_begin(mut protocol, mut request, "")?
+        let frame = rpc_begin(mut protocol, mut request, "")?
         let invalid: Vec<str> = [
             r#"{"jsonrpc":"2.0","id":"1","result":{}}"#,
             r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
@@ -46,10 +46,12 @@ test "MCP accepts only an unambiguous pending JSON-RPC reply and consumes it onc
             r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
         ]
         for message in invalid { assert (try rpc_receive(mut protocol, mut request, message)) is .Err(.Protocol) }
-        let valid = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#
-        let _ = rpc_receive(mut protocol, mut request, valid)?
-        assert !request.reply.is_empty()
-        assert (try rpc_receive(mut protocol, mut request, valid)) is .Err(.Protocol)
+        let server = blood_session()?
+        let (event, replies) = mcp.testing.feed_one(mut server, frame)
+        assert event.is_none() && replies.len() == 1
+        let _ = rpc_receive(mut protocol, mut request, replies[0])?
+        assert std.json.Cursor.new(request.reply).field("result")?.field("tools")?.kind()? == .Array
+        assert (try rpc_receive(mut protocol, mut request, replies[0])) is .Err(.Protocol)
     }
 }
 
