@@ -18,9 +18,10 @@ pub struct Transcript {
     priv summaries: Map<u64, DisclosureSummary> = Map.new()
     priv chart_lines: Map<u64, ChartLine> = Map.new()
     priv activities: Map<u64, ToolBlock> = Map.new()
-    priv groups: Map<u64, Group> = Map.new()
-    priv group_head: u64 = 0
     priv expanded: bool = false
+    priv overrides: Set<u64> = Set.new()
+    priv visible: Vec<u64> = []
+    priv reveal: Option<u64> = .None
     priv gaps: Set<u64> = Set.new()
     priv tight: bool = false
     priv prompts: Map<u64, u64> = Map.new()
@@ -43,7 +44,6 @@ pub struct Transcript {
     priv height: u64 = 0
     priv full_width_rows: u64 = 0
     priv top: Option<u64> = .None
-    // Keep the original byte even if reflow maps it to a group head.
     priv anchor: Option<u64> = .None
 }
 
@@ -55,7 +55,13 @@ pub fn Transcript.last_is(t: Transcript, tag: str, text: str) -> bool {
     t.text[start..] == "${visible(tag, true)}${plain(text)}\r\n"
 }
 pub fn Transcript.scrolled(t: Transcript) -> bool { t.top.is_some() }
-pub fn Transcript.follow(mut t: Transcript) { t.top = .None; t.anchor = .None; t.updates = 0 }
+pub fn Transcript.follow(mut t: Transcript) {
+    t.top = .None
+    t.anchor = .None
+    t.updates = 0
+    t.visible.clear()
+    t.reveal = .None
+}
 pub fn Transcript.pending(t: Transcript) -> u64 { t.updates }
 pub fn Transcript.file_links(mut t: Transcript, root: str) { t.link_root = root.clone() }
 pub fn Transcript.diagram_links(mut t: Transcript, enabled: bool) { t.web_links = enabled }
@@ -143,14 +149,13 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
         }
         if t.activities.get_view(at) is .Some(block) {
             let stop = t.tools.lookup(at) ?? t.text.len()
-            let end = if !t.expanded && t.groups.lookup(at) is .Some(g) { g.stop } else { stop }
-            index_tool(block, mut t.starts, at, t.text[at..stop], t.cols, t.tight, t.expanded, end > stop)
-            at = end
+            index_tool(block, mut t.starts, at, t.text[at..stop], t.cols, t.tight, t.expanded_at(at))
+            at = stop
             continue
         }
         if t.prose.contains(at) { prose = true }
         t.starts.push(at)
-        if !t.expanded && t.tools.lookup(at) is .Some(stop) { at = stop; continue }
+        if t.tools.lookup(at) is .Some(stop) && !t.expanded_at(at) { at = stop; continue }
         let left = if prose { std.num.min(112, width) } else { width }
         let line_width = left
         if indent > 0 && !url && indent < left && std.text.cluster_in(t.text, at, t.text.len()).width <= left - indent {
@@ -189,7 +194,7 @@ priv fn Transcript.wrap_live(mut t: Transcript) {
     let base = t.text.len()
     if !t.tight && base < t.latest { t.starts.push(base) }
     if t.activities.get_view(t.latest) is .Some(block) {
-        index_tool(block, mut t.starts, t.latest, t.live[t.latest - base..], t.cols, t.tight, t.expanded, false)
+        index_tool(block, mut t.starts, t.latest, t.live[t.latest - base..], t.cols, t.tight, t.expanded)
         return
     }
     t.wrap_tail(t.latest - base)
@@ -218,12 +223,12 @@ priv fn Transcript.wrap_tail(mut t: Transcript, offset: u64) {
     }
 }
 
-priv fn Transcript.finish_entry(mut t: Transcript, start: u64, merged: bool = false) {
+priv fn Transcript.finish_entry(mut t: Transcript, start: u64) {
     if t.scrolled() { t.updates += 1 }
     t.preview = .None
     t.latest = start
     t.text.push("\r\n")
-    if t.cols > 0 && !merged { t.wrap(start) }
+    if t.cols > 0 { t.wrap(start) }
 }
 
 priv fn Transcript.tag(mut t: Transcript, tag: str) {
@@ -303,11 +308,53 @@ priv fn Transcript.tool_at(t: Transcript, start: u64, index: u64) -> Option<u64>
     .None
 }
 
-pub fn Transcript.detail_at(t: Transcript, row: u64) -> bool {
-    if row >= t.height { return false }
+priv fn row_at(starts: [u64], offset: u64) -> u64 {
+    let low: u64 = 0
+    let high = starts.len()
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if starts[mid] <= offset { low = mid } else { high = mid }
+    }
+    low
+}
+
+priv fn Transcript.detail_target(t: Transcript, row: u64) -> Option<u64> {
+    let offset = t.visible.get_cloned(row) ?? return .None
+    let heads = t.tools.keys_view()
+    if heads.is_empty() || heads[0] > offset { return .None }
+    let head = heads[row_at(heads, offset)]
+    if offset >= (t.tools.lookup(head) ?? return .None) { return .None }
+    if t.activities.contains(head) || t.summaries.contains(head) { return .Some(head) }
+    .None
+}
+
+pub fn Transcript.detail_at(t: Transcript, row: u64) -> bool { t.detail_target(row).is_some() }
+
+priv fn Transcript.expanded_at(t: Transcript, start: u64) -> bool {
+    t.expanded != t.overrides.contains(start)
+}
+
+pub fn Transcript.toggle_detail(mut t: Transcript, row: u64, col: u64) {
+    if col >= t.cols { return }
+    let head = t.detail_target(row) ?? return
+    if !t.overrides.remove(head) { let _ = t.overrides.insert(head) }
+    t.reveal = .Some(head)
+    t.visible.clear()
+    t.cols = 0
+}
+
+priv fn Transcript.reveal_detail(mut t: Transcript, head: u64) {
+    let start = row_at(t.starts, head)
+    let stop = t.tools.lookup(head) ?? return
+    let end = row_at(t.starts, stop - 1) + 1
     let first = std.num.min(t.top ?? t.last_top(), t.last_top())
-    let start = t.starts.get_cloned(first + row) ?? return false
-    t.summaries.contains(start) || t.tool_at(start, first_span(t.spans, start)).is_some()
+    let top = std.num.min(first, start)
+    let show = std.num.min(t.height, std.num.min(4, end - start))
+    if start + show > top + t.height { top = start + show - t.height }
+    if top != first || (t.scrolled() && top == start) {
+        t.top = .Some(top)
+        t.anchor = .Some(t.starts[top])
+    }
 }
 
 pub fn Transcript.push_session_tools(mut t: Transcript, calls: Map<str, u64>, sources: [ToolSource]) {
@@ -443,6 +490,8 @@ pub fn Transcript.page(mut t: Transcript, up: bool) {
 
 pub fn Transcript.scroll(mut t: Transcript, up: bool, step: u64) {
     if t.height == 0 { return }
+    t.visible.clear()
+    t.reveal = .None
     let last = t.last_top()
     let current = std.num.min(t.top ?? last, last)
     let next = if up { current - std.num.min(current, step) } else { current + std.num.min(step, last - current) }
@@ -457,6 +506,9 @@ priv fn Transcript.reflow(mut t: Transcript, cols: u64) {
 
 pub fn Transcript.toggle_tools(mut t: Transcript) {
     t.expanded = !t.expanded
+    t.overrides = Set.new()
+    t.visible.clear()
+    t.reveal = .None
     if t.cols > 0 { t.reindex(t.cols) }
 }
 
@@ -469,11 +521,7 @@ priv fn Transcript.reindex(mut t: Transcript, cols: u64) {
     t.prompt_rows.clear()
     t.narrow.clear()
     t.wrap(0)
-    if t.scrolled() {
-        let i: u64 = 0
-        while i + 1 < t.starts.len() && t.starts[i + 1] <= anchor { i += 1 }
-        t.top = .Some(i)
-    }
+    if t.scrolled() { t.top = .Some(row_at(t.starts, anchor)) }
 }
 
 /// Start at the first row of the newest entry instead of skipping to its tail.
@@ -591,8 +639,10 @@ pub fn Transcript.render_scrollable(mut t: Transcript, cols: u64, height: u64, t
 
 priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: bool, toggle_key: str = "") -> str {
     t.height = height
+    t.visible.clear()
     if cols == 0 || height == 0 || t.is_empty() { return "" }
     t.reflow(cols)
+    if t.reveal.take() is .Some(head) { t.reveal_detail(head) }
     let last = t.last_top()
     // A narrower layout can fit after a breakpoint change. The reserved
     // column still prevents natural autowrap even if the bar is hidden.
@@ -610,6 +660,7 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: b
         let stop = t.starts.get_cloned(i + 1) ?? (t.text.len() + t.live.len())
         if t.tight && stop >= 2 && t.gaps.contains(stop - 2) { stop -= 2 }
         let live = start >= t.text.len()
+        if !live && (t.preview.is_none() || start < t.latest) { t.visible.push(start) }
         let narrow = t.narrow.get_view(i)
         let hard = if narrow.is_some() { true } else if live { t.live.byte(stop - t.text.len() - 1) == 10 } else { t.text.byte(stop - 1) == 10 }
         let limit = if hard && narrow.is_none() { stop - 2 } else { stop }
@@ -620,7 +671,7 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: b
         let activity = t.tool_at(start, index)
         if activity is .Some(tool) && t.activities.get_view(tool) is .Some(block) {
             let part: view str = if live { t.live[start - t.text.len()..limit - t.text.len()] } else { t.text[start..limit] }
-            draw_tool(block, mut out, start - tool, part, t.groups.lookup(tool), t.link_root, cols, t.tight, t.expanded)
+            draw_tool(block, mut out, start - tool, part, t.link_root, cols, t.tight, t.expanded_at(tool))
         } else if prompt is .Some(pad) {
             out.push(std.text.repeat(" ", pad))
             out.push("$PROMPT\x1b[K")
@@ -631,15 +682,15 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: b
             else { out.push(t.text[start..limit]) }
             out.push(RESET)
         } else if narrow is .Some(raw) { out.push("$COMMAND${label(raw, cols)}$RESET") }
-        else if !t.expanded && t.summaries.get_view(start) is .Some(summary) {
+        else if t.summaries.get_view(start) is .Some(summary) && !t.expanded_at(start) {
             match summary {
                 .Text(text) => out.push(label(text, cols))
                 .ToggleHint(hint) => {
-                    let key = if toggle_key.is_empty() { "" } else { " · $toggle_key" }
+                    let key = if t.expanded { " · click to expand" } else if toggle_key.is_empty() { "" } else { " · $toggle_key" }
                     out.push(label("$hint$key", cols))
                 }
             }
-        } else if !t.expanded && t.tools.contains(start) {
+        } else if t.tools.contains(start) && !t.expanded_at(start) {
             let entry = t.text[start..limit]
             let line = entry[0..entry.find("\r") ?? entry.len()]
             out.push("$MUTED${label(line, cols)}$RESET")
@@ -675,27 +726,6 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: b
     out
 }
 
-// Only the head needs a range: expanded wrapping still visits every original
-// entry. The previous range must end exactly here (no intervening message).
-priv fn Transcript.extend_group(mut t: Transcript, start: u64, row: ToolRow) -> bool {
-    if row.status != .Success { return false }
-    let head = t.group_head
-    let group = t.groups.lookup(head) ?? Group {}
-    if group.stop != start { head = start; group = Group {} }
-    match row.action {
-        "Read" => group.reads += 1
-        "Search" => group.searches += 1
-        "List" => group.listings += 1
-        _ => return false
-    }
-    if row.bash { group.bash += 1 }
-    group.duration_ms += row.duration_ms
-    group.stop = t.text.len() + 2
-    t.groups.insert(head, group)
-    t.group_head = head
-    start != head
-}
-
 pub fn Transcript.push_activity(mut t: Transcript, move row: ToolRow, literal: str, body: str) {
     t.dismiss_preview()
     let block = t.text.len()
@@ -711,10 +741,8 @@ pub fn Transcript.push_activity(mut t: Transcript, move row: ToolRow, literal: s
     }
     t.tools.insert(start, t.text.len() + 2)
     t.spans.push(Span { start, end: t.text.len() + 2, style: .Tool })
-    let merged = t.extend_group(start, activity.row)
     t.activities.insert(start, move activity)
-    let hidden = merged && !t.expanded
-    t.finish_entry(block, hidden)
+    t.finish_entry(block)
     t.latest = start
 }
 
@@ -817,7 +845,5 @@ pub fn Transcript.preview_activity(mut t: Transcript, move row: ToolRow, literal
     t.live.push("\r\n")
     if t.cols > 0 { t.wrap_live() }
 }
-
-pub fn Transcript.end_group(mut t: Transcript) { t.group_head = t.text.len() }
 
 pub fn Transcript.details(t: Transcript) -> bool { t.expanded }

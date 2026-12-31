@@ -58,7 +58,7 @@ bd
 | Queue a follow-up while `bd` works | Type the task and press **Alt+Enter** or **Ctrl+Q**. |
 | Work with [multiple agents](docs/bd.md#work-with-multiple-agents) | Type `/agent` to list agents. With teammates, click `▸ /agent commands` for the command list. Use `/agent new` for a random lowercase name or `/agent new Bob` to choose one. Both give the agent the same tools as `main`, including file edits and Bash. Ask `main` to start a read-only teammate. Use `@Bob` or `@all` to send a message. |
 | Use an [Agent Skill](docs/bd.md#agent-skills) | Type `/skill:` and press **Tab** to complete a name. |
-| Inspect tool calls and results | Look for the red line at the left of tool output. Press **Ctrl+O** to expand or collapse tools, incoming agent messages and the `/agent` command list. |
+| Inspect tool calls and results | Click a completed tool block marked by a red line to expand or collapse just that result. Press **Ctrl+O** to toggle all tools, incoming agent messages and `/agent` command lists in the selected tab. |
 | Edit your pending messages | Press **Alt+↑** or **Alt+Q**. Select one with Enter, or press Delete to discard it. |
 | Stop the current task | Press **Esc** after closing suggestions or menus. Your pending messages become drafts. Completed actions are not undone. |
 | Find commands and shortcuts | Enter `/help` while idle. Press **Esc** to return to chat. |

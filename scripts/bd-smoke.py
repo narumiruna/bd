@@ -1917,7 +1917,7 @@ def action_hints_round(t):
         busy = t.chat_frame("Thinking ·", "Enter steer", "Alt+Enter queue", "Esc stop")
         assert "Working…" not in busy and "Ready" not in busy and "Ctrl+D exit" not in busy
         if cols == 110:
-            assert "gpt-5.4-mini  ·  Thinking: medium" in busy and "Ctrl+O details" in busy
+            assert "gpt-5.4-mini  ·  Thinking: medium" in busy and "Ctrl+O expand" in busy
         t.send(CTRL_D)
         t.chat_frame("Wait or stop to exit", "Esc stop")
         t.send("Check docs")
@@ -2462,11 +2462,11 @@ def gated_batch(t, *, peer=False, five_bash=False, cancel=False):
     activity = "3 of 4 finished" if five_bash else "Running Bash"
     progress = t.chat_frame(activity, "Esc stop")
     if five_bash:
-        assert "… 4 tools · Ctrl+O details" in progress, progress
+        assert "… 4 tools · Ctrl+O expand" in progress, progress
         t.send(b"\x0f")
         t.chat_frame("… 4 tools · Ctrl+O collapse", "printf 4")
         t.send(b"\x0f")
-        t.chat_frame("… 4 tools · Ctrl+O details")
+        t.chat_frame("… 4 tools · Ctrl+O expand")
     if peer:
         sent = agent_call(t, "agent_send", "report", prefix="agent1-", to=[1], message="Redirect")
         assert sent == "Queued #2 for main."
@@ -3246,6 +3246,68 @@ def enable_auto(t):
     t.expect("approval  Auto")
 
 
+def tool_details_round(t):
+    def click(text, index=0):
+        raw = t.frame_raw
+        pos = [m.start() for m in re.finditer(re.escape(text.encode()), raw)][index]
+        cursor = list(re.finditer(rb"\x1b\[(\d+);1H", raw[:pos]))[-1]
+        row = int(cursor[1]) + raw[cursor.end():pos].count(b"\r\n")
+        t.send(f"\x1b[<0;6;{row}M\x1b[<0;6;{row}m")
+
+    def visible(names, *labels):
+        frame = t.chat_frame(*labels, *(f"item-{name}" for name in names))
+        assert {n for n in "abcde" if f"item-{n}" in frame} == set(names), frame
+        assert t.statuses()[-1] == "working"
+
+    for name in "cde":
+        (t.root / "project" / f"{name}.txt").write_text(f"item-{name}")
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    t.send("probe\r")
+    request = json.loads(t.request()[1])
+    for name in "ab":
+        item = call("bash", name, command=f"printf item-{name}")
+        request = tool_round(t, request, item, f"Exit status: 0\nitem-{name}")
+    reads = [call("read", name, path=f"{name}.txt") for name in "cde"]
+    t.respond(result(*reads))
+    assert json.loads(t.request()[1])["input"] == request["input"] + tool_items(reads, [f"item-{n}" for n in "cde"])
+    visible("", "Tool · Bash", "Tool · Read", "Esc stop")
+    click("Tool · Bash", 1)
+    visible("b", "Ctrl+O expand")
+    click("d.txt")
+    visible("bd")
+    click("Exit status: 0")
+    visible("d", "▎   printf")
+    click("item-d")
+    visible("", "e.txt", "Ctrl+O expand")
+    t.send(b"\x0f")
+    visible("abcde", "Ctrl+O collapse")
+    t.send(b"\x0f")
+    visible("", "Ctrl+O expand", "d.txt")
+    termios.tcsetwinsize(t.slave, (10, 40))
+    visible("", "✓ Read    e.txt")
+    t.send(b"\x1b[<64;4;5M")
+    visible("", "↑ History", "printf")
+    click("printf", 1)
+    visible("b", "↑ History", "Exit status: 0")
+    t.send(b"\x1b[F")
+    visible("b", "e.txt")
+    click("d.txt")
+    visible("bd")
+    termios.tcsetwinsize(t.slave, (24, 110))
+    visible("bd", "Ctrl+O expand", "Tool · Read")
+    click("item-d")
+    visible("b", "d.txt")
+    click("Exit status: 0")
+    visible("", "Ctrl+O expand", "c.txt")
+    t.respond(result(message("Inspection complete")))
+    t.chat_frame("Inspection complete")
+    assert t.statuses()[-1] == "done"
+    assert sum(row["event"] == "tool.finish" for row in check_debug_log(log)) == 5
+    t.close()
+
+
 def run(t):
     t.start()
     t.expect("\x1b[?1049h", raw=True)
@@ -3458,7 +3520,7 @@ def run(t):
     assert yolo["input"][-1]["output"] == "after"
     assert yolo["tools"] == req["tools"]
     yolo = tool_round(t, yolo, call("bash", "test", command="grep after note.txt"), "Exit status: 0\nafter\n")
-    compact = t.chat_frame("▎ ✓ Tool · Inspections", "▎   2 inspections · 1 read, 1 search")
+    compact = t.chat_frame("▎ ✓ Tool · Read", "▎   note.txt", "▎ ✓ Tool · Bash", "▎   grep")
     assert "grep after note.txt" not in compact
     t.send(b"\x0f")
     t.chat_frame("▎   $ grep after note.txt", "▎   Exit status: 0", "▎   after")
@@ -6073,6 +6135,7 @@ def default_smoke():
     smoke(branches_round)
     smoke(agents_round)
     smoke(spawn_round)
+    smoke(tool_details_round)
     smoke(gated_batch)
     smoke(lambda t: gated_batch(t, peer=True))
     smoke(lambda t: gated_batch(t, five_bash=True))

@@ -51,7 +51,7 @@ After signing in, you can ask `main` directly: `Start three agents named agent1,
 
 | Command | Result |
 | --- | --- |
-| `/agent` | List agent IDs, names, permissions and status. When only `main` is open, the hint shows `/agent new [name]`. With teammates, click `▸ /agent commands` or press **Ctrl+O** to show the full command list. Repeating the command does not duplicate an unchanged list. |
+| `/agent` | List agent IDs, names, permissions and status. When only `main` is open, the hint shows `/agent new [name]`. With teammates, click `▸ /agent commands` to expand just that list. Click the list again to collapse it. Repeating the command does not duplicate an unchanged list. |
 | `/agent new` | Open a tab with an unused, random lowercase name. |
 | `/agent new Bob` | Open a tab named Bob. The new agent has the same tools as `main`, even if you run the command from a read-only tab. |
 | `/agent rename Bob` | Rename the selected agent without changing its ID or conversation. You cannot rename `main`. |
@@ -96,7 +96,7 @@ Tools use numeric agent IDs, not names. Set `to` to an array of one to eight dis
 
 `agent_cancel` and `agent_close` cannot target `main` (ID `1`). IDs belong to the current `bd` run, not to a saved session or a tab position. They survive `/new` and `/reload`. Reopening a name after closing it gives the new agent a new ID. After restarting `bd`, call `agent_list()` again.
 
-Each message must contain non-whitespace text and fit in 8,192 UTF-8 bytes. A queue confirmation means bd added the message to the recipient’s steering queue. It does not mean the recipient has read the message or finished the work. Look for `↗ Bob` when sending and `◆ Agent ↙ main` when receiving. The collapsed view shows the first sentence or line of each incoming message. Click the preview or press **Ctrl+O** to read the rest. The recipient gets the full message. A normal final answer stays in its own tab. Agents use `agent_send` for both requests and replies.
+Each message must contain non-whitespace text and fit in 8,192 UTF-8 bytes. A queue confirmation means bd added the message to the recipient’s steering queue. It does not mean the recipient has read the message or finished the work. Look for `↗ Bob` when sending and `◆ Agent ↙ main` when receiving. The collapsed view shows the first sentence or line of each incoming message. Click the preview to read the rest. Click the message body to collapse it. The recipient gets the full message. A normal final answer stays in its own tab. Agents use `agent_send` for both requests and replies.
 
 Changing providers or login identities in a tab with history stops automatic wake-ups. Restoring a conversation with history also pauses these wake-ups, even when the saved model matches the startup default. Send a prompt to that tab to allow agent messages again. If any addressed tab has no active login, bd rejects the whole delivery.
 
@@ -296,7 +296,7 @@ bd uses the last reported model when recognized, the requested model only if the
 | PgUp / PgDn or mouse wheel | Navigate the open picker or suggestions; otherwise scroll the conversation. |
 | Ctrl+C | Clear the current chat input without stopping or exiting. After clearing a recalled message, ↓ still returns to your unfinished draft. In sign-in or a picker, cancel. Cancelling a sign-in or a llama.cpp request does not stop the conversation or discard queued teammate messages. |
 | Esc | Close suggestions or a picker first. In chat, stop the current task and retrieve pending inputs. Completed actions are not undone. |
-| Ctrl+O | Expand or collapse tool calls and results, received agent messages and the `/agent` command list in the selected tab. |
+| Ctrl+O | Expand or collapse all tool results, received agent messages and `/agent` command lists in the selected tab. New entries follow this setting. |
 | Ctrl+D | Delete the character under the cursor. Exit only at an empty, idle chat prompt with no pending drafts or shell output. Terminal disconnection still interrupts work. |
 
 **Moving from earlier versions:** use Esc instead of Ctrl+C to stop work and Ctrl+D or `/exit` to quit. Enter must send CR or a distinct Enter sequence. A CRLF pair submits once. A terminal that sends only LF for Enter cannot distinguish it from Ctrl+J; configure it to send CR or bind `submit` to a spare key. Shift+Enter also requires a distinct terminal sequence. On WSL the hints prefer Ctrl+Q, Alt+Q and Alt+Z. Ctrl+Q only acts as Alt+Enter in chat. If a shortcut does not reach bd, check the host terminal's keybindings.
@@ -382,15 +382,19 @@ The progress row above the input (the header in compact windows or when scrollin
 
 `BD_DENSITY=compact` keeps the single-line input style and hides the context meter. `BD_DENSITY=detailed` starts with tool results, incoming agent messages and the `/agent` command list expanded. By default, bd uses a framed input when there is room. `BD_THEME=mint` switches the header and frame accent to mint. `BD_FILE_LINKS=1` enables OSC 8 file links for successful native file operations with visible relative paths in supported terminals. These link to the machine running bd, so leave this off for remote sessions.
 
-Edit summaries count removed and added lines in the replacement fragments, not the project's Git diff. Ctrl+O shows up to 12 changed lines per edit, clipped to 160 columns each. The completion count covers distinct successful native Edit and Write paths, not changes made through Bash.
+Edit summaries count removed and added lines in the replacement fragments, not the project's Git diff. Expanding an edit shows up to 12 changed lines, clipped to 160 columns each. The completion count covers distinct successful native Edit and Write paths, not changes made through Bash.
 
 `BD_THEME=auto` (default) uses the background index in `COLORFGBG` at startup, falling back to dark if unavailable. If your terminal does not advertise its background, start with `BD_THEME=light bd` or `BD_THEME=dark bd`. The dark theme uses the Blood website’s red accents on a near-black background inside `bd`. This does not change your terminal settings. Run `uv run --no-project scripts/bd-contrast.py` to check text contrast on both reference themes.
 
 `◆ Agent` and the agent name mark a new reply. Restored replies show `◆ Agent` without a name because the journal does not store the original author. A red line runs down the left of each tool call and its output, including wrapped lines. When there is room, a heading such as `✓ Tool · Bash` appears above the command. `…` marks a running operation. `!` marks a failure or warning.
 
-The collapsed view shows command names for completed Bash calls, for example `git status ; gh pr view 37`. If `bd` cannot summarize a command, it shows `…`. Two or more consecutive successful inspections fold into one group. Counts are calls, not unique files: native Read and simple Bash `cat`, `rg`/`grep` and `ls` qualify. Messages, turn boundaries, writes, edits, other Bash commands, warnings, failures, skips and interruptions split groups.
+The collapsed view shows command names for completed Bash calls, for example `git status ; gh pr view 37`. If `bd` cannot summarize a command, it shows `…`. Each completed call has a separate block, even when several calls read the same file or you resume a conversation.
 
-Press **Ctrl+O** or click a tool block to expand or collapse details in the selected tab. This also toggles received agent messages and the `/agent` command list. The expanded view shows the original commands and text results with terminal controls made visible. It does not rerun tools or change the draft or model history.
+Click the heading, command or output of a completed call to expand or collapse only that block. You can keep several results open for comparison. Clicking a running preview does nothing. If a long result takes you away from the latest output, scroll to the bottom or press **End** to follow new output again.
+
+Press **Ctrl+O** to expand or collapse all details in the selected tab, including incoming agent messages and `/agent` command lists. If the footer shows **Ctrl+O expand**, opening one result with the mouse leaves that action unchanged. Pressing **Ctrl+O** then opens everything and sets new results to open by default. Individual choices are not saved in the conversation.
+
+Expanded blocks show the original commands and text results with terminal controls made visible. Expanding a block does not rerun the tool or change the draft or model history.
 
 Slash commands are not sent as chat prompts. Skills send messages, `/compact` can request a model summary, and account sign-in and `/llama` can make network requests. If another `bd` is updating `~/.bd/`, retry after it finishes. If the `~/.bd/` directory is moved or replaced, `bd` stops. Restart it before continuing.
 
