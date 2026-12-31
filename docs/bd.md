@@ -544,7 +544,7 @@ A server can be `connected` even if none of its tools can register. Select the s
 | `direct` | Include the declaration as soon as it is ready. | `get_index` |
 | `hidden` | Exclude it from discovery, declarations and calls. | `delete_page` |
 
-For each original tool name, an exact match wins, then the first matching `*` pattern in file order, then the server's `exposure`. Use the public name that `bd` reports, such as `mcp__docs__get_page`. Long names and names with special characters can have a hash suffix.
+For each original tool name, an exact match wins, then the first matching `*` pattern in file order, then the server's `exposure`. Use the public name that `bd` reports, such as `mcp__docs__get_page`. Long names and names with special characters can have a hash suffix. Blood Script rejects a stale target rather than sending the call to a similarly named server.
 
 To see all the registered names, ask a writer to run `return await api("firecrawl")` in [Blood Script](codemode.md#mcp-tools-in-blood-script). Replace `firecrawl` with your server name. A large namespace returns a name index without requiring multiple calls. Discovery does not add tools to the model’s direct tool list.
 

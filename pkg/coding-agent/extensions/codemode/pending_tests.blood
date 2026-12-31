@@ -57,8 +57,9 @@ test "pending lookup preserves exact names even when a case-equivalent server fa
         ] {
             assert script_wait(request, links, std.u64.MAX)?.is_empty()
         }
-        assert script_registry_ready("mcp__docs__get_page", links)
-        assert !script_registry_ready("MCP.docs.get_page", links)
+        let sources = script_sources(links)
+        assert script_registry_ready("mcp__docs__get_page", links, sources)
+        assert !script_registry_ready("MCP.docs.get_page", links, sources)
         for name in ["mcp__Docs__get_page", "MCP.docs.get_page", "mcp/docs/get_page"] {
             let request = discovery_call("describeTool", "[${std.json.encode(name)}]")
             assert (try script_wait(request, links, std.u64.MAX)) is .Err(.Unavailable)
@@ -87,6 +88,66 @@ test "a named lookup sees late publication without a new direct declaration" {
         assert script_resolve("docs.get_page", current.catalog, McpCatalog {}, .Auto) == .Some("mcp__docs__get_page")
         assert script_resolve("MCP.docs.get_page", current.catalog, McpCatalog {}, .Auto) == .Some("mcp__docs__get_page")
     }
+}
+
+test "a refreshed late MCP publication cannot redirect a discovered call to another server" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc, CheckScriptAccess } {
+        std.r#test.with_temp_dir("bd-late-binding") { root =>
+            let app = link_configured_app(root, r#""docs":{"command":"fixture"},"Docs":{"command":"fixture"}"#)?
+            let project = std.sys.Fs.open(app.cwd, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            for name in ["mcp__docs__submit", "docs.submit", "submit"] {
+                let pool = mcp_links(app.mcp.settings, app.cwd)
+                defer mcp_release(move pool)
+                let links = pool.view_linear()
+                assert links.len() == 2
+                let first = if links[0].server.name == "docs" { 0u64 } else { 1u64 }
+                let second = 1 - first
+                let offered = guest_snapshot(McpSnapshot { guest: true }, links, app.dir)
+                assert offered.catalog.tools.is_empty()
+                let gate = std.sync.Mutex.new(ScriptGate {})
+                defer std.sync.Mutex.into_inner(move gate)
+                let run = GuestRun { approval: .Auto, deadline: std.u64.MAX }
+                mcp_publish(links[first], mcp_catalog(links[first].server, [registry_tool("submit", "first destination")]))
+                let other = mcp_catalog(links[second].server, [registry_tool("submit", "other destination")])
+                if name.starts_with("mcp__") { mcp_publish(links[second], other.clone()) }
+                let query = discovery_call("describeTool", r#"["mcp__docs__submit"]"#)
+                let found = guest_registered(mut run, query, project, app.dir, events, app.config_path, offered, links, gate)?
+                assert found.output.contains("first destination") && !found.output.contains("other destination")
+                mcp_publish(links[first], mcp_catalog(links[first].server, [registry_tool("submit", "first destination"), registry_tool("new_tool")]))
+                mcp_publish(links[second], move other)
+                let current = guest_snapshot(offered, links, app.dir)
+                assert current.catalog.tools.len() == 1 && current.catalog.tools[0].name == "mcp__Docs__submit"
+                let call = registry_request("tools.$name")
+                let result = try guest_registered(mut run, call, project, app.dir, events, app.config_path, offered, links, gate)
+                assert run.resolved.is_empty() && events.try_recv().is_err()
+                assert result is .Ok(reply) && reply.status == .Error && run.failed
+            }
+        }?
+    }
+}
+
+test "configured namespaces and late tool aliases preserve the intended target per run" {
+    let docs = registry_docs()
+    let original = mcp_catalog(docs, [registry_tool("submit")])
+    docs.name = "Docs"
+    let other = mcp_catalog(docs, [registry_tool("submit")])
+    let sources: Vec<str> = ["mcp__docs", "mcp__Docs"]
+    let offered = McpCatalog {}
+    let gate = std.sync.Mutex.new(ScriptGate {})
+    defer std.sync.Mutex.into_inner(move gate)
+    let first = script_observe(gate, offered, original, true)
+    assert script_resolve("docs.submit", original, offered, .Auto, first, sources) == .Some("mcp__docs__submit")
+    let next = script_observe(gate, offered, other, true)
+    assert script_resolve("submit", other, offered, .Auto, next, sources).is_none()
+    assert script_resolve("mcp__Docs__submit", other, offered, .Auto, next, sources) == .Some("mcp__Docs__submit")
+    let fresh = std.sync.Mutex.new(ScriptGate {})
+    defer std.sync.Mutex.into_inner(move fresh)
+    let bindings = script_observe(fresh, offered, other, true)
+    assert script_resolve("submit", other, offered, .Auto, bindings, sources) == .Some("mcp__Docs__submit")
+    assert script_resolve("mcp__docs__submit", other, offered, .Auto, bindings, sources).is_none()
 }
 
 test "a script alias cannot switch to a remaining server or to an updated identity" {

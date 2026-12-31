@@ -104,22 +104,44 @@ priv fn script_helper(name: str) -> bool {
     name == "ALL_TOOLS" || name == "api" || name == "searchTools" || name == "describeTool" || name == "describeNamespace"
 }
 
-priv fn script_resolve(name: str, current: McpCatalog, offered: McpCatalog, approval: Approval) -> Option<str> {
+priv fn script_observe(gate: std.sync.Mutex<ScriptGate>, offered: McpCatalog, current: McpCatalog, resolving: bool) -> McpCatalog {
+    gate.with { mut state =>
+        if state.published.is_empty() {
+            for entry in offered.tools { let _ = state.published.insert(entry.name.clone()) }
+        }
+        for entry in current.tools {
+            if state.published.contains(entry.name) { continue }
+            let _ = state.published.insert(entry.name.clone())
+            state.late.tools.push(McpEntry {
+                name: entry.name.clone(), source: entry.source.clone(), server: entry.server.clone()
+                identity: entry.identity.clone(), generation: entry.generation, exposure: entry.exposure, summary: ""
+                tool: mcp_client.Tool { name: entry.tool.name.clone(), input_schema: "" }
+            })
+        }
+        if resolving { state.late.clone() } else { McpCatalog {} }
+    }
+}
+
+priv fn script_same_target(name: str, selected: McpEntry, previous: McpCatalog) -> bool {
+    if previous.tools.is_empty() { return true }
+    let before = script_matches(previous, name)
+    if before.is_empty() { return true }
+    if before.len() != 1 { return false }
+    let expected = previous.tools[before[0]]
+    selected.name == expected.name && selected.identity == expected.identity && selected.generation == expected.generation
+}
+
+priv fn script_resolve(name: str, current: McpCatalog, offered: McpCatalog, approval: Approval,
+    late: McpCatalog = McpCatalog {}, sources: Vec<str> = []) -> Option<str> {
     if name.is_empty() || name.len() > 4096 { return .None }
     let catalog = script_catalog(current, approval)
     let matches = script_matches(catalog, name)
     if matches.len() != 1 { return .None }
     let selected = catalog.tools[matches[0]]
-    if !offered.tools.is_empty() {
-        let original = script_catalog(offered, approval)
-        let before = script_matches(original, name)
-        if before.len() > 1 { return .None }
-        if before.len() == 1 {
-            let expected = original.tools[before[0]]
-            if selected.name != expected.name || selected.identity != expected.identity || selected.generation != expected.generation {
-                return .None
-            }
-        }
+    if !offered.tools.is_empty() && !script_same_target(name, selected, script_catalog(offered, approval)) { return .None }
+    if name != selected.name {
+        if script_exact_source(name, sources) is .Some(source) && selected.source != source { return .None }
+        if !script_same_target(name, selected, late) { return .None }
     }
     .Some(selected.name.clone())
 }
@@ -139,6 +161,10 @@ priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project
         }
     }
     let current = if snapshot.guest { guest_snapshot(snapshot, links, dir) } else { McpSnapshot {} }
+    let late = if run.dialect == .Script && snapshot.guest {
+        let alias = lower && mcp_registered(current.catalog, request.name[6..]).is_none()
+        script_observe(gate, snapshot.catalog, current.catalog, alias)
+    } else { McpCatalog {} }
     if !lower && request.name != "call_tool" {
         if run.failed { return ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() } }
         let output = if helper {
@@ -147,7 +173,7 @@ priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project
         return guest_payload(run.dialect, request.id, ToolResult { output: output ?? return failed(INVALID.clone()) })
     }
     let call = if lower {
-        let name = script_resolve(request.name[6..], current.catalog, snapshot.catalog, run.approval) ?? {
+        let name = script_resolve(request.name[6..], current.catalog, snapshot.catalog, run.approval, late, script_sources(links)) ?? {
             run.failed = true
             return failed(INVALID.clone())
         }
