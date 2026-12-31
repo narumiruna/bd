@@ -122,7 +122,7 @@ priv struct ScriptCompletion {
 
 priv fn script_dispatch(run: u64, request: codemode.host.Call, approval: Approval, deadline: u64, files: ScriptFiles,
     project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>, path: str, snapshot: McpSnapshot,
-    links: [McpLink], gate: std.sync.Mutex<ScriptGate>) -> ScriptCompletion needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    links: [McpLink], gate: std.sync.Mutex<ScriptGate>) -> ScriptCompletion needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ScriptAccess } {
     let job = gate.with { mut state =>
         GuestRun { approval, deadline, files: files.clone(), outer: state.outer.clone(), failed: state.failed }
     }
@@ -135,12 +135,18 @@ priv fn script_dispatch(run: u64, request: codemode.host.Call, approval: Approva
     ScriptCompletion { run, id: request.id, reply, actions: move job.actions }
 }
 
-priv fn guest_permission(run: GuestRun, gate: std.sync.Mutex<ScriptGate>, read: bool) -> ToolStatus needs { std.sys.Clock } {
-    if std.tasks.scope_cancelled() || std.sys.Clock.now() >= run.deadline { return .Interrupted }
-    gate.with { mut state =>
-        if state.closing { ToolStatus.Interrupted }
-        else if !read && (state.failed || run.failed) { ToolStatus.Skipped }
-        else { ToolStatus.Ok }
+priv shareable service ScriptAccess {
+    fn check(run: GuestRun, gate: std.sync.Mutex<ScriptGate>, call: ai.Call, now: u64) -> ToolStatus
+}
+
+priv layer CheckScriptAccess: ScriptAccess {
+    fn check(run: GuestRun, gate: std.sync.Mutex<ScriptGate>, call: ai.Call, now: u64) -> ToolStatus {
+        if std.tasks.scope_cancelled() || now >= run.deadline { return .Interrupted }
+        gate.with { mut state =>
+            if state.closing { ToolStatus.Interrupted }
+            else if call.name != "read" && (state.failed || run.failed) { ToolStatus.Skipped }
+            else { ToolStatus.Ok }
+        }
     }
 }
 
@@ -156,10 +162,10 @@ priv fn guest_finish(mut run: GuestRun, gate: std.sync.Mutex<ScriptGate>, call: 
 }
 
 priv fn guest_project(mut run: GuestRun, call: ai.Call, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>,
-    lower: bool, gate: std.sync.Mutex<ScriptGate>) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    lower: bool, gate: std.sync.Mutex<ScriptGate>) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ScriptAccess } {
     if !guest_begin(run, call, events) { return interrupted() }
     let now = std.sys.Clock.now()
-    let permission = guest_permission(run, gate, call.name == "read")
+    let permission = ScriptAccess.check(run, gate, call, std.sys.Clock.now())
     let result = if permission == .Interrupted || now >= run.deadline {
         interrupted()
     } else if permission == .Skipped {
@@ -204,12 +210,12 @@ priv fn dispatch_guest(mut run: GuestRun, request: codemode.host.Call, project: 
     -> Result<codemode.host.Reply, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let gate = std.sync.Mutex.new(ScriptGate { failed: run.failed })
     defer std.sync.Mutex.into_inner(move gate)
-    dispatch_checked(mut run, request, project, dir, events, config_path, snapshot, links, gate)
+    provide { CheckScriptAccess } { dispatch_checked(mut run, request, project, dir, events, config_path, snapshot, links, gate) }
 }
 
 priv fn dispatch_checked(mut run: GuestRun, request: codemode.host.Call, project: std.os.Fd, dir: str,
     events: std.sync.Channel<CodeModeEvent>, config_path: str, snapshot: McpSnapshot, links: [McpLink], gate: std.sync.Mutex<ScriptGate>)
-    -> Result<codemode.host.Reply, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    -> Result<codemode.host.Reply, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ScriptAccess } {
     if (try check_config_path(dir, config_path)).is_err() { return .Err("configuration directory changed") }
     if std.tasks.scope_cancelled() || std.sys.Clock.now() >= run.deadline { return .Err("interrupted") }
     run.inspectable = false
@@ -258,18 +264,20 @@ priv fn run_codemode(call: ai.Call, approval: Approval, project: std.os.Fd, dir:
     config_path: str, selected: Option<codemode.host.Dialect>, snapshot: McpSnapshot, links: [McpLink], files: ScriptFiles, initial: str) -> (ToolResult, str)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, codemode.host.ScriptEngine } {
     let .Some(dialect) = selected else { return (message_error("CodeMode unavailable. Requires a writer and the selected runtime."), "") }
-    if dialect == .Script { return evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files, initial) }
-    try {
-        with_timeout(std.time.nanos(codemode.host.TIMEOUT_NS)) {
-            evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files)
-        }
-    } catch { std.tasks.Timeout { .. } => (codemode_failure("timed out"), "") }
+    provide { CheckScriptAccess } {
+        if dialect == .Script { return evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files, initial) }
+        try {
+            with_timeout(std.time.nanos(codemode.host.TIMEOUT_NS)) {
+                evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files)
+            }
+        } catch { std.tasks.Timeout { .. } => (codemode_failure("timed out"), "") }
+    }
 }
 
 priv fn script_execute(source: codemode.host.Source, call: ai.Call, approval: Approval, project: std.os.Fd, dir: str,
     events: std.sync.Channel<CodeModeEvent>, path: str, snapshot: McpSnapshot, links: [McpLink],
     files: ScriptFiles, start: u64, deadline: u64, budget: u64, initial: str) -> (ToolResult, str)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, codemode.host.ScriptEngine, std.tasks.Tasks } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, codemode.host.ScriptEngine, std.tasks.Tasks, ScriptAccess } {
     let run = GuestRun { approval, deadline, outer: call.call_id.clone(), files: files.clone() }
     let output = codemode.host.ScriptOutput {}
     let offered = if snapshot.guest && snapshot.catalog.tools.is_empty() { guest_snapshot(snapshot, links, dir) }
@@ -286,7 +294,7 @@ priv fn script_execute(source: codemode.host.Source, call: ai.Call, approval: Ap
 priv fn evaluate_guest(call: ai.Call, approval: Approval, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>,
     config_path: str, snapshot: McpSnapshot, links: [McpLink], dialect: codemode.host.Dialect, files: ScriptFiles, initial: str = "",
     deadline: u64 = std.u64.MAX) -> (ToolResult, str)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, codemode.host.ScriptEngine, std.tasks.Tasks } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, codemode.host.ScriptEngine, std.tasks.Tasks, ScriptAccess } {
     let start = std.sys.Clock.now()
     let source = guest_source(call, approval, dialect) ?? return (message_error("CodeMode requires language ${dialect.name()} and 1–${dialect.source_limit()} bytes of code."), "")
     if dialect == .Script {

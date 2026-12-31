@@ -126,7 +126,7 @@ priv fn script_resolve(name: str, current: McpCatalog, offered: McpCatalog, appr
 
 priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project: std.os.Fd, dir: str,
     events: std.sync.Channel<CodeModeEvent>, path: str, snapshot: McpSnapshot, links: [McpLink], gate: std.sync.Mutex<ScriptGate>)
-    -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ScriptAccess } fails { mcp_client.Error } {
     let lower = run.dialect == .Script && request.name.starts_with("tools.")
     let helper = run.dialect == .Script && script_helper(request.name)
     if !snapshot.guest && !lower && !helper { return failed(INVALID.clone()) }
@@ -173,13 +173,13 @@ priv fn guest_registered(mut run: GuestRun, request: codemode.host.Call, project
     }
     let label = ai.Call { name: call.name.clone(), call_id: call.call_id.clone(), arguments: "{}" }
     if !guest_begin(run, label, events) { fail .Cancelled }
-    let allowed = guest_permission(run, gate, false)
+    let allowed = ScriptAccess.check(run, gate, label, std.sys.Clock.now())
     let action = if allowed == .Interrupted { interrupted() }
     else if allowed == .Ok && target is .Some(entry) {
         let now = std.sys.Clock.now()
         let end = std.num.min(run.deadline, std.u64.saturating_add(now, 120_000_000_000))
         let raw = mcp_perform_known(links, entry, call.arguments, dir, path, end) {
-            allowed = guest_permission(run, gate, false)
+            allowed = ScriptAccess.check(run, gate, label, std.sys.Clock.now())
             allowed == .Ok
         } catch {
             e => {

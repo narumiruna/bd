@@ -3,7 +3,7 @@ namespace coding_agent
 priv const SCRIPT_BARRIER_NS: u64 = 5_000_000_000
 
 priv shareable service ScriptBarrier {
-    fn before_open(path: str) fails { std.sys.IoError }
+    fn ready(path: str) -> bool
     fn entered() -> bool
     fn release()
     fn cancelled() -> bool
@@ -18,25 +18,23 @@ priv layer FileBarrier: ScriptBarrier {
     fn release() { proceed.notify_all() }
     fn cancelled() -> bool { stopped.is_set() }
 
-    fn before_open(path: str) fails { std.sys.IoError } {
-        if path.ends_with("/held") {
-            started.notify_all()
-            if !proceed.wait_cancel(.Some(SCRIPT_BARRIER_NS)) {
-                if std.tasks.scope_cancelled() { stopped.notify_all() }
-                fail std.sys.io(.Denied, path)
-            }
-        } else if path.ends_with("/fast") && !started.wait_cancel(.Some(SCRIPT_BARRIER_NS)) {
-            fail std.sys.io(.Denied, path)
-        }
+    fn ready(path: str) -> bool {
+        if path == "fast" { return started.wait_cancel(.Some(SCRIPT_BARRIER_NS)) }
+        if path != "held" { return true }
+        started.notify_all()
+        if proceed.wait_cancel(.Some(SCRIPT_BARRIER_NS)) { return true }
+        if std.tasks.scope_cancelled() { stopped.notify_all() }
+        false
     }
 }
 
-priv layer PausedProjectFile: std.sys.Fs needs { std.sys.Fs, ScriptBarrier } {
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        ScriptBarrier.before_open(path)?
-        std.sys.Fs.open(path, how)?
+priv layer PausedProjectFile: ScriptAccess needs { ScriptAccess, ScriptBarrier } {
+    fn check(run: GuestRun, gate: std.sync.Mutex<ScriptGate>, call: ai.Call, now: u64) -> ToolStatus {
+        let allowed = ScriptAccess.check(run, gate, call, now)
+        if allowed != .Ok { return allowed }
+        let path = (std.json.Cursor.new(call.arguments).opt_str("path") ?? .None) ?? ""
+        if ScriptBarrier.ready(path) { .Ok } else { .Interrupted }
     }
-    ..
 }
 
 priv fn parallel_project(body: (str, std.os.Fd, std.sync.Channel<CodeModeEvent>) -> () fails E)
@@ -55,10 +53,18 @@ priv fn parallel_project(body: (str, std.os.Fd, std.sync.Channel<CodeModeEvent>)
 
 priv fn parallel_guest(code: str, root: str, project: std.os.Fd, events: std.sync.Channel<CodeModeEvent>, deadline: u64 = std.u64.MAX)
     -> ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, codemode.host.ScriptEngine, std.tasks.Tasks } {
+    provide { CheckScriptAccess } { parallel_guest_with(code, root, project, events, deadline) }
+}
+
+priv fn parallel_guest_with(code: str, root: str, project: std.os.Fd, events: std.sync.Channel<CodeModeEvent>, deadline: u64 = std.u64.MAX)
+    -> ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, codemode.host.ScriptEngine, std.tasks.Tasks, ScriptAccess } {
+    assert std.sys.allows_native_watch()
     let dir = "$root/.bd"
     let links = mcp_links(McpSettings {}, root)
     defer mcp_release(move links)
-    run_guest(example_guest(code, "blood-script"), .Auto, project, dir, events, dir, McpSnapshot {}, links.view_linear(), .Script, ScriptFiles {}, deadline)
+    let (result, _) = evaluate_guest(example_guest(code, "blood-script"), .Auto, project, dir, events, dir,
+        McpSnapshot {}, links.view_linear(), .Script, ScriptFiles {}, "", deadline)
+    move result
 }
 
 priv fn expect_script_pair(events: std.sync.Channel<CodeModeEvent>, tool: str, status: ToolStatus) {
@@ -72,7 +78,7 @@ priv fn expect_script_pair(events: std.sync.Channel<CodeModeEvent>, tool: str, s
 }
 
 test "CodeMode resumes the winning read before its peer and preserves aggregate input order without a default deadline" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.PoolTasks, codemode.host.ScriptEngine, FileBarrier, PausedProjectFile } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.PoolTasks, codemode.host.ScriptEngine, CheckScriptAccess, FileBarrier, PausedProjectFile } {
         parallel_project { root, project, events =>
             std.sys.write_text("$root/next", "continued")?
             let code = r#"let slow = tools.read({path:"held"})
@@ -84,7 +90,7 @@ let winner = await Promise.race(pair)
 let next = await tools.read({path:winner})
 return [winner,await any,next,await both,await slow]"#
             scope {
-                let worker = fork { parallel_guest(code, root, project, events) }
+                let worker = fork { parallel_guest_with(code, root, project, events) }
                 errdefer worker.cancel()
                 expect_script_pair(events, "Read", .Ok)
                 assert events.recv_timeout(SCRIPT_BARRIER_NS) is .Ok(.Start { run: "guest", id: "3", display }) && display.file == "next"
@@ -100,7 +106,7 @@ return [winner,await any,next,await both,await slow]"#
 }
 
 test "CodeMode allSettled keeps an in-flight edit, skips a conflicting write after failure and still permits a read" {
-    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine, FileBarrier, PausedProjectFile } {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine, CheckScriptAccess, FileBarrier, PausedProjectFile } {
         parallel_project { root, project, events =>
             let code = r#"let results = await Promise.allSettled([
     tools.edit({path:"held",edits:[{old_text:"before",new_text:"kept"}]}),
@@ -109,7 +115,7 @@ test "CodeMode allSettled keeps an in-flight edit, skips a conflicting write aft
 ])
 return [results[0].status,results[1].status,results[2].status,await tools.read({path:"held"})]"#
             scope {
-                let worker = fork { parallel_guest(code, root, project, events) }
+                let worker = fork { parallel_guest_with(code, root, project, events) }
                 errdefer worker.cancel()
                 expect_script_pair(events, "Edit", .Error)
                 ScriptBarrier.release()
@@ -134,12 +140,12 @@ return [results[0].status,results[1].status,results[2].status,await tools.read({
 }
 
 test "CodeMode exit cancels a losing read, drops the queued write and drains activity before a fresh run" {
-    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine, FileBarrier, PausedProjectFile } {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine, CheckScriptAccess, FileBarrier, PausedProjectFile } {
         parallel_project { root, project, events =>
             let code = r#"let winner = await Promise.race([tools.read({path:"held"}),tools.read({path:"fast"}),tools.write({path:"late",content:"bad"})])
 text(winner)
 exit()"#
-            let result = parallel_guest(code, root, project, events)
+            let result = parallel_guest_with(code, root, project, events)
             assert result.status == .Ok && script_body(result) == "next" && ScriptBarrier.cancelled()
             expect_script_pair(events, "Read", .Ok)
             assert events.try_recv() is .Ok(.Finish { run: "guest", id: "1", status: .Interrupted, .. }) && events.try_recv().is_err()
@@ -156,10 +162,10 @@ test "CodeMode interruption and an earlier absolute deadline both stop a queued 
             let code = r#"return await Promise.all([tools.read({path:"held"}),tools.write({path:"late",content:"bad"})])"#
             std.sys.Clock.Test.advance(std.time.nanos(17_000_000_000))
             for timed in [false, true] {
-                provide { FileBarrier, PausedProjectFile } {
+                provide { CheckScriptAccess, FileBarrier, PausedProjectFile } {
                     let deadline = if timed { std.sys.Clock.now() + SCRIPT_BARRIER_NS } else { std.u64.MAX }
                     scope {
-                        let worker = fork { parallel_guest(code, root, project, events, deadline) }
+                        let worker = fork { parallel_guest_with(code, root, project, events, deadline) }
                         errdefer worker.cancel()
                         assert ScriptBarrier.entered()
                         if timed {
@@ -181,26 +187,26 @@ test "CodeMode interruption and an earlier absolute deadline both stop a queued 
     }
 }
 
-priv layer FullReadGroup: std.sys.Fs needs { std.sys.Fs } {
+priv layer FullReadGroup: ScriptAccess needs { ScriptAccess } {
     let group: std.sync.Latch = std.sync.Latch.new(GROUP_LIMIT)
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        if path.ends_with("/fast") && !group.try_wait() {
+    fn check(run: GuestRun, gate: std.sync.Mutex<ScriptGate>, call: ai.Call, now: u64) -> ToolStatus {
+        let allowed = ScriptAccess.check(run, gate, call, now)
+        if allowed == .Ok && call.name == "read" && !group.try_wait() {
             group.count_down()
-            if !group.wait_timeout(std.time.nanos(SCRIPT_BARRIER_NS)) { fail std.sys.io(.Denied, path) }
+            if !group.wait_timeout(std.time.nanos(SCRIPT_BARRIER_NS)) { return .Interrupted }
         }
-        std.sys.Fs.open(path, how)?
+        allowed
     }
-    ..
 }
 
 test "CodeMode limits active reads, queues beyond 32 calls and keeps every event for a slow consumer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine, FullReadGroup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, codemode.host.ScriptEngine, CheckScriptAccess, FullReadGroup } {
         parallel_project { root, project, events =>
             let count: u64 = 33
             let calls = std.text.join(Vec.filled<str>(count, r#"tools.read({path:"fast"})"#), ",")
             let code = "return (await Promise.all([$calls])).length"
             scope {
-                let worker = fork { parallel_guest(code, root, project, events) }
+                let worker = fork { parallel_guest_with(code, root, project, events) }
                 errdefer worker.cancel()
                 let until = std.sys.Clock.now() + SCRIPT_BARRIER_NS
                 while events.len() <= CODEMODE_EVENTS - GROUP_LIMIT * 2 {
