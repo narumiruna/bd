@@ -8,7 +8,8 @@ priv fn script_named_arg(mut names: Vec<str>, arg: std.json.Cursor, accept_name:
     } else if accept_name && (try arg.as_str()) is .Ok(name) { names.push(move name) }
 }
 
-priv fn script_names(request: codemode.host.Call) -> Vec<str> {
+priv fn script_names(request: codemode.host.Call, deadline: u64) -> Vec<str>
+    needs { std.sys.Clock } fails { mcp_client.Error } {
     if request.name.starts_with("tools.") { return [request.name[6..].clone()] }
     let input = std.json.Cursor.new(request.args_json)
     if request.name == "list_tools" { return [(input.opt_str("namespace") ?? .None) ?? ""] }
@@ -18,19 +19,35 @@ priv fn script_names(request: codemode.host.Call) -> Vec<str> {
     let args = input.field("arguments") ?? return []
     let index = 0u64
     while (args.next_elem() ?? return []) is .Some(arg) {
+        mcp_auth_check(deadline)?
         if request.name == "api" && (try arg.kind()) is .Ok(.Array) {
             let items = arg
-            while (items.next_elem() ?? return []) is .Some(item) { script_named_arg(mut names, item, true) }
+            while (items.next_elem() ?? return []) is .Some(item) {
+                mcp_auth_check(deadline)?
+                script_named_arg(mut names, item, true)
+            }
         } else { script_named_arg(mut names, arg, request.name != "searchTools" && (request.name == "api" || index == 0)) }
         index += 1
     }
     move names
 }
 
-priv fn script_named(name: str, server: str, source: str) -> bool {
+priv fn script_sources(links: [McpLink]) -> Vec<str> {
+    let sources: Vec<str> = []
+    for i in 0..links.len() {
+        let server = links[i].server
+        sources.push(if mcp_may_publish(server) { "mcp__${mcp_component(server.name, MCP_SOURCE_COMPONENT_LIMIT)}" } else { "" })
+    }
+    move sources
+}
+
+priv fn script_named(name: str, server: str, source: str, sources: Vec<str>) -> bool {
     if name.is_empty() || name.len() > 4096 { return false }
-    let wanted = name.trim().lower()
-    let prefix = if wanted.starts_with("mcp__") { wanted[5..].clone() } else { wanted.clone() }
+    if name.starts_with("mcp__") {
+        let end = name.find_sub_in(5, name.len(), "__") ?? name.len()
+        if sources.contains(name[..end]) { return source == name[..end] }
+    }
+    let prefix = script_spelling(name)
     let label = source[5..].lower()
     for candidate in [server.lower(), label] {
         if prefix == candidate { return true }
@@ -43,7 +60,10 @@ priv fn script_named(name: str, server: str, source: str) -> bool {
     if alias == script_alias(server) || alias == script_alias(source) { return true }
     for separator in ["__", ".", "/"] {
         let parts = prefix.split_views(separator.clone())
-        if parts.len() > 1 && script_alias(parts[0]) == script_alias(server) { return true }
+        if parts.len() > 1 {
+            let first = script_alias(parts[0])
+            if !first.is_empty() && (first == script_alias(server) || first == script_alias(source)) { return true }
+        }
     }
     false
 }
@@ -53,13 +73,16 @@ priv fn script_wait(request: codemode.host.Call, links: [McpLink], deadline: u64
     let now = std.sys.Clock.now()
     if now >= deadline { fail .Timeout }
     let end = now + std.num.min(NAMESPACE_WAIT_NS, deadline - now)
-    let names = script_names(request)
+    let names = script_names(request, end)?
+    let sources = script_sources(links)
     let pending: Vec<str> = []
     for i in 0..links.len() {
-        if !mcp_may_publish(links[i].server) { continue }
-        let server = links[i].server.name
-        let source = "mcp__${mcp_component(server, MCP_SOURCE_COMPONENT_LIMIT)}"
-        let named = names.any { name => script_named(name, server, source) }
+        let source = sources[i]
+        if source.is_empty() { continue }
+        let named = for name in names {
+            mcp_auth_check(end)?
+            if script_named(name, links[i].server.name, source, sources) { break true }
+        } else { false }
         loop {
             mcp_auth_check(end)?
             let (serial, failed) = links[i].report.with { mut report => (report.serial, !report.problem.is_empty()) }

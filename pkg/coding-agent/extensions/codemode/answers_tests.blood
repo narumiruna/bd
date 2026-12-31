@@ -1,7 +1,63 @@
 namespace coding_agent
 
+priv fn script_api(catalog: McpCatalog, pending: [str], args: [str]) -> Option<str> {
+    provide { std.sys.Clock.Test } {
+        script_api_until(catalog, pending, args, std.u64.MAX) ?? return .None
+    }
+}
+
 priv fn api_books(n: u64) -> McpCatalog {
     McpCatalog { tools: [api_fixture("books", "volume$i", "Search the archive. Details for $i.") for i in 0..n] }
+}
+
+priv shareable service SearchBarrier {
+    fn entered() -> bool
+    fn pause()
+}
+
+priv layer SearchGate: SearchBarrier {
+    let ranking: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let hold: std.sync.WaitFlag = std.sync.WaitFlag.new()
+
+    fn entered() -> bool { ranking.wait_timeout(SCRIPT_BARRIER_NS) }
+
+    fn pause() {
+        ranking.notify_all()
+        let _ = hold.wait_cancel(.Some(SCRIPT_BARRIER_NS))
+    }
+}
+
+priv layer PausedSearch: std.sys.Clock needs { std.sys.Clock, SearchBarrier } {
+    fn now() -> u64 {
+        let tick = std.sys.Clock.now()
+        if tick == 128 { SearchBarrier.pause() }
+        tick
+    }
+    ..
+}
+
+test "api stops midway through native ranking on cancellation or the absolute deadline" {
+    let catalog = api_books(1024)
+    let batch = [std.json.encode("unknown$i") for i in 0..16]
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.sys.Clock.Test.set_step(std.time.nanos(1))
+        provide { SearchGate, PausedSearch } {
+            scope {
+                let worker = fork { try script_api_until(catalog, [], batch, std.u64.MAX) }
+                assert SearchBarrier.entered()
+                std.tasks.scope_token().cancel()
+                assert worker.join_ok() is .Err(.Cancelled)
+            }
+        }
+        assert std.sys.Clock.now() < 140
+        let deadline = std.sys.Clock.now() + 128
+        assert (try script_api_until(catalog, [], batch, deadline)) is .Err(.Timeout)
+        assert std.sys.Clock.now() <= deadline + 2
+        let request = discovery_call("searchTools", r#"["archive"]"#)
+        let end = std.sys.Clock.now() + 128
+        assert (try script_lookup_until(request, catalog, [], end)) is .Err(.Timeout)
+        assert std.sys.Clock.now() <= end + 2
+    }
 }
 
 test "api namespace declarations use a 6000 UTF-16 unit budget before summarizing and indexing" {

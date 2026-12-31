@@ -33,13 +33,17 @@ priv fn script_catalog(catalog: McpCatalog, approval: Approval) -> McpCatalog {
     move ready
 }
 
-priv fn script_alias(name: str) -> str {
+priv fn script_spelling(name: str) -> str {
     let lower = name.trim().lower()
     let start = if lower.starts_with("mcp__") { 5u64 }
         else if lower.starts_with("mcp.") || lower.starts_with("mcp/") { 4u64 }
         else { 0u64 }
+    lower[start..].clone()
+}
+
+priv fn script_alias(name: str) -> str {
     let alias = ""
-    for c in lower[start..].chars() {
+    for c in script_spelling(name).chars() {
         if std.text.is_alphanumeric(c) { std.text.push_char(mut alias, c) }
     }
     move alias
@@ -90,12 +94,14 @@ priv fn script_namespace(catalog: McpCatalog, name: str) -> Vec<str> {
     move names
 }
 
-priv fn script_rank(catalog: McpCatalog, query: str, source: str, limit: u64) -> Vec<McpEntry> {
+priv fn script_rank_until(catalog: McpCatalog, query: str, source: str, limit: u64, deadline: u64)
+    -> Vec<McpEntry> needs { std.sys.Clock } fails { mcp_client.Error } {
+    mcp_auth_check(deadline)?
     if limit == 0 || catalog.tools.is_empty() { return [] }
     let sources = if source.is_empty() { [] } else { script_namespace(catalog, source) }
     if !source.is_empty() && sources.is_empty() { return [] }
     if sources.contains(source) { sources = [source.clone()] }
-    script_bm25(catalog, query, sources, limit)
+    script_bm25(catalog, query, sources, limit, deadline)?
 }
 
 @derive(std.Json)
@@ -123,7 +129,8 @@ priv fn script_describe_namespace(catalog: McpCatalog, pending: [str], name: str
     std.json.encode(info)
 }
 
-priv fn script_search_tools(catalog: McpCatalog, query: str, args: std.json.DocNode) -> Option<str> {
+priv fn script_search_tools(catalog: McpCatalog, query: str, args: std.json.DocNode, deadline: u64)
+    -> Option<str> needs { std.sys.Clock } fails { mcp_client.Error } {
     let limit = 8u64
     let source = ""
     if args.at(1) is .Some(options) {
@@ -141,14 +148,18 @@ priv fn script_search_tools(catalog: McpCatalog, query: str, args: std.json.DocN
         if fields != options.len() { return .None }
     }
     let results: Vec<McpToolLabel> = []
-    for entry in move script_rank(catalog, query, source, limit) {
+    let ranked = script_rank_until(catalog, query, source, limit, deadline)?
+    for entry in move ranked {
+        mcp_auth_check(deadline)?
         let description = script_declaration(entry, false)
         results.push(McpToolLabel { name: move entry.name, description })
     }
     .Some(std.json.encode(results))
 }
 
-priv fn script_lookup(request: codemode.host.Call, catalog: McpCatalog, pending: [str]) -> Option<str> {
+priv fn script_lookup_until(request: codemode.host.Call, catalog: McpCatalog, pending: [str], deadline: u64)
+    -> Option<str> needs { std.sys.Clock } fails { mcp_client.Error } {
+    mcp_auth_check(deadline)?
     let doc = std.json.Doc.parse_with(request.args_json, std.json.ParseOptions { surrogates: .Reject }) ?? return .None
     let args = doc.root().get("arguments") ?? return .None
     if doc.root().len() != 1 || !args.is_array() { return .None }
@@ -159,13 +170,16 @@ priv fn script_lookup(request: codemode.host.Call, catalog: McpCatalog, pending:
     if request.name == "api" {
         let raw: Vec<str> = []
         let items = args.elems()
-        while items.next(args) is .Some(arg) { raw.push(std.text.from_utf8_slice(arg.raw_bytes()) ?? return .None) }
-        return script_api(catalog, pending, raw)
+        while items.next(args) is .Some(arg) {
+            mcp_auth_check(deadline)?
+            raw.push(std.text.from_utf8_slice(arg.raw_bytes()) ?? return .None)
+        }
+        return script_api_until(catalog, pending, raw, deadline)?
     }
     let first = args.at(0) ?? return .None
     let name = first.as_str() ?? return .None
     match request.name {
-        "searchTools" if args.len() <= 2 => script_search_tools(catalog, name, args)
+        "searchTools" if args.len() <= 2 => script_search_tools(catalog, name, args, deadline)?
         "describeNamespace" if args.len() == 1 => .Some(script_describe_namespace(catalog, pending, name))
         "describeTool" if args.len() == 1 => {
             let matches = script_matches(catalog, name)

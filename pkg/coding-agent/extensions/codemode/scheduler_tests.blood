@@ -136,6 +136,44 @@ test "script scheduler closes on invalid open, expiry, impossible wait and termi
     }
 }
 
+test "the scheduler releases its VM when the deadline expires during native API discovery" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        std.r#test.with_temp_dir("bd-discovery-stop") { root =>
+            let app = link_configured_app(root, r#""books":{"command":"fixture"}"#)?
+            let project = std.sys.Fs.open(app.cwd, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let pool = mcp_links(app.mcp.settings, app.cwd)
+            defer mcp_release(move pool)
+            let links = pool.view_linear()
+            let tools = [registry_tool("volume$i", "Search the archive") for i in 0..1024]
+            let catalog = mcp_catalog(links[0].server, tools)
+            assert catalog.tools.len() == 1024
+            mcp_publish(links[0], move catalog)
+            let code = r#"await api(["unknown1","unknown2","unknown3"])
+return await tools.write({path:"late",content:"bad"})"#
+            let source = codemode.host.Source { code, auto: false }
+            let deadline = std.sys.Clock.now() + 512_000_000
+            let run = GuestRun { approval: .Yolo, deadline }
+            let output = codemode.host.ScriptOutput {}
+            std.sys.Clock.Test.set_step(std.time.millis(1))
+            let outcome = script_parallel(source, mut output, mut run, project, app.dir, events, app.config_path,
+                McpSnapshot { guest: true }, links)
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            assert outcome is .Aborted("timed out") && std.sys.Clock.now() >= deadline && std.sys.Clock.now() < deadline + 50_000_000
+            assert events.try_recv().is_err() && !std.sys.Fs.exists("${app.cwd}/late")?
+            let held = match codemode.host.open_script(codemode.host.Source { code: "return 1", auto: false }, std.u64.MAX) {
+                .Ok(vm) => move vm
+                .Err(_) => { assert false; return }
+            }
+            defer codemode.host.close_script(move held)
+            let fresh = GuestRun { approval: .Yolo, deadline: std.sys.Clock.now() + 1_000_000_000 }
+            assert scheduler_script("return 2", mut fresh, project, app.dir, events) is .Done("2")
+        }?
+    }
+}
+
 test "script cancellation joins a blocked worker, records its write once and allows a fresh run" {
     provide { std.sys.Host, codemode.host.ScriptEngine, std.tasks.PoolTasks } {
         std.r#test.with_temp_dir("bd-script-cancel") { root =>

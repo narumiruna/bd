@@ -15,6 +15,7 @@ priv struct ApiQuestion {
 }
 
 priv struct ApiAnswer {
+    deadline: u64
     blocks: Vec<str> = []
     headers: Set<str> = Set.new()
     spaces: Set<str> = Set.new()
@@ -92,12 +93,14 @@ priv fn api_type_line(types: ApiTypes, index: u64) -> str {
     "type ${types.named.keys_view()[index]} = ${types.named.values_view()[index]};"
 }
 
-priv fn api_fitting(mut answer: ApiAnswer, catalog: McpCatalog, source: str, indices: [u64], header: str, detail: ApiDetail) -> bool {
+priv fn api_fitting(mut answer: ApiAnswer, catalog: McpCatalog, source: str, indices: [u64], header: str, detail: ApiDetail)
+    -> bool needs { std.sys.Clock } fails { mcp_client.Error } {
     let lines: Vec<str> = []
     if !header.is_empty() { lines.push(header.clone()) }
     let units = script_units(header)
     let types = answer.types.clone()
     for index in indices {
+        mcp_auth_check(answer.deadline)?
         let entry = catalog.tools[index]
         if answer.shown.contains(entry.name) || detail == .Summary && answer.exact.contains(entry.name) { continue }
         let start = types.named.len()
@@ -138,14 +141,16 @@ priv fn api_index(catalog: McpCatalog, source: str, indices: [u64], header: str)
     move text
 }
 
-priv fn api_space(mut answer: ApiAnswer, catalog: McpCatalog, source: str, searching: bool) -> bool {
+priv fn api_space(mut answer: ApiAnswer, catalog: McpCatalog, source: str, searching: bool)
+    -> bool needs { std.sys.Clock } fails { mcp_client.Error } {
+    mcp_auth_check(answer.deadline)?
     if !searching && answer.spaces.contains(source) { return true }
     let indices = [i for i in 0..catalog.tools.len() if catalog.tools[i].source == source]
     let summary = if indices.is_empty() { "" } else { catalog.tools[indices[0]].summary.clone() }
     let header = api_header(answer, source, summary)
-    if !api_fitting(mut answer, catalog, source, indices, header, .Full) {
+    if !api_fitting(mut answer, catalog, source, indices, header, .Full)? {
         if searching { return false }
-        if !api_fitting(mut answer, catalog, source, indices, header, .Summary) {
+        if !api_fitting(mut answer, catalog, source, indices, header, .Summary)? {
             answer.blocks.push(api_index(catalog, source, indices, header))
             let _ = answer.headers.insert(source.clone())
         }
@@ -161,22 +166,24 @@ priv fn api_unsearched(mut answer: ApiAnswer) {
     answer.warned = true
 }
 
-priv fn api_search(mut answer: ApiAnswer, catalog: McpCatalog, question: ApiQuestion) {
+priv fn api_search(mut answer: ApiAnswer, catalog: McpCatalog, question: ApiQuestion)
+    needs { std.sys.Clock } fails { mcp_client.Error } {
     let query = api_safe(std.json.encode(question.query))
     if question.fallback { answer.blocks.push("// no namespace or tool named $query; searching instead") }
     let source = ""
     let scope = ""
     if question.scope is .Some(name) {
         source = question.sources[0].clone()
-        if api_space(mut answer, catalog, source, true) { return }
+        if api_space(mut answer, catalog, source, true)? { return }
         scope = " in ${api_safe(name)}"
     }
-    let hits = script_rank(catalog, question.query, source, question.limit)
+    let hits = script_rank_until(catalog, question.query, source, question.limit, answer.deadline)?
     if hits.is_empty() { answer.blocks.push("// nothing matches $query$scope") }
     else {
         let lines: Vec<str> = []
         let count = 0u64
         for entry in hits {
+            mcp_auth_check(answer.deadline)?
             if answer.shown.contains(entry.name) || answer.exact.contains(entry.name) { continue }
             if count < 2 { api_show(mut answer, entry, .Hit, mut lines) }
             else {
@@ -191,7 +198,9 @@ priv fn api_search(mut answer: ApiAnswer, catalog: McpCatalog, question: ApiQues
     if question.scope.is_none() { api_unsearched(mut answer) }
 }
 
-priv fn api_render(mut answer: ApiAnswer, catalog: McpCatalog, question: ApiQuestion) {
+priv fn api_render(mut answer: ApiAnswer, catalog: McpCatalog, question: ApiQuestion)
+    needs { std.sys.Clock } fails { mcp_client.Error } {
+    mcp_auth_check(answer.deadline)?
     if question.scope is .Some(scope) {
         let name = api_safe(std.json.encode(scope))
         if question.sources.is_empty() { answer.blocks.push("// no namespace named $name"); return }
@@ -201,7 +210,7 @@ priv fn api_render(mut answer: ApiAnswer, catalog: McpCatalog, question: ApiQues
             if !question.query.is_empty() { return }
         }
         if question.query.is_empty() {
-            for source in question.sources { let _ = api_space(mut answer, catalog, source, false) }
+            for source in question.sources { let _ = api_space(mut answer, catalog, source, false)? }
             return
         }
     }
@@ -216,12 +225,13 @@ priv fn api_render(mut answer: ApiAnswer, catalog: McpCatalog, question: ApiQues
             }
             answer.blocks.push(std.text.join(lines, "\n"))
         }
-    } else if question.fallback || !question.query.is_empty() { api_search(mut answer, catalog, question) }
+    } else if question.fallback || !question.query.is_empty() { api_search(mut answer, catalog, question)? }
     else { answer.blocks.push("// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }") }
 }
 
-priv fn script_api(catalog: McpCatalog, pending: [str], args: [str]) -> Option<str> {
-    let answer = ApiAnswer {}
+priv fn script_api_until(catalog: McpCatalog, pending: [str], args: [str], deadline: u64)
+    -> Option<str> needs { std.sys.Clock } fails { mcp_client.Error } {
+    let answer = ApiAnswer { deadline }
     for source in pending {
         if !answer.connecting.contains(source) && !catalog.tools.any({ entry => entry.source == source }) {
             answer.connecting.push(source.clone())
@@ -229,19 +239,25 @@ priv fn script_api(catalog: McpCatalog, pending: [str], args: [str]) -> Option<s
     }
     let questions: Vec<ApiQuestion> = []
     for raw in args {
+        mcp_auth_check(deadline)?
         let doc = std.json.Doc.parse_with(raw, std.json.ParseOptions { surrogates: .Reject }) ?? return .None
         let arg = doc.root()
         if arg.is_array() {
             let items = arg.elems()
-            while items.next(arg) is .Some(item) { questions.push(api_question(catalog, answer.connecting, item) ?? return .None) }
+            while items.next(arg) is .Some(item) {
+                mcp_auth_check(deadline)?
+                questions.push(api_question(catalog, answer.connecting, item) ?? return .None)
+            }
         } else { questions.push(api_question(catalog, answer.connecting, arg) ?? return .None) }
     }
     for question in questions {
+        mcp_auth_check(deadline)?
         for i in 0..std.num.min(question.tools.len(), API_NAME_MATCHES) {
             let _ = answer.exact.insert(catalog.tools[question.tools[i]].name.clone())
         }
     }
-    for question in questions { api_render(mut answer, catalog, question) }
+    for question in questions { api_render(mut answer, catalog, question)? }
+    mcp_auth_check(deadline)?
     let blocks = [api_type_line(answer.types, i) for i in 0..answer.types.named.len()]
     for block in move answer.blocks { blocks.push(move block) }
     .Some(std.text.join(blocks, "\n\n"))

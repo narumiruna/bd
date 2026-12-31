@@ -21,6 +21,8 @@ test "only explicit namespace queries wait for connecting tools" {
             registry_request("searchTools", r#"{"arguments":["search",{"namespace":"DOCS"}]}"#)
             registry_request("describeNamespace", r#"{"arguments":["mcp__docs"]}"#)
             registry_request("describeTool", r#"{"arguments":["docs.get_page"]}"#)
+            registry_request("describeTool", r#"{"arguments":["MCP.docs.get_page"]}"#)
+            registry_request("describeTool", r#"{"arguments":["mcp/docs/get_page"]}"#)
             registry_request("tools.Docs.get_page")
             registry_request("tools.mcp__docs__get_page")
             registry_request("list_tools", r#"{"namespace":"mcp__docs"}"#)
@@ -35,6 +37,32 @@ test "only explicit namespace queries wait for connecting tools" {
         mcp_publish(links[0], McpCatalog {}, "not connected")
         assert (try script_wait(named, links, std.u64.MAX)) is .Err(.Unavailable)
         assert script_wait(registry_request("ALL_TOOLS"), links, std.u64.MAX)?.is_empty()
+    }
+}
+
+test "pending lookup preserves exact names even when a case-equivalent server failed" {
+    provide { std.sys.Clock.Test, std.sys.Process.Test } {
+        let docs = registry_docs()
+        let other = registry_docs()
+        other.name = "Docs"
+        let pool = mcp_links(McpSettings { servers: [other, docs.clone()] }, "/")
+        defer mcp_release(move pool)
+        let links = pool.view_linear()
+        mcp_publish(links[0], McpCatalog {}, "offline")
+        mcp_publish(links[1], mcp_catalog(docs, [registry_tool("get_page")]))
+        for request in [
+            registry_request("api", r#"{"arguments":["mcp__docs"]}"#)
+            registry_request("describeTool", r#"{"arguments":["mcp__docs__get_page"]}"#)
+            registry_request("tools.mcp__docs__get_page")
+        ] {
+            assert script_wait(request, links, std.u64.MAX)?.is_empty()
+        }
+        assert script_registry_ready("mcp__docs__get_page", links)
+        assert !script_registry_ready("MCP.docs.get_page", links)
+        for name in ["mcp__Docs__get_page", "MCP.docs.get_page", "mcp/docs/get_page"] {
+            let request = discovery_call("describeTool", "[${std.json.encode(name)}]")
+            assert (try script_wait(request, links, std.u64.MAX)) is .Err(.Unavailable)
+        }
     }
 }
 
@@ -57,6 +85,7 @@ test "a named lookup sees late publication without a new direct declaration" {
         let current = guest_snapshot(McpSnapshot { guest: true }, links, "/")
         assert current.direct.is_empty()
         assert script_resolve("docs.get_page", current.catalog, McpCatalog {}, .Auto) == .Some("mcp__docs__get_page")
+        assert script_resolve("MCP.docs.get_page", current.catalog, McpCatalog {}, .Auto) == .Some("mcp__docs__get_page")
     }
 }
 
