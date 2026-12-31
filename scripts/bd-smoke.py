@@ -5574,21 +5574,27 @@ def mcp_manage(t):
     t.expect("/login to sign in")
     login_with_debug(t)
     t.close()
+    termios.tcsetwinsize(t.slave, (32, 120))
     t.start("/mock/project", "-p", "/reload")
     t.chat_frame(RELOADED, reloads=1)
     t.send("Check connections\r")
     _, tools = mcp_request(t)
     assert MCP_INDEX in tools and MCP_ARCHIVE in tools
-    t.respond(result(message("Ready for changes")))
-    t.chat_frame("Ready for changes")
     t.send("/mcp\r")
-    t.expect("MCP servers")
+    t.expect("MCP servers · Read-only while busy")
     t.expect("3 tools")
     t.send(ENTER)
     t.expect("Registered tools")
     t.send(ENTER)
     t.expect("Effective exposure")
     t.expect(MCP_INDEX)
+    assert t.statuses()[-1] == "working" and path.read_text() == saved
+    _, (output,) = mcp_exchange(t, call(MCP_INDEX, "inspect"))
+    assert json.loads(output)["structuredContent"]["tool"] == "get_index"
+    t.respond(result(message("Ready for changes")))
+    t.expect("Ready for changes")
+    t.expect("Effective exposure")
+    assert t.statuses()[-1] == "done"
     t.send(ESC)
     t.expect("Disable server")
     t.send(DOWN * 2 + ENTER)
@@ -5603,11 +5609,16 @@ def mcp_manage(t):
     path.write_text("{")
     t.send("/reload\r")
     t.chat_frame("Cannot reload MCP settings", "Settings unchanged")
+    t.send("/tool\r")
+    report = t.chat_frame("Session Tools", "Available now")
+    available = report.split("Available now", 1)[1]
+    assert "MCP ·" not in available and "tool_search" not in available
     t.send("Try old connection\r")
     request, tools = mcp_request(t)
+    assert f"Available now  {len(tools)}" in report and all(name in available for name in tools)
     assert MCP_ARCHIVE not in tools and "mcp__archive" not in json.dumps(request["input"][0])
     _, outputs = mcp_exchange(t, call(MCP_ARCHIVE, "revoked", query="no"))
-    assert outputs[0].startswith("Error:") and not mcp_calls(t)
+    assert outputs[0].startswith("Error:") and mcp_calls(t) == [("docs", "get_index", {})]
     t.respond(result(message("No stale call")))
     t.chat_frame("No stale call")
     assert b"mcp-private-" not in t.transcript

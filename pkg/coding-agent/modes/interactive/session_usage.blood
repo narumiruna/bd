@@ -49,6 +49,47 @@ priv fn usage_label(name: str, row: UsageTotals) -> str {
     move text
 }
 
+priv fn session_tools(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
+    let calls: Map<str, u64> = Map.new()
+    for item in app.chat.session.history {
+        if item is .Call(call) {
+            let count = calls.get(call.name) ?? 0
+            calls.insert(call.name.clone(), count + 1)
+        }
+    }
+    let groups = if app.chat.job is .Some(.Model { .. }) || app.chat.flight.is_some() || app.chat.session.pending_call(0).is_some() {
+        session_tool_groups(base_tools(app, app.chat.image_offer.is_some()), app.chat.offered)
+    } else {
+        if app.chat.writer {
+            if !image_access_ready(mut app) { return line(mut app, "  ! ", BUSY_MESSAGE) }
+            mcp_restrict(mut app)
+        }
+        let (tools, offered) = available_declarations(app)
+        session_tool_groups(tools, offered)
+    }
+    app.chat.transcript.push_session_tools(calls, groups)
+    restore_preview(mut app)
+}
+
+priv fn session_tool_groups(tools: [ai.Tool], offered: McpSnapshot) -> Vec<tui.ToolSource> {
+    let groups: Vec<tui.ToolSource> = [tui.ToolSource { label: "Built-in" }]
+    for tool in tools {
+        if !mcp_action(tool.name) { groups[0].names.push(tool.name.clone()) }
+    }
+    if offered.search { groups[0].names.push("tool_search") }
+    let servers: Map<str, u64> = Map.new()
+    for entry in offered.catalog.tools {
+        if !offered.direct.contains(entry.name) { continue }
+        if !servers.contains(entry.server) {
+            servers.insert(entry.server.clone(), groups.len())
+            groups.push(tui.ToolSource { label: "MCP · ${entry.server}" })
+        }
+        let index = servers.get(entry.server) ?? continue
+        groups[index].names.push(entry.tool.name.clone())
+    }
+    move groups
+}
+
 priv fn session_info(mut app: App) {
     let ledger: view SessionUsage = app.chat.journal.usage
     let id = app.chat.journal.name.strip_suffix(".jsonl") ?? "in memory"

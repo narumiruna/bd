@@ -12,10 +12,11 @@ pub struct Transcript {
     priv nodes: Map<u64, NodeStyle> = Map.new()
     priv web_links: bool = false
     priv art: Map<u64, Illustration> = Map.new()
-    priv math: Map<u64, u64> = Map.new()
+    priv unbroken: Map<u64, u64> = Map.new()
     priv narrow: Map<u64, str> = Map.new()
     priv tools: Map<u64, u64> = Map.new()
     priv summaries: Map<u64, DisclosureSummary> = Map.new()
+    priv chart_lines: Map<u64, ChartLine> = Map.new()
     priv activities: Map<u64, ToolBlock> = Map.new()
     priv groups: Map<u64, Group> = Map.new()
     priv group_head: u64 = 0
@@ -97,9 +98,9 @@ priv fn narrow_block(block: Illustration, cols: u64, mut starts: Vec<u64>, mut n
 
 // Keep a short formula with its punctuation when both fit the next row.
 // An expression wider than a whole row still wraps by grapheme.
-priv fn wrap_math(text: str, math: Map<u64, u64>, at: u64, left: u64, cols: u64) -> bool {
-    if math.is_empty() || left >= cols { return false }
-    let end = at + (math.lookup(at) ?? return false)
+priv fn wrap_inline(text: str, unbroken: Map<u64, u64>, at: u64, left: u64, cols: u64) -> bool {
+    if unbroken.is_empty() || left >= cols { return false }
+    let end = at + (unbroken.lookup(at) ?? return false)
     let width = std.text.str_width_range(text, at, end)
     if width > left { return width <= cols }
     if left - width >= 2 || end == text.len() { return false }
@@ -166,7 +167,7 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
                 url = false
                 break
             }
-            if at != row && line_width > indent && wrap_math(t.text, t.math, at, left, line_width - indent) { break }
+            if at != row && line_width > indent && wrap_inline(t.text, t.unbroken, at, left, line_width - indent) { break }
             let glyph = std.text.cluster_in(t.text, at, t.text.len())
             if glyph.width > left && at != row { break }
             if indent > 0 {
@@ -208,7 +209,7 @@ priv fn Transcript.wrap_tail(mut t: Transcript, offset: u64) {
         let left = t.cols
         while at < t.live.len() {
             if t.live.byte(at) == 13 { at += 2; break }
-            if at != row && wrap_math(t.live, t.live_math, at, left, t.cols) { break }
+            if at != row && wrap_inline(t.live, t.live_math, at, left, t.cols) { break }
             let glyph = std.text.cluster_in(t.live, at, t.live.len())
             if glyph.width > left && at != row { break }
             left -= std.num.min(left, glyph.width)
@@ -263,7 +264,7 @@ pub fn Transcript.push_prompt(mut t: Transcript, text: str, tag: str = "", optio
     let base = t.text.len()
     let doc = markdown(text, options, .Prompt)
     t.add_art(move doc.art, base, false, prefix)
-    for item in doc.math { t.math.insert(base + item.start, item.bytes) }
+    for item in doc.math { t.unbroken.insert(base + item.start, item.bytes) }
     t.text.push(doc.text)
     t.prompts.insert(label, t.text.len() + 2) // Include finish_entry's CRLF.
     t.finish_entry(start)
@@ -307,6 +308,16 @@ pub fn Transcript.detail_at(t: Transcript, row: u64) -> bool {
     let first = std.num.min(t.top ?? t.last_top(), t.last_top())
     let start = t.starts.get_cloned(first + row) ?? return false
     t.summaries.contains(start) || t.tool_at(start, first_span(t.spans, start)).is_some()
+}
+
+pub fn Transcript.push_session_tools(mut t: Transcript, calls: Map<str, u64>, sources: [ToolSource]) {
+    t.dismiss_preview()
+    let start = t.text.len()
+    t.gap()
+    let entry = t.text.len()
+    append_session_tools(mut t, calls, sources)
+    t.finish_entry(start)
+    t.latest = entry
 }
 
 pub fn Transcript.push_compact(mut t: Transcript, text: str) {
@@ -366,7 +377,7 @@ pub fn Transcript.push_markdown(mut t: Transcript, tag: str, text: str, options:
     while end > begin && (text.byte(end - 1) == 10 || text.byte(end - 1) == 13) { end -= 1 }
     let doc = markdown(text[begin..end], options)
     t.add_art(move doc.art, base, false)
-    for item in doc.math { t.math.insert(base + item.start, item.bytes) }
+    for item in doc.math { t.unbroken.insert(base + item.start, item.bytes) }
     doc.nodes.for_each { pos, node => t.nodes.insert(base + pos, node.clone()) }
     t.text.push(doc.text)
     for span in doc.spans { t.spans.push(shifted_span(span, base)) }
@@ -650,6 +661,9 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: b
         else { t.draw(mut out, t.text, t.spans, start, limit, mut index) }
         // URLs soft-wrap for copying. Advance prompts explicitly before CSI K
         // can erase the last cell of a row still waiting for auto-wrap.
+        if hard && !live && narrow.is_none() && !t.chart_lines.is_empty() && t.chart_lines.get_view(limit) is .Some(chart) {
+            draw_chart_line(mut out, chart, cols)
+        }
         if scrollbar {
             let mark = if i - first >= offset && i - first < offset + thumb { "${ACCENT}┃" } else { "${MUTED}│" }
             out.push("\x1b[${cols + 1}G$mark$RESET")

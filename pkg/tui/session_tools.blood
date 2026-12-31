@@ -1,0 +1,87 @@
+namespace tui
+
+pub struct ToolSource {
+    pub label: str
+    pub names: Vec<str> = []
+}
+
+@derive(Copy)
+priv enum ChartLine { Rule, Bar { used: u64, count: u64, peak: u64 } }
+
+priv fn draw_chart_line(mut out: str, chart: ChartLine, cols: u64) {
+    match chart {
+        .Rule => out.push("$MUTED${std.text.repeat("─", cols)}$RESET")
+        .Bar { used, count, peak } => {
+            let room = std.num.min(12, cols.saturating_sub(used + 2))
+            if room == 0 { return }
+            let size = std.num.max(1, (count * room + peak / 2) / peak)
+            out.push("  $ACCENT${std.text.repeat("━", size)}$RESET")
+        }
+    }
+}
+
+priv fn Transcript.report_text(mut t: Transcript, text: str, style: Style) {
+    let start = t.text.len()
+    t.text.push(text)
+    t.spans.push(Span { start, end: t.text.len(), style })
+}
+
+priv struct CallCount { name: str, count: u64 }
+
+priv fn append_session_tools(mut t: Transcript, calls: Map<str, u64>, sources: [ToolSource]) {
+    let rows: Vec<CallCount> = []
+    let total: u64 = 0
+    let width: u64 = 0
+    for name in calls.keys_view() {
+        let count = calls.get(name) ?? continue
+        if count == 0 { continue }
+        let clean = single_line(name)
+        width = std.num.max(width, std.text.str_width(clean))
+        total += count
+        rows.push(CallCount { name: move clean, count })
+    }
+    rows.sort_by { a, b => if a.count == b.count { a.name.cmp(b.name) } else { b.count.cmp(a.count) } }
+    t.chart_lines.insert(t.text.len(), .Rule)
+    t.text.push("\r\n  ")
+    t.report_text("Session Tools", .Bold)
+    let requests = if total == 1 { "1 call" } else { "$total calls" }
+    let used = if rows.len() == 1 { "1 tool" } else { "${rows.len()} tools" }
+    t.report_text("\r\n  Active branch · $requests · $used used", .Muted)
+    t.text.push("\r\n\r\n  ")
+    t.report_text("Tool calls", .Bold)
+    if rows.is_empty() { t.report_text("  None yet", .Muted) }
+    else {
+        let peak = rows[0].count
+        let digits = "$peak".len()
+        let widest = 5 + width + digits
+        width = std.num.min(width, 24)
+        for row in rows {
+            let count = "${row.count}"
+            let cells = std.text.str_width(row.name)
+            let pad = width.saturating_sub(cells) + 2 + digits - count.len()
+            t.text.push("\r\n  ")
+            t.report_text("${row.name}:", .Muted)
+            t.text.push("${std.text.repeat(" ", pad)}$count")
+            t.chart_lines.insert(t.text.len(), .Bar { used: widest, count: row.count, peak })
+        }
+    }
+    let available: u64 = 0
+    for source in sources { available += source.names.len() }
+    t.text.push("\r\n\r\n  ")
+    t.report_text("Available now", .Bold)
+    t.report_text("  $available", .Muted)
+    for source in sources {
+        if source.names.is_empty() { continue }
+        t.text.push("\r\n  ")
+        t.report_text("${single_line(source.label)} (${source.names.len()})", .Muted)
+        t.text.push("\r\n")
+        for name in source.names {
+            t.text.push("  ")
+            let at = t.text.len()
+            t.text.push(single_line(name))
+            t.unbroken.insert(at, t.text.len() - at)
+        }
+    }
+    t.text.push("\r\n")
+    t.chart_lines.insert(t.text.len(), .Rule)
+}
