@@ -1,0 +1,113 @@
+namespace tui
+
+priv struct ToolBlock {
+    row: ToolRow
+    call: u64
+    output: u64
+}
+
+priv fn tool_block(mut text: str, move row: ToolRow, literal: str) -> ToolBlock {
+    let head = "  ${marker(row.status)} "
+    let raw = plain(literal)
+    let call = head.len()
+    let gap = if row.tool == "Write" { "  " } else { "   " }
+    if raw == row.tool { call += raw.len() + 2 }
+    else if raw.starts_with("${row.tool}$gap") { call += row.tool.len() + gap.len() }
+    text.push(head)
+    text.push(raw)
+    ToolBlock { row: move row, call, output: head.len() + raw.len() + 2 }
+}
+
+priv fn ToolBlock.stacked(block: ToolBlock, cols: u64, tight: bool) -> bool {
+    !tight && cols >= 16 && !block.row.tool.is_empty()
+}
+
+priv fn tool_margin(cols: u64) -> u64 {
+    if cols >= 4 { 2 } else if cols >= 2 { 1 } else { 0 }
+}
+
+priv fn ToolBlock.prompt(block: ToolBlock, offset: u64, cols: u64) -> bool {
+    block.row.bash && offset == block.call && offset < block.output && cols >= 16
+}
+
+priv fn index_tool(block: ToolBlock, mut starts: Vec<u64>, base: u64, text: str, cols: u64, tight: bool, expanded: bool, grouped: bool) {
+    let stacked = block.stacked(cols, tight)
+    if stacked || !expanded { starts.push(base) }
+    if !expanded {
+        if stacked && (grouped || block.call < block.output || !block.row.note.is_empty()) { starts.push(base + 2) }
+        return
+    }
+    let at = if stacked { block.call } else { 0 }
+    while at < text.len() {
+        let start = at
+        starts.push(base + start)
+        let room = cols - tool_margin(cols)
+        if stacked { room -= 2 }
+        if stacked && block.prompt(start, cols) { room -= 2 }
+        while at < text.len() {
+            if text.byte(at) == 13 { at += 2; break }
+            let glyph = std.text.cluster_in(text, at, text.len())
+            if glyph.width > room && at != start { break }
+            room -= std.num.min(glyph.width, room)
+            at = glyph.end
+        }
+    }
+}
+
+priv fn ToolBlock.heading(block: ToolBlock, group: Option<Group>, cells: u64) -> str {
+    let row = block.row
+    let name = row.tool.clone()
+    let ms = row.duration_ms
+    if group is .Some(g) && g.reads + g.searches + g.listings > 1 {
+        ms = g.duration_ms
+        if g.bash > 0 && g.bash < g.reads + g.searches + g.listings { name = "Inspections" }
+    }
+    let title = label("${marker(row.status)} Tool · $name", cells)
+    let ink = if row.status is .Running | .Success { SUCCESS } else { ERROR }
+    let time = activity_time(title, ms, cells)
+    "\x1b[1m$ink$title\x1b[22m$time"
+}
+
+priv fn ToolBlock.summary(block: ToolBlock, group: Option<Group>, root: str, cells: u64) -> str {
+    if group is .Some(g) && g.reads + g.searches + g.listings > 1 { return "$OUTPUT${grouped(g, cells)}" }
+    let row = block.row
+    let description = if (!row.bash && !row.target.is_empty()) || row.tool == row.label { "" } else { row.label.clone() }
+    for prefix in ["${row.tool}   ", "${row.tool} · "] {
+        if (try description.strip_prefix(prefix)) is .Ok(rest) { description = rest.clone(); break }
+    }
+    let text = activity_detail(row, description, cells)
+    let room = cells - std.text.str_width(text)
+    let link = file_link(root, row, text)
+    let out = "\x1b[1m$PRIMARY$link$text"
+    if !link.is_empty() { out.push("\x1b]8;;\x1b\\") }
+    if !row.note.is_empty() && room > 2 {
+        out.push("\x1b[22m")
+        let gap = if text.is_empty() { "" } else { ": " }
+        out.push("$gap$ERROR${label(row.note, room - gap.len())}")
+    }
+    out
+}
+
+priv fn draw_tool(block: ToolBlock, mut out: str, offset: u64, part: str, group: Option<Group>, root: str, cols: u64, tight: bool, expanded: bool) {
+    let margin = tool_margin(cols)
+    let cells = cols - margin
+    out.push("$TOOL_BG\x1b[K")
+    if margin > 0 { out.push("$FRAME▎") }
+    if margin == 2 { out.push(" ") }
+    let stacked = block.stacked(cols, tight)
+    if stacked && offset == 0 {
+        out.push(block.heading(if expanded { .None } else { group }, cells))
+    } else if !expanded && !stacked {
+        let line = activity_line(block.row, group, root, cells)
+        out.push(line.replace(RESET, "$RESET$TOOL_BG"))
+    } else {
+        if stacked { out.push("  "); cells -= 2 }
+        if !expanded { out.push(block.summary(group, root, cells)) }
+        else {
+            if offset < block.output { out.push("\x1b[1m$PRIMARY") } else { out.push(OUTPUT) }
+            if stacked && block.prompt(offset, cols) { out.push("$ ") }
+            if cells == 1 && std.text.str_width(part) > 1 { out.push("…") } else { out.push(part) }
+        }
+    }
+    out.push(RESET)
+}

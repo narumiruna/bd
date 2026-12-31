@@ -108,3 +108,85 @@ priv fn classify(mut a: Activity, command: str) {
     }
     if !a.action.is_empty() && i > 1 { a.flags = std.text.join(words.slice(1, i), " ") }
 }
+
+priv fn bash_program(word: str) -> Option<str> {
+    if (try word.find("=")) is .Ok(eq) {
+        if eq == 0 || std.text.is_ascii_digit(word.byte(0)) { return .None }
+        for i in 0..eq {
+            if !std.text.is_ascii_alnum(word.byte(i)) && word.byte(i) != '_' { return .None }
+        }
+        return .Some("")
+    }
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !std.text.is_ascii_alnum(c) && !(c is '_' | '-' | '.' | '+' | '/') { return .None }
+    }
+    let name: view str = word[leaf_start(word)..]
+    if name.is_empty() || name.len() > 32 || !std.text.is_ascii_alpha(name.byte(0)) { return .None }
+    if name is "if" | "then" | "else" | "elif" | "fi" | "case" | "esac" | "in" | "for" | "select" |
+        "while" | "until" | "do" | "done" | "function" | "time" | "coproc" { return .None }
+    .Some(name.to_owned())
+}
+
+priv fn bash_subcommand(name: str, word: str) -> bool {
+    match name {
+        "git" => word is "status" | "diff" | "log" | "show" | "add" | "commit" | "push" | "pull" | "fetch" |
+            "branch" | "checkout" | "switch" | "merge" | "rebase" | "reset" | "restore" | "stash" | "clone"
+        "blood" => word is "test" | "check" | "build" | "run" | "lint" | "guide" | "map" | "show" | "pkg"
+        "gh" => word is "pr" | "issue" | "repo" | "api" | "run" | "auth" | "release"
+        "gh pr" => word is "create" | "view" | "list" | "edit" | "checks" | "diff" | "merge" | "review" |
+            "checkout" | "close" | "comment" | "status"
+        "gh pr view" => {
+            if word.len() > 10 { return false }
+            for i in 0..word.len() { if !std.text.is_ascii_digit(word.byte(i)) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn bash_summary(command: str) -> str {
+    if command.len() > 8192 { return "…" }
+    let out = ""
+    let name = ""
+    let args = false
+    let quote: u8 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= command.len() {
+        let c: u8 = if i == command.len() { ' ' } else { command.byte(i) }
+        if quote != 39 {
+            if c == '`' || (c == '$' && i + 1 < command.len() && command.byte(i + 1) is '(' | '{' | '[' | '"' | 39) { return "…" }
+            if c == '\\' {
+                if i + 1 == command.len() || command.byte(i + 1) == '\n' { return "…" }
+                i += 2
+                continue
+            }
+        }
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == 39 || c == '"' { quote = c }
+        else if c is ' ' | '\t' | ';' | '|' | '&' {
+            if start < i && !args {
+                let word: view str = command[start..i]
+                if name.is_empty() { name = bash_program(word) ?? return "…" }
+                else if bash_subcommand(name, word) { name.push(" "); name.push(word) }
+                else { args = true }
+            }
+            if c is ';' | '|' | '&' {
+                if name.is_empty() || out.len() + name.len() > 96 { return "…" }
+                let op = i
+                if c != ';' && i + 1 < command.len() && command.byte(i + 1) == c { i += 1 }
+                else if c == '&' { return "…" }
+                out.push("$name ${command[op..i + 1]} ")
+                name.clear()
+                args = false
+            }
+            start = i + 1
+        } else if c < 32 || c == 127 || c is '#' | '(' | ')' | '{' | '}' | '<' | '>' { return "…" }
+        i += 1
+    }
+    if quote != 0 || name.is_empty() || out.len() + name.len() > 96 { return "…" }
+    out.push(name)
+    out
+}

@@ -40,9 +40,9 @@ bd
 
    > How do I run this project's tests? Show me the relevant files without changing them.
 
-**Optional MCP servers:** [Connect tools](docs/bd.md#mcp-servers) over stdio or Streamable HTTP. Use `bd mcp --help` for setup, `/mcp` to manage servers in Main, or `bd --no-mcp` to skip connections. Direct and searchable tools do not need CodeMode.
+**Optional MCP servers:** [Connect tools](docs/bd.md#mcp-servers) over stdio or Streamable HTTP. Use `bd mcp --help` for setup, `/mcp` to manage servers in `main`, or `bd --no-mcp` to skip connections. Direct and searchable tools do not need CodeMode.
 
-**[CodeMode](docs/bd.md#codemode) is built in.** Main and agents you add with `/agent new` can chain tool calls in one short `blood-script` program and return just the answer. For example, a script can read a filename from one file and check the next file for `TODO`. No extra installation is needed. **Bash still runs on the host with your permissions.**
+**[CodeMode](docs/bd.md#codemode) is built in.** `main` and agents you add with `/agent new` can chain tool calls in one short `blood-script` program and return just the answer. For example, a script can read a filename from one file and check the next file for `TODO`. No extra installation is needed. **Bash still runs on the host with your permissions.**
 
 **[Codex images and dictation](docs/bd.md#codex-images-and-dictation) are experimental.** Codex Imagegen is off by default. The dictation shortcut defaults to **F8** and requires FFmpeg. Both use `/login openai-codex` without switching chat models. [Authorization for live requests and public release is unconfirmed](docs/provider-login.md#codex-media-authorization).
 
@@ -56,9 +56,9 @@ bd
 | Check usage | Enter [`/session`](docs/bd.md#session-usage) for tokens and estimated costs by model on the active branch. |
 | Change direction while `bd` works | Press **Enter** to send a correction after all tool calls in the current response finish. This does not cancel pending writes. Use **Esc** to stop. |
 | Queue a follow-up while `bd` works | Type the task and press **Alt+Enter** or **Ctrl+Q**. |
-| Work with [multiple agents](docs/bd.md#work-with-multiple-agents) | Type `/agent` to list agents and commands. Use `/agent new` for a random lowercase name or `/agent new Bob` to choose one. Both give the agent Main's tools, including file edits and Bash. Ask Main to start a read-only teammate. Use `@Bob` or `@all` to send a message. |
+| Work with [multiple agents](docs/bd.md#work-with-multiple-agents) | Type `/agent` to list agents. With teammates, click `▸ /agent commands` for the command list. Use `/agent new` for a random lowercase name or `/agent new Bob` to choose one. Both give the agent the same tools as `main`, including file edits and Bash. Ask `main` to start a read-only teammate. Use `@Bob` or `@all` to send a message. |
 | Use an [Agent Skill](docs/bd.md#agent-skills) | Type `/skill:` and press **Tab** to complete a name. |
-| Inspect tool calls and results | Press **Ctrl+O** to expand or collapse details. |
+| Inspect tool calls and results | Look for the red line at the left of tool output. Press **Ctrl+O** to expand or collapse tools, incoming agent messages and the `/agent` command list. |
 | Edit your pending messages | Press **Alt+↑** or **Alt+Q**. Select one with Enter, or press Delete to discard it. |
 | Stop the current task | Press **Esc** after closing suggestions or menus. Your pending messages become drafts. Completed actions are not undone. |
 | Find commands and shortcuts | Enter `/help` while idle. Press **Esc** to return to chat. |

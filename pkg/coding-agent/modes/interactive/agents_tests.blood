@@ -20,12 +20,40 @@ test "agent tabs preserve drafts, caret, recall, scroll and jobs; background wor
         let _ = frame(mut app, 80, 14)
         on_key(mut app, .Text("def"))
         on_key(mut app, .Click { col: 3, row: 2 })
-        assert app.chat.name == "Main" && app.chat.transcript.scrolled() && app.chat.job.is_some()
+        assert app.chat.name == "main" && app.chat.transcript.scrolled() && app.chat.job.is_some()
         assert app.chat.sent == ["private prompt"] && app.chat.editor.text == "abc" && app.chat.editor.position() == 2
         on_key(mut app, .Escape)
         assert !app.chat.session.busy() && exit_blocker(app).contains("審查")
         on_key(mut app, .AltDigit(2))
         assert app.chat.editor.text == "def" && app.chat.sent.is_empty() && !app.chat.paused
+    }
+}
+
+test "/agent keeps a single aligned roster until the team changes" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        submit(mut app, "/agent", false)
+        submit(mut app, "/agent list", false)
+        let solo = plain_screen(app.chat.transcript.render(42, 16))
+        assert solo.split("#1 main").len() == 2 && solo.contains("      /agent new [name]") && !solo.contains("Alt+1")
+        submit(mut app, "/agent new leo", false)
+        let welcome = plain_screen(frame(mut app, 42, 16))
+        assert welcome.contains("leo · Same tools as main") && welcome.contains("Switch Alt+1–9 · Send @main or @all")
+        submit(mut app, "/agent use main", false)
+        submit(mut app, "/agent", false)
+        submit(mut app, "/agent", false)
+        let team = plain_screen(app.chat.transcript.render(42, 16))
+        assert team.split("#1 main").len() == 3 && team.split("      #2 leo").len() == 2
+        assert team.contains("Alt+1–9 or click · @name or @all")
+        assert team.contains("▸ /agent commands · Ctrl+O") && !team.contains("/agent stop")
+        let _ = frame(mut app, 80, 24)
+        let row = app.transcript_row + team.split("\r\n").len() - 1
+        on_key(mut app, .Click { col: 7, row })
+        let expanded = plain_screen(frame(mut app, 80, 24))
+        assert expanded.contains("▾ /agent commands") && expanded.contains("/agent stop <name>")
+        assert expanded.contains("/agent close [name]") && expanded.contains("/agent use <name>")
+        on_key(mut app, .ToggleTools)
+        assert plain_screen(app.chat.transcript.render(42, 16)) == team
     }
 }
 
@@ -46,7 +74,7 @@ test "/agent new picks an unused lowercase name without a model request and resp
             assert app.peers.len() == i && app.chat.writer && !chat_busy(app.chat)
             assert app.chat.name == std.text.lower(app.chat.name)
             assert valid_agent_name(app.chat.name) && names.insert(app.chat.name.clone())
-            assert app.chat.transcript.contains("${app.chat.name} · Same tools as Main")
+            assert app.chat.transcript.contains("${app.chat.name} · Same tools as main")
         }
         let last = app.chat.name.clone()
         submit(mut app, "/agent new", false)
@@ -68,11 +96,11 @@ test "/agent new still accepts explicit names when randomness is unavailable" {
     }
 }
 
-test "/agent rename keeps the tab and changes addressing without renaming Main or taking an existing name" {
+test "/agent rename keeps the tab and changes addressing without renaming main or taking an existing name" {
     provide { std.sys.Random.Fixed, std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "/agent rename owner", false)
-        assert app.chat.name == "Main" && app.chat.transcript.contains("Cannot rename Main")
+        assert app.chat.name == "main" && app.chat.transcript.contains("Cannot rename main")
         submit(mut app, "/agent add Bob", false)
         submit(mut app, "/agent new Amy", false)
         let id = app.chat.id
@@ -130,8 +158,8 @@ test "/agent Tab completes names but Enter never acts on a partial or missing ta
         assert app.chat.editor.text == "/agent close Bob"
         on_key(mut app, .Enter)
         assert app.chat.notice.contains(BUSY_COMMAND) && app.chat.name == "Bo" && app.peers.len() == 2
-        submit(mut app, "/agent close Main", false)
-        assert app.chat.transcript.contains("Cannot close Main") && app.peers.len() == 2
+        submit(mut app, "/agent close main", false)
+        assert app.chat.transcript.contains("Cannot close main") && app.peers.len() == 2
         on_key(mut app, .Text("/agent close "))
         on_key(mut app, .Enter)
         assert app.chat.id == MAIN_ID && named_agent(app, "Bo").is_none() && peers_busy(app)
@@ -212,14 +240,14 @@ test "/agent stop preserves drafts, pauses wake-ups and only stops the named age
     }
 }
 
-test "agent names are unique and bounded; closing cannot remove Main or running agents or lose drafts" {
+test "agent names are unique and bounded; closing cannot remove main or running agents or lose drafts" {
     provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         submit(mut app, "/agent close", false)
-        for invalid in ["", "Main", "mAin", "AlL", "two words", "a\x1b[31m", "a/b", "@b", std.text.repeat("審", 13)] {
+        for invalid in ["", "main", "mAin", "AlL", "two words", "a\x1b[31m", "a/b", "@b", std.text.repeat("審", 13)] {
             add_agent(mut app, invalid)
         }
-        assert app.peers.is_empty() && app.chat.name == "Main"
+        assert app.peers.is_empty() && app.chat.name == "main"
         for i in 1..AGENT_LIMIT { submit(mut app, "/agent new reviewer-$i", false) }
         add_agent(mut app, "overflow")
         let id = app.chat.id
@@ -280,7 +308,7 @@ test "a tab model change does not invalidate an unrelated peer summary" {
     }
 }
 
-test "/agent new gives Main's tools even when opened from a read-only agent" {
+test "/agent new gives main's tools even when opened from a read-only agent" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()
         app.codemode = true
@@ -361,7 +389,7 @@ test "closing the last teammate does not reset the message limit" {
     }
 }
 
-test "closing a teammate exposes its saved journal on the empty Main welcome screen" {
+test "closing a teammate exposes its saved journal on the empty main welcome screen" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move home)

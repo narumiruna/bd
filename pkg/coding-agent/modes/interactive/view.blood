@@ -277,7 +277,7 @@ priv fn welcome(app: App, warning: [str], top: u64, height: u64, cells: u64) -> 
     let count = std.num.min(height, warning.len())
     let room = height - count
     let lines: Vec<str> = []
-    if room >= 3 { lines.push(ASSISTANT.clone()) }
+    if room >= 3 { lines.push(tui.STAMP.clone()) }
     if room >= 2 { lines.push(if app.chat.writer { "What should we work on?" } else { "What would you like to review?" }) }
     let items = welcome_shortcuts(app)
     if !items.is_empty() && cells >= 26 && room >= items.len() + 2 {
@@ -323,7 +323,7 @@ priv fn command_description(app: App, command: str) -> str {
         "/llama" => "Manage local llama.cpp models"
         "/reload" => "Restart bd in place and keep this conversation"
         "/trust" => "Save folder trust for future sessions"
-        "/mcp" => "Manage MCP servers (Main)"
+        "/mcp" => "Manage MCP servers ($MAIN_NAME)"
         "/resume" => "Resume chat · Tab for all"
         "/tree" => "Switch branches in this session"
         "/fork" => "Start a new session from a prompt"
@@ -502,6 +502,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     let out = "\x1b[?25l\x1b[0m\x1b[2J"
     app.framed = false
     app.progress_row = 0
+    app.transcript_row = 0
     app.tabs.clear()
     if app.chat.screen is .Help { out.push(help_page(app, cols, rows)); return out }
     if app.chat.screen is .VoiceCapture { out.push(voice_capture_page(app, cols, rows)); return out }
@@ -564,6 +565,13 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         app.progress_row = top + height
         out.push(progress(app, cells))
     }
+    if app.chat.screen is .Chat && !app.chat.siblings.is_empty() && !app.chat.transcript.scrolled() && height > warning.len() + 2 {
+        height -= 1
+        let toggle = key_label(app, .ToggleTools)
+        let action = if app.chat.transcript.details() { "collapse" } else { "details" }
+        let hint = tui.label("… ${app.chat.siblings.len() + 1} tools · $toggle $action", cells)
+        out.push("\x1b[${top + height};1H$DIM$hint$RESET")
+    }
     // Keep at least two transcript rows and all startup disclosures before
     // borrowing any space for drafts and the pending queue.
     let reserved = warning.len() + 2
@@ -594,7 +602,10 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         }
     }
     if intro > 0 { out.push(welcome(app, warning, top, intro, cells)) }
-    if height > 0 { out.push("\x1b[${top + intro};1H$content") }
+    if height > 0 {
+        app.transcript_row = top + intro
+        out.push("\x1b[${app.transcript_row};1H$content")
+    }
     let row = rows + 1 - controls - extra
     if below { row -= count }
     if models {
@@ -650,5 +661,6 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
 
 priv fn render(mut app: App, terminal: tui.Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
     let (cols, rows) = terminal.size()
-    std.sys.Stdio.write_out(frame(mut app, cols, rows))?
+    let page = frame(mut app, cols, rows)
+    std.sys.Stdio.write_out(terminal_ink(app.light, move page))?
 }
