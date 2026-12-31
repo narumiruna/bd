@@ -746,6 +746,42 @@ test "Ctrl+O toggles tool results without editing the draft or model history" {
     }
 }
 
+test "a resize rejects clicks from the previous layout without losing keyboard input" {
+    let app = sample_app()
+    let keyboard = tui.Keyboard.new()
+    let keys = keyboard.feed("\x1b[<0;6;5M\x1b[<0;6;5mdraft\x1b[D")
+    assert after_resize(app, move keys) == .Some([tui.Key.Text("draft"), .Left])
+    app.chat.screen = .Mcp
+    assert after_resize(app, [.Enter]).is_none()
+}
+
+test "opening a long result switches to history before the first frame and batched navigation" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        for nav in [tui.Key.WheelUp, .PageUp, .WheelDown] {
+            let app = sample_app()
+            submit(mut app, "probe", false)
+            let row = tui.ToolRow { tool: "Read", label: "Read", target: "a.txt", action: "Read" }
+            let body = "first\n${std.text.repeat("line\n", 300)}last"
+            app.chat.transcript.push_activity(move row, "Read   a.txt", body)
+            let before = plain_screen(frame(mut app, 50, 14))
+            assert before.contains("a.txt") && app.progress_row > 0
+            on_key(mut app, .Click { col: 6, row: app.transcript_row + 1 })
+            assert app.chat.transcript.scrolled()
+            if nav is .WheelDown {
+                let first = plain_screen(frame(mut app, 50, 14))
+                assert first.contains("↑ History") && first.contains("✓ Tool · Read") && first.contains("first")
+                assert app.progress_row == 0 && first == plain_screen(frame(mut app, 50, 14))
+            }
+            on_key(mut app, nav)
+            let page = plain_screen(frame(mut app, 50, 14))
+            assert page.contains("line") && !page.contains("last") && page.contains("↑ History")
+            if nav is .WheelUp | .PageUp { assert page.contains("first") }
+            on_key(mut app, .End)
+            assert frame(mut app, 50, 14).contains("last")
+        }
+    }
+}
+
 test "clicking a tool during a request does not change the tab default, the draft or the queue" {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
         let app = sample_app()

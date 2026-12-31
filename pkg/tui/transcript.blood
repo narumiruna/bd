@@ -21,7 +21,7 @@ pub struct Transcript {
     priv expanded: bool = false
     priv overrides: Set<u64> = Set.new()
     priv visible: Vec<u64> = []
-    priv reveal: Option<u64> = .None
+    priv scroll_width: u64 = 0
     priv gaps: Set<u64> = Set.new()
     priv tight: bool = false
     priv prompts: Map<u64, u64> = Map.new()
@@ -60,7 +60,6 @@ pub fn Transcript.follow(mut t: Transcript) {
     t.anchor = .None
     t.updates = 0
     t.visible.clear()
-    t.reveal = .None
 }
 pub fn Transcript.pending(t: Transcript) -> u64 { t.updates }
 pub fn Transcript.file_links(mut t: Transcript, root: str) { t.link_root = root.clone() }
@@ -338,12 +337,7 @@ pub fn Transcript.toggle_detail(mut t: Transcript, row: u64, col: u64) {
     if col >= t.cols { return }
     let head = t.detail_target(row) ?? return
     if !t.overrides.remove(head) { let _ = t.overrides.insert(head) }
-    t.reveal = .Some(head)
-    t.visible.clear()
-    t.cols = 0
-}
-
-priv fn Transcript.reveal_detail(mut t: Transcript, head: u64) {
+    t.reflow_details()
     let start = row_at(t.starts, head)
     let stop = t.tools.lookup(head) ?? return
     let end = row_at(t.starts, stop - 1) + 1
@@ -491,7 +485,6 @@ pub fn Transcript.page(mut t: Transcript, up: bool) {
 pub fn Transcript.scroll(mut t: Transcript, up: bool, step: u64) {
     if t.height == 0 { return }
     t.visible.clear()
-    t.reveal = .None
     let last = t.last_top()
     let current = std.num.min(t.top ?? last, last)
     let next = if up { current - std.num.min(current, step) } else { current + std.num.min(step, last - current) }
@@ -507,9 +500,15 @@ priv fn Transcript.reflow(mut t: Transcript, cols: u64) {
 pub fn Transcript.toggle_tools(mut t: Transcript) {
     t.expanded = !t.expanded
     t.overrides = Set.new()
+    t.reflow_details()
+}
+
+priv fn Transcript.reflow_details(mut t: Transcript) {
     t.visible.clear()
-    t.reveal = .None
-    if t.cols > 0 { t.reindex(t.cols) }
+    if t.scroll_width > 0 {
+        t.reindex(t.scroll_width)
+        t.fit_scrollbar(t.scroll_width, t.height)
+    } else if t.cols > 0 { t.reindex(t.cols) }
 }
 
 priv fn Transcript.reindex(mut t: Transcript, cols: u64) {
@@ -616,6 +615,7 @@ priv fn Transcript.draw(t: Transcript, mut out: str, text: str, spans: Vec<Span>
 }
 
 pub fn Transcript.render(mut t: Transcript, cols: u64, height: u64) -> str {
+    t.scroll_width = 0
     t.viewport(cols, height, false)
 }
 
@@ -624,17 +624,25 @@ pub fn Transcript.render_scrollable(mut t: Transcript, cols: u64, height: u64, t
         t.tight = height < 8
         if cols > 0 && (!t.gaps.is_empty() || !t.activities.is_empty()) { t.reindex(cols) }
     }
-    if cols < 3 || height < 2 || t.is_empty() { return t.viewport(cols, height, false, toggle_key) }
+    if cols < 3 || height < 2 || t.is_empty() {
+        t.scroll_width = 0
+        return t.viewport(cols, height, false, toggle_key)
+    }
+    t.scroll_width = cols
+    t.fit_scrollbar(cols, height)
+    t.viewport(t.cols, height, t.cols < cols, toggle_key)
+}
+
+priv fn Transcript.fit_scrollbar(mut t: Transcript, cols: u64, height: u64) {
     // Appends can only increase the full-width row count. Reuse that lower
     // bound so we don't rewrap the entire history twice on every frame.
     if t.cols != cols - 1 || t.full_width_rows <= height {
         t.reflow(cols)
-        if t.starts.len() <= height { return t.viewport(cols, height, false, toggle_key) }
+        if t.starts.len() <= height { return }
         let rows = t.starts.len()
         t.reflow(cols - 1)
         t.full_width_rows = rows
     }
-    t.viewport(cols - 1, height, true, toggle_key)
 }
 
 priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: bool, toggle_key: str = "") -> str {
@@ -642,7 +650,6 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: b
     t.visible.clear()
     if cols == 0 || height == 0 || t.is_empty() { return "" }
     t.reflow(cols)
-    if t.reveal.take() is .Some(head) { t.reveal_detail(head) }
     let last = t.last_top()
     // A narrower layout can fit after a breakpoint change. The reserved
     // column still prevents natural autowrap even if the bar is hidden.
