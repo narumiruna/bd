@@ -390,7 +390,7 @@ Edit summaries count removed and added lines in the replacement fragments, not t
 
 The collapsed view shows command names for completed Bash calls, for example `git status ; gh pr view 37`. If `bd` cannot summarize a command, it shows `…`. Each completed call has a separate block, even when several calls read the same file or you resume a conversation.
 
-Click the heading, command or output of a completed call to expand or collapse only that block. You can keep several results open for comparison. Clicking a running preview does nothing. If a long result takes you away from the latest output, scroll to the bottom or press **End** to follow new output again.
+Click the heading, command or output of a completed call to expand or collapse only that block. You can keep several results open for comparison. Clicking a running preview does nothing. If the screen redraws before bd receives a complete click, click again on the new screen. If a long result takes you away from the latest output, scroll to the bottom or press **End** to follow new output again.
 
 Press **Ctrl+O** to expand or collapse all details in the selected tab, including incoming agent messages and `/agent` command lists. If the footer shows **Ctrl+O expand**, opening one result with the mouse leaves that action unchanged. Pressing **Ctrl+O** then opens everything and sets new results to open by default. Individual choices are not saved in the conversation.
 

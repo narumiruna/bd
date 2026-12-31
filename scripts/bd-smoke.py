@@ -3247,12 +3247,15 @@ def enable_auto(t):
 
 
 def tool_details_round(t):
-    def click(text, index=0):
+    def mouse(text, index=0):
         raw = t.frame_raw
         pos = [m.start() for m in re.finditer(re.escape(text.encode()), raw)][index]
         cursor = list(re.finditer(rb"\x1b\[(\d+);1H", raw[:pos]))[-1]
         row = int(cursor[1]) + raw[cursor.end():pos].count(b"\r\n")
-        t.send(f"\x1b[<0;6;{row}M\x1b[<0;6;{row}m")
+        return f"\x1b[<0;6;{row}M\x1b[<0;6;{row}m"
+
+    def click(text, index=0):
+        t.send(mouse(text, index))
 
     def visible(names, *labels):
         frame = t.chat_frame(*labels, *(f"item-{name}" for name in names))
@@ -3305,6 +3308,32 @@ def tool_details_round(t):
     t.chat_frame("Inspection complete")
     assert t.statuses()[-1] == "done"
     assert sum(row["event"] == "tool.finish" for row in check_debug_log(log)) == 5
+    t.close()
+
+    for name in "abcd":
+        body = "item-" + name + ("\n" + "line\n" * 300 if name == "d" else "")
+        (t.root / "project" / f"{name}.txt").write_text(body)
+    t.start()
+    t.chat_frame("Ask bd to work")
+    t.send("resize\r")
+    t.request()
+    t.respond(result(*(call("read", name, path=f"{name}.txt") for name in "abcd")))
+    t.request()
+    visible("", "Tool · Read", "d.txt")
+    prefix, release = mouse("✓ Tool · Read").split("M")
+    t.send("q" + prefix)
+    t.chat_frame("❯ q")
+    termios.tcsetwinsize(t.slave, (14, 50))
+    t.chat_frame("❯ q", "✓ Read")
+    t.send("M" + release + "draft")
+    visible("", "❯ qdraft")
+    t.send(CLEAR)
+    t.chat_frame("Steer the current task")
+    t.send(mouse("d.txt") + "\x1b[<64;6;5M")
+    visible("d", "b.txt", "↑ History")
+    t.send(b"\x1b[F")
+    t.respond(result(message("Resize complete")))
+    t.chat_frame("Resize complete")
     t.close()
 
 

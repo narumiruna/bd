@@ -41,16 +41,16 @@ priv fn after_resize(app: App, move events: Vec<tui.Key>) -> Option<Vec<tui.Key>
 priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut scan: PathScan, busy: bool, lanes: [Lane]) -> Option<tui.Key>
     needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Tty, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, StorageError } {
     let keys = loop {
-        if poll_paths(mut app, mut scan) { render(mut app, terminal)? }
+        if poll_paths(mut app, mut scan) { render(mut app, mut terminal)? }
         let events = terminal.read(busy || app.paths.pending)?
         if app.voice_enter {
             events = after_dictation(mut app, move events, terminal.released_shortcut())
-            if !app.voice_enter && events.is_empty() { render(mut app, terminal)? }
+            if !app.voice_enter && events.is_empty() { render(mut app, mut terminal)? }
         }
         let (cols, rows) = terminal.size()
         if cols != app.cols || rows != app.rows {
             if busy { let _ = tick(mut app) }
-            render(mut app, terminal)?
+            render(mut app, mut terminal)?
             // Input collected before a resize referred to the previous page.
             events = after_resize(app, move events) ?? return .None
         } else if busy && (!events.is_empty() || !app.progress_visible) {
@@ -69,8 +69,14 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
         if busy { return .None }
     }
     check_config(app)?
+    let history = app.chat.transcript.scrolled()
     for i in 0..keys.len() {
         let key = bound_key(app, keys[i])
+        if app.chat.screen is .Chat && history != app.chat.transcript.scrolled() &&
+            key is .WheelUp | .WheelDown | .PageUp | .PageDown {
+            render(mut app, mut terminal)?
+            history = app.chat.transcript.scrolled()
+        }
         if key is .Shortcut("") { continue }
         // Stop the worker first so that it can snapshot completed operations.
         if app.chat.flight.is_some() && stops_work(app, key) { return .Some(move key) }
@@ -82,7 +88,7 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
             app.chat.notice = ""
             if !external_editor(mut app, mut terminal)? { continue }
             check_config(app)?
-            render(mut app, terminal)?
+            render(mut app, mut terminal)?
             return .None
         }
         let was_confirming = confirming(app.chat.screen) || llama_confirming(app)
@@ -93,7 +99,7 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
         chat_key(mut app, pins, key)
         if app.dictate {
             check_voice_start(mut app, mut terminal, keys[i + 1..])?
-            if !app.dictate && app.lifecycle is .Running { render(mut app, terminal)? }
+            if !app.dictate && app.lifecycle is .Running { render(mut app, mut terminal)? }
             return .None
         }
         if app.pending_stop.take() is .Some(id) { let _ = cancel_agent(mut app, id, lanes)? }
@@ -101,17 +107,17 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
         // Render any new trust choices before accepting another key.
         if app.lifecycle is .Reload { .. } {
             validate_reload(mut app, true)
-            if busy && app.lifecycle is .Running { render(mut app, terminal)? }
+            if busy && app.lifecycle is .Running { render(mut app, mut terminal)? }
             return .None
         }
         if mcp_transition || (previous != app.chat.screen && (trust_screen(previous) || trust_screen(app.chat.screen))) {
-            if busy && app.lifecycle is .Running { render(mut app, terminal)? }
+            if busy && app.lifecycle is .Running { render(mut app, mut terminal)? }
             return .None
         }
         save_session(mut app)
         // Consent must come in a separate read after the command was displayed.
         if was_confirming != (confirming(app.chat.screen) || llama_confirming(app)) {
-            render(mut app, terminal)?
+            render(mut app, mut terminal)?
             return .None
         }
         let auth_boundary = auth_command || (app.chat.screen != previous && (account_screen(previous) || account_screen(app.chat.screen)))
@@ -120,7 +126,7 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
         if auth_boundary || app.settings.provider != provider || app.binding != binding { break }
         if app.chat.screen != previous && (previous is .Tree | .Fork | .Resumes | .Models || app.chat.screen is .Tree | .Fork | .Resumes | .Models) { break }
     }
-    if busy { render(mut app, terminal)? }
+    if busy { render(mut app, mut terminal)? }
     .None
 }
 
@@ -291,7 +297,7 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
             report_status(mut app)
             let busy = polling(app)
             if !busy && (app.chat.notice == BUSY_EXIT || app.chat.notice == BUSY_COMMAND) { app.chat.notice = "" }
-            if redraw { render(mut app, terminal)? }
+            if redraw { render(mut app, mut terminal)? }
             let timed = busy || app.mcp.versions.len() < links.len() || app.chat.screen is .Mcp
             redraw = !timed
             if input(mut app, mut pins, mut terminal, mut scan, timed, slots)? is .Some(key) {
@@ -349,7 +355,7 @@ priv fn event_loop(mut app: App, prompt: str) needs {
         interactive = true
         if trust_screen(app.chat.screen) {
             report_status(mut app)
-            render(mut app, terminal)?
+            render(mut app, mut terminal)?
             let inactive = Vec.new_linear<Lane>()
             defer release_lanes(move inactive)
             let _ = input(mut app, mut pins, mut terminal, mut scan, false, inactive.view_linear())?
