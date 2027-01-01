@@ -103,7 +103,7 @@ class CompilerTests(unittest.TestCase):
 
     def test_probe(self):
         self.assertTrue(compiler.probe())
-        with patch.object(compiler, "_run", return_value=(0, b"blood 0.0.26 (old)", b"")):
+        with patch.object(compiler, "_run", return_value=(0, b"blood 0.0.28 (old)", b"")):
             self.assertFalse(compiler.probe())
         with patch.object(compiler, "_sandbox", side_effect=OSError("/private")):
             self.assertFalse(compiler.probe())

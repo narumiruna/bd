@@ -311,7 +311,7 @@ The original `--probe` checks availability for the four project helpers. The add
 
 ### Guest ABI v1
 
-The [compiler adapter](../pkg/codemode/runtime/compiler.py) inserts the body and the mode-specific binding into the template. It builds `guest.main` for `wasm32-wasip1` with Blood 0.0.28 in a temporary Bubblewrap sandbox. The compiler gets read-only tools and inputs, a private workspace and no access to your project, home directory or network. A compilation error dispatches no tools. When available, line and column numbers refer to the supplied body.
+The [compiler adapter](../pkg/codemode/runtime/compiler.py) inserts the body and the mode-specific binding into the template. It builds `guest.main` for `wasm32-wasip1` with Blood 0.0.30 in a temporary Bubblewrap sandbox. The compiler gets read-only tools and inputs, a private workspace and no access to your project, home directory or network. A compilation error dispatches no tools. When available, line and column numbers refer to the supplied body.
 
 The [Python runner](../pkg/codemode/runtime/runner.py) uses Wasmtime 51.0.0. The module must export `memory` and `_start() -> ()`. The following are the only available imports. Pointers are offsets in the guest's linear memory. All lengths and capacities are in bytes.
 

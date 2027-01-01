@@ -78,7 +78,13 @@ See the [development guide](docs/development.md) for workspace checks, integrati
 
 ### Build from source
 
-On Linux or an Apple silicon Mac, install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 16 or later, `wasm-ld` and stable Rust with Cargo. On macOS, use `brew install llvm lld` for the WebAssembly build. From the repository root, run:
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), `wasm-ld` and stable Rust with Cargo. The minimum Clang version depends on the build target:
+
+- Linux x86-64: Clang 16.
+- Linux arm64: Clang 18.
+- Apple silicon Mac: Apple Clang 17 or Clang 18. Use `brew install llvm lld` for the WebAssembly build.
+
+From the repository root, run:
 
 ```sh
 blood pkg fetch

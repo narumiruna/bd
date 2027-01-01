@@ -127,7 +127,7 @@ def _run(command, deadline, source, *, probe=False):
 def _prepare(deadline, source=_BASIC_PROBE):
     command = _sandbox(deadline)
     status, version, _ = _run(command, deadline, source, probe=True)
-    if status or not version.startswith(b"blood 0.0.28 "):
+    if status or not version.startswith(b"blood 0.0.30 "):
         raise ValueError
     return command
 
