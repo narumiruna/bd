@@ -5257,6 +5257,10 @@ return [r.content[0].text.length,r.structuredContent.text.length]'''))
 
 
 def mcp_schedule_round(t):
+    def slow_list_requests():
+        rows = mcp_events(t) if (t.root / "mcp.jsonl").exists() else []
+        return [r for r in rows if r["server"] == "firecrawl-delayed" and r["event"] == "tools/list"]
+
     servers = {name: mcp_fixture(name) for name in ("docs", "archive")}
     servers["slow"] = mcp_fixture("firecrawl-delayed")
     write_mcp_settings(t, servers)
@@ -5267,7 +5271,7 @@ await tools.bash({command:"printf x >> waiting"})
 await api("slow")
 return await tools.slow.firecrawl_scrape({url:"late"})''')))
     t.chat_frame("✓ Tool · Bash", "Running CodeMode", "Esc stop")
-    assert any(r["server"] == "firecrawl-delayed" and r["event"] == "tools/list" for r in mcp_events(t))
+    script_barrier(t, slow_list_requests, 1)
     t.send(ESC)
     t.chat_frame("! Interrupted Tool · CodeMode", "Stopped. Already completed actions are not undone.", "Ask bd to work")
     assert not mcp_calls(t) and not (t.root / "request").exists()
