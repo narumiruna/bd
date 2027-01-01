@@ -1,0 +1,85 @@
+namespace coding_agent
+
+priv fn write_preview(mut a: Activity, content: str) {
+    let end: u64 = 0
+    let lines: u64 = 0
+    while end < content.len() && lines < 12 && end < OUTPUT_LIMIT {
+        let next = std.text.cluster_in(content, end, content.len()).end
+        if next > OUTPUT_LIMIT { break }
+        if content.byte(end) == 10 || content.byte(end) == 13 { lines += 1 }
+        end = next
+    }
+    let clipped = end < content.len()
+    if clipped && lines == 12 {
+        if end > 0 && content.byte(end - 1) == 10 { end -= 1 }
+        if end > 0 && content.byte(end - 1) == 13 { end -= 1 }
+    }
+    if end > 0 { a.fragments.push(.Code(content[..end].clone())) }
+    if clipped { a.fragments.push(.Heading("… (preview truncated)")) }
+}
+
+priv fn excerpt_parts(mut parts: Vec<tui.ToolPart>, output: str, start: u64, truncated: bool, code: bool) {
+    let body: view str = output[start..]
+    if truncated && (try body.find(OMITTED)) is .Ok(at) {
+        let head = body[..at].clone()
+        parts.push(if code { .Code(move head) } else { .Text(move head) })
+        parts.push(.Heading(OMITTED.trim()))
+        let tail = body[at + OMITTED.len()..].clone()
+        parts.push(if code { .Code(move tail) } else { .Text(move tail) })
+    } else if !body.is_empty() { parts.push(if code { .Code(body.to_owned()) } else { .Text(body.to_owned()) }) }
+}
+
+priv fn read_parts(output: str, ranged: bool, truncated: bool) -> Vec<tui.ToolPart> {
+    let parts: Vec<tui.ToolPart> = []
+    let at: u64 = 0
+    if truncated && output.starts_with("Warning: output truncated. Continue with offset=") {
+        at = (output.find("\n") ?? return []) + 1
+    }
+    let text = output[at..]
+    if (ranged || at > 0) && text.starts_with("Lines ") ||
+        (ranged || truncated) && text.starts_with("Warning: line ") || text.starts_with("${FILE_LABEL}Error:") {
+        at += (text.find("\n") ?? return []) + 1
+    } else if ranged && text.starts_with("No lines at offset ") { return [.Heading(output.clone())] }
+    if at > 0 { parts.push(.Heading(output[..at - 1].clone())) }
+    excerpt_parts(mut parts, output, at, truncated, true)
+    move parts
+}
+
+priv fn bash_parts(output: str, status: ToolStatus, truncated: bool) -> Vec<tui.ToolPart> {
+    let end = output.find("\n") ?? output.len()
+    let first = output[..end]
+    let parts: Vec<tui.ToolPart> = []
+    if status == .Ok && first == "Exit status: 0" { parts.push(.Heading(first.clone())) }
+    else if status != .Ok { parts.push(.Error(first.clone())) }
+    else { return [] }
+    if end < output.len() { excerpt_parts(mut parts, output, end + 1, truncated, false) }
+    move parts
+}
+
+priv fn image_part(pic: ai.Image, move label: str, images: bool) -> tui.ToolPart {
+    if label.is_empty() { label = "[Image (${pic.format.mime()}, ${script_image_size(pic.data.len())})]" }
+    if images && pic.format == .Png && pic.data.len() <= SCRIPT_IMAGE_BASE64 / 4 * 3 &&
+        script_image_fits(pic.data, image.Caps { max_pixels: 16_000_000 }) &&
+        (try validate_image_file(pic.data, .Png)) is .Ok((width, height)) {
+        return .Image { label, png: pic.data.clone(), width, height }
+    }
+    .Image { label, png: [], width: 0, height: 0 }
+}
+
+priv fn tool_parts(a: Activity, output: str, status: ToolStatus, truncated: bool, blocks: Vec<ai.ToolBlock>,
+    picture: Option<view ai.Image>, images: bool) -> Vec<tui.ToolPart> {
+    if picture is .Some(pic) {
+        if a.ranged.is_none() || status != .Ok { return [] }
+        return [image_part(pic, output.clone(), images)]
+    }
+    if a.script { return script_parts(output, status, truncated, blocks, images) }
+    if !blocks.is_empty() || output.is_empty() { return [] }
+    if a.tool == "Bash" && !a.summary.is_empty() { return bash_parts(output, status, truncated) }
+    if a.file.is_empty() { return [] }
+    if status != .Ok { return [.Error(output.clone())] }
+    if a.ranged is .Some(ranged) && output.len() <= OUTPUT_LIMIT { return read_parts(output, ranged, truncated) }
+    if truncated || a.fragments.is_empty() { return [] }
+    let parts: Vec<tui.ToolPart> = [.Text(output.clone())]
+    parts.append_cloned(a.fragments)
+    move parts
+}

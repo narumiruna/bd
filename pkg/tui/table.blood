@@ -1,0 +1,372 @@
+namespace tui
+
+@derive(Copy)
+priv enum Alignment { Left, Center, Right }
+
+@derive(Copy)
+priv struct TableColumn { align: Alignment, minimum: u64 = 1, natural: u64 = 1 }
+
+priv struct TableCell {
+    start: u64
+    end: u64
+    text: str
+    spans: Vec<Span> = []
+    math: Vec<InlineMath> = []
+    ranges: Vec<SourceRange> = []
+    escapes: Vec<u64> = []
+}
+
+priv struct TableLine { start: u64, end: u64, cells: Vec<TableCell> }
+priv struct Table { start: u64, end: u64, columns: Vec<TableColumn>, lines: Vec<TableLine> = [] }
+
+priv fn table_cell(text: str, start: u64, end: u64, move escapes: Vec<u64>) -> TableCell {
+    let trimmed = std.text.trim_view(text)
+    let leading = text.len() - std.text.trim_start_view(text).len()
+    let trailing = text.len() - leading - trimmed.len()
+    for pos in mut escapes { pos -= leading }
+    TableCell { start: start + leading, end: end - trailing, text: trimmed.to_owned(), escapes: move escapes }
+}
+
+priv fn table_cells(line: str, prices: bool = false) -> Vec<TableCell> {
+    let row = std.text.trim_view(line)
+    let offset = line.len() - std.text.trim_start_view(line).len()
+    let cells: Vec<TableCell> = []
+    let at: u64 = if row.starts_with("|") { 1 } else { 0 }
+    let first = at
+    let start = at
+    let cell = ""
+    let escapes: Vec<u64> = []
+    let code: u64 = 0
+    while at < row.len() {
+        let c = row.byte(at)
+        if code == 0 && (c == 36 || c == 92) && inline_formula(row, at) is .Some(f) {
+            if prices && c == 36 && std.text.is_ascii_digit(row.byte(at + 1)) && row[f.body..f.close].contains("|") {
+                at += 1
+            } else { at = f.end }
+            continue
+        }
+        if c == 92 && at + 1 < row.len() {
+            if row.byte(at + 1) == 124 {
+                cell.push(row[start..at])
+                escapes.push(cell.len())
+                start = at + 1
+            }
+            at += 2
+            continue
+        }
+        if c == 96 {
+            let mark = at
+            while at < row.len() && row.byte(at) == 96 { at += 1 }
+            if code == 0 { code = at - mark } else if code == at - mark { code = 0 }
+            continue
+        }
+        if c == 124 && code == 0 {
+            cell.push(row[start..at])
+            cells.push(table_cell(cell, offset + first, offset + at, move escapes))
+            cell = ""
+            escapes = []
+            first = at + 1
+            start = first
+        }
+        at += 1
+    }
+    if first < row.len() {
+        cell.push(row[start..])
+        cells.push(table_cell(cell, offset + first, offset + row.len(), move escapes))
+    }
+    cells
+}
+
+priv fn TableColumn.measure(mut col: TableColumn, text: str) {
+    let width: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let glyph = std.text.cluster_in(text, at, text.len())
+        col.minimum = std.num.max(col.minimum, glyph.width)
+        width += glyph.width
+        at = glyph.end
+    }
+    col.natural = std.num.max(col.natural, width)
+}
+
+priv fn parse_table(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u64 {
+    if start + 1 >= lines.len() || !lines[start].contains("|") || !lines[start + 1].contains("-") { return start }
+    let columns: Vec<TableColumn> = []
+    for item in table_cells(lines[start + 1]) {
+        let rule: view str = item.text
+        let left = rule.starts_with(":")
+        let right = rule.ends_with(":")
+        let a: u64 = if left { 1 } else { 0 }
+        let b = rule.len() - (if right { 1 } else { 0 })
+        if b <= a { return start }
+        for i in a..b { if rule.byte(i) != 45 { return start } }
+        let align: Alignment = if left && right { .Center } else if right { .Right } else { .Left }
+        columns.push(TableColumn { align })
+    }
+    let count = columns.len()
+    if count == 0 || (count == 1 && !lines[start + 1].contains("|")) { return start }
+    let table = Table { start: doc.text.len(), end: doc.text.len(), columns: move columns }
+    let next = start
+    let offset: u64 = 0
+    while next < lines.len() && lines[next].contains("|") && fence_run(std.text.trim_start_view(lines[next])) == 0 {
+        let cells = table_cells(lines[next])
+        if cells.len() != count && lines[next].contains("$") { cells = table_cells(lines[next], true) }
+        if cells.len() != count { break }
+        for i in 0..count {
+            let cell = Markdown { options: doc.options }
+            inline_text(mut cell, cells[i].text)
+            if next == start && cell.spans.is_empty() && !cell.text.is_empty() {
+                cell.spans.push(Span { start: 0, end: cell.text.len(), style: .Bold })
+            }
+            table.columns[i].measure(cell.text)
+            cells[i].start += offset
+            cells[i].end += offset
+            if cell.text != cells[i].text { cells[i].ranges = move cell.ranges }
+            cells[i].text = move cell.text
+            cells[i].spans = move cell.spans
+            cells[i].math = move cell.math
+        }
+        let end = offset + lines[next].len()
+        table.lines.push(TableLine { start: offset, end, cells: move cells })
+        offset = end + 2
+        if next == start { offset += lines[next + 1].len() + 2; next += 1 }
+        next += 1
+    }
+    if table.lines.is_empty() { return start }
+    if !doc.structured && table.flatten(mut doc) { return next }
+    doc.text.push(join_rows(lines, start, next))
+    if doc.structured { table.end = doc.text.len(); doc.tables.push(move table) }
+    next
+}
+
+@derive(Copy, Eq)
+priv enum TablePart { Top, Content, Separator, Bottom }
+
+@derive(Copy, Eq)
+priv struct TablePoint { row: u64 = 0, cell: u64 = 0, grapheme: u64 = 0, part: TablePart = .Content, source: u64 = 0 }
+
+@derive(Copy)
+priv struct TableFit { grow: u64, extra: u64 = 0 }
+
+@derive(Copy)
+priv struct TablePiece { col: u64, start: u64, end: u64, width: u64, grapheme: u64 }
+
+priv struct TableRow { base: u64, point: TablePoint, fit: TableFit, pieces: Vec<TablePiece> = [] }
+
+priv fn TableColumn.width(col: TableColumn, fit: TableFit, index: u64) -> u64 {
+    std.num.min(col.natural, col.minimum + fit.grow + (if index < fit.extra { 1 } else { 0 }))
+}
+
+priv fn Table.fit(table: Table, cols: u64) -> Option<TableFit> {
+    let minimum = 1 + 3 * table.columns.len()
+    let natural = minimum
+    let high: u64 = 0
+    for col in table.columns {
+        minimum += col.minimum
+        natural += col.natural
+        high = std.num.max(high, col.natural - col.minimum)
+    }
+    if minimum > cols { return .None }
+    if natural <= cols { return .Some(TableFit { grow: high }) }
+    let spare = cols - minimum
+    let grow: u64 = 0
+    while grow < high {
+        let mid = (grow + high + 1) / 2
+        let used: u64 = 0
+        for col in table.columns { used += std.num.min(mid, col.natural - col.minimum) }
+        if used <= spare { grow = mid } else { high = mid - 1 }
+    }
+    for col in table.columns { spare -= std.num.min(grow, col.natural - col.minimum) }
+    let extra: u64 = 0
+    while spare > 0 && extra < table.columns.len() {
+        let col = table.columns[extra]
+        if col.natural > col.minimum + grow { spare -= 1 }
+        extra += 1
+    }
+    .Some(TableFit { grow, extra })
+}
+
+priv fn TableCell.wrap(cell: TableCell, mut rows: Vec<TableRow>, base: u64, fit: TableFit, row: u64, col: u64, width: u64) {
+    let unbroken: Map<u64, u64> = Map.new()
+    for math in cell.math { unbroken.insert(math.start, math.bytes) }
+    let line: u64 = 0
+    let at: u64 = 0
+    let grapheme: u64 = 0
+    while at < cell.text.len() {
+        let start = at
+        let first = grapheme
+        let left = width
+        while at < cell.text.len() {
+            if at != start && wrap_inline(cell.text, unbroken, at, left, width, 0) { break }
+            let glyph = std.text.cluster_in(cell.text, at, cell.text.len())
+            if glyph.width > left { break }
+            left -= glyph.width
+            at = glyph.end
+            grapheme += 1
+        }
+        if line == rows.len() {
+            let raw = source_at(cell.ranges, start)
+            let skipped = if cell.escapes.is_empty() || raw < cell.escapes[0] { 0 } else { row_at(cell.escapes, raw) + 1 }
+            let source = std.num.min(cell.start + raw + skipped, cell.end)
+            let point = TablePoint { row, cell: col, grapheme: first, source }
+            rows.push(TableRow { base, point, fit })
+        }
+        rows[line].pieces.push(TablePiece { col, start, end: at, width: width - left, grapheme: first })
+        line += 1
+    }
+}
+
+priv fn index_table(table: Table, base: u64, cols: u64, mut starts: Vec<u64>, mut rows: Map<u64, TableRow>) -> bool {
+    let fit = table.fit(cols) ?? return false
+    rows.insert(starts.len(), TableRow { base, fit, point: TablePoint { part: .Top } })
+    starts.push(base)
+    let last = table.lines.len() - 1
+    for i in 0..table.lines.len() {
+        let line: view TableLine = table.lines[i]
+        let wrapped: Vec<TableRow> = []
+        for j in 0..line.cells.len() {
+            line.cells[j].wrap(mut wrapped, base, fit, i, j, table.columns[j].width(fit, j))
+        }
+        if wrapped.is_empty() { wrapped.push(TableRow { base, fit, point: TablePoint { row: i } }) }
+        let offset = if i == 0 { 1 } else { line.start }
+        let stop = if i == last && i > 0 { line.end - 1 } else { line.end + 1 }
+        let remaining = wrapped.len()
+        for row in move wrapped {
+            if row.point.grapheme == 0 { row.point.source = line.start }
+            let limit = stop - std.num.min(stop - offset, remaining)
+            let pos = std.num.clamp(row.point.source, offset, limit)
+            rows.insert(starts.len(), move row)
+            starts.push(base + pos)
+            offset = std.num.min(pos + 1, stop - 1)
+            remaining -= 1
+        }
+        if i == 0 && last > 0 {
+            rows.insert(starts.len(), TableRow { base, fit, point: TablePoint { part: .Separator, source: line.end + 2 } })
+            starts.push(base + line.end + 2)
+        }
+    }
+    rows.insert(starts.len(), TableRow { base, fit, point: TablePoint { part: .Bottom, row: last, source: table.end - table.start - 1 } })
+    starts.push(base + (table.end - table.start) - 1)
+    true
+}
+
+priv fn source_cell(t: Transcript, pos: u64) -> Option<(u64, TablePoint)> {
+    if t.table_rows.is_empty() { return .None }
+    let grid = t.table_rows.get_view(row_at(t.starts, pos)) ?? return .None
+    let table = t.tables.get_view(grid.base) ?? return .None
+    let line: view TableLine = table.lines[grid.point.row]
+    if pos < grid.base + line.start || pos >= grid.base + line.end { return .None }
+    let source = pos - grid.base
+    for col in 0..line.cells.len() {
+        let cell: view TableCell = line.cells[col]
+        if source >= cell.end && col + 1 < line.cells.len() { continue }
+        let raw = source.saturating_sub(cell.start)
+        for escape in cell.escapes {
+            if escape >= raw { break }
+            raw -= 1
+        }
+        let offset = display_at(cell.ranges, raw)
+        let grapheme: u64 = 0
+        let at: u64 = 0
+        while at < offset && at < cell.text.len() {
+            at = std.text.cluster_in(cell.text, at, cell.text.len()).end
+            if at <= offset { grapheme += 1 }
+        }
+        return .Some((grid.base, TablePoint { row: grid.point.row, cell: col, grapheme, source }))
+    }
+    .None
+}
+
+priv fn table_position(rows: Map<u64, TableRow>, starts: [u64], base: u64, point: TablePoint) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in row_at(starts, base)..starts.len() {
+        let line = rows.get_view(i) ?? break
+        if line.base != base || line.point.row > point.row { break }
+        if line.point.row < point.row { best = .Some(i); continue }
+        if line.point.part == point.part && !(point.part is .Content) { return .Some(i) }
+        if !(line.point.part is .Content) { continue }
+        if best.is_none() || line.point.grapheme == 0 { best = .Some(i) }
+        if !(point.part is .Content) { continue }
+        for piece in line.pieces {
+            if piece.col != point.cell { continue }
+            if piece.grapheme == point.grapheme { return .Some(i) }
+            if piece.grapheme < point.grapheme { best = .Some(i) }
+        }
+    }
+    best
+}
+
+priv fn Table.rule(table: Table, part: TablePart, fit: TableFit) -> str {
+    let (left, joint, right) = match part {
+        .Top => ("╭", "┬", "╮")
+        .Bottom => ("╰", "┴", "╯")
+        _ => ("├", "┼", "┤")
+    }
+    let rule = left.clone()
+    for i in 0..table.columns.len() {
+        if i > 0 { rule.push(joint) }
+        rule.push(std.text.repeat("─", table.columns[i].width(fit, i) + 2))
+    }
+    rule.push(right)
+    rule
+}
+
+priv fn TableColumn.padding(col: TableColumn, pad: u64) -> (u64, u64) {
+    let before = match col.align { .Left => 0, .Center => pad / 2, .Right => pad }
+    (before + 1, pad - before + 1)
+}
+
+priv fn draw_table(t: Transcript, mut out: str, row: TableRow) {
+    let table = t.tables.get_view(row.base) ?? return
+    if !(row.point.part is .Content) {
+        out.push("$MUTED${table.rule(row.point.part, row.fit)}$RESET")
+        return
+    }
+    out.push("$MUTED│$RESET")
+    let next: u64 = 0
+    for i in 0..table.columns.len() {
+        let column = table.columns[i]
+        let width = column.width(row.fit, i)
+        if next < row.pieces.len() && row.pieces[next].col == i {
+            let piece = row.pieces[next]
+            let cell: view TableCell = table.lines[row.point.row].cells[i]
+            let (before, after) = column.padding(width - piece.width)
+            out.push(std.text.repeat(" ", before))
+            let index = first_span(cell.spans, piece.start)
+            draw_text(t, mut out, cell.text, cell.spans, piece.start, piece.end, mut index)
+            out.push(std.text.repeat(" ", after))
+            next += 1
+        } else { out.push(std.text.repeat(" ", width + 2)) }
+        out.push("$MUTED│$RESET")
+    }
+}
+
+priv const FLAT_TABLE_CELLS: u64 = 65536
+
+priv fn Table.flatten(table: Table, mut doc: Markdown) -> bool {
+    let width = 1 + 3 * table.columns.len()
+    for col in table.columns { width += col.natural }
+    if width > FLAT_TABLE_CELLS / (table.lines.len() + 3) { return false }
+    let fit = TableFit { grow: width }
+    styled(mut doc, table.rule(.Top, fit), .Muted)
+    for i in 0..table.lines.len() {
+        doc.text.push("\r\n")
+        if i == 1 { styled(mut doc, table.rule(.Separator, fit), .Muted); doc.text.push("\r\n") }
+        styled(mut doc, "│", .Muted)
+        for j in 0..table.columns.len() {
+            let col = table.columns[j]
+            let cell: view TableCell = table.lines[i].cells[j]
+            let (before, after) = col.padding(col.natural - std.text.str_width(cell.text))
+            doc.text.push(std.text.repeat(" ", before))
+            let base = doc.text.len()
+            doc.text.push(cell.text)
+            for item in cell.math { doc.math.push(InlineMath { start: base + item.start, bytes: item.bytes }) }
+            for span in cell.spans { doc.spans.push(shifted_span(span, base)) }
+            doc.text.push(std.text.repeat(" ", after))
+            styled(mut doc, "│", .Muted)
+        }
+    }
+    doc.text.push("\r\n")
+    styled(mut doc, table.rule(.Bottom, fit), .Muted)
+    true
+}

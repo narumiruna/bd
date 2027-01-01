@@ -1,0 +1,120 @@
+namespace tui
+
+test "assistant styles map display bytes to sanitized source bytes in preview and reply" {
+    let raw = "\x1b\t\u{9b}\n# 漢字\n- **bold** *斜* `👩‍💻` [docs](https://a)\n> $$x^2$$ **end**"
+    let source = plain(raw)
+    let reply = markdown(raw)
+    let doc = markdown(raw, MarkdownOptions {}, .Preview)
+    assert doc.text == "␛    �\r\n漢字\r\n• bold 斜 👩‍💻 docs (https://a)\r\n│ x² end"
+    assert doc.text == reply.text && doc.spans == reply.spans && doc.ranges == reply.ranges
+    assert doc.blocks.len() == 4 && doc.spans.len() == 7
+    assert doc.spans[0].style is .Heading && doc.spans[1].style is .Bold && doc.spans[2].style is .Italic
+    assert doc.spans[3].style is .Inline && doc.spans[4].style is .Link && doc.spans[5].style is .Muted
+    for span in doc.spans {
+        if span.style is .Muted { continue }
+        let word = doc.text[span.start..span.end]
+        let offset = source.find(word)?
+        assert source_at(doc.ranges, span.start) == offset
+        assert display_at(doc.ranges, offset) == span.start
+    }
+    let list = doc.blocks[2]
+    assert source[list.source..list.source_end] == "- **bold** *斜* `👩‍💻` [docs](https://a)"
+    assert doc.text[list.display..list.display_end] == "• bold 斜 👩‍💻 docs (https://a)"
+    assert source_at(doc.ranges, doc.text.find("https://a")?) == source.find("https://a")?
+    assert display_at(doc.ranges, source.find("**bold")?) == doc.text.find("bold")?
+    assert source_at(doc.ranges, doc.text.find("²")?) == source.find(r"$x^2$")?
+    assert source_at(doc.ranges, doc.text.len()) == source.len()
+    assert display_at(doc.ranges, source.len()) == doc.text.len()
+    assert source_at([], 42) == 42 && display_at([], 42) == 42
+}
+
+test "assistant preview shares block grammar but prompts stay literal" {
+    let raw = "# title\n- **item**\n2. link [a](https://b)\n> `literal`\n---\na | b\n---|---\n1 | 2\n\\$$5\x1b"
+    let preview = markdown(raw, MarkdownOptions {}, .Preview)
+    let reply = markdown(raw)
+    assert preview.text == reply.text && preview.spans == reply.spans
+    assert preview.text.starts_with("title\r\n• item\r\n2. link a (https://b)\r\n│ literal\r\n─")
+    assert preview.text.contains("│ 1 │ 2 │") && preview.text.ends_with("$$5␛")
+    assert preview.lists.len() == 2 && preview.prose == reply.prose
+    let prompt = markdown(raw, MarkdownOptions {}, .Prompt, true)
+    assert prompt.text == plain(raw) && prompt.tables.is_empty() && prompt.lists.is_empty() && prompt.spans.is_empty()
+}
+
+test "preview freezes closed blocks but not a possible header or open table, formula or diagram" {
+    let prefix = "# title\r\n"
+    let table = "a|b\r\n--|--\r\n1|2\r\n"
+    for tail in ["a|b\r\n", "a|b\r\n--|", "a|b\r\n--|--", table.clone(), "${table}unfinished", "\\[\r\nx^2\r\n", "```mermaid\r\nflowchart LR\r\nA-->B\r\n"] {
+        let doc = markdown("$prefix$tail", MarkdownOptions {}, .Preview, true)
+        assert doc.stable == prefix.len() && doc.frozen == "title\r\n".len() && doc.code.is_none()
+    }
+    let closed = "$prefix$table\r\n"
+    let doc = markdown("${closed}X", MarkdownOptions {}, .Preview, true)
+    assert doc.stable == closed.len() && doc.frozen == doc.text.len() - 1 && doc.tables.len() == 1
+    assert source_at(doc.ranges, doc.tables[0].start) == prefix.len()
+    let next = markdown("${closed}XY"[doc.stable..], MarkdownOptions {}, .Preview, true, doc.code)
+    assert next.text == "XY" && next.blocks.len() == 1 && next.tables.is_empty()
+}
+
+test "a frozen fence carries only complete lines of lexer state and maps back to closed code" {
+    let first = "**start**\r\n  ````Rust example\r\n/* open\r\n"
+    let partial = markdown("${first}close */", MarkdownOptions {}, .Preview, true)
+    assert partial.stable == first.len() && partial.frozen == first.len() - 4 && partial.code.is_some()
+    let body = "still inside\r\nend */\r\n"
+    let resumed = markdown(body, MarkdownOptions {}, .Preview, true, partial.code)
+    assert resumed.code.is_some() && resumed.stable == body.len() && resumed.rewind == 0
+    assert resumed.spans[0].style is .Fence(tone) && code_color(tone) == MUTED
+    let end = "````\r\n- **outside**"
+    let close = markdown(end, MarkdownOptions {}, .Preview, true, resumed.code)
+    assert close.rewind == first.len() - "**start**\r\n".len() + body.len()
+    let source = "$first$body$end"
+    let reply = markdown(source)
+    let preview = markdown(source, MarkdownOptions {}, .Preview, true)
+    assert preview.code.is_none() && preview.text.ends_with("• outside")
+    assert preview.text == reply.text && preview.spans == reply.spans && preview.ranges == reply.ranges
+    for word in ["Rust", "open", "still", "inside", "end */", "outside"] {
+        let at = reply.text.find(word)?
+        assert source_at(reply.ranges, at) == source.find(word)?
+        assert display_at(reply.ranges, source.find(word)?) == at
+    }
+}
+
+priv fn assert_preview_splits(raw: str, options: MarkdownOptions) {
+    let source = plain(raw)
+    let expected = markdown(raw, options, .Preview, true)
+    for cut in 0..=raw.len() {
+        if !raw.is_char_boundary(cut) { continue }
+        let front = markdown(raw[0..cut], options, .Preview, true)
+        let tail = markdown(source[front.stable..], options, .Preview, true, front.code)
+        let stable = front.stable - tail.rewind
+        let frozen = front.frozen - tail.rewind
+        if tail.rewind != 0 { tail = markdown(source[stable..], options, .Preview, true) }
+        assert stable == 0 || source[0..stable].ends_with("\r\n")
+        assert frozen == 0 || front.text[0..frozen].ends_with("\r\n")
+        assert "${front.text[0..frozen]}${tail.text}" == expected.text
+        let spans: Vec<Span> = []
+        for s in front.spans { if s.start < frozen { spans.push(s) } }
+        for s in tail.spans {
+            let span = s
+            span.start += frozen
+            span.end += frozen
+            spans.push(span)
+        }
+        assert spans == expected.spans
+        let ranges: Vec<SourceRange> = []
+        for r in front.ranges { if r.source < stable { ranges.push(r) } }
+        for r in tail.ranges { ranges.push(shifted_range(r, stable, frozen)) }
+        assert ranges == expected.ranges
+        let tables = tail.tables.len()
+        for table in front.tables { if table.start < frozen { tables += 1 } }
+        assert tables == expected.tables.len()
+    }
+}
+
+test "every UTF-8 boundary resumes preview like one-shot parsing" {
+    assert_preview_splits("# title\r\n*em* **strong** `👩‍💻` e\u{301}\nA | B\n:--|--:\r\nx\\|y | `z|q`\nsecond | $$x^2$$\n\n> done", MarkdownOptions {})
+    assert_preview_splits("~~~python\n\"\"\"text\nif True:\n\n~~~\n**ok**\n```diff\n+ new\n```\nend", MarkdownOptions {})
+    assert_preview_splits("**before**\n```rust\n/* open\n```not a closer\nend */\n```\n- after", MarkdownOptions {})
+    assert_preview_splits("start\n\\[\n\\frac{1}{2}\n\\]\n\n$$$$\nx^2\n$$$$\nend", MarkdownOptions {})
+    assert_preview_splits("\\[\nx\n\n**after**\n```mermaid\nflowchart LR\nA-->B\n```\n- done", MarkdownOptions {})
+    assert_preview_splits("```mermaid\nflowchart LR\nA-->B\n```\n\\[\nx\n\\]\n", MarkdownOptions { latex: false, mermaid: .Final })
+}

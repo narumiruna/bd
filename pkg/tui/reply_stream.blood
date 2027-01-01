@@ -1,0 +1,209 @@
+namespace tui
+
+priv struct ReplyStream {
+    source: str = ""
+    ranges: Vec<SourceRange> = []
+    spans: Vec<Span> = []
+    body: u64 = 0
+    stable: u64 = 0
+    frozen: u64 = 0
+    code: Option<OpenCode> = .None
+    literal: bool = false
+    cr: bool = false
+}
+
+@derive(Copy)
+priv enum ReadingPart { Gap, Heading(u64), Body { source: u64, inset: u64 } }
+
+priv struct Reading { part: ReadingPart, cell: Option<TablePoint> = .None }
+
+priv fn pin(mut t: Transcript, row: u64) {
+    t.top = .Some(row)
+    if t.table_rows.get_view(row) is .Some(grid) {
+        t.anchor = .Some(grid.base)
+        t.cell = .Some(grid.point)
+    } else {
+        t.anchor = .Some(t.starts[row])
+        t.cell = .None
+    }
+}
+
+priv fn locate(mut t: Transcript) {
+    let pos = t.anchor ?? return
+    if t.cell.is_none() && source_cell(t, pos) is .Some((base, point)) {
+        pos = base
+        t.anchor = .Some(base)
+        t.cell = .Some(point)
+    }
+    if t.cell is .Some(point) && table_position(t.table_rows, t.starts, pos, point) is .Some(row) {
+        t.top = .Some(row)
+    } else if t.cell is .Some(point) && t.tables.get_view(pos) is .Some(table) {
+        let offset = std.num.min(point.source, table.end - table.start - 1)
+        t.top = .Some(row_at(t.starts, pos + offset))
+    } else if t.cell is .Some(point) && t.stream.literal && pos >= t.text.len() + t.stream.body {
+        t.top = .Some(row_at(t.starts, pos + point.source))
+    } else { t.top = .Some(row_at(t.starts, pos)) }
+}
+
+priv fn preview_position(t: Transcript) -> Option<Reading> {
+    let pos = t.anchor ?? return .None
+    let base = t.text.len() + t.stream.body
+    if t.stream.body == 0 || pos < t.text.len() { return .None }
+    if pos < t.latest { return .Some(Reading { part: .Gap }) }
+    if pos < base { return .Some(Reading { part: .Heading(pos - t.latest) }) }
+    let source = source_at(t.stream.ranges, pos - base)
+    let inset = (pos - base).saturating_sub(display_at(t.stream.ranges, source))
+    .Some(Reading { part: .Body { source, inset }, cell: t.cell })
+}
+
+priv fn reading_target(loc: Reading, start: u64, heading: u64, body: u64, ranges: Vec<SourceRange>, skip: u64 = 0) -> u64 {
+    match loc.part {
+        .Gap => start
+        .Heading(offset) => std.num.min(heading + offset, body)
+        .Body { source, inset } => body + display_at(ranges, source.saturating_sub(skip), inset)
+    }
+}
+
+priv fn restore_preview(mut t: Transcript, loc: Reading) {
+    let start = t.text.len()
+    t.anchor = .Some(reading_target(loc, start, t.latest, start + t.stream.body, t.stream.ranges))
+    t.cell = loc.cell
+    locate(mut t)
+}
+
+priv fn attach(mut t: Transcript, move doc: Markdown, base: u64, live: bool) {
+    add_art(mut t, move doc.art, base, live)
+    for table in move doc.tables { t.tables.insert(base + table.start, move table) }
+    for item in doc.math { t.unbroken.insert(base + item.start, item.bytes) }
+    doc.nodes.for_each { pos, node => t.nodes.insert(base + pos, node.clone()) }
+    for pos in doc.prose { let _ = t.prose.insert(base + pos) }
+    doc.lists.for_each { pos, width => t.lists.insert(base + pos, width) }
+    if !live {
+        for span in doc.spans { t.spans.push(shifted_span(span, base)) }
+        return
+    }
+    for span in doc.spans { t.stream.spans.push(shifted_span(span, base - t.text.len())) }
+    for part in doc.ranges { t.stream.ranges.push(shifted_range(part, t.stream.stable, t.stream.frozen)) }
+    t.stream.stable += doc.stable
+    t.stream.frozen += doc.frozen
+    t.stream.code = doc.code
+}
+
+priv fn discard_from<V>(mut map: Map<u64, V>, pos: u64) {
+    while !map.is_empty() {
+        let at = map.keys_view()[map.len() - 1]
+        if at < pos { break }
+        let _ = map.remove(at)
+    }
+}
+
+priv fn drop_rows(mut t: Transcript, pos: u64) {
+    let n = t.starts.len()
+    while !t.starts.is_empty() && t.starts[t.starts.len() - 1] >= pos {
+        t.starts.truncate(t.starts.len() - 1)
+        let _ = t.narrow.remove(t.starts.len())
+        let _ = t.table_rows.remove(t.starts.len())
+    }
+    t.full_width_rows -= std.num.min(t.full_width_rows, n - t.starts.len())
+    discard_from(mut t.indents, pos)
+}
+
+priv fn drop_rendering(mut t: Transcript, pos: u64) {
+    discard_from(mut t.art, pos)
+    discard_from(mut t.tables, pos)
+    discard_from(mut t.unbroken, pos)
+    discard_from(mut t.nodes, pos)
+    discard_from(mut t.lists, pos)
+    while !t.prose.is_empty() {
+        let at = t.prose.items_view()[t.prose.len() - 1]
+        if at < pos { break }
+        let _ = t.prose.remove(at)
+    }
+}
+
+priv fn Transcript.revise(mut t: Transcript, from: u64) {
+    let pos = t.text.len() + from
+    drop_rows(mut t, pos)
+    drop_rendering(mut t, pos)
+    t.live = t.live[..from].clone()
+    while !t.stream.spans.is_empty() && t.stream.spans[t.stream.spans.len() - 1].start >= from {
+        t.stream.spans.truncate(t.stream.spans.len() - 1)
+    }
+    while !t.stream.ranges.is_empty() && t.stream.ranges[t.stream.ranges.len() - 1].source >= t.stream.stable {
+        t.stream.ranges.truncate(t.stream.ranges.len() - 1)
+    }
+}
+
+priv fn extend_reply(mut t: Transcript, tag: str, delta: str, options: MarkdownOptions) -> u64 {
+    if delta.is_empty() { return 0 }
+    let first = t.live.is_empty() || t.activities.contains(t.latest)
+    if first {
+        begin_live(mut t, true)
+        let label = single_line(tag)
+        if !label.is_empty() {
+            let start = t.live.len()
+            t.live.push(label)
+            label_spans(mut t.stream.spans, label, start, t.live.len())
+        }
+        t.live.push("\r\n")
+        t.stream.body = t.live.len()
+    }
+    let skip: u64 = if t.stream.cr && delta.starts_with("\n") { 1 } else { 0 }
+    t.stream.cr = delta.ends_with("\r")
+    let clean = plain(delta[skip..])
+    let base = t.text.len()
+    if t.stream.literal {
+        let from = t.live.len()
+        if t.cols > 0 && !t.live.ends_with("\r\n") { from = (t.starts.pop() ?? t.latest) - base }
+        t.live.push(clean)
+        if t.cols > 0 { wrap_content(mut t, from, true) }
+        return 0
+    }
+    let reading = preview_position(t)
+    let body = t.stream.body
+    let from = body + t.stream.frozen
+    let parsed: u64 = 0
+    if t.stream.source.len() + clean.len() > PREVIEW_LIMIT {
+        t.stream.stable = 0
+        t.stream.frozen = 0
+        t.stream.code = .None
+        t.stream.literal = true
+        from = body
+        t.revise(from)
+        t.live.push(t.stream.source)
+        t.live.push(clean)
+        t.stream.source = ""
+    } else {
+        t.stream.source.push(clean)
+        t.revise(from)
+        parsed = t.stream.source.len() - t.stream.stable
+        let doc = markdown(t.stream.source[t.stream.stable..], options, .Preview, true, t.stream.code)
+        if doc.rewind > 0 {
+            t.stream.stable -= doc.rewind
+            t.stream.frozen -= doc.rewind
+            from -= doc.rewind
+            t.revise(from)
+            parsed += t.stream.source.len() - t.stream.stable
+            doc = markdown(t.stream.source[t.stream.stable..], options, .Preview, true)
+        }
+        t.live.push(doc.text)
+        attach(mut t, move doc, base + from, true)
+    }
+    if t.cols > 0 {
+        if first { wrap_live(mut t) } else { wrap_content(mut t, from, true) }
+        if reading is .Some(loc) { restore_preview(mut t, loc) }
+    }
+    parsed
+}
+
+pub fn Transcript.insert_notice(mut t: Transcript, label: str, text: str, options: MarkdownOptions, tag: str, reply: str) {
+    let reading = preview_position(t)
+    t.dismiss_preview()
+    t.push(label, text)
+    t.append_preview(tag, reply, options)
+    if reading is .Some(loc) { restore_preview(mut t, loc) }
+}
+
+pub fn Transcript.append_preview(mut t: Transcript, tag: str, delta: str, options: MarkdownOptions = MarkdownOptions {}) {
+    let _ = extend_reply(mut t, tag, delta, options)
+}

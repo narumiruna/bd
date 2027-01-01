@@ -1,0 +1,99 @@
+namespace coding_agent
+
+priv fn mcp_display_name(name: str) -> str {
+    if name.len() > MCP_ALIAS_LIMIT { return "" }
+    let alias = name.strip_prefix("mcp__") ?? return ""
+    let names = alias.split_views("__")
+    if names.len() != 2 || names[0].len() > MCP_SOURCE_COMPONENT_LIMIT { return "" }
+    for part in names {
+        if part.is_empty() || part.starts_with("_") || part.ends_with("_") { return "" }
+        for c in part.chars() { if c != '_' && (c > 127 || !std.text.is_ascii_alnum(c.to_u8())) { return "" } }
+    }
+    "${names[0]} · ${names[1]}"
+}
+
+priv fn mcp_string(node: std.json.DocNode, key: str) -> Option<str> {
+    let value = node.get(key) ?? return .None
+    value.as_str()
+}
+
+priv fn mcp_content_text(item: std.json.DocNode) -> Option<str> {
+    let kind = mcp_string(item, "type") ?? return .None
+    match kind {
+        "text" => mcp_string(item, "text")
+        "image" | "audio" => {
+            let mime = mcp_string(item, "mimeType") ?? return .None
+            .Some("[$kind: $mime]")
+        }
+        "resource_link" => {
+            let name = mcp_string(item, "name") ?? return .None
+            let uri = mcp_string(item, "uri") ?? return .None
+            .Some("$name: $uri")
+        }
+        "resource" => {
+            let resource = item.get("resource") ?? return .None
+            let uri = mcp_string(resource, "uri") ?? return .None
+            let text = mcp_string(resource, "text") ?? "[binary resource]"
+            .Some("$uri\n$text")
+        }
+        _ => .None
+    }
+}
+
+priv fn mcp_result_parts(name: str, output: str, failed: bool) -> Option<Vec<tui.ToolPart>> {
+    let doc = std.json.Doc.parse_with(output, std.json.ParseOptions { surrogates: .Reject }) ?? return .None
+    let root = doc.root()
+    let content = root.get("content") ?? return .None
+    let flag = root.get("isError") ?? return .None
+    if !content.is_array() || flag.as_bool() != .Some(failed) { return .None }
+    let parts: Vec<tui.ToolPart> = []
+    parts.push(if failed { .Error("$name · Error") } else { .Heading("$name · Result") })
+    let items = content.elems()
+    while items.next(content) is .Some(item) {
+        parts.push(.Text(mcp_content_text(item) ?? return .None))
+    }
+    if root.get("structuredContent") is .Some(value) {
+        parts.push(.Heading("Structured content"))
+        parts.push(.Text(std.text.from_utf8_slice(value.raw_bytes()) ?? return .None))
+    }
+    .Some(move parts)
+}
+
+priv fn possible_media_tail(tail: str) -> bool {
+    let end = tail.find("\"") ?? return true
+    if end == 0 { return false }
+    for c in tail[..end].chars() {
+        if c == '\\' { return true }
+        if c > 127 || !(std.text.is_ascii_alnum(c.to_u8()) || c == '+' || c == '/' || c == '=') { return false }
+    }
+    true
+}
+
+priv fn mcp_binary_content(output: str) -> bool {
+    if !output.starts_with(r#"{"content":"#) { return false }
+    let doc = std.json.Doc.parse(output) ?? {
+        let cut = output.find(OMITTED) ?? return true
+        if output.contains("\"data\"") || output.contains("\"blob\"") || possible_media_tail(output[cut + OMITTED.len()..]) { return true }
+        std.json.Doc.parse(output.replace(OMITTED, "")) ?? return true
+    }
+    let content = doc.root().get("content") ?? return false
+    if !content.is_array() { return false }
+    let items = content.elems()
+    while items.next(content) is .Some(item) {
+        let kind = mcp_string(item, "type") ?? continue
+        if kind == "image" || kind == "audio" { return true }
+        if kind == "resource" && item.get("resource") is .Some(resource) && resource.get("blob").is_some() { return true }
+    }
+    false
+}
+
+priv fn mcp_parts(name: str, output: str, status: ToolStatus, truncated: bool, legacy: bool) -> Vec<tui.ToolPart> {
+    if !legacy && !name.is_empty() && !truncated && output.len() <= OUTPUT_LIMIT && (status == .Ok || status == .Error) {
+        let result = mcp_result_parts(name, output, status == .Error)
+        if move result is .Some(parts) { return move parts }
+    }
+    if mcp_binary_content(output) {
+        return [.Text(if truncated { "[MCP output truncated; binary data omitted]" } else { "[MCP binary data omitted]" })]
+    }
+    []
+}

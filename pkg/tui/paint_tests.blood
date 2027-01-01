@@ -1,0 +1,154 @@
+namespace tui
+
+priv fn paint_fixture(cols: u64, rows: u64, ansi: str, base: str = "") -> Frame {
+    let page = Frame.new(cols, rows, base)
+    page.push(ansi)
+    page
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn unchanged_frame(page: Frame, previous: Frame) -> bool {
+    page.changes(previous).is_empty() && page.changed_rows(previous) == 0
+}
+
+test "a bounded full paint restores the last editor position, not the last physical row" {
+    let editor = Editor { text: "界e\u{301}\nnext" }
+    assert editor.move_visual(.Up, 38, true)
+    let page = Frame.new(40, 5)
+    page.push("\x1b[?25l\x1b[0m\x1b[2J")
+    page.push("\x1b[5;1Hstatus")
+    page.push("\x1b[3;1H")
+    page.push(editor.multiline_field(38, 2, "Enter send", true))
+    let full = page.full()
+    assert full.starts_with("$SYNC_BEGIN\x1b[?25l$RESET\x1b[2J")
+    assert full.contains("界e\u{301}") && full.contains("next") && full.contains("\x1b[39G")
+    assert full.ends_with("\x1b[5;1Hstatus$RESET\x1b[3;8H\x1b[?25h$SYNC_END")
+    assert !full.contains("\x1b[1A") && !full.contains("\r\n")
+    assert page.changes(page).is_empty()
+}
+
+test "a caret move and a visibility change leave the painted rows untouched" {
+    let first = paint_fixture(16, 2, "\x1b[2;1Htext\x1b[2G\x1b[?25h")
+    let last = paint_fixture(16, 2, "\x1b[2;1Htext\x1b[5G\x1b[?25h")
+    let hidden = paint_fixture(16, 2, "\x1b[2;1Htext\x1b[?25l")
+    assert last.changes(first) == "$SYNC_BEGIN\x1b[2;5H\x1b[?25h$SYNC_END"
+    assert hidden.changes(last) == "$SYNC_BEGIN\x1b[2;5H\x1b[?25l$SYNC_END"
+    assert last.changed_rows(first) == 0 && hidden.changed_rows(last) == 0
+    assert !hidden.full().contains("\x1b[?25h")
+}
+
+test "shortened and removed rows erase under the base ink before writing the last cell" {
+    let base = "$GROUND$PRIMARY"
+    let first = paint_fixture(5, 4, "top\r\nabcde\r\nold\r\n12345", base)
+    let next = paint_fixture(5, 4, "top\r\n$PANEL\x1b[Kq$RESET\r\n\r\nabc界", base)
+    let patch = next.changes(first)
+    assert next.changed_rows(first) == 3
+    assert patch == "$SYNC_BEGIN\x1b[?25l$RESET$base\x1b[2;1H\x1b[K$PANEL\x1b[Kq$RESET$base\x1b[3;1H\x1b[K\x1b[4;1H\x1b[Kabc界$RESET\x1b[4;5H$SYNC_END"
+    assert !patch.contains("\x1b[2J") && !patch.contains("top")
+    let light = paint_fixture(5, 4, "top")
+    assert light.changes(next) == light.full()
+    for page in [paint_fixture(6, 4, "top"), paint_fixture(5, 3, "top")] {
+        assert page.changes(light) == page.full()
+    }
+}
+
+test "an exact edge delays autowrap and a wide cell that does not fit wraps intact" {
+    let exact = paint_fixture(4, 3, "ab界\x1b[K\r\ne\u{301}xyz\r\n👩‍💻界discarded")
+    assert exact.rows[0].ansi == "ab界" && !exact.rows[1].joined && !exact.rows[2].joined
+    assert exact.rows[2].ansi == "👩‍💻界" && !exact.full().contains("discarded")
+    let spill = paint_fixture(4, 3, "abc界界x")
+    assert spill.rows[0].ansi == "abc" && spill.rows[1].ansi == "界界" && spill.rows[2].ansi == "x"
+    assert spill.rows[1].joined && spill.rows[2].joined && spill.full().contains("abc界界x")
+    assert paint_fixture(1, 1, "界").rows[0].ansi == "…"
+    assert paint_fixture(0, 3, "x").full().is_empty() && paint_fixture(1, 0, "x").full().is_empty()
+}
+
+test "repaint the union of old and new natural wraps without inserting copy breaks" {
+    let old = paint_fixture(4, 4, "abcdEFGH\r\nijkl\r\nkeep")
+    let next = paint_fixture(4, 4, "abcd\r\nEFGHijkl\r\nkeep")
+    let patch = next.changes(old)
+    assert next.changed_rows(old) == 3 && old.changed_rows(next) == 3
+    assert patch.contains("\x1b[3;1H\x1b[K\x1b[2;1H\x1b[K\x1b[1;1H\x1b[Kabcd\x1b[2;1HEFGHijkl")
+    assert !patch.contains("keep") && !patch.contains("\r\n")
+    let shorter = paint_fixture(4, 4, "abcd\r\nEF\x1b[4;1Hkeep")
+    assert shorter.changed_rows(next) == 2 && shorter.changes(next).contains("\x1b[3;1H\x1b[K\x1b[2;1H\x1b[KEF")
+}
+
+test "OSC links and styles stay balanced when only one hard row changes" {
+    let link = "\x1b]8;;file:///tmp/project\x1b\\"
+    let first = paint_fixture(6, 3, "$ACCENT${link}abc界!more\r\nlast$CLOSE_LINK$RESET")
+    first.push("\x1b]7501;state=idle:app=bd\x1b\\")
+    assert !first.full().contains("\x1b]7501")
+    let next = paint_fixture(6, 3, "$ACCENT${link}abc界!more\r\nnext$CLOSE_LINK$RESET")
+    let patch = next.changes(first)
+    assert first.full().contains("$ACCENT${link}abc界!more$CLOSE_LINK$RESET")
+    assert next.changed_rows(first) == 1 && patch.contains("$ACCENT${link}next$CLOSE_LINK$RESET")
+    assert !patch.contains("more") && !patch.contains("\x1b]7501")
+    let plain = paint_fixture(6, 3, "abc界!more\r\nnext")
+    assert !plain.changes(next).contains("\x1b]8;")
+}
+
+test "a streaming suffix below a closed table and a timer change each touch just one row" {
+    let transcript = Transcript.new()
+    transcript.append_preview(STAMP, "A | B\n---|---\nCrash recovery | ok\n\nX")
+    let initial = paint_fixture(180, 100, "\x1b[HWorking · 0s\x1b[3;1H${transcript.render_scrollable(180, 90)}")
+    transcript.append_preview(STAMP, "Y")
+    let content = transcript.render_scrollable(180, 90)
+    let next = paint_fixture(180, 100, "\x1b[HWorking · 0s\x1b[3;1H$content")
+    let patch = next.changes(initial)
+    let same = paint_fixture(180, 100, "\x1b[HWorking · 0s\x1b[3;1H$content")
+    assert unchanged_frame(next, same)
+    assert initial.full().contains("Crash recovery") && next.changed_rows(initial) == 1
+    assert patch.contains("XY") && !patch.contains("Crash recovery") && !patch.contains("\x1b[2J")
+    let tick = paint_fixture(180, 100, "\x1b[HWorking · 1s\x1b[3;1H$content")
+    assert tick.changed_rows(next) == 1 && tick.changes(next).contains("Working · 1s")
+    assert !tick.changes(next).contains("XY") && !tick.changes(next).contains("Crash recovery")
+}
+
+priv layer PartialPaint: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() > SYNC_BEGIN.len() && bytes[0] == 27 {
+            std.sys.Stdio.write_out(bytes[..SYNC_BEGIN.len()])?
+            fail std.sys.io(.Denied, "")
+        }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    ..
+}
+
+test "the cache commits only successful writes and a partial failure unwinds terminal modes" {
+    let p = Painter {}
+    let first = paint_fixture(30, 2, "text\r\nold")
+    let next = paint_fixture(30, 2, "text\r\nnew")
+    provide { std.sys.Stdio.Capture } {
+        paint_frame(mut p, first.clone())?
+        assert std.sys.Stdio.Capture.stdout_text()? == first.full()
+        std.sys.Stdio.Capture.clear_stdout()
+        paint_frame(mut p, first.clone())?
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        paint_frame(mut p, Frame.new(0, 0))?
+        paint_frame(mut p, first.clone())?
+        assert std.sys.Stdio.Capture.stdout_text()? == first.full()
+        std.sys.Stdio.Capture.clear_stdout()
+        provide { PartialPaint } {
+            assert (try paint_frame(mut p, next.clone())).is_err()
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "$SYNC_BEGIN$PAINT_ABORT"
+        assert !p.interrupted && p.frame.rows.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+        paint_frame(mut p, first.clone())?
+        assert std.sys.Stdio.Capture.stdout_text()? == first.full()
+        std.sys.Stdio.Capture.clear_stdout()
+        paint_frame(mut p, next.clone())?
+        assert std.sys.Stdio.Capture.stdout_text()? == next.changes(first)
+    }
+    provide { std.sys.Stdio.BrokenPipe } {
+        assert (try paint_frame(mut p, first.clone())).is_err()
+    }
+    assert p.interrupted && p.frame.rows.is_empty()
+    provide { std.sys.Stdio.Capture } {
+        paint_frame(mut p, next.clone())?
+        assert std.sys.Stdio.Capture.stdout_text()? == "$PAINT_ABORT${next.full()}"
+        assert !p.interrupted
+    }
+}

@@ -72,7 +72,7 @@ priv const EXIT_HINT: str = "Ctrl+D exit"
 // the prompt, frame and three-cell gap would crowd it out.
 priv fn inline_steer(app: App, cells: u64) -> bool {
     if !app.chat.session.busy() || app.chat.editing_follow == .Some(true) || !app.chat.notice.is_empty() ||
-        app.file_menu || suggesting(app) || (!literal_input(app) && local_command(app.chat.editor.text)) { return false }
+        !(input_focus(app) is .Chat) || (!literal_input(app) && local_command(app.chat.editor.text)) { return false }
     if app.chat.editor.text.len() > cells || app.chat.editor.text.contains("\n") { return false }
     let width = if app.chat.editor.text.is_empty() { std.text.str_width(STEER_PROMPT) }
         else { std.text.str_width(tui.single_line(app.chat.editor.text)) }
@@ -101,7 +101,7 @@ priv fn footer(app: App, cells: u64, progress_visible: bool = true, queue_visibl
     if app.voice_enter { return tui.label("Move the cursor or edit before sending", cells) }
     let busy = app.chat.session.busy()
     let esc = key_label(app, .Escape)
-    let cancel = if suggesting(app) || app.file_menu { "$esc cancel" }
+    let cancel = if input_focus(app) is .Suggestions | .FileSearch { "$esc cancel" }
         else if app.chat.editing_follow.is_some() { "$esc back" }
         else if busy { "$esc stop" } else { "" }
     if !app.chat.notice.is_empty() {
@@ -267,7 +267,7 @@ priv fn welcome_style(line: str, mode: str) -> str {
 }
 
 priv fn welcome_shortcuts(app: App) -> Vec<(str, str)> {
-    if app.chat.screen != .Chat || suggesting(app) || app.file_menu { return [] }
+    if !(input_focus(app) is .Chat) { return [] }
     let items: Vec<(str, str)> = []
     if app.binding.is_none() { items.push(("/login", "Sign in")) }
     else {
@@ -342,14 +342,13 @@ priv fn command_description(app: App, command: str) -> str {
 
 priv fn startup_warning(app: App, rows: u64, controls: u64 = 2, welcome_notices: bool = false) -> Vec<str> {
     if !app.chat.transcript.is_empty() && !welcome_notices { return [] }
-    let cols = if app.cols == 0 { 80 } else { app.cols }
-    let cells = cols - 1
+    let cells = frame_size(app).cells
     if !app.chat.writer { return [tui.label("Read-only · No file edits or Bash", cells)] }
     let mode = approval_name(app.settings.approval)
     // Prefer the complete disclosure without shrinking an open suggestion page.
     let menu = if suggesting(app) { std.num.min(app.chat.suggestions.labels.len(), suggestion_page_size(rows, 0)) } else { 0 }
     let available = available_rows(rows)
-    let room = available - std.num.min(available, controls + menu)
+    let room = available.saturating_sub(controls + menu)
     if cells >= 50 && room >= 3 {
         return [
             "bd can edit files and run commands without asking."
@@ -374,10 +373,8 @@ priv fn startup_warning(app: App, rows: u64, controls: u64 = 2, welcome_notices:
 }
 
 priv fn suggestion_page_size(rows: u64, warning_rows: u64) -> u64 {
-    let available = available_rows(rows)
-    let reserved = warning_rows + 2
-    if available <= reserved { return 1 }
-    std.num.min(std.num.clamp(rows / 3, 1, 8), available - reserved)
+    let wanted = std.num.clamp(rows / 3, 1, 8)
+    std.num.max(1, fit_items(available_rows(rows), warning_rows + 2, wanted))
 }
 
 priv fn suggestion_hint(app: App, count: u64, cells: u64, framed: bool) -> str {
@@ -432,7 +429,7 @@ priv fn input_rows(app: App, cells: u64, room: u64) -> (Vec<str>, bool) {
     } else if app.chat.editor.literal && app.chat.history_offset == 0 { lines.push("Text only") }
     else if literal_input(app) { lines.push("Text only · ↓ return to draft") }
     if lines.len() < room && !app.chat.attachment.is_empty() {
-        let detach = !app.chat.session.busy() && !suggesting(app) && !app.file_menu && app.chat.editing_follow.is_none()
+        let detach = !app.chat.session.busy() && input_focus(app) is .Chat && app.chat.editing_follow.is_none()
         lines.push(if detach { "Sharing shell output · ${key_label(app, .Escape)} detach" } else { "Sharing shell output" })
     }
     let retrievable = !app.chat.drafts.is_empty() || app.chat.session.has_queued_user()
@@ -476,26 +473,9 @@ priv fn input_rows(app: App, cells: u64, room: u64) -> (Vec<str>, bool) {
     (move lines, false)
 }
 
-priv fn editing(app: App) -> bool {
-    app.chat.screen is .Chat || app.chat.screen is .ApiKey || app.chat.screen is .Callback
-}
-
-priv fn frame_rows(rows: u64) -> u64 {
-    if rows == 0 { 24 } else { rows }
-}
-
-priv fn available_rows(rows: u64) -> u64 {
-    if rows >= 10 { rows - 2 } else if rows >= 3 { rows - 1 } else { rows }
-}
-
 // Paint one bounded frame. Drop decoration, then chrome, before the active field.
-priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
+priv fn draw_frame(mut app: App, width: u64, height_hint: u64, mut tabs: Vec<tui.MouseRegion>) -> Vec<str> {
     if !app.file_menu && !app.chat.suggestions.labels.is_empty() { complete_agent_names(mut app) }
-    let output = draw_frame(mut app, width, height_hint)
-    themed(app.light, move output)
-}
-
-priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     if (trust_screen(app.chat.screen) || confirming(app.chat.screen) || llama_confirming(app)) && (width != app.cols || height_hint != app.rows) {
         app.menu.index = 0
         if trust_screen(app.chat.screen) && width != app.cols { app.review.offset = 0 }
@@ -503,14 +483,14 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     }
     app.cols = width
     app.rows = height_hint
-    let cols: u64 = if width == 0 { 80 } else { width }
-    let rows = frame_rows(height_hint)
-    let out = "\x1b[?25l\x1b[0m\x1b[2J"
+    let size = frame_size(app)
+    let cols = size.cols
+    let rows = size.rows
+    let out: Vec<str> = []
     app.framed = false
     app.progress_visible = false
     app.progress_row = 0
     app.transcript_row = 0
-    app.tabs.clear()
     if app.chat.screen is .Help { out.push(help_page(app, cols, rows)); return out }
     if app.chat.screen is .VoiceCapture { out.push(voice_capture_page(app, cols, rows)); return out }
     if app.chat.screen is .ConfirmImage { out.push(image_page(mut app, cols, rows)); return out }
@@ -525,20 +505,20 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     if app.chat.screen is .ConfirmShell { out.push(shell_page(mut app, cols, rows)); return out }
     if app.chat.screen is .ConfirmRecovery { out.push(recovery_page(mut app, cols, rows)); return out }
     if llama_confirming(app) { out.push(llama_page(mut app, cols, rows)); return out }
-    let cells = cols - 1
+    let cells = size.cells
+    let focus = input_focus(app)
     let models = app.chat.screen is .Models
     let layout = if models { model_layout(app) } else { ModelLayout {} }
-    let editing = editing(app)
-    let picker = if editing || models { PickerLayout {} } else { picker_layout(app, details.len()) }
+    let picker = if focus is .Menu && !models { picker_layout(app, details.len()) } else { PickerLayout {} }
     let panel = if models { layout.height } else { picker.height }
-    let available = std.num.max(available_rows(rows), panel)
-    let top = rows + 1 - available
-    let controls = if !editing { panel }
-        else if suggesting(app) && available == 2 { 1 }
+    let available = available_rows(rows, panel)
+    let top = panel_top(size, available)
+    let controls = if focus is .Menu { panel }
+        else if focus is .Suggestions && available == 2 { 1 }
         else { std.num.min(2, available) }
-    let welcome_notices = app.chat.startup_notices && app.chat.screen is .Chat && !suggesting(app)
+    let welcome_notices = app.chat.startup_notices && app.chat.screen is .Chat && !(focus is .Suggestions)
     let warning = startup_warning(app, rows, controls, welcome_notices)
-    let count = if suggesting(app) { std.num.min(app.chat.suggestions.labels.len(), suggestion_page_size(rows, warning.len())) } else { 0 }
+    let count = if focus is .Suggestions { std.num.min(app.chat.suggestions.labels.len(), suggestion_page_size(rows, warning.len())) } else { 0 }
     let height = available - controls - count
     let multi = app.chat.screen is .Chat && !app.peers.is_empty() && cells > 0
     // Short frames lack a divider. Keep the warning or one transcript row.
@@ -557,7 +537,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         height >= std.num.max(5, warning.len() + 4) && controls == 2
     app.framed = framed
     if framed { height -= 2 }
-    let field_cols = if framed { cols - 2 } else { cols }
+    let field_cols = editor_cols(size, framed)
     let lines = if app.chat.screen is .Chat { app.chat.editor.visual_lines(field_cols, framed) } else { 1 }
     let extra: u64 = 0
     if lines > 1 && height > warning.len() + 1 {
@@ -566,7 +546,9 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         height -= extra
     }
     let below = count > 0 && !app.file_menu && agent_name_start(app.chat.editor).is_none()
-    let suggestion_top = if below { rows + 2 - controls - count } else { top + height }
+    let panel_height = controls + extra + (if framed { 2 } else { 0 })
+    let row = panel_top(size, panel_height, if below { count } else { 0 })
+    let suggestion_top = panel_top(size, count, if below { controls - 1 } else { panel_height })
     if framed && app.chat.session.busy() && !app.chat.transcript.scrolled() && height > 5 {
         height -= 1
         app.progress_row = top + height
@@ -580,7 +562,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     // Keep at least two transcript rows and all startup disclosures before
     // borrowing any space for drafts and the pending queue.
     let reserved = warning.len() + 2
-    let (notes, queue_visible) = input_rows(app, cells, height - std.num.min(height, reserved))
+    let (notes, queue_visible) = input_rows(app, cells, height.saturating_sub(reserved))
     height -= notes.len()
     for i in 0..notes.len() {
         out.push("\x1b[${top + height + i};1H$DIM${tui.label(notes[i], cells)}$RESET")
@@ -599,7 +581,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     app.progress_visible = top > 1 || app.progress_row > 0
     if top > 1 { out.push(header(app, cells)) }
     if top > 2 {
-        if multi { out.push(draw_tabs(mut app, cells)) }
+        if multi { out.push(draw_tabs(app, cells, mut tabs)) }
         else if picker.height > 0 && !picker.framed {
             top -= 1
             out.push("\x1b[${rows - controls};1H$DIVIDER${std.text.repeat("─", cells)}$RESET")
@@ -612,14 +594,12 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         app.transcript_row = top + intro
         out.push("\x1b[${app.transcript_row};1H$content")
     }
-    let row = rows + 1 - controls - extra
-    if below { row -= count }
     if models {
-        out.push(model_picker_view(app, layout, row, cols))
+        out.push(model_picker_view(app, layout, row, size))
         return out
     }
-    if !editing {
-        out.push(picker_view(mut app, picker, row, cols, details))
+    if focus is .Menu {
+        out.push(picker_view(mut app, picker, row, size, details))
         return out
     }
     if modal_job(app.chat) {
@@ -636,7 +616,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     }
     let border = if app.accent == ACCENT { tui.FRAME } else { app.accent }
     if framed {
-        row -= 1
+        row += 1
         let rule = std.text.repeat("─", cells - 2)
         out.push("\x1b[${row - 1};1H${border}╭$rule╮$RESET")
         out.push("\x1b[${row + extra + 1};1H${border}╰$rule╯$RESET")
@@ -646,7 +626,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
         let hints = footer(app, cells, app.progress_visible, queue_visible, true)
         out.push("\x1b[${rows};1H$DIM$hints$RESET")
     }
-    let hidden = app.chat.screen != .Chat
+    let hidden = focus is .Hidden
     let hint = if hidden { "Esc cancel" }
         else if app.voice_enter { "" }
         else if count > 0 { suggestion_hint(app, count, cells, framed) }
@@ -666,9 +646,29 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64) -> str {
     out
 }
 
+priv fn prepare_frame(mut app: App, width: u64, height_hint: u64) -> (tui.Frame, Vec<tui.MouseRegion>) {
+    let cols: u64 = if width == 0 { 80 } else { width }
+    let base = if app.light { "" } else { "${tui.GROUND}${tui.PRIMARY}" }
+    let page = tui.Frame.new(cols, frame_rows(height_hint), base)
+    let tabs: Vec<tui.MouseRegion> = []
+    let parts = draw_frame(mut app, width, height_hint, mut tabs)
+    for part in move parts { page.push(themed(app.light, move part)) }
+    if app.kitty && width > 0 && height_hint > 0 && app.chat.screen is .Chat {
+        app.chat.transcript.place_images(mut page, app.transcript_row)
+    }
+    (move page, move tabs)
+}
+
+priv fn publish_frame(mut app: App, move tabs: Vec<tui.MouseRegion>) {
+    app.tabs = move tabs
+    app.disclosures = app.chat.transcript.disclosures(app.transcript_row, frame_rows(app.rows))
+}
+
 priv fn render(mut app: App, mut terminal: tui.Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
     terminal.discard_partial_click()
     let (cols, rows) = terminal.size()
-    let page = frame(mut app, cols, rows)
-    std.sys.Stdio.write_out(terminal_ink(app.light, move page))?
+    if cols == 0 || rows == 0 || app.cols == 0 || app.rows == 0 { terminal.invalidate() }
+    let (page, tabs) = prepare_frame(mut app, cols, rows)
+    terminal.paint(move page)?
+    publish_frame(mut app, move tabs)
 }

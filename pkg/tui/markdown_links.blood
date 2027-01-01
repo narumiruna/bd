@@ -1,0 +1,116 @@
+namespace tui
+
+priv fn web(target: str) -> bool {
+    (target.starts_with("https://") && target.len() > 8) || (target.starts_with("http://") && target.len() > 7)
+}
+
+priv fn safe_web(target: str) -> bool {
+    if target.len() > 2048 || !web(target) { return false }
+    let host: u64 = if target.starts_with("https://") { 8 } else { 7 }
+    if !std.text.is_ascii_alnum(target.byte(host)) { return false }
+    for i in host..target.len() {
+        let b = target.byte(i)
+        if b < 33 || b > 126 || b == 92 || b == 64 || b == 34 || b == 60 || b == 62 { return false }
+    }
+    true
+}
+
+priv fn bare_end(line: str, start: u64) -> u64 {
+    let at = start
+    let depth: u64 = 0
+    let open = start
+    while at < line.len() {
+        let b = line.byte(at)
+        if b <= 32 || b == 60 || b == 62 || b == 34 || b == 96 || b == 93 || b == 125 { break }
+        if b >= 128 {
+            let scalar = std.text.decode_char(line, at)
+            let next = at + scalar.len
+            if "，。！？、；：‘’“”《》〈〉（）「」『』【】…".contains(line[at..next]) || std.text.is_whitespace(scalar.c) { break }
+            at = next
+            continue
+        }
+        if b == 40 {
+            if depth >= MARKDOWN_DEPTH { break }
+            if depth == 0 { open = at }
+            depth += 1
+        }
+        if b == 41 {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        at += 1
+    }
+    if depth > 0 { at = open }
+    while at > start && line.byte(at - 1) < 128 && ".,;:!?'".contains(line[at - 1..at]) { at -= 1 }
+    at
+}
+
+priv fn link_bounds(line: str, start: u64, ticks: Map<u64, u64>) -> Option<(u64, u64)> {
+    let close = start + 1
+    while close < line.len() {
+        let b = line.byte(close)
+        if b == 91 { return .None }
+        if b == 93 { break }
+        if b == 92 {
+            if close + 1 < line.len() && line.byte(close + 1) == 91 { return .None }
+            close += 2
+        }
+        else if b == 96 { close = ticks.lookup(close) ?? run_end(line, close) }
+        else { close += 1 }
+    }
+    if close + 1 >= line.len() || line.byte(close + 1) != 40 { return .None }
+    let depth: u64 = 1
+    let at = close + 2
+    while at < line.len() {
+        let b = line.byte(at)
+        if b == 32 { return .None }
+        if b == 92 { at += 2; continue }
+        if b == 40 {
+            if depth >= MARKDOWN_DEPTH { return .None }
+            depth += 1
+        } else if b == 41 {
+            depth -= 1
+            if depth == 0 { return .Some((close, at + 1)) }
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn inline_link(mut doc: Markdown, raw: str, close: u64, source: u64, effects: Emphasis) {
+    let name = raw[1..close]
+    let target = raw[close + 2..raw.len() - 1]
+    let relative = !target.is_empty() && !target.starts_with("/") && !target.starts_with("#") && !target.contains(":") && !target.contains("\\")
+    if relative && name == target {
+        inline_run(mut doc, name, source + 1, effects)
+        return
+    }
+    if name.is_empty() || (!web(target) && !(relative && (target.contains("/") || target.contains(".")))) {
+        inline_run(mut doc, raw, source, effects)
+        return
+    }
+    let first = doc.spans.len()
+    let label = effects
+    label.link = true
+    inline_text(mut doc, name, source + 1, label)
+    let last = doc.spans.len()
+    let suffix = doc.text.len()
+    md_literal(mut doc, " (", source + close)
+    let destination = doc.text.len()
+    let start = close + 2
+    for at in start..raw.len() - 1 {
+        if raw.byte(at) == 92 && (raw.byte(at + 1) == 40 || raw.byte(at + 1) == 41) {
+            md_literal(mut doc, raw[start..at], source + start)
+            start = at + 1
+        }
+    }
+    md_literal(mut doc, raw[start..], source + start)
+    if inline_style(effects) is .Some(style) { doc.spans.push(Span { start: suffix, end: doc.text.len(), style }) }
+    let stop = doc.text.len() - 1
+    if safe_web(doc.text[destination..stop]) {
+        for i in first..last {
+            doc.spans[i].url_offset = destination - doc.spans[i].start
+            doc.spans[i].url_bytes = stop - destination
+        }
+    }
+}

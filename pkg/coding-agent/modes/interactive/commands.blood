@@ -4,11 +4,20 @@ priv const BUSY_COMMAND: str = "Run when idle"
 priv const BUSY_EXIT: str = "Wait or stop to exit"
 priv const DRAFT_COMMAND: str = "Return to chat to run a command."
 
-priv fn suggesting(app: App) -> bool {
+@derive(Copy)
+priv enum InputFocus { Chat, Suggestions, FileSearch, Menu, Hidden }
+
+priv fn input_focus(app: App) -> InputFocus {
+    if app.chat.screen is .ApiKey | .Callback { return .Hidden }
+    if app.chat.screen != .Chat { return .Menu }
     // Keep the built-in command names and the input visible together.
-    let fits = (app.cols == 0 || app.cols >= 12) && (app.rows == 0 || app.rows >= 2)
-    app.chat.screen is .Chat && !app.chat.suggestions.labels.is_empty() && fits
+    let size = frame_size(app)
+    if size.cols >= 12 && size.rows >= 2 && !app.chat.suggestions.labels.is_empty() { return .Suggestions }
+    if app.file_menu { return .FileSearch }
+    .Chat
 }
+
+priv fn suggesting(app: App) -> bool { input_focus(app) is .Suggestions }
 
 priv fn skill_input(app: App) -> bool {
     if suggesting(app) && !app.file_menu {
@@ -291,8 +300,7 @@ priv fn reset_recall(mut app: App) {
 priv fn stops_work(app: App, key: tui.Key) -> bool {
     if key is .Eof { return true }
     if modal_job(app.chat) { return key is .Interrupt }
-    chat_busy(app.chat) && app.chat.screen is .Chat && key is .Escape &&
-        !suggesting(app) && !app.file_menu && app.chat.editing_follow.is_none()
+    chat_busy(app.chat) && key is .Escape && input_focus(app) is .Chat && app.chat.editing_follow.is_none()
 }
 
 priv fn cancel_provider_job(mut app: App) {
@@ -388,14 +396,16 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     if key is .AltDigit(_) || key is .Click { .. } {
         if !use_chat_keys(app) { return }
         if tab_target(app, key) is .Some(id) { focus_agent(mut app, id) }
-        else if key is .Click { col, row } && app.transcript_row > 0 && row >= app.transcript_row && col > 0 {
-            app.chat.transcript.toggle_detail(row - app.transcript_row, col - 1)
+        else if key is .Click { col, row } && tui.mouse_target(app.disclosures, col, row) is .Some(target) {
+            app.chat.transcript.toggle_result(target)
+            app.disclosures.clear()
         }
         return
     }
     // A held Delete in the drafts picker must not discard another item or
     // continue deleting from the parked editor once the last item is gone.
-    let can_delete = editing(app) || searchable(app.chat.screen)
+    let focus = input_focus(app)
+    let can_delete = !(focus is .Menu) || searchable(app.chat.screen)
     if key is .RepeatDelete {
         if !app.chat.repeat_delete || !can_delete { return }
     } else { app.chat.repeat_delete = key is .Delete && can_delete }
@@ -421,7 +431,8 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         if app.chat.screen is .Chat { toggle_details(mut app) }
         return
     }
-    if key is .End && app.chat.screen is .Chat && app.chat.transcript.scrolled() && !suggesting(app) {
+    if focus is .FileSearch && (key is .Up | .Down | .WheelUp | .WheelDown | .PageUp | .PageDown | .Tab | .Enter | .AltEnter) { return }
+    if key is .End && focus is .Chat && app.chat.transcript.scrolled() {
         app.chat.transcript.follow()
         return
     }
@@ -429,10 +440,10 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     if wheel || key is .PageUp || key is .PageDown {
         let up = key is .WheelUp || key is .PageUp
         let rows = frame_rows(app.rows)
-        if suggesting(app) {
+        if focus is .Suggestions {
             let step = if wheel { 1 } else { suggestion_page_size(rows, startup_warning(app, rows).len()) }
             app.chat.suggestions.scroll(up, step)
-        } else if !editing(app) {
+        } else if focus is .Menu {
             let step = if wheel { 1 } else if trust_screen(app.chat.screen) { app.menu.labels.len() }
                 else if app.chat.screen is .Models { model_layout(app).page }
                 else if confirming(app.chat.screen) || llama_confirming(app) { app.menu.page_size(available_rows(rows)) }
@@ -455,7 +466,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     }
     if modal_job(app.chat) { return }
     if key is .Escape || key is .Interrupt {
-        if app.chat.screen != .Chat {
+        if focus is .Menu | .Hidden {
             let screen = app.chat.screen
             if account_screen(screen) { return account_back(mut app, screen) }
             if screen is .ConfirmImage { return decide_image(mut app, 0) }
@@ -470,7 +481,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         } else if key is .Interrupt {
             dismiss_completion(mut app)
             app.chat.editor.apply(.Clear)
-        } else if suggesting(app) || app.file_menu {
+        } else if focus is .Suggestions | .FileSearch {
             dismiss_completion(mut app)
         } else if app.chat.editing_follow.is_some() {
             finish_draft(mut app, false)
@@ -480,7 +491,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         } else { dismiss_completion(mut app) }
         return
     }
-    if !editing(app) {
+    if focus is .Menu {
         if key is .Enter { select(mut app) }
         else if filter_key(key) && searchable(app.chat.screen) {
             if app.chat.screen is .Models | .ScopedModels | .ModelDefaults { filter_models(mut app, key) }
@@ -495,7 +506,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         } else { app.menu.apply(key) }
         return
     }
-    if app.chat.screen != .Chat {
+    if focus is .Hidden {
         if key is .External { app.chat.notice = "External editor unavailable for hidden input."; return }
         if key is .Enter || key is .AltEnter {
             let secret = app.chat.editor.take()
@@ -519,7 +530,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         }
         return
     }
-    if suggesting(app) {
+    if focus is .Suggestions {
         if key is .Enter && agent_input(app) { return send_chat(mut app, false) }
         if key is .Up || key is .Down {
             app.chat.suggestions.apply(key)
@@ -533,11 +544,9 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
             accept_completion(mut app, key is .Tab)
             if key is .Tab || file || fill { return }
         }
-    } else if app.file_menu && (key is .Enter || key is .AltEnter || key is .Tab) {
-        return
     }
     if key is .Up || key is .Down {
-        let cols = if app.framed && app.cols > 2 { app.cols - 2 } else if app.cols == 0 { 80 } else { app.cols }
+        let cols = editor_cols(frame_size(app), app.framed)
         if app.chat.editor.move_visual(key, cols, app.framed) {
             if app.file_menu { complete(mut app) }
             return

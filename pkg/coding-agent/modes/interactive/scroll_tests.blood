@@ -1,0 +1,55 @@
+namespace coding_agent
+
+test "help wheel and full pages restore independently of the chat frame and cursor" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.chat.transcript.push("", std.text.repeat("history\n", 20))
+        app.chat.editor.apply(.Text("draft"))
+        let chat = terminal_page(mut app, 38, 10)
+        assert chat.full().contains("\x1b[?25h")
+        show_help(mut app)
+        let start = terminal_page(mut app, 38, 10)
+        assert !start.full().contains("\x1b[?25h") && start.full().contains("Ctrl+D")
+        on_key(mut app, .WheelDown)
+        assert app.menu.index == 1
+        on_key(mut app, .PageDown)
+        assert app.menu.index == 9
+        on_key(mut app, .Up)
+        on_key(mut app, .PageUp)
+        assert app.menu.index == 0 && terminal_page(mut app, 38, 10).changes(start).is_empty()
+        on_key(mut app, .End)
+        let end = terminal_page(mut app, 38, 10)
+        let last = app.menu.labels.len() - 8
+        assert app.menu.index == last && end.full().contains("Exit bd")
+        let rows = app.menu.labels.len() + 2
+        let all = terminal_page(mut app, 38, rows)
+        assert all.full().contains("Ctrl+D") && !all.full().contains("┃")
+        assert app.menu.index == last && terminal_page(mut app, 38, 10).changes(end).is_empty()
+        on_key(mut app, .WheelUp)
+        assert app.menu.index == last - 1
+        on_key(mut app, .Down)
+        on_key(mut app, .WheelDown)
+        assert app.menu.index == last && !app.chat.transcript.scrolled()
+        on_key(mut app, .Escape)
+        assert app.chat.screen is .Chat && terminal_page(mut app, 38, 10).changes(chat).is_empty()
+    }
+}
+
+test "help and transcript draw the same scrollbar in the last column of an overflowing body" {
+    let app = sample_app()
+    show_help(mut app)
+    app.menu.labels = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"]
+    app.chat.transcript.push("", std.text.join(app.menu.labels, "\n"))
+    let tail = app.chat.transcript.render_scrollable(12, 4)
+    let _ = frame(mut app, 12, 6)
+    help_key(mut app, .End)
+    assert help_page(app, 12, 6).contains(tail)
+    for _ in 0..4 {
+        help_key(mut app, .WheelUp)
+        app.chat.transcript.scroll(true, 1)
+        assert help_page(app, 12, 6).contains(app.chat.transcript.render_scrollable(12, 4))
+    }
+    assert !help_page(app, 12, 10).contains("┃")
+    assert !help_page(app, 2, 6).contains("┃")
+    for rows in 1..4 { assert !help_page(app, 12, rows).contains("┃") }
+}

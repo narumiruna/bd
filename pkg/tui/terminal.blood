@@ -10,6 +10,7 @@ pub linear struct Terminal {
     priv poll: std.sys.Poller
     priv events: Vec<std.sys.PollEvent> = []
     priv keyboard: Keyboard = Keyboard {}
+    priv painter: Painter = Painter {}
 }
 
 pub fn Terminal.open() -> Terminal needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
@@ -34,14 +35,25 @@ pub fn Terminal.discard_partial_click(mut t: Terminal) { discard_keyboard_click(
 
 pub fn Terminal.discard_partial_paste(mut t: Terminal) { discard_keyboard_paste(mut t.keyboard) }
 
+pub fn Terminal.invalidate(mut t: Terminal) needs { std.sys.Stdio } {
+    clear_paint(mut t.painter) ?? return
+}
+
+pub fn Terminal.paint(mut t: Terminal, move page: Frame) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !page.images.is_empty() && !std.sys.Stdio.is_tty(1) { page.images.clear() }
+    paint_frame(mut t.painter, move page)?
+}
+
 /// Restore line input and the primary screen for a foreground application.
-pub fn Terminal.suspend(t: Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+pub fn Terminal.suspend(mut t: Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    clear_paint(mut t.painter)?
     std.sys.Tty.restore(t.fd, t.mode)?
     std.sys.Stdio.write_out(LEAVE)?
 }
 
 /// Return to raw input. Do not join partial key sequences across a handoff.
 pub fn Terminal.resume(mut t: Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    t.invalidate()
     // A failed editor can leave tty flags that raw_mode does not reset.
     std.sys.Tty.restore(t.fd, t.mode)?
     let _ = std.sys.Tty.raw_mode(t.fd)?
@@ -50,12 +62,13 @@ pub fn Terminal.resume(mut t: Terminal) needs { std.sys.Stdio, std.sys.Tty } fai
 }
 
 pub fn Terminal.close(move t: Terminal) needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    let cleaned = try clear_paint(mut t.painter)
     let Terminal { fd, mode, poll, .. } = move t
     let restored = try std.sys.Tty.restore(fd, mode)
     let closed = try std.sys.Poll.close(mut poll)
     let _ = std.os.into_raw(move fd)
     let reset = try std.sys.Stdio.write_out(LEAVE)
-    if restored.is_err() || closed.is_err() || reset.is_err() {
+    if cleaned.is_err() || restored.is_err() || closed.is_err() || reset.is_err() {
         std.sys.Stdio.eprintln("Terminal cleanup failed. Run reset if needed.")
     }
 }

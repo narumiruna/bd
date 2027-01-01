@@ -1,5 +1,40 @@
 namespace coding_agent
 
+priv fn kitty_graphics() -> bool needs { std.sys.Env } {
+    let term = std.sys.Env.var_non_empty("TERM") ?? ""
+    if term == "dumb" || term.starts_with("screen") || term.starts_with("tmux") { return false }
+    for key in ["TMUX", "STY", "ZELLIJ", "ZELLIJ_SESSION_NAME"] {
+        if std.sys.Env.var_non_empty(key).is_some() { return false }
+    }
+    let program = std.text.ascii_lower_str(std.sys.Env.var_non_empty("TERM_PROGRAM") ?? "")
+    term is "xterm-kitty" | "xterm-ghostty" || program is "kitty" | "ghostty"
+}
+
+test "Kitty graphics require a direct, positively identified terminal" {
+    provide { std.sys.Env.Test } {
+        assert !kitty_graphics()
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        std.sys.Env.Test.set("KITTY_WINDOW_ID", "1")
+        assert !kitty_graphics()
+        std.sys.Env.Test.set("TERM_PROGRAM", "Ghostty")
+        assert bootstrap("", "", Settings {}, .None).kitty
+        for term in ["dumb", "screen-256color", "tmux-256color"] {
+            std.sys.Env.Test.set("TERM", term)
+            assert !kitty_graphics()
+        }
+        std.sys.Env.Test.unset("TERM_PROGRAM")
+        for term in ["xterm-ghostty", "xterm-kitty"] {
+            std.sys.Env.Test.set("TERM", term)
+            assert kitty_graphics()
+        }
+        for key in ["TMUX", "STY", "ZELLIJ", "ZELLIJ_SESSION_NAME"] {
+            std.sys.Env.Test.set(key, "1")
+            assert !kitty_graphics()
+            std.sys.Env.Test.unset(key)
+        }
+    }
+}
+
 priv fn diagram_links() -> bool needs { std.sys.Env } {
     let term = std.sys.Env.var_non_empty("TERM") ?? ""
     if term == "dumb" || term.starts_with("screen") || term.starts_with("tmux") || std.sys.Env.var_non_empty("TMUX").is_some() { return false }
@@ -16,6 +51,7 @@ priv fn bootstrap(dir: str, home: str, move settings: Settings, binding: Option<
     app.chat.scope = app.settings.enabled_models.clone()
     if !app.settings.model.is_empty() { app.settings.thinking = default_thinking(app.settings) }
     app.diagram_links = diagram_links()
+    app.kitty = kitty_graphics()
     app.file_links = std.sys.Env.var_non_empty("BD_FILE_LINKS") == .Some("1")
     let density = std.sys.Env.var_non_empty("BD_DENSITY")
     app.compact_ui = density == .Some("compact")

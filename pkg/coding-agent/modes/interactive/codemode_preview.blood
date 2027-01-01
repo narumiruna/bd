@@ -1,0 +1,93 @@
+namespace coding_agent
+
+priv fn script_heading(output: str, status: ToolStatus) -> bool {
+    let state = if status == .Ok { "completed" } else { "failed" }
+    let prefix = "Script $state\nWall time "
+    if !output.starts_with(prefix) { return false }
+    let rest: view str = output[prefix.len()..]
+    let end = rest.find(" seconds\nOutput:\n") ?? return false
+    if end < 3 || rest.byte(end - 2) != '.' || !std.text.is_ascii_digit(rest.byte(end - 1)) { return false }
+    let _ = std.num.parse_u64(rest[..end - 2]) ?? return false
+    true
+}
+
+priv fn script_text_heading(line: str) -> bool {
+    let rest = line.strip_prefix("==> text ") ?? return false
+    let counts = rest.strip_suffix(" <==") ?? return false
+    let slash = counts.find("/") ?? return false
+    let index = std.num.parse_u64(counts[..slash]) ?? return false
+    let total = std.num.parse_u64(counts[slash + 1..]) ?? return false
+    total > 1 && index > 0 && index <= total
+}
+
+priv fn script_section(text: str, marker: str) -> Option<u64> {
+    let pos = text.rfind(marker) ?? return .None
+    if pos == 0 || text.byte(pos - 1) == 10 { return .Some(pos) }
+    .None
+}
+
+priv fn script_before_line(text: str, start: u64) -> u64 {
+    if start >= 2 && text.byte(start - 2) == 13 { return start - 2 }
+    start.saturating_sub(1)
+}
+
+priv fn script_text_parts(text: str, first: bool, formatted: bool, failed: bool, truncated: bool) -> Vec<tui.ToolPart> {
+    if text.is_empty() { return [] }
+    if !formatted { return [.Text(text.clone())] }
+    let parts: Vec<tui.ToolPart> = []
+    let end = text.len()
+    let error: Option<u64> = if failed { script_section(text, "Script error:\n") } else { .None }
+    if error is .Some(pos) { end = script_before_line(text, pos) }
+    let console_end = end
+    let console: Option<u64> = if text[..end].ends_with("\n</console_output>") { script_section(text[..end], "<console_output>\n") } else { .None }
+    if console is .Some(pos) { end = script_before_line(text, pos) }
+    let at: u64 = 0
+    if first && (try text[..end].find("\nOutput:")) is .Ok(pos) {
+        at = pos + "\nOutput:".len()
+        parts.push(.Heading(text[..at].clone()))
+        at += 1
+    }
+    let start = at
+    while at < end {
+        let next = std.bytes.find_byte(text, at, end, 10)
+        let line: view str = text[at..next]
+        if !script_text_heading(line) && !(truncated && (line.starts_with("Warning: truncated output (") ||
+            line.starts_with("[Full output: bd-spill://") || line.starts_with("[Could not save the full output:"))) {
+            at = next + 1
+            continue
+        }
+        if start < at { parts.push(.Text(text[start..script_before_line(text, at)].clone())) }
+        parts.push(.Heading(text[at..next].clone()))
+        at = next + 1
+        start = at
+    }
+    if start < end { parts.push(.Text(text[start..end].clone())) }
+    if console is .Some(pos) { parts.push(.Console(text[pos..console_end].clone())) }
+    if error is .Some(pos) { parts.push(.Error(text[pos..].clone())) }
+    move parts
+}
+
+priv fn script_parts(output: str, status: ToolStatus, truncated: bool, blocks: Vec<ai.ToolBlock>, images: bool) -> Vec<tui.ToolPart> {
+    let formatted = script_heading(output, status)
+    if blocks.is_empty() {
+        if !formatted { return [] }
+        return script_text_parts(output, true, true, status != .Ok, truncated)
+    }
+    let parts: Vec<tui.ToolPart> = []
+    let start: u64 = 0
+    for i in 0..blocks.len() {
+        let .Image(pic) = blocks[i] else { continue }
+        let text = script_projection(blocks[start..i])
+        let last = if (try text.rfind("\n")) is .Ok(at) { at + 1 } else { 0 }
+        let line = text[last..]
+        let caption = line.ends_with("]") && (line.starts_with("[Image saved to bd-spill://") || line.starts_with("[Image (image/"))
+        let end = if caption { script_before_line(text, last) } else { text.len() }
+        parts.append_move(script_text_parts(text[..end].clone(), start == 0, formatted, false, truncated))
+        parts.push(image_part(pic, if caption { line.clone() } else { "" }, images))
+        start = i + 1
+    }
+    if start < blocks.len() {
+        parts.append_move(script_text_parts(script_projection(blocks[start..]), start == 0, formatted, status != .Ok, truncated))
+    }
+    move parts
+}

@@ -1,0 +1,157 @@
+namespace tui
+
+priv const KITTY_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+priv fn kitty_page(png: [u8], row: u64 = 3, label: str = "tab A", cols: u64 = 40) -> Frame {
+    let page = paint_fixture(cols, 13, "$label\x1b[13;3H\x1b[?25h")
+    page.place(png, row, 2, 8, 3)
+    move page
+}
+
+priv fn deleted(id: u64) -> str { "\x1b_Ga=d,d=I,i=$id,q=2\x1b\\" }
+
+test "Kitty placements must fit the frame and never enter the text projection" {
+    let png = std.bytes.Bytes.from_vec(std.enc.base64_decode_vec(KITTY_PNG, .Standard)?)
+    let page = Frame.new(40, 13)
+    let invalid: Vec<(u64, u64, u64, u64)> = [(0, 1, 1, 1), (1, 0, 1, 1), (1, 1, 0, 1), (1, 1, 1, 0),
+        (1, 1, 37, 1), (1, 1, 1, 7), (9, 5, 36, 6), (8, 6, 36, 6), (std.u64.MAX, 1, 1, 2), (1, std.u64.MAX, 2, 1)]
+    for (row, col, width, height) in invalid {
+        page.place(png, row, col, width, height)
+    }
+    page.place(b"not png", 1, 1, 1, 1)
+    assert page.images.is_empty()
+    page.place(png, 8, 5, 36, 6)
+    assert page.images.len() == 1 && page.changes(Frame.new(40, 13)).is_empty()
+    assert !page.full().contains("\x1b_G") && !page.full().contains(KITTY_PNG)
+    png.resize(3456 * 1024 + 1, 0)
+    page.place(png, 1, 1, 1, 1)
+    assert page.images.len() == 1
+}
+
+test "Kitty sends direct quiet PNG chunks of at most 4096 base64 bytes and restores the cursor last" {
+    let png = std.bytes.Bytes.from_vec(std.enc.base64_decode_vec(KITTY_PNG, .Standard)?)
+    png.resize(3073, 27)
+    let data = std.enc.base64_str(png, .Standard)
+    let p = Painter {}
+    provide { std.sys.Stdio.Capture } {
+        paint_frame(mut p, kitty_page(png))?
+        let bytes = std.sys.Stdio.Capture.stdout_text()?
+        assert bytes.starts_with(SYNC_BEGIN)
+        assert bytes.ends_with("\x1b[3;2H\x1b_Ga=T,t=d,f=100,i=$KITTY_FIRST_ID,p=1,c=8,r=3,C=1,q=2,m=1;${data[..4096]}\x1b\\\x1b_Gq=2,m=0;${data[4096..]}\x1b\\\x1b[13;3H\x1b[?25h$SYNC_END")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "Kitty reuses placements across deltas and scroll, removing only the image that leaves the viewport" {
+    let png = std.enc.base64_decode_vec(KITTY_PNG, .Standard)?
+    let p = Painter {}
+    provide { std.sys.Stdio.Capture } {
+        let two = kitty_page(png)
+        two.place(png, 8, 2, 8, 3)
+        paint_frame(mut p, two.clone())?
+        std.sys.Stdio.Capture.clear_stdout()
+        paint_frame(mut p, two.clone())?
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        two.push("\x1b[1;10Htimer")
+        paint_frame(mut p, move two)?
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("\x1b_G")
+        std.sys.Stdio.Capture.clear_stdout()
+        paint_frame(mut p, kitty_page(png, 4))?
+        let scroll = std.sys.Stdio.Capture.stdout_text()?
+        assert scroll.contains("\x1b[4;2H\x1b_Ga=p,i=$KITTY_FIRST_ID,p=1,") && !scroll.contains(KITTY_PNG)
+        assert scroll.contains(deleted(KITTY_FIRST_ID + 1)) && !scroll.contains(deleted(KITTY_FIRST_ID))
+        std.sys.Stdio.Capture.clear_stdout()
+        paint_frame(mut p, kitty_page([]))?
+        assert std.sys.Stdio.Capture.stdout_text()? == "$SYNC_BEGIN${deleted(KITTY_FIRST_ID)}\x1b[13;3H\x1b[?25h$SYNC_END"
+    }
+}
+
+test "Kitty replaces stale images on a tab switch, resize and loss of the viewport" {
+    let png = std.enc.base64_decode_vec(KITTY_PNG, .Standard)?
+    let first = kitty_page(png)
+    png.push(1)
+    let p = Painter {}
+    provide { std.sys.Stdio.Capture } {
+        paint_frame(mut p, move first)?
+        std.sys.Stdio.Capture.clear_stdout()
+        paint_frame(mut p, kitty_page(png, 3, "tab B"))?
+        let tab = std.sys.Stdio.Capture.stdout_text()?
+        assert tab.contains("tab B") && tab.contains(deleted(KITTY_FIRST_ID)) && tab.contains("a=T,")
+        assert !tab.contains("d=A") && !tab.contains("d=a") && !tab.contains("\x1b[2J")
+        std.sys.Stdio.Capture.clear_stdout()
+        paint_frame(mut p, kitty_page(png, 3, "tab B", 39))?
+        let resized = std.sys.Stdio.Capture.stdout_text()?
+        assert resized.contains("\x1b[2J") && resized.contains(deleted(KITTY_FIRST_ID + 1)) && resized.contains("a=T,")
+        std.sys.Stdio.Capture.clear_stdout()
+        paint_frame(mut p, Frame.new(0, 0))?
+        assert std.sys.Stdio.Capture.stdout_text()? == deleted(KITTY_FIRST_ID + 2)
+    }
+}
+
+priv layer InterruptedImage: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let at = std.bytes.find(bytes, 0, bytes.len(), "m=0;")
+        if at < bytes.len() {
+            std.sys.Stdio.write_out(bytes[..at + 6])?
+            fail std.sys.io(.Denied, "")
+        }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    ..
+}
+
+test "Kitty write failure cancels the partial transmission and retries cleanup for old and attempted IDs" {
+    let p = Painter {}
+    let png = std.enc.base64_decode_vec(KITTY_PNG, .Standard)?
+    let first = kitty_page(png)
+    png.push(2)
+    let second = kitty_page(png)
+    provide { std.sys.Stdio.Capture } {
+        paint_frame(mut p, first.clone())?
+        std.sys.Stdio.Capture.clear_stdout()
+        provide { InterruptedImage } { assert (try paint_frame(mut p, second.clone())).is_err() }
+        let failed = std.sys.Stdio.Capture.stdout_text()?
+        assert failed.ends_with("m=0;iV$PAINT_ABORT${deleted(KITTY_FIRST_ID + 1)}${deleted(KITTY_FIRST_ID)}")
+        assert p.frame.rows.is_empty() && p.cleanup.is_empty() && !p.interrupted
+        paint_frame(mut p, move first)?
+        provide { std.sys.Stdio.BrokenPipe } { assert (try paint_frame(mut p, second.clone())).is_err() }
+        assert p.interrupted && p.frame.images.is_empty() && !p.cleanup.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+        paint_frame(mut p, move second)?
+        let recovered = std.sys.Stdio.Capture.stdout_text()?
+        assert recovered.starts_with("$PAINT_ABORT${deleted(KITTY_FIRST_ID + 3)}${deleted(KITTY_FIRST_ID + 2)}$SYNC_BEGIN")
+        assert recovered.contains("\x1b[2J") && recovered.contains("a=T,") && !p.interrupted && p.cleanup.is_empty()
+    }
+}
+
+priv layer KittyTty: std.sys.Tty {
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { std.sys.TtyMode { words: [0; 9] } }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } {}
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } { fail std.sys.io(.Denied, "") }
+}
+
+test "Kitty requires a TTY and cleans up before invalidation, editor handoff and terminal exit" {
+    let png = std.enc.base64_decode_vec(KITTY_PNG, .Standard)?
+    provide { std.sys.Stdio.Capture } {
+        provide { KittyTty, std.sys.Poll.Test } {
+            let terminal = Terminal.open()?
+            defer terminal.close()
+            terminal.paint(kitty_page(png))?
+            assert !std.sys.Stdio.Capture.stdout_text()?.contains("\x1b_G")
+            std.sys.Stdio.Capture.set_tty(true)
+            terminal.paint(kitty_page(png))?
+            std.sys.Stdio.Capture.clear_stdout()
+            terminal.invalidate()
+            assert std.sys.Stdio.Capture.stdout_text()? == deleted(KITTY_FIRST_ID)
+            terminal.paint(kitty_page(png))?
+            std.sys.Stdio.Capture.clear_stdout()
+            terminal.suspend()?
+            assert std.sys.Stdio.Capture.stdout_text()? == "${deleted(KITTY_FIRST_ID + 1)}$LEAVE"
+            terminal.resume()?
+            terminal.paint(kitty_page(png))?
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "${deleted(KITTY_FIRST_ID + 2)}$LEAVE"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}

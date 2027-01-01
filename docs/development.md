@@ -9,6 +9,10 @@
 
 [`pkg/agent`](../pkg/agent/) owns the session state machine, context and input queues. It depends only on [`pkg/ai`](../pkg/ai/) for model and message types. Provider requests and responses belong in `ai`; team permissions and tool selection belong in `coding_agent`.
 
+[`Transcript`](../pkg/tui/transcript.blood) indexes committed messages and the current preview separately. [Streaming replies](../pkg/tui/reply_stream.blood) reuse complete Markdown blocks. Table rows retain their cell positions across reflow. The interactive layer builds [terminal frames](../pkg/tui/paint.blood) from positioned display segments. The terminal owns the last successful frame, including the cursor. Keep naturally wrapped rows together when repainting. Invalidate the cache before writing outside the painter. OSC 7501 reports do not draw on the screen.
+
+The offline [PTY suite](../scripts/bd-smoke.py) reconstructs the visible screen across writes. Use `chat_frame()` for visible text and cursor assertions, including screens with a hidden cursor. Check raw bytes separately for control sequences and retransmission. A key that does not change the display need not produce output.
+
 [CodeMode](../pkg/codemode/) has three parts:
 
 - [`host/`](../pkg/codemode/host/) is the `codemode.host` Blood package. It links [Wasmi](../pkg/codemode/host/engine/) and the [guest](../cmd/blood-script/) into `bd`. It starts a fresh Wasm instance per program or, only with `--codemode blood`, probes and starts the optional runner. It validates both protocols. Each bundled script has one VM owner. The dispatcher receives the ID, name and JSON arguments for each call. It shares a deadline across admission, execution and tools only when the script sets `timeout_ms`. Separate queue and tool limits still apply. The compiled runner retains its 120-second deadline. The handler validates [guest requests](codemode.md#guest-abi-v1) and checks the configuration directory before each action. Only `main` and agents added with `/agent new` can use the tool.

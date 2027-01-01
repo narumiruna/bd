@@ -1,0 +1,245 @@
+namespace tui
+
+priv fn table_plain(page: str) -> str {
+    page.replace(MUTED, "").replace(RESET, "").replace(INLINE, "").replace("\x1b[1m", "").replace("\x1b[3m", "")
+}
+
+priv fn comparison_table() -> str {
+    std.text.join([
+        "| 操作 | JSONL | SQLite | 較有優勢 |",
+        "|---|---|---|---|",
+        "| 建立新 Session | 建立空檔案 | 初始化 DB、schema | JSONL |",
+        "| 追加一筆訊息 | 直接 append | SQL、transaction、寫入 pages | JSONL |",
+        "| 批次寫入 | 循序 append | 單一 transaction | 視實作 |",
+        "| 完整讀取所有歷史 | 連續讀取 | Table scan | JSONL 通常較簡單 |",
+        "| 讀取最後 50 筆訊息 | 需要反向掃描或額外索引 | Index + LIMIT | SQLite |",
+        "| 讀取特定訊息 | 通常需要掃描 | Primary key lookup | SQLite |",
+        "| 恢復大型 Session | 目前 bd 需完整解析 | 可選擇性載入 | SQLite |",
+        "| 切換歷史分支 | 可能需要重播歷史 | 可透過索引查詢 | SQLite |",
+        "| 搜尋訊息 | 全文掃描 | FTS5 | SQLite |",
+        "| 讀取 Session metadata | 解析檔案開頭 | 查詢 metadata table | 視實作 |",
+        "| 列出數千個 Session | 開啟數千個檔案 | 開啟數千個 DB | JSONL 可能較快 |",
+        "| 小型 Session 空間 | 很低 | 有固定 page 成本 | JSONL |",
+        "| 大量圖片 | Base64 | 原生 BLOB | SQLite |",
+        "| 記憶體用量 | 可串流，但 bd 目前完整載入 | 可按需載入 | SQLite 有較大最佳化空間 |",
+        "| Crash recovery | 需要自行處理不完整紀錄 | Transaction | SQLite |"
+    ], "\n")
+}
+
+test "structured tables retain raw sanitized ranges, inline styles, math and excess data" {
+    let raw = "名稱 | n | c\n:---|---:|:---:\n**a** | 12 | `x|y`\n| b\\|c | 3 | z |\n| $$5 | $$x^2$$ |  |"
+    let text = "before\n$raw\n| too | many | cells | \x1b[2J |\nafter"
+    for surface in [Surface.Reply, Surface.Preview] {
+        let doc = markdown(text, MarkdownOptions {}, surface, true)
+        assert doc.text == plain(text) && doc.tables.len() == 1
+        let table: view Table = doc.tables[0]
+        let source = doc.text[table.start..table.end]
+        assert source == plain(raw) && table.lines.len() == 4
+        let cell: view TableCell = table.lines[2].cells[0]
+        assert source[cell.start..cell.end] == "b\\|c" && cell.text == "b|c"
+        assert table.lines[1].cells[2].text == "x|y" && table.lines[1].cells[2].spans[0].style is .Inline
+        assert table.lines[1].cells[0].spans[0].style is .Bold
+        assert table.lines[3].cells[0].text == "$$5" && table.lines[3].cells[1].text == "x²"
+        assert table.lines[3].cells[1].math.len() == 1 && table.lines[3].cells[2].text.is_empty()
+    }
+    let log = Transcript.new()
+    log.push_markdown("", raw)
+    let page = log.render(80, 20)
+    assert table_plain(page) == markdown(raw).text
+    assert page.contains("\x1b[1m名稱$RESET") && page.contains("${INLINE}x|y$RESET")
+    assert markdown("A|B\n-|-|-", MarkdownOptions {}, .Reply, true).tables.is_empty()
+    let header = Transcript.new()
+    header.push_markdown("", "A|B\n-|-\n| only |")
+    assert table_plain(header.render(9, 10)) == "╭───┬───╮\r\n│ A │ B │\r\n╰───┴───╯\r\n| only |"
+}
+
+priv fn comparison_grid(log: Transcript, page: str, cols: u64) -> bool {
+    let text = table_plain(page)
+    let rows = text.split("\r\n")
+    if rows.len() != log.table_rows.len() || !rows[0].starts_with("╭") || !text.ends_with("╯") { return false }
+    let rule = rows[0].split("┬")
+    if rule.len() != 4 { return false }
+    let cells: Vec<str> = ["" for _ in 0..64]
+    let separators: u64 = 0
+    let previous: u64 = 0
+    for i in 0..rows.len() {
+        if std.text.str_width(rows[i]) != std.num.min(cols, 111) { return false }
+        if i > 0 && log.starts[i] <= log.starts[i - 1] { return false }
+        if rows[i].starts_with("├") { separators += 1; continue }
+        if i == 0 || i + 1 == rows.len() { continue }
+        let parts = rows[i].split("│")
+        if parts.len() != 6 || !parts[0].is_empty() || !parts[5].is_empty() { return false }
+        let row = log.table_rows.get_view(i) ?? return false
+        if row.point.row < previous || row.point.row >= 16 { return false }
+        previous = row.point.row
+        for j in 0..4 {
+            let edge: u64 = if j == 0 || j == 3 { 1 } else { 0 }
+            if std.text.str_width(parts[j + 1]) + edge != std.text.str_width(rule[j]) { return false }
+            cells[4 * previous + j].push(parts[j + 1].replace(" ", ""))
+        }
+    }
+    let table = log.tables.get_view(0) ?? return false
+    for i in 0..cells.len() {
+        if cells[i] != table.lines[i / 4].cells[i % 4].text.replace(" ", "") { return false }
+    }
+    separators == 1
+}
+
+test "four-column comparison table reflows through the natural width and scrollbar threshold" {
+    let raw = comparison_table()
+    let log = Transcript.new()
+    log.push_markdown("", raw)
+    let wide = log.render(180, 512)
+    assert wide.split("\r\n").len() == 19
+    let sizes: Vec<u64> = [180, 112, 111, 110, 100, 80, 42, 180, 18, 19, 20, 21, 22, 23, 24, 180]
+    for cols in sizes {
+        let page = log.render(cols, 512)
+        if cols >= 21 { assert comparison_grid(log, page, cols) }
+        else { assert page.replace("\r\n", "") == raw.replace("\n", "") && log.table_rows.is_empty() }
+        if cols >= 111 { assert page == wide }
+        let smaller = log.render(cols - 1, 512)
+        if cols >= 22 {
+            assert comparison_grid(log, smaller, cols - 1)
+            let rows = smaller.split_views("\r\n")
+            let last = rows.len() - 6
+            loop {
+                let frame = log.render_scrollable(cols, 6)
+                let lines = frame.split_views("\r\n")
+                assert lines.len() == 6 && log.cols == cols - 1
+                for i in 0..6 { assert lines[i].starts_with("${rows[last + i]}\x1b[${cols}G") }
+                if last == 0 { break }
+                log.scroll(true, 6)
+                last -= std.num.min(6, last)
+            }
+            log.follow()
+        }
+    }
+    assert log.render(180, 512) == wide
+}
+
+test "narrow table rows keep styles, entire graphemes and inline formulas" {
+    let log = Transcript.new()
+    log.push_markdown("", "L|R\n-|-\n**界界**|`👩‍💻e\u{301}👩‍💻`\n*abc*|a$$x^2$$")
+    let tiny = log.render(11, 20)
+    assert tiny.split("\x1b[1m界$RESET").len() == 3 && tiny.contains("\x1b[3mab$RESET")
+    assert tiny.split("${INLINE}👩‍💻$RESET").len() == 3 && tiny.contains("${INLINE}e\u{301}$RESET")
+    assert tiny.contains("x²") && !tiny.contains("ax")
+    for line in table_plain(tiny).split("\r\n") { assert std.text.str_width(line) == 11 }
+    assert !log.render(10, 20).contains("╭")
+    assert log.render(11, 20) == tiny
+}
+
+test "table indexing never allocates empty padding for sparse wrapped rows or rejects width 241" {
+    for width in 240..=241 {
+        let token = std.text.repeat("x", width - 8)
+        let log = Transcript.new()
+        log.push_markdown("", "A|B\n-|-\n$token|y")
+        let wide = table_plain(log.render(300, 10))
+        assert wide.contains("│ $token │ y │")
+        for line in wide.split("\r\n") { assert std.text.str_width(line) == width }
+        assert log.render(80, 12).contains("╭")
+    }
+    let header = std.text.repeat("|x", 40)
+    let rule = std.text.repeat("|-", 40)
+    let token = std.text.repeat("z", 4096)
+    let rest = std.text.repeat("|x", 39)
+    let raw = "$header\n$rule\n|$token$rest"
+    let log = Transcript.new()
+    log.push_markdown("", raw)
+    assert log.render(0, 5).is_empty()
+    let narrow: Vec<u64> = [1, 2, 160]
+    for cols in narrow {
+        let text = log.render(cols, 5000)
+        assert text.replace("\r\n", "") == raw.replace("\n", "") && log.table_rows.is_empty()
+    }
+    let last = table_plain(log.render(161, 3))
+    assert last.contains("│ z │") && last.ends_with("╯") && log.table_rows.len() == 4100
+    let count: u64 = 0
+    for i in 0..log.table_rows.len() {
+        if log.table_rows.get_view(i) is .Some(row) { count += row.pieces.len() }
+    }
+    assert count == 4096 + 79
+}
+
+test "table locations follow a cell grapheme even when a different column starts the physical row" {
+    let log = Transcript.new()
+    log.push_markdown("", "before\nA|B\n-|-\nabcde|👩‍💻e\u{301}123456789\nxx|yy\nafter")
+    let _ = log.render(10, 30)
+    let base = "before\r\n".len()
+    let table = log.tables.get_view(base) ?? return assert false
+    for i in log.table_rows.keys_view() {
+        let row = log.table_rows.get_view(i) ?? return assert false
+        assert row.base == base && log.starts[i] >= base && log.starts[i] < base + table.end - table.start
+        assert table_position(log.table_rows, log.starts, base, row.point) == .Some(i)
+    }
+    let target = TablePoint { row: 1, cell: 1, grapheme: 5 }
+    let sizes: Vec<u64> = [10, 11, 12, 20, 80, 11, 10]
+    for width in sizes {
+        let _ = log.render(width, 30)
+        let index = table_position(log.table_rows, log.starts, base, target) ?? return assert false
+        let row = log.table_rows.get_view(index) ?? return assert false
+        let line = ""
+        draw_table(log, mut line, row)
+        assert line.contains("4")
+    }
+}
+
+test "escaped pipes in a cell retain source offsets for continuations" {
+    let log = Transcript.new()
+    let raw = "A|B\n-|-\nx|**a\\|b\\|c\\|d\\|zebra**\ny|other\nz|end"
+    log.push_markdown("", raw)
+    let _ = log.render(10, 4)
+    let point = TablePoint { row: 1, cell: 1, grapheme: 8 }
+    let row = table_position(log.table_rows, log.starts, 0, point) ?? return assert false
+    assert log.starts[row] == plain(raw).find("zebra")?
+}
+
+test "widening a source table keeps the selected cell when both columns wrap" {
+    for live in [true, false] {
+        let raw = "A|B\n-|-\nabcdefghijklmno|TARGET\nx|y\nz|w\nend"
+        let log = Transcript.new()
+        if live { log.append_preview(STAMP, raw) } else { log.push_markdown("", raw) }
+        let _ = log.render_scrollable(9, 3)
+        log.scroll(true, 1)
+        let narrow = log.render_scrollable(9, 3)
+        assert narrow.starts_with("TARGET")
+        let page = log.render_scrollable(10, 3)
+        let first = table_plain(page).split("\r\n")[0]
+        assert first.contains("│ a │ T │")
+        assert log.render_scrollable(9, 3) == narrow
+        if live { log.push_markdown(STAMP, raw) }
+        assert log.render_scrollable(10, 3) == page
+    }
+}
+
+test "a fallback anchor maps through inline styles, escaped pipes and combining characters" {
+    let log = Transcript.new()
+    let raw = "A|B\n-|-\nabcdefghijklmno|**e\u{301}a\\|bcdTARGET**\nx|y\nz|w\nend"
+    log.push_markdown("", raw)
+    let _ = log.render(8, 3)
+    let row = row_at(log.starts, plain(raw).find("TARGET")?)
+    log.scroll(true, log.starts.len() - 3 - row)
+    let narrow = log.render(8, 3)
+    assert narrow.starts_with("dTARGET")
+    let page = log.render(9, 3)
+    assert table_plain(page).starts_with("│ f │ d │\r\n│ g │ T │")
+    assert log.render(8, 3) == narrow
+}
+
+test "raw fallback anchors and structured table continuations address the same source" {
+    let log = Transcript.new()
+    let src = "A|B\n-|-\nx|**abcdefghijklmnopqr**\ny|other\nz|end"
+    log.push_markdown("", src)
+    let _ = log.render(10, 3)
+    let target = TablePoint { row: 1, cell: 1, grapheme: 12 }
+    let index = table_position(log.table_rows, log.starts, 0, target) ?? return assert false
+    assert log.starts[index] == plain(src).find("mnop")?
+    log.scroll(true, log.starts.len() - 3 - index)
+    let page = log.render(10, 3)
+    assert page.starts_with("$MUTED│$RESET   $MUTED│$RESET \x1b[1mmn$RESET")
+    assert log.render(8, 3).starts_with("mnopqr**")
+    assert log.render(10, 3) == page
+    let _ = log.render(8, 3)
+    log.scroll(true, 1)
+    assert log.render(10, 3).split("\r\n")[0].contains("ef")
+}
