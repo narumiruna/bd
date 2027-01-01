@@ -4958,7 +4958,8 @@ def codemode_config_change(t):
     t.send("Check configuration\r")
     codemode_request(t, False)
     t.respond(result(blood("guard", 'return "verified"')))
-    t.expect("The ~/.bd directory changed. Restart bd.", timeout=20)
+    t.expect("\x1b[?1049l", raw=True, timeout=20)
+    t.expect("The ~/.bd directory changed. Restart bd.")
     assert t.proc.wait(timeout=6) == 1
     assert (t.root / "home/retired").is_dir() and (t.root / "home/.bd").is_dir()
     assert not (t.root / "project/not-run").exists()
