@@ -1,0 +1,113 @@
+namespace coding_agent
+
+@derive(Copy)
+priv enum LoginDesktopAction { Open, Copy }
+
+priv fn login_desktop_action(os: std.os.Os, action: LoginDesktopAction, value: str, run: (std.sys.Command, str) -> bool) -> bool
+    needs { std.sys.Env } {
+    for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
+        if std.sys.Env.var_non_empty(key).is_some() { return false }
+    }
+    if action is .Open || value.starts_with("https://") {
+        let url = std.url.parse_view(value) ?? return false
+        if url.scheme != "https" || url.host.is_empty() || !url.userinfo.is_empty() { return false }
+    } else {
+        if value.is_empty() { return false }
+        for i in 0..value.len() {
+            if value.byte(i) != '-' && !std.text.is_ascii_alnum(value.byte(i)) { return false }
+        }
+    }
+    let cmd = login_desktop_command(os, action) ?? return false
+    if action is .Copy { return run(cmd, value) }
+    cmd.args.push(value.clone())
+    run(cmd, "")
+}
+
+priv fn login_desktop_command(os: std.os.Os, action: LoginDesktopAction) -> Option<std.sys.Command> needs { std.sys.Env } {
+    let env: Vec<str> = ["PATH=/usr/bin:/bin"]
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") { env.push("HOME=$home") }
+    let cmd = match os {
+        .MacOs => std.sys.command(if action is .Open { "/usr/bin/open" } else { "/usr/bin/pbcopy" })
+        .Linux => {
+            let wayland = std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some()
+            if !wayland && std.sys.Env.var_non_empty("DISPLAY").is_none() { return .None }
+            for key in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"] {
+                if std.sys.Env.var_non_empty(key) is .Some(entry) { env.push("$key=$entry") }
+            }
+            for key in ["XDG_RUNTIME_DIR", "XAUTHORITY"] {
+                if std.sys.Env.var(key) is .Some(path) && path.starts_with("/") { env.push("$key=$path") }
+            }
+            if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .Some(bus) && bus.starts_with("unix:path=/") && !bus.contains(";") {
+                env.push("DBUS_SESSION_BUS_ADDRESS=$bus")
+            }
+            if action is .Open { std.sys.command("/usr/bin/xdg-open") }
+            else if wayland { std.sys.argv_command(["/usr/bin/wl-copy", "--type", "text/plain;charset=utf-8"]) }
+            else { std.sys.argv_command(["/usr/bin/xclip", "-selection", "clipboard"]) }
+        }
+        _ => return .None
+    }
+    cmd.cwd = "/"
+    cmd.env = .Some(move env)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 1_000_000_000
+    .Some(move cmd)
+}
+
+priv linear struct LoginHelper {
+    child: Option<std.sys.IoChild> = .None
+    deadline: u64 = 0
+}
+
+priv linear struct LoginActions {
+    browser: LoginHelper = LoginHelper {}
+    clipboard: LoginHelper = LoginHelper {}
+}
+
+pub fn LoginActions.close(move actions: LoginActions) needs { std.sys.Process } {
+    let LoginActions { browser, clipboard } = move actions
+    let LoginHelper { child: opener, .. } = move browser
+    let LoginHelper { child: copier, .. } = move clipboard
+    if move opener is .Some(child) { child.abort() }
+    if move copier is .Some(child) { child.abort() }
+}
+
+pub fn LoginActions.stop(mut actions: LoginActions) needs { std.sys.Process } {
+    let old = std.mem.replace(mut actions, LoginActions {})
+    old.close()
+}
+
+priv fn spawn_login_helper(mut helper: LoginHelper, cmd: std.sys.Command, input: str) -> bool
+    needs { std.sys.Process, std.sys.Clock } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) ?? return false
+    child.write_all(input) ?? { child.abort(); return false }
+    child.close_stdin()
+    helper.deadline = std.sys.Clock.now().saturating_add(cmd.timeout_ns)
+    if std.mem.replace(mut helper.child, .Some(move child)) is .Some(previous) { previous.abort() }
+    true
+}
+
+pub fn LoginHelper.start(mut helper: LoginHelper, action: LoginDesktopAction, value: str) -> bool
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if helper.child.is_some() { return false }
+    login_desktop_action(std.os.target(), action, value) { cmd, input => spawn_login_helper(mut helper, cmd, input) }
+}
+
+pub fn LoginHelper.poll(mut helper: LoginHelper) -> Option<bool> needs { std.sys.Process, std.sys.Clock } {
+    let child = helper.child.take() ?? return .None
+    let now = std.sys.Clock.now()
+    match try child.try_wait() {
+        .Ok(.Some(status)) => {
+            let reaped = try child.wait()
+            return .Some(status is .Code(0) && reaped.is_ok())
+        }
+        .Ok(.None) if now < helper.deadline => {
+            if std.mem.replace(mut helper.child, .Some(move child)) is .Some(previous) { previous.abort() }
+            return .None
+        }
+        _ => { child.abort(); return .Some(false) }
+    }
+}

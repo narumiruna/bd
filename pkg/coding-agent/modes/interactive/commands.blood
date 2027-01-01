@@ -78,6 +78,7 @@ priv fn blocked_command(app: App, text: str) -> bool {
 
 priv fn fills_command(app: App) -> bool {
     if app.file_menu || skill_input(app) { return false }
+    if login_argument(app.chat.editor) { return !login_suggestion_exact(app) }
     // Don't quit just because /exit is the first match for a partial name.
     let selected = app.chat.suggestions.labels.get_view(app.chat.suggestions.index) ?? return false
     app.chat.editing_follow.is_some() || blocked_command(app, selected) ||
@@ -213,6 +214,8 @@ priv fn select(mut app: App) needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     let screen = app.chat.screen
     if picker_screen(screen) { return picker_select(mut app, false) }
     if screen is .Providers | .Logout { return begin_login(mut app, app.menu.index) }
+    if screen is .CodexMethod { return codex_select(mut app) }
+    if screen is .Device { return request_device_action(mut app) }
     if screen is .Llama { return llama_select(mut app) }
     if screen is .TrustDefault && app.menu.labels.is_empty() { return }
     let index = if screen is .Settings { app.options.rows.get_cloned(app.menu.index) ?? return } else { app.menu.index }
@@ -299,7 +302,11 @@ priv fn reset_recall(mut app: App) {
 // Escape closes the innermost UI first; clearing chat never aborts a job.
 priv fn stops_work(app: App, key: tui.Key) -> bool {
     if key is .Eof { return true }
-    if modal_job(app.chat) { return key is .Interrupt }
+    if modal_job(app.chat) {
+        let login = app.chat.job is .Some(.Login { .. }) ||
+            (app.chat.flight is .Some(flight) && flight.traces.get_view(0) is .Some(trace) && trace.operation is .Login)
+        return key is .Interrupt || (login && key is .Escape)
+    }
     chat_busy(app.chat) && key is .Escape && input_focus(app) is .Chat && app.chat.editing_follow.is_none()
 }
 
@@ -307,6 +314,7 @@ priv fn cancel_provider_job(mut app: App) {
     app.chat.job = .None
     app.chat.working = ""
     app.login = .None
+    app.login_attempt += 1
     app.accounts = Accounts {}
     app.llama = Router {}
     app.chat.notice = "Cancelled. Already completed actions are not undone."
@@ -412,18 +420,35 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     if app.chat.foreground is .Done || app.chat.foreground is .Error { app.chat.foreground = .Idle }
     app.chat.notice = ""
     if key is .Eof {
+        if account_screen(app.chat.screen) || modal_job(app.chat) {
+            app.login = .None
+            app.login_attempt += 1
+            app.browser.panel = tui.Transcript.new()
+            app.device = .None
+            app.accounts = Accounts {}
+            app.chat.editor = tui.Editor.new()
+        }
         if app.chat.screen is .Mcp { mcp_close_menu(mut app) }
         if app.chat.session.busy() { stop(mut app, "Interrupted. Already completed actions are not undone.", .Cancelled) }
         app.lifecycle = .Quit
         return
     }
     if app.chat.screen is .Mcp { return mcp_menu_key(mut app, key) }
+    if key is .Paste(value) && !(app.chat.screen is .Callback) &&
+        (value.contains("http://localhost:1455/auth/callback?") || value.contains("http://localhost:1455/openrouter/callback?")) {
+        app.chat.notice = CREDENTIAL_WARNING.clone()
+        return
+    }
     if key is .Paste(value) && mcp_redirect_response(value) {
         app.chat.notice = MCP_REDIRECT_WARNING.clone()
         return
     }
     if app.chat.screen is .Help { return help_key(mut app, key) }
     if app.chat.screen is .Resumes && resume_key(mut app, key) { return }
+    if key is .Shortcut("Ctrl+X") && app.chat.screen is .Callback {
+        app.accounts.copy_url = true
+        return
+    }
     if key is .Shortcut("codex_voice") { return request_voice(mut app) }
     if key is .Shortcut(action) { return model_shortcut(mut app, action) }
     if (app.chat.screen is .Tree | .Fork) && branch_filter(mut app, key) { return }
@@ -449,6 +474,8 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
                 else if confirming(app.chat.screen) || llama_confirming(app) { app.menu.page_size(available_rows(rows)) }
                 else { picker_layout(app).page }
             app.menu.scroll(up, step)
+        } else if app.chat.screen is .Callback {
+            if wheel { app.browser.panel.scroll(up, 3) } else { app.browser.panel.page(up) }
         } else if wheel { app.chat.transcript.scroll(up, 3) }
         else { app.chat.transcript.page(up) }
         return
@@ -459,7 +486,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
         return
     }
     if stops_work(app, key) {
-        if key is .Interrupt { return cancel_provider_job(mut app) }
+        if modal_job(app.chat) { return cancel_provider_job(mut app) }
         stop_user_work(mut app)
         app.login = .None
         return
@@ -516,6 +543,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
                 return
             }
             submit_secret(mut app, secret.trim())
+            secret.zeroize()
         } else if !(key is .ShiftEnter) { app.chat.editor.apply_hidden(key) }
         return
     }
@@ -564,7 +592,7 @@ priv fn on_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, s
     if key is .ShiftEnter { app.chat.editor.apply(.Text("\n")) }
     else if key is .CtrlD { app.chat.editor.apply(.Delete) }
     else { app.chat.editor.apply(key) }
-    let moved = before != app.chat.editor.position() && (app.file_menu || agent_command(app.chat.editor.text))
+    let moved = before != app.chat.editor.position() && (app.file_menu || agent_command(app.chat.editor.text) || login_argument(app.chat.editor))
     if size != app.chat.editor.text.len() || key is .Undo || moved {
         complete(mut app)
     }

@@ -1,0 +1,129 @@
+namespace coding_agent
+
+priv enum DeviceResult { Pending, SlowDown, Denied, Expired, Authorized(ai.Credential) }
+
+@derive(Copy)
+priv enum DeviceAction { Ready, Requested, Used }
+
+priv struct DeviceLogin {
+    target: Option<LoginTarget> = .None
+    verification_url: str = ""
+    user_code: str = ""
+    action: DeviceAction = .Ready
+    interval: u64 = 0
+    next_poll: u64 = 0
+    expires: u64 = 0
+    polling: bool = false
+}
+
+priv fn codex_menu(mut app: App, index: u64) {
+    choose(mut app, .CodexMethod, "Select OpenAI Codex login method:",
+        ["Browser login (default)", "Device code login (headless)"], index)
+}
+
+priv fn codex_select(mut app: App) needs { std.sys.Random } {
+    if app.menu.index == 0 { return start_browser(mut app) }
+    if app.device.is_none() { return }
+    app.device = .Some(DeviceLogin { target: .Some(login_target(app)) })
+    app.chat.screen = .Device
+}
+
+priv fn device_page(app: App, cols: u64, rows: u64) -> str {
+    let .Some(device) = app.device else { return "" }
+    let page = tui.Transcript.new()
+    if device.verification_url.is_empty() { page.push("", "Requesting device code…") }
+    else {
+        page.push("", "Open on a trusted device:")
+        page.push("", device.verification_url)
+        page.push("", "Enter this code: ${device.user_code}")
+        page.push("", "Never share the code.")
+        page.push("", "Waiting for authentication...")
+        if device.action is .Ready { page.push("", "Enter open page and copy code · Esc back") }
+        else { page.push("", "Esc back") }
+        if !app.chat.notice.is_empty() { page.push("", app.chat.notice) }
+    }
+    page.render(cols, rows)
+}
+
+priv fn request_device_action(mut app: App) {
+    let device = app.device.take() ?? return
+    if !device.user_code.is_empty() && device.action is .Ready { device.action = .Requested }
+    app.device = .Some(move device)
+}
+
+priv fn device_action(mut app: App, mut actions: LoginActions) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !(app.chat.screen is .Device) { return false }
+    let device = app.device.take() ?? return false
+    defer { app.device = .Some(move device) }
+    if device.action is .Requested {
+        device.action = .Used
+        let opened = actions.browser.start(.Open, device.verification_url)
+        let copied = actions.clipboard.start(.Copy, device.user_code)
+        if !opened || !copied { app.chat.notice = "Use the URL and code shown above." }
+        return true
+    }
+    let opened = actions.browser.poll()
+    let copied = actions.clipboard.poll()
+    if opened == .Some(false) || copied == .Some(false) {
+        app.chat.notice = "Use the URL and code shown above."
+        return true
+    }
+    false
+}
+
+priv fn device_challenge(mut app: App, attempt: u64, url: str, code: str, now: u64, interval: u64, expires: u64) {
+    if !(app.chat.screen is .Device) || app.login_attempt != attempt || interval == 0 || expires <= now { return }
+    let device = app.device.take() ?? return
+    defer { app.device = .Some(move device) }
+    if device.verification_url.is_empty() {
+        device.verification_url = url.clone()
+        device.user_code = code.clone()
+        device.interval = interval
+        device.next_poll = now.saturating_add(interval)
+        device.expires = expires
+    }
+}
+
+priv fn finish_device(mut app: App, move result: DeviceResult) needs { std.sys.Fs } {
+    let device = app.device.take() ?? return
+    let target = device.target ?? return
+    app.device = .Some(DeviceLogin {})
+    app.chat.screen = .Chat
+    app.chat.notice = ""
+    let denied = result is .Denied
+    if move result is .Authorized(credential) {
+        let _ = receive(mut app, .Login { target, result: .Ok(move credential) })
+        return
+    }
+    app.login_attempt += 1
+    app.chat.foreground = .Error
+    let reason = if denied { "Sign-in was declined." } else { "Device code expired." }
+    line(mut app, "  ! ", "$reason Try /login again.")
+}
+
+priv fn device_poll_due(mut app: App, now: u64) -> bool needs { std.sys.Fs } {
+    if !(app.chat.screen is .Device) { return false }
+    if app.device is .Some(device) && !device.user_code.is_empty() {
+        if now >= device.expires { finish_device(mut app, .Expired); return false }
+        if device.polling || now < device.next_poll { return false }
+        let active = app.device.take() ?? return false
+        active.polling = true
+        app.device = .Some(move active)
+        return true
+    }
+    false
+}
+
+priv fn device_reply(mut app: App, attempt: u64, now: u64, move result: DeviceResult) needs { std.sys.Fs } {
+    if !(app.chat.screen is .Device) || app.login_attempt != attempt { return }
+    if app.device is .Some(device) && device.polling {
+        if now >= device.expires { return finish_device(mut app, .Expired) }
+        if result is .Pending | .SlowDown {
+            let active = app.device.take() ?? return
+            if result is .SlowDown { active.interval = active.interval.saturating_add(5_000) }
+            active.next_poll = now.saturating_add(active.interval)
+            active.polling = false
+            app.device = .Some(move active)
+        } else { finish_device(mut app, move result) }
+    }
+}

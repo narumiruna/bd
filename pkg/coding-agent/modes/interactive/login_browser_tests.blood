@@ -1,0 +1,98 @@
+namespace coding_agent
+
+priv fn login_state(app: App) -> str {
+    let .Some(login) = app.login else { return "" }
+    for field in login.url.split("&") {
+        if field.starts_with("state=") { return field.clone() }
+    }
+    ""
+}
+
+priv layer BrowserFixture(url: str): LoginCallbacks {
+    fn start() -> bool { true }
+    fn poll(now: u64) -> Option<str> { .Some(url.clone()) }
+    fn stop() {}
+}
+
+test "browser results and hidden callbacks race for a single exchange and never reach chat" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc, std.sys.Process.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let actions = LoginActions {}
+        defer actions.close()
+        let dir = open_dir(home.path())?
+        let app = App { dir: dir.clone(), config_path: dir.clone(), settings: Settings {} }
+        for manual in [false, true] {
+            submit(mut app, "/login openai-codex", false)
+            let state = login_state(app)
+            let base = "http://localhost:1455/auth/callback"
+            assert !state.is_empty()
+            for bad in ["$base?code=one&state=other", "$base?code=one&$state&$state", "http://localhost:1455/openrouter/callback?code=one&$state"] {
+                browser_callback(mut app, bad)
+                assert app.chat.screen is .Callback && app.chat.job.is_none()
+            }
+            let prompt = plain_screen(frame(mut app, 110, 32))
+            assert prompt.contains("https://auth.openai.com/oauth/authorize") && prompt.contains("Ctrl+X")
+            on_key(mut app, .Paste("$base?code=typed&$state"))
+            assert !frame(mut app, 42, 12).contains("typed")
+            let url = "$base?code=auto&$state"
+            if manual { on_key(mut app, .Enter) }
+            provide { BrowserFixture(url) } {
+                let _ = drive_browser(mut app, mut actions)
+                on_key(mut app, .Enter)
+                assert !drive_browser(mut app, mut actions)
+            }
+            assert app.chat.editor.text.is_empty() && app.login.is_none()
+            assert program_status(app) == .Working
+            let .Some(.Login { target, callback, .. }) = app.chat.job.take() else { assert false; return }
+            assert callback == (if manual { "$base?code=typed&$state" } else { url })
+            assert receive(mut app, .Login { target, result: .Ok(fake_account()) }) is .Ok
+            let saved = std.sys.Fs.read_text("$dir/auth.json")?
+            assert receive(mut app, .Login { target, result: .Ok(rotated_account()) }) is .Cancelled
+            assert std.sys.Fs.read_text("$dir/auth.json")? == saved && app.binding == .Some(identity(fake_account()))
+            assert app.settings.provider == "openai-codex" && load_settings(dir)?.model == app.settings.model
+            assert app.chat.transcript.contains("Current model: openai-codex")
+            on_key(mut app, .Paste("$base?code=typed&$state"))
+            assert app.chat.editor.text.is_empty() && app.chat.notice == CREDENTIAL_WARNING
+            for secret in [state, "code=typed", "code=auto", "auth.openai.com/oauth"] {
+                assert !app.chat.transcript.contains(secret) && !frame(mut app, 110, 32).contains(secret)
+            }
+        }
+    }
+}
+
+test "a denied or expired browser attempt and failed clipboard leave the old credential untouched" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc, std.sys.Process.Test, ManualLogin } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let actions = LoginActions {}
+        defer actions.close()
+        let app = picker_app(home.path())?
+        add_key(mut app, "openrouter", "test-router")
+        let saved = std.sys.Fs.read_text("${app.dir}/auth.json")?
+        for denied in [false, true] {
+            submit(mut app, "/login openrouter", false)
+            assert app.menu.labels == ["Sign in with OpenRouter · configured", "Sign in with an API key · configured"]
+            on_key(mut app, .Enter)
+            assert drive_browser(mut app, mut actions) && app.browser.phase is .Manual
+            assert plain_screen(frame(mut app, 110, 32)).contains("another device")
+            on_key(mut app, .Text("HIDDEN-REDIRECT"))
+            on_key(mut app, .Shortcut("Ctrl+X"))
+            assert drive_browser(mut app, mut actions) && app.chat.notice.contains("Cannot copy")
+            assert app.chat.editor.text == "HIDDEN-REDIRECT" && app.chat.job.is_none()
+            if denied {
+                let state = login_state(app)
+                browser_callback(mut app, "http://localhost:1455/openrouter/callback?error=denied&$state")
+                assert app.chat.transcript.contains("declined")
+                let _ = drive_browser(mut app, mut actions)
+            } else {
+                std.sys.Clock.Test.advance(std.time.millis(BROWSER_TIMEOUT_MS.to_i64()))
+                assert drive_browser(mut app, mut actions) && app.chat.transcript.contains("timed out")
+            }
+            assert program_status(app) == .Error && app.chat.screen is .Chat && app.chat.job.is_none()
+            assert app.login.is_none() && app.chat.editor.text.is_empty() && app.browser.panel.is_empty()
+            assert std.sys.Fs.read_text("${app.dir}/auth.json")? == saved
+            assert !frame(mut app, 110, 32).contains("HIDDEN-REDIRECT")
+        }
+    }
+}

@@ -1,0 +1,52 @@
+namespace ai
+
+test "Bedrock and Vertex reject profile, chain, ADC and service account records instead of treating them as keys" {
+    for record in [
+        r#"{"type":"api_key","env":{"AWS_PROFILE":"example"}}"#,
+        r#"{"type":"api_key"}"#,
+        r#"{"type":"api_key","env":{"GOOGLE_CLOUD_PROJECT":"demo","GOOGLE_CLOUD_LOCATION":"us-central1"}}"#,
+        r#"{"type":"api_key","env":{"GOOGLE_CLOUD_PROJECT":"demo","GOOGLE_CLOUD_LOCATION":"us-central1","GOOGLE_APPLICATION_CREDENTIALS":"/account.json"}}"#,
+        r#"{"type":"api_key","key":"literal","env":{"AWS_PROFILE":"example"}}"#
+    ] {
+        assert (try decode_credential(record)) is .Err(.InvalidCredential)
+    }
+}
+
+test "Bedrock and Vertex use only the saved literal and never renew or fall back after a denial" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, Endpoint(.Err(.Http { status: 401 })) } {
+        std.sys.Env.Test.set("AWS_PROFILE", "example")
+        std.sys.Env.Test.set("AWS_REGION", "eu-west-1")
+        std.sys.Env.Test.set("AWS_BEARER_TOKEN_BEDROCK", "ambient-token")
+        std.sys.Env.Test.set("AWS_SHARED_CREDENTIALS_FILE", "/credentials")
+        std.sys.write_text("/credentials", "[example]\naws_access_key_id=example\naws_secret_access_key=unused\n")?
+        std.sys.Env.Test.set("GOOGLE_CLOUD_PROJECT", "demo")
+        std.sys.Env.Test.set("GOOGLE_CLOUD_LOCATION", "us-central1")
+        std.sys.Env.Test.set("GOOGLE_CLOUD_API_KEY", "ambient-key")
+        std.sys.Env.Test.set("GOOGLE_APPLICATION_CREDENTIALS", "/account.json")
+        std.sys.write_text("/account.json", r#"{"type":"service_account","project_id":"demo"}"#)?
+        for (p, id, record) in [
+            (Provider.AmazonBedrock, "amazon.nova-lite-v1:0", r#"{"type":"api_key","key":"bedrock-token"}"#),
+            (Provider.GoogleVertex, "gemini-3.5-flash", r#"{"type":"api_key","key":"vertex-key"}"#)
+        ] {
+            let model = p.model(id)?
+            assert p.auth() == .ApiKey && !p.supports_account()
+            let credential = decode_credential(record)?
+            assert encode_credential(credential)? == record
+            p.check_credential(credential)?
+            assert !credential.expired()
+            assert (try complete_with(model, credential, conversation())) is .Err(.Http { status: 401 })
+            assert (try refresh_with(p, credential)) is .Err(.WrongCredential)
+            assert (try complete_with(model, .ApiKey { key: "" }, conversation())) is .Err(.InvalidCredential)
+        }
+        let requests = Probe.requests()
+        assert requests.len() == 2
+        assert requests[0].url == "https://bedrock-runtime.us-east-1.amazonaws.com/model/amazon.nova-lite-v1%3A0/converse-stream"
+        assert requests[0].headers.contains("Authorization: Bearer bedrock-token")
+        assert requests[1].url == "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash:streamGenerateContent?alt=sse"
+        assert requests[1].headers.contains("x-goog-api-key: vertex-key")
+        for req in requests {
+            let config = curl_config(req)
+            assert !config.contains("ambient-") && !config.contains("/account.json") && !config.contains("AWS4-")
+        }
+    }
+}

@@ -36,6 +36,27 @@ test "private storage starts empty and remembers independent provider records" {
     }
 }
 
+test "legacy credentials survive a scoped key login, reload and local logout" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        save_login(dir, key_settings(), fake_key())?
+        let path = "$dir/auth.json"
+        let before = std.sys.Fs.read_text(path)?
+        for p in [ai.Provider.AmazonBedrock, .GoogleVertex, .OpenRouter] {
+            let key = ai.Credential.ApiKey { key: "test-${p.id()}" }
+            save_login(dir, Settings { provider: p.id() }, key, .Some(.None), false)?
+            let records = std.json.decode<Map<str, ai.Credential>>(std.sys.Fs.read_text(path)?)?
+            assert records.len() == 2 && records.get_view(p.id()) == .Some(key)
+            assert current_credential(dir, p, .Some(identity(key)))? == key
+            remove_login(dir, p, identity(key))?
+            assert saved_identity(dir, p.id())?.is_none() && std.sys.Fs.read_text(path)? == before
+            assert load_settings(dir)? == key_settings()
+        }
+    }
+}
+
 test "legacy settings default to YOLO and invalid explicit approval is never replaced" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let home = std.r#test.TempDir.new()?

@@ -1,0 +1,90 @@
+namespace coding_agent
+
+test "login suggestions list each provider once in picker order with its available methods" {
+    let app = sample_app()
+    completion_text(mut app, "/login")
+    assert app.chat.suggestions.labels == ["/login"] && !login_argument(app.chat.editor)
+    completion_text(mut app, "/login ")
+    let labels = app.chat.suggestions.labels
+    assert labels.len() == login_providers().len()
+    assert labels[0] == "radius" && labels[1] == "openrouter"
+    let seen = std.Set.new<str>()
+    let previous = ""
+    for id in labels {
+        assert seen.insert(id.clone())
+        if id is "radius" | "openrouter" { continue }
+        let name = std.text.lower(provider_label(ai.provider(id)?))
+        assert previous < name
+        previous = move name
+    }
+    assert login_suggestion_description("openrouter") == "OpenRouter · Account / API key"
+    assert login_suggestion_description("openai-codex") == "OpenAI Codex · Account"
+    assert login_suggestion_description("openai") == "OpenAI · API key"
+}
+
+test "login arguments search IDs, display names and methods without file or agent completion" {
+    let app = sample_app()
+    completion_text(mut app, "/login OAI-CX")
+    assert app.chat.suggestions.labels == ["openai-codex"]
+    completion_text(mut app, "/LOGIN   kfcd")
+    assert app.chat.suggestions.labels == ["kimi-coding"]
+    completion_text(mut app, "/login acct")
+    assert app.chat.suggestions.labels.contains("openrouter") && app.chat.suggestions.labels.contains("openai-codex")
+    completion_text(mut app, "/login api ky")
+    assert app.chat.suggestions.labels.contains("openrouter") && !app.chat.suggestions.labels.contains("openai-codex")
+    for text in ["/login not-a-provider", "/login @src/", "  /LOGIN @all", "/login /agent use "] {
+        completion_text(mut app, text)
+        assert app.chat.suggestions.labels.is_empty() && !app.file_menu && !app.paths.pending
+        assert app.chat.editor.text == text
+    }
+}
+
+test "login Tab and suggestion Enter fill only the ID and leave the command editable" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        on_key(mut app, .Text("/login "))
+        let wide = plain_screen(frame(mut app, 110, 32))
+        assert wide.contains("OpenRouter · Account / API key") && wide.contains("Enter fills")
+        assert plain_screen(frame(mut app, 42, 12)).contains("→ radius")
+        on_key(mut app, .PageDown)
+        assert app.chat.suggestions.index > 0
+        on_key(mut app, .PageUp)
+        on_key(mut app, .Down)
+        on_key(mut app, .Enter)
+        assert app.chat.editor.text == "/login openrouter" && app.chat.screen is .Chat && !suggesting(app)
+        on_key(mut app, .Undo)
+        assert app.chat.editor.text == "/login "
+        on_key(mut app, .Text("OpenAI Codex"))
+        on_key(mut app, .Tab)
+        assert app.chat.editor.text == "/login openai-codex" && app.chat.screen is .Chat && !suggesting(app)
+        assert app.chat.sent.is_empty() && app.chat.job.is_none()
+    }
+}
+
+test "login exact IDs and names submit directly while Escape preserves a partial query for the picker" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        app.dir = open_dir(home.path())?
+        for (text, provider) in [("/login openai", ai.Provider.OpenAI), ("/LOGIN   Google AI Ultra", .GoogleAIUltra)] {
+            completion_text(mut app, text)
+            assert login_suggestion_exact(app)
+            on_key(mut app, .Enter)
+            assert app.chat.screen is .ApiKey && app.key_provider == provider
+            on_key(mut app, .Escape)
+        }
+        on_key(mut app, .Text("/login opnai"))
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Chat && app.chat.editor.text == "/login openai" && !suggesting(app)
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .ApiKey && app.key_provider == .OpenAI
+        on_key(mut app, .Escape)
+        completion_text(mut app, "/login opnrtr")
+        assert app.chat.suggestions.labels == ["openrouter"] && !login_suggestion_exact(app)
+        on_key(mut app, .Escape)
+        assert !suggesting(app) && app.chat.editor.text == "/login opnrtr"
+        on_key(mut app, .Enter)
+        assert app.chat.screen is .Providers && app.accounts.query.text == "opnrtr"
+    }
+}

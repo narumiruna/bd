@@ -1,0 +1,121 @@
+namespace coding_agent
+
+priv fn enter_login_field(mut app: App, value: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    assert app.chat.screen is .ApiKey && app.chat.editor.text.is_empty()
+    if !value.is_empty() {
+        on_key(mut app, .Paste(value.clone()))
+        let screen = frame(mut app, 110, 32)
+        assert screen.contains("••") && !screen.contains(value)
+        assert !frame(mut app, 42, 12).contains(value)
+    }
+    on_key(mut app, .Enter)
+    assert app.chat.editor.text.is_empty()
+    if !value.is_empty() { assert !app.chat.transcript.contains(value) && !frame(mut app, 110, 32).contains(value) }
+}
+
+test "hidden Cloudflare and Azure fields save the original credential format without changing the current model" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        for provider in [ai.Provider.CloudflareAIGateway, .CloudflareWorkersAI] {
+            submit(mut app, "/login ${provider.id()}", false)
+            assert login_field_prompt(app) == "Cloudflare API token"
+            enter_login_field(mut app, "test-private-token")
+            assert login_field_prompt(app) == "Account ID" && saved_identity(app.dir, provider.id())?.is_none()
+            enter_login_field(mut app, "account_123")
+            let key = "account_123/test-private-token"
+            if provider is .CloudflareAIGateway {
+                assert login_field_prompt(app) == "Gateway ID" && saved_identity(app.dir, provider.id())?.is_none()
+                on_key(mut app, .Escape)
+                assert login_field_prompt(app) == "Account ID" && app.accounts.fields.scope.is_empty()
+                enter_login_field(mut app, "other_account")
+                enter_login_field(mut app, "test-gateway")
+                key = "other_account/test-gateway/test-private-token"
+            }
+            assert app.chat.screen is .Chat && app.accounts.fields.token.is_empty()
+            assert saved_identity(app.dir, provider.id())? == .Some(identity(.ApiKey { key }))
+        }
+        submit(mut app, "/login azure", false)
+        assert login_field_prompt(app) == "Azure resource name"
+        enter_login_field(mut app, "test-resource")
+        assert login_field_prompt(app) == "API key" && saved_identity(app.dir, "azure")?.is_none()
+        enter_login_field(mut app, "test-private-key")
+        assert app.chat.screen is .Chat && app.accounts.fields.scope.is_empty()
+        assert saved_identity(app.dir, "azure")? == .Some(identity(.ApiKey { key: "test-resource/test-private-key" }))
+        assert app.settings == key_settings() && app.binding == .Some(identity(fake_key())) && app.chat.sent.is_empty()
+    }
+}
+
+test "back clears each pending hidden field without saving a partial login" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        for provider in [ai.Provider.CloudflareWorkersAI, .CloudflareAIGateway, .Azure, .LlamaCpp] {
+            submit(mut app, "/login ${provider.id()}", false)
+            enter_login_field(mut app, if provider is .LlamaCpp { "http://localhost:9500" } else { "hidden-first" })
+            if provider is .CloudflareAIGateway {
+                enter_login_field(mut app, "hidden-account")
+                on_key(mut app, .Text("hidden-gateway"))
+                on_key(mut app, .Escape)
+                assert app.accounts.fields.step == .Account && app.chat.editor.text.is_empty()
+            }
+            assert app.accounts.fields.step != .First
+            on_key(mut app, .Text("hidden-second"))
+            on_key(mut app, .Escape)
+            assert app.chat.screen is .ApiKey && app.accounts.fields.step == .First && app.chat.editor.text.is_empty()
+            assert app.accounts.fields.scope.is_empty() && app.accounts.fields.token.is_empty()
+            on_key(mut app, .Interrupt)
+            assert app.chat.screen is .Chat && app.chat.job.is_none() && saved_identity(app.dir, provider.id())?.is_none()
+            assert !frame(mut app, 110, 32).contains("hidden-")
+        }
+    }
+}
+
+test "combined credentials still submit in one field and invalid scope components cannot replace them" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        for (provider, key) in [(ai.Provider.Azure, "demo/test-azure"), (.CloudflareWorkersAI, "acct/test-token"),
+            (.CloudflareAIGateway, "acct/gw/test-token")] {
+            submit(mut app, "/login ${provider.id()}", false)
+            enter_login_field(mut app, key)
+            let expected = saved_identity(app.dir, provider.id())?
+            assert app.chat.screen is .Chat && expected == .Some(identity(.ApiKey { key: key.clone() }))
+            submit(mut app, "/login ${provider.id()}", false)
+            if provider is .Azure { enter_login_field(mut app, "invalid_resource") }
+            else {
+                enter_login_field(mut app, "test-replacement")
+                if provider is .CloudflareAIGateway { enter_login_field(mut app, "test-account") }
+                enter_login_field(mut app, "injected/scope")
+            }
+            assert app.chat.screen is .Chat && app.chat.foreground is .Error
+            assert app.accounts.fields.token.is_empty() && app.accounts.fields.scope.is_empty()
+            assert saved_identity(app.dir, provider.id())? == expected
+        }
+    }
+}
+
+test "llama.cpp asks for an optional key only for loopback URLs and defers saving until validation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        for value in ["https://remote.invalid", "http://localhost.example:9000 test-key"] {
+            submit(mut app, "/login llama.cpp", false)
+            enter_login_field(mut app, value)
+            assert app.chat.screen is .Chat && app.chat.job.is_none() && app.chat.foreground is .Error
+        }
+        for key in ["", "test-router-key"] {
+            submit(mut app, "/login llama.cpp", false)
+            enter_login_field(mut app, "http://localhost:9012/v1")
+            assert login_field_prompt(app) == "Optional router key" && app.chat.job.is_none()
+            enter_login_field(mut app, key)
+            let expected = ai.llama_credential("http://localhost:9012/v1", key)?
+            assert app.chat.job.take() is .Some(.Router(.Validate { credential, .. })) && credential == expected
+            assert app.accounts.fields.scope.is_empty() && saved_identity(app.dir, "llama.cpp")?.is_none()
+        }
+    }
+}

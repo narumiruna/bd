@@ -1,0 +1,63 @@
+namespace coding_agent
+
+priv fn sorted_login_providers() -> Vec<ai.Provider> {
+    let providers = login_providers()
+    providers.sort_by_key { provider =>
+        let priority: u64 = match provider { .Radius => 0, .OpenRouter => 1, _ => 2 }
+        (priority, std.text.lower(provider_label(provider)))
+    }
+    move providers
+}
+
+priv fn login_argument(editor: tui.Editor) -> bool {
+    let text = std.text.trim_start_view(editor.text)
+    if !text.starts_with("/") { return false }
+    let end = command_end(text)
+    end < text.len() && std.text.eq_ignore_ascii_case(text[..end], "/login")
+}
+
+priv fn login_argument_start(editor: tui.Editor) -> u64 {
+    let text = std.text.trim_start_view(editor.text)
+    editor.text.len() - std.text.trim_start_view(text[command_end(text)..]).len()
+}
+
+priv fn login_suggestion_exact(app: App) -> bool {
+    let id = app.chat.suggestions.labels.get_view(app.chat.suggestions.index) ?? return false
+    let provider = ai.provider(id) ?? return false
+    let query = app.chat.editor.text[login_argument_start(app.chat.editor)..].trim()
+    std.text.eq_ignore_ascii_case(query, id) || std.text.eq_ignore_ascii_case(query, provider_label(provider))
+}
+
+priv fn login_completion_methods(provider: ai.Provider) -> Vec<str> {
+    let methods: Vec<str> = []
+    if provider.supports_account() { methods.push("Account") }
+    if login_supports_key(provider) { methods.push(key_prompt(provider)) }
+    move methods
+}
+
+priv fn login_suggestion_description(id: str) -> str {
+    let provider = ai.provider(id) ?? return ""
+    let methods = std.text.join(login_completion_methods(provider), " / ")
+    "${provider_label(provider)} · $methods"
+}
+
+priv fn complete_login(mut app: App) {
+    if app.chat.editing_follow.is_some() || app.chat.editor.position() != app.chat.editor.text.len() { return }
+    let start = login_argument_start(app.chat.editor)
+    if app.chat.editor.folded_at(0) || app.chat.editor.folded_at(start) { return }
+    let query = std.text.lower(app.chat.editor.text[start..].trim())
+    for provider in sorted_login_providers() {
+        let methods = login_completion_methods(provider)
+        if methods.is_empty() { continue }
+        let id = provider.id()
+        let name = std.text.lower(provider_label(provider))
+        if id == query || name == query {
+            app.chat.suggestions.labels = [move id]
+            return
+        }
+        if match_rank(id, query) < 3 || match_rank(name, query) < 3 ||
+            (methods.any { method => match_rank(std.text.lower(method), query) < 3 }) {
+            app.chat.suggestions.labels.push(move id)
+        }
+    }
+}
