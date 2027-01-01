@@ -3261,6 +3261,7 @@ def tool_details_round(t):
         frame = t.chat_frame(*labels, *(f"item-{name}" for name in names))
         assert {n for n in "abcde" if f"item-{n}" in frame} == set(names), frame
         assert t.statuses()[-1] == "working"
+        return frame.replace("│", "").replace("┃", "")
 
     for name in "cde":
         (t.root / "project" / f"{name}.txt").write_text(f"item-{name}")
@@ -3275,7 +3276,8 @@ def tool_details_round(t):
     reads = [call("read", name, path=f"{name}.txt") for name in "cde"]
     t.respond(result(*reads))
     assert json.loads(t.request()[1])["input"] == request["input"] + tool_items(reads, [f"item-{n}" for n in "cde"])
-    visible("", "Tool · Bash", "Tool · Read", "Esc stop")
+    folded = visible("", "Tool · Bash", "Tool · Read", "Esc stop")
+    assert "▎   c.txt\r\n\r\n▎ ✓ Tool · Read" in folded, folded
     click("Tool · Bash", 1)
     visible("b", "Ctrl+O expand")
     click("d.txt")
@@ -3285,19 +3287,23 @@ def tool_details_round(t):
     click("item-d")
     visible("", "e.txt", "Ctrl+O expand")
     t.send(b"\x0f")
-    visible("abcde", "Ctrl+O collapse")
+    visible("bcde", "Ctrl+O collapse")
+    termios.tcsetwinsize(t.slave, (30, 110))
+    expanded = visible("abcde", "Ctrl+O collapse")
+    assert "▎   item-b\r\n\r\n▎ ✓ Tool · Read" in expanded, expanded
     t.send(b"\x0f")
     visible("", "Ctrl+O expand", "d.txt")
     termios.tcsetwinsize(t.slave, (10, 40))
-    visible("", "✓ Read    e.txt")
+    compact = visible("", "✓ Read    e.txt")
+    assert re.search(r"c\.txt[^\r]*\r\n\r\n▎ ✓ Read    d\.txt", compact), compact
     t.send(b"\x1b[<64;4;5M")
     visible("", "↑ History", "printf")
     click("printf", 1)
     visible("b", "↑ History", "Exit status: 0")
     t.send(b"\x1b[F")
-    visible("b", "e.txt")
+    visible("", "e.txt")
     click("d.txt")
-    visible("bd")
+    visible("d", "e.txt")
     termios.tcsetwinsize(t.slave, (24, 110))
     visible("bd", "Ctrl+O expand", "Tool · Read")
     click("item-d")
@@ -3320,17 +3326,19 @@ def tool_details_round(t):
     t.respond(result(*(call("read", name, path=f"{name}.txt") for name in "abcd")))
     t.request()
     visible("", "Tool · Read", "d.txt")
-    prefix, release = mouse("✓ Tool · Read").split("M")
+    stale_click = mouse("✓ Tool · Read")
+    prefix, release = stale_click.split("M")
     t.send("q" + prefix)
     t.chat_frame("❯ q")
     termios.tcsetwinsize(t.slave, (14, 50))
-    t.chat_frame("❯ q", "✓ Read")
+    t.chat_frame("❯ q", "✓ Read", "b.txt")
+    assert mouse("b.txt") == stale_click
     t.send("M" + release + "draft")
     visible("", "❯ qdraft")
     t.send(CLEAR)
     t.chat_frame("Steer the current task")
     t.send(mouse("d.txt") + "\x1b[<64;6;5M")
-    visible("d", "b.txt", "↑ History")
+    visible("d", "c.txt", "↑ History")
     t.send(b"\x1b[F")
     t.respond(result(message("Resize complete")))
     t.chat_frame("Resize complete")
@@ -4334,7 +4342,7 @@ def codemode_workflow(t, auto, wat):
                      ("write", {"path": "out/report.txt", "content": "TODO\n"}),
                      ("edit", {"path": "out/report.txt", "edits": [{"old_text": "TODO", "new_text": "DONE"}]}),
                      ("bash", args))
-    termios.tcsetwinsize(t.slave, (40, 120))
+    termios.tcsetwinsize(t.slave, (50, 120))
     t.start(legacy=True)
     t.expect("/login to sign in")
     log = login_with_debug(t)
@@ -5249,6 +5257,10 @@ return [r.content[0].text.length,r.structuredContent.text.length]'''))
 
 
 def mcp_schedule_round(t):
+    def slow_list_requests():
+        rows = mcp_events(t) if (t.root / "mcp.jsonl").exists() else []
+        return [r for r in rows if r["server"] == "firecrawl-delayed" and r["event"] == "tools/list"]
+
     servers = {name: mcp_fixture(name) for name in ("docs", "archive")}
     servers["slow"] = mcp_fixture("firecrawl-delayed")
     write_mcp_settings(t, servers)
@@ -5259,7 +5271,7 @@ await tools.bash({command:"printf x >> waiting"})
 await api("slow")
 return await tools.slow.firecrawl_scrape({url:"late"})''')))
     t.chat_frame("✓ Tool · Bash", "Running CodeMode", "Esc stop")
-    assert any(r["server"] == "firecrawl-delayed" and r["event"] == "tools/list" for r in mcp_events(t))
+    script_barrier(t, slow_list_requests, 1)
     t.send(ESC)
     t.chat_frame("! Interrupted Tool · CodeMode", "Stopped. Already completed actions are not undone.", "Ask bd to work")
     assert not mcp_calls(t) and not (t.root / "request").exists()
