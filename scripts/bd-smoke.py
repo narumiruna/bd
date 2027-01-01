@@ -4342,7 +4342,7 @@ def codemode_workflow(t, auto, wat):
                      ("write", {"path": "out/report.txt", "content": "TODO\n"}),
                      ("edit", {"path": "out/report.txt", "edits": [{"old_text": "TODO", "new_text": "DONE"}]}),
                      ("bash", args))
-    termios.tcsetwinsize(t.slave, (40, 120))
+    termios.tcsetwinsize(t.slave, (50, 120))
     t.start(legacy=True)
     t.expect("/login to sign in")
     log = login_with_debug(t)
