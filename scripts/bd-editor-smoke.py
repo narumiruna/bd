@@ -97,9 +97,11 @@ def edit(t, mode, *expected):
     assert (t.root / "received").read_text() == PASTE
     if mode == "save":
         termios.tcsetwinsize(t.slave, (12, 42))
+    start = len(t.transcript)
     t.send(b"\x03" if mode == "interrupt" else mode + "\r")
     t.expect("\x1b[?1049h", raw=True)
     t.chat_frame(*expected)
+    assert b"\x1b[2J" in t.transcript[start:]
     assert termios.tcgetattr(t.slave) == original
     check_restored(t)
 
@@ -140,7 +142,7 @@ def editor_round(t):
     t.chat_frame("[paste 11 lines]")
     edit(t, "save", "!!touch /mock/unwanted", "done")
     # At 42x12 the plain input row ends at column 7 (prompt + 'done').
-    assert b"\x1b[12;1H" in t.frame_raw and t.frame_raw.endswith(b"\x1b[7G")
+    assert t.screen.cursor == (7, 11), t.screen.cursor
     t.send(UNDO)
     t.chat_frame("[paste 11 lines]")
     t.send(b"\x03")

@@ -1,0 +1,90 @@
+namespace tui
+
+pub enum ToolPart {
+    Text(str), Heading(str), Code(str), Added(str), Removed(str), Console(str), Error(str),
+    Image { label: str, png: Vec<u8>, width: u32, height: u32 }
+}
+
+priv struct ToolPicture { png: Vec<u8>, width: u64, height: u64 }
+
+pub fn Transcript.kitty(mut t: Transcript, enabled: bool) { t.graphics = enabled }
+pub fn Transcript.images(t: Transcript) -> bool { t.graphics }
+
+priv fn picture_size(pic: ToolPicture, cols: u64, tight: bool) -> (u64, u64) {
+    if tight || cols < 20 { return (0, 0) }
+    let width = std.num.min(KITTY_COLS, cols - 4)
+    let rows = std.num.max(1, (width * pic.height + pic.width) / (2 * pic.width))
+    if rows <= KITTY_ROWS { return (width, rows) }
+    (std.num.max(1, (KITTY_ROWS * 2 * pic.width + pic.height / 2) / pic.height), KITTY_ROWS)
+}
+
+priv fn excerpt(mut block: ToolBlock, text: str, offset: u64) {
+    let dot = block.row.file.rfind(".") ?? return
+    let code = Highlighter { lexer: syntax.start(block.row.file[dot + 1..]) }
+    if code.lexer.language is .Plain || text.len() > 65536 { return }
+    let at = offset
+    for line in text.split_views("\r\n") {
+        highlight_line(mut code, line, at, mut block.styles)
+        at += line.len() + 2
+    }
+}
+
+priv fn tool_content(mut block: ToolBlock, mut text: str, base: u64, move parts: Vec<ToolPart>, images: bool) {
+    let count = parts.len()
+    for part in move parts {
+        count -= 1
+        text.push("\r\n")
+        let start = text.len() - base
+        let style: Option<Style> = .None
+        let code = false
+        let clean = match move part {
+            .Text(raw) => plain(raw)
+            .Heading(raw) => { style = .Some(.Bold); plain(raw) }
+            .Added(raw) => { style = .Some(.Fence(.Addition)); plain(raw) }
+            .Removed(raw) => { style = .Some(.Fence(.Deletion)); plain(raw) }
+            .Console(raw) => { style = .Some(.Muted); plain(raw) }
+            .Error(raw) => { style = .Some(.Error); plain(raw) }
+            .Code(raw) => { code = true; plain(raw) }
+            .Image { label, png, width, height } => {
+                text.push(single_line(label))
+                if images && !png.is_empty() && png.len() <= 3456 * 1024 && width > 0 && height > 0 && width <= 2000 && height <= 2000 {
+                    let picture = ToolPicture { png: move png, width: width.to_u64(), height: height.to_u64() }
+                    block.pictures.insert(text.len() + 2 - base, move picture)
+                    text.push(std.text.repeat("\r\n", KITTY_ROWS))
+                }
+                continue
+            }
+        }
+        let end = if count == 0 && clean.ends_with("\r\n") { clean.len() - 2 } else { clean.len() }
+        if code { excerpt(mut block, clean[..end], start) }
+        text.push(clean[..end])
+        if style is .Some(ink) && end > 0 { block.styles.push(Span { start, end: start + end, style: ink }) }
+    }
+}
+
+priv fn tool_ink(style: Style) -> str {
+    match style {
+        .Bold => "\x1b[1m$PRIMARY"
+        .Fence(tone) => code_color(tone)
+        .Error => ERROR
+        _ => MUTED
+    }
+}
+
+priv fn draw_excerpt(mut out: str, styles: Vec<Span>, offset: u64, part: str) {
+    let at: u64 = 0
+    let index = first_span(styles, offset)
+    let from: u64 = 0
+    while at < part.len() && index < styles.len() && styles[index].start < offset + part.len() {
+        let span = styles[index]
+        while at < part.len() && offset + at < span.start { at = std.text.cluster_in(part, at, part.len()).end }
+        if at < part.len() && offset + at < span.end {
+            out.push(part[from..at])
+            out.push(tool_ink(span.style))
+            from = at
+            while at < part.len() && offset + at < span.end { at = std.text.cluster_in(part, at, part.len()).end }
+        }
+        index += 1
+    }
+    out.push(part[from..])
+}

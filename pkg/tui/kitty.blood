@@ -1,0 +1,73 @@
+namespace tui
+
+priv const KITTY_COLS: u64 = 36
+priv const KITTY_ROWS: u64 = 6
+priv const KITTY_FIRST_ID: u64 = 0x62640001
+
+@derive(Copy, Eq)
+priv struct KittyRect {
+    row: u64
+    col: u64
+    width: u64
+    height: u64
+}
+
+priv struct KittyImage {
+    rect: KittyRect
+    png: Vec<u8>
+    id: u64 = 0
+}
+
+pub fn Frame.place(mut page: Frame, png: [u8], row: u64, col: u64, width: u64, height: u64) {
+    if row == 0 || col == 0 || width == 0 || height == 0 || width > KITTY_COLS || height > KITTY_ROWS ||
+        row > page.rows.len() || col > page.cols || height - 1 > page.rows.len() - row || width - 1 > page.cols - col ||
+        png.len() > 3456 * 1024 || !std.bytes.starts_with(png, b"\x89PNG\r\n\x1a\n") { return }
+    page.images.push(KittyImage { rect: KittyRect { row, col, width, height }, png: png.to_vec() })
+}
+
+priv fn delete_images(mut out: str, images: [KittyImage], sync: bool = false) {
+    for image in images {
+        if image.id == 0 { continue }
+        if sync && out.is_empty() { out.push(SYNC_BEGIN) }
+        out.push("\x1b_Ga=d,d=I,i=${image.id},q=2\x1b\\")
+    }
+}
+
+priv fn display_image(mut out: str, image: KittyImage, upload: bool) {
+    if out.is_empty() { out.push(SYNC_BEGIN) }
+    let rect = image.rect
+    out.push("\x1b[${rect.row};${rect.col}H\x1b_G")
+    if upload { out.push("a=T,t=d,f=100") } else { out.push("a=p") }
+    out.push(",i=${image.id},p=1,c=${rect.width},r=${rect.height},C=1,q=2")
+    if !upload { out.push("\x1b\\"); return }
+    let png: [u8] = image.png
+    let at: u64 = 0
+    while at < png.len() {
+        let end = std.num.min(at + 3072, png.len())
+        if at > 0 { out.push("\x1b_Gq=2") }
+        out.push(if end < png.len() { ",m=1;" } else { ",m=0;" })
+        std.enc.push_base64(mut out, png[at..end], end - at, .Standard)
+        out.push("\x1b\\")
+        at = end
+    }
+}
+
+priv fn paint_images(mut p: Painter, mut page: Frame, mut out: str) {
+    let full = full_repaint(page, p.frame)
+    for image in mut page.images {
+        if !full {
+            for old in mut p.frame.images {
+                if old.id == 0 || old.png.len() != image.png.len() || std.bytes.cmp(old.png, image.png) != .Equal { continue }
+                image.id = old.id
+                old.id = 0
+                if old.rect != image.rect { display_image(mut out, image, false) }
+                break
+            }
+        }
+        if image.id != 0 { continue }
+        image.id = p.next_image
+        p.next_image = if p.next_image == std.u32.MAX.to_u64() { KITTY_FIRST_ID } else { p.next_image + 1 }
+        display_image(mut out, image, true)
+    }
+    delete_images(mut out, p.frame.images, true)
+}

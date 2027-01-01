@@ -1,0 +1,100 @@
+namespace tui
+
+test "stream splits preserve styles, table candidates, code, math and graphemes" {
+    let deltas = ["# Heading\r", "\n**bo", "ld** *i", "talic* `", "inline` [go](https://example.org)\n---\n> body\n- item\n",
+        "A | B\n", "--", "-|", "---\n", "a\\", "|b | `c", "|d`\n", "👩", "‍", "💻 | e", "\u{301}\n\n", "\\", "(x^2\\", ")\n", "```di", "ff\n+ good", "\n```\n", "done"]
+    let log = Transcript.new()
+    let input = ""
+    for delta in deltas {
+        input.push(delta)
+        log.append_preview(STAMP, delta)
+        let once = Transcript.new()
+        once.append_preview(STAMP, input)
+        assert log.live == once.live && log.stream.spans == once.stream.spans
+        for width in [19u64, 80] { assert log.render(width, 50) == once.render(width, 50) }
+    }
+    let page = log.render(80, 50)
+    assert page.contains("${sgr(.Heading)}Heading") && page.contains("${sgr(.Bold)}bold$RESET")
+    assert page.contains("${sgr(.Italic)}italic$RESET") && page.contains("${INLINE}inline$RESET")
+    assert page.contains("${sgr(.Link)}go") && page.contains("• item") && page.contains("x²")
+    assert page.contains("a|b") && page.contains("${INLINE}c|d") && page.contains("👩‍💻") && page.contains("e\u{301}")
+    log.push_markdown(STAMP, input)
+    let replay = Transcript.new()
+    replay.push_markdown(STAMP, input)
+    assert log.render(80, 50) == replay.render(80, 50)
+}
+
+test "appending below a closed table parses only the changing suffix and keeps committed rows" {
+    let log = Transcript.new()
+    let options = MarkdownOptions {}
+    log.push_markdown(STAMP, "A | B\n---|---\n1 | 2")
+    let previous = log.render(80, 40)
+    log.append_preview(STAMP, "A | B\n--|")
+    assert log.render(80, 40).contains("--|")
+    log.append_preview(STAMP, "--")
+    assert log.tables.len() == 2 && !log.render(80, 40).contains("--|")
+    log.append_preview(STAMP, "\n3 | 4\n5 | 6 | extra")
+    assert log.render(80, 40).contains("extra")
+    log.append_preview(STAMP, "\n\nX")
+    let stable = log.stream.stable
+    assert extend_reply(mut log, STAMP, "Y", options) == 2
+    assert log.stream.stable == stable && log.tables.len() == 2 && log.render(80, 40).ends_with("XY")
+    log.dismiss_preview()
+    assert log.tables.len() == 1 && log.render(80, 40) == previous
+}
+
+test "the preview byte limit counts sanitized source, not layout or markup" {
+    let log = Transcript.new()
+    let prefix = "**em**\nA | B\n---|---\n1 | 2\n\n$$x^2$$\n\t"
+    let source = "$prefix${std.text.repeat("z", PREVIEW_LIMIT - plain(prefix).len() - 1)}"
+    log.append_preview(STAMP, source)
+    assert log.tables.len() == 1 && log.contains("x²") && !log.contains("**em**")
+    log.append_preview(STAMP, "X")
+    assert log.stream.source.len() == PREVIEW_LIMIT && log.tables.len() == 1
+    log.append_preview(STAMP, "Y")
+    log.append_preview(STAMP, "Z")
+    assert log.live == "$STAMP\r\n${plain(source)}XYZ" && log.tables.is_empty() && log.unbroken.is_empty()
+    assert log.stream.spans.len() == 1 && log.art.is_empty() && log.stream.ranges.is_empty()
+    log.push_markdown(STAMP, "${source}XYZ")
+    assert log.tables.len() == 1 && log.contains("x²") && !log.contains("**em**")
+    log.append_preview(STAMP, "**retry**")
+    assert log.render(40, 2).ends_with("${sgr(.Bold)}retry$RESET")
+}
+
+test "the same table row stays visible across the literal preview threshold and completion" {
+    let log = Transcript.new()
+    let raw = "key|value\n---|---\n"
+    for i in 0..40 { raw.push("row$i|data\n") }
+    log.append_preview(STAMP, raw)
+    let _ = log.render(80, 10)
+    log.scroll(true, 10)
+    assert log.render(80, 10).split("\r\n")[0].contains("row21")
+    let rest = "\n${std.text.repeat("x", PREVIEW_LIMIT)}"
+    log.append_preview(STAMP, rest)
+    assert log.render(80, 10).starts_with("row21|data")
+    assert log.render(42, 10).starts_with("row21|data")
+    log.push_markdown(STAMP, "$raw$rest")
+    assert log.render(80, 10).split("\r\n")[0].contains("row21")
+}
+
+test "a table reading position survives cell growth, folding, a changed suffix and resize round trips" {
+    let log = Transcript.new()
+    log.push_activity(ToolRow { label: "Read" }, "Read x", "one\ntwo\nthree")
+    let src = "# title\n\n```diff\n+ top\n```\n\nA | B\n---|---\n"
+    for i in 0..40 { src.push("row$i | data\n") }
+    log.append_preview(STAMP, src)
+    let _ = log.render_scrollable(100, 10)
+    log.scroll(true, 10)
+    let top = log.render_scrollable(100, 10).split("\r\n")[0]
+    assert top.contains("row21")
+    log.append_preview(STAMP, "wide | ${std.text.repeat("中", 60)}")
+    for width in [100u64, 42, 7, 21, 100] {
+        assert log.render_scrollable(width, 10).split("\r\n")[0].contains("row21")
+    }
+    log.toggle_tools()
+    assert log.render_scrollable(100, 10).split("\r\n")[0].contains("row21")
+    log.push_markdown(STAMP, "${src}new | ok\n\nafter")
+    assert log.render_scrollable(100, 10).split("\r\n")[0] == top
+    log.follow()
+    assert log.render_scrollable(100, 10).contains("after") && !log.scrolled()
+}

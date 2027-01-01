@@ -1,0 +1,132 @@
+namespace coding_agent
+
+priv fn expanded_tools(mut log: tui.Transcript) -> str fails { std.NotFound } {
+    let folded = plain_screen(log.render(110, 100))
+    assert folded.contains("main.py:3-4") && folded.contains("+2 −2") && folded.contains("mcp__docs__index")
+    assert !folded.contains("def run") && !folded.contains("let x") && !folded.contains("- old") && !folded.contains("from console")
+    log.toggle_tools()
+    let expanded = log.render(110, 100)
+    let screen = plain_screen(expanded)
+    assert screen.contains("Lines 3–4 of 9") && screen.contains("    return 37") && expanded.contains("${tui.ADDITION}37")
+    assert screen.contains("Wrote 11 bytes.") && screen.contains("let x = 42") && expanded.contains("${tui.ADDITION}42")
+    assert expanded.contains("${tui.DELETION}  - old") && expanded.contains("${tui.ADDITION}  + new")
+    assert screen.contains("- second") && screen.contains("+ last") && !screen.contains("unchanged")
+    assert screen.contains("$ echo ok") && screen.contains("echo again") && screen.contains("ok␛[2J")
+    assert expanded.contains("${tui.PRIMARY}Exit status: 0") && !expanded.contains("\x1b[2J")
+    assert screen.contains("Read image file pixel.png [image/png]") && !screen.contains("iVBOR") && !screen.contains("data:image/")
+    assert screen.find("before picture")? < screen.find("[Image (image/png,")? && screen.find("[Image (image/png,")? < screen.find("after picture")?
+    assert expanded.contains("${tui.PRIMARY}==> text 1/2 <==") && expanded.contains("${tui.METADATA}from console")
+    assert screen.contains("docs · index · Result") && screen.contains("**literal**") && screen.contains("[image: image/png]")
+    assert screen.contains("Structured content") && screen.contains(r#"{"data":"ok"}"#)
+    expanded
+}
+
+test "seven tool views use the recorded arguments, ordered results and images live and on resume" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = compaction_app(home.path())?
+        app.codemode = true
+        app.kitty = true
+        let calls: Vec<ai.Call> = [
+            ai.Call { call_id: "read", name: "read", arguments: r#"{"path":"main.py","offset":3,"limit":2}"# }
+            ai.Call { call_id: "write", name: "write", arguments: r#"{"path":"new.blood","content":"let x = 42\n"}"# }
+            ai.Call { call_id: "edit", name: "edit", arguments: r#"{"path":"data","edits":[{"old_text":"unchanged\nold","new_text":"unchanged\nnew"},{"old_text":"second","new_text":"last"}]}"# }
+            ai.Call { call_id: "bash", name: "bash", arguments: r#"{"command":"echo ok\necho again"}"# }
+            ai.Call { call_id: "pic", name: "read", arguments: r#"{"path":"pixel.png"}"# }
+            example_guest("return 1", "blood-script")
+            ai.Call { call_id: "mcp", name: "mcp__docs__index", arguments: "{}" }
+        ]
+        let script = script_sample([.Text("before picture"), .Image(std.json.encode(JOURNAL_PNG)), .Text("after picture"), .Console("from console")])
+        let mcp = mcp_output(mcp_client.CallResult {
+            content: r#"[{"type":"text","text":"**literal**"},{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}]"#
+            is_error: false, structured_content: .Some(r#"{"data":"ok"}"#)
+        }, false)
+        let results: Vec<ToolResult> = [
+            ToolResult { output: "Lines 3–4 of 9\ndef run():\n\treturn 37\n" }
+            ToolResult { output: "Wrote 11 bytes." }
+            ToolResult { output: "Edited 2 matches." }
+            ToolResult { output: "Exit status: 0\nok\x1b[2J\nagain\n" }
+            ToolResult { output: "Read image file pixel.png [image/png]", image: .Some(decode_image(JOURNAL_PNG)?) }
+            script.clone(), mcp.clone()
+        ]
+        submit(mut app, "inspect", false)
+        receive(mut app, .Model(ai.Completion { text: "", calls, usage: .None }))
+        for result in move results {
+            schedule(mut app)
+            assert app.chat.job.take() is .Some(.Tool { .. })
+            assert receive(mut app, .Tool(move result)) is .Ok
+        }
+        schedule(mut app)
+        let input = take_model(mut app)
+        assert input[10] is .Output { call_id: "write", output: "Wrote 11 bytes." }
+        assert input[11] is .Output { call_id: "edit", output: "Edited 2 matches." }
+        assert input[12] is .Output { call_id: "bash", output: "Exit status: 0\nok\x1b[2J\nagain\n" }
+        assert input[13] is .ImageOutput { image, .. } && image_url(image) == JOURNAL_PNG
+        assert input[14] is .Output { blocks, output, .. } && blocks.len() == 3 && output == script.output && script_projection(blocks) == output
+        assert input[15] is .Output { output, is_error, .. } && !is_error && output == mcp.output && output.contains("iVBOR")
+        assert app.chat.transcript.images()
+        let live = expanded_tools(mut app.chat.transcript)?
+        save_session(mut app)
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?
+        let restored = compaction_app(home.path())?
+        restored.kitty = true
+        resume_by_id(mut restored, id)?
+        assert restored.chat.transcript.images() && live == expanded_tools(mut restored.chat.transcript)?
+        assert restored.chat.session.history[14] is .Output { output, blocks, .. } && output == script.output && blocks.len() == 3
+        assert restored.chat.session.history[15] is .Output { output, .. } && output == mcp.output
+    }
+}
+
+test "file previews bound content, keep literal whitespace and suppress unconfirmed changes" {
+    let write = activity(call("write", r#"{"path":"example.md","content":"  **literal**\n\n\tline\n4\n5\n6\n7\n8\n9\n10\n11\n12\nnot shown"}"#), .Yolo)
+    let log = tui.Transcript.new()
+    log.toggle_tools()
+    log.preview_activity(activity_row(write, true), write.literal)
+    assert !log.contains("**literal**")
+    completed(mut log, write, "Wrote bytes.")
+    assert log.contains("  **literal**\r\n\r\n    line") && log.contains("12\r\n… (preview truncated)") && !log.contains("not shown")
+    let windows = Activity { tool: "Write", literal: "Write" }
+    write_preview(mut windows, "${std.text.repeat("line\r\n", 12)}last")
+    assert windows.fragments[0] is .Code(lines) && lines.split_views("\r\n").len() == 12
+    let too_long = "${std.text.repeat("x", OUTPUT_LIMIT - 1)}👩‍💻"
+    let one = Activity { tool: "Write", literal: "Write" }
+    write_preview(mut one, too_long)
+    assert one.fragments.len() == 2 && one.fragments[0] is .Code(text) && text.len() == OUTPUT_LIMIT - 1
+    let failed = tui.Transcript.new()
+    failed.toggle_tools()
+    completed(mut failed, write, "Error: denied", .Error)
+    completed(mut failed, write, "Interrupted.", .Interrupted)
+    completed(mut failed, activity(call("write", r#"{"path":"missing"}"#), .Yolo), "No preview")
+    assert !failed.contains("**literal**") && failed.contains("No preview") && failed.contains("denied")
+    let read = activity(call("read", r#"{"path":"strange.unknown"}"#), .Yolo)
+    completed(mut failed, read, "# Literal\n  123\n\nend")
+    let frame = failed.render(90, 40)
+    assert failed.contains("# Literal\r\n  123\r\n\r\nend") && !frame.contains("${tui.ADDITION}123")
+}
+
+test "edit fragments include trailing empty replacements and keep totals beyond the preview" {
+    let old = "${std.text.repeat("字", 100)}\n${std.text.repeat("old\n", 14)}"
+    let args = "{\"path\":\"text\",\"old_text\":${std.json.encode(old)},\"new_text\":\"\"}"
+    let display = activity(call("edit", args), .Yolo)
+    assert display.stats == "+0 −16" && display.fragments.len() == 13
+    assert display.fragments[0] is .Removed(text) && text.ends_with("…") && std.text.str_width(text) <= 164
+    assert display.fragments[12] is .Text("  …")
+    let blank = activity(call("edit", r#"{"path":"text","old_text":"abc","new_text":"abc\n"}"#), .Yolo)
+    assert blank.stats == "+1 −0" && blank.fragments[0] is .Added("  + ")
+    assert activity(call("edit", r#"{"path":"text","edits":[]}"#), .Yolo).fragments.is_empty()
+}
+
+test "read and Bash truncation keep both ends and separate real failures from literal diagnostics" {
+    let page = "${page_header(2, 3, 6)}let x = 2\n\n"
+    let read = read_parts(page, true, true)
+    assert read.len() == 2 && read[0] is .Heading(header) && header.contains("offset=4") && header.ends_with("Lines 2–3 of 6")
+    assert read[1] is .Code("let x = 2\n\n")
+    let literal = read_parts("File contents:\nError: literal", false, false)
+    assert literal[0] is .Heading("File contents:") && literal[1] is .Code("Error: literal")
+    let failure = bash_parts("Error: exit status: 7\nleft${OMITTED}right\n", .Error, true)
+    assert failure.len() == 4 && failure[0] is .Error("Error: exit status: 7") && failure[1] is .Text("left")
+    assert failure[2] is .Heading("[output truncated: middle omitted]") && failure[3] is .Text("right\n")
+    assert bash_parts("Interrupted.", .Interrupted, false)[0] is .Error("Interrupted.")
+    assert bash_parts("Skipped by model: declined", .Skipped, false)[0] is .Error("Skipped by model: declined")
+}

@@ -1,0 +1,83 @@
+namespace coding_agent
+
+test "pending and clipped file suggestions do not navigate history or submit the draft" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
+        for pending in [true, false] {
+            let app = sample_app()
+            app.chat.sent = ["prior"]
+            app.chat.transcript.push("", std.text.repeat("prior\n", 20))
+            on_key(mut app, .Text("@a"))
+            if !pending {
+                app.paths.pending = false
+                app.paths.names = ["a.md"]
+                path_labels(mut app)
+            }
+            let _ = frame(mut app, if pending { 80 } else { 11 }, 8)
+            assert app.file_menu && !suggesting(app)
+            for key in [tui.Key.PageUp, .WheelUp, .Up, .Down, .Enter, .AltEnter, .Tab] {
+                on_key(mut app, key)
+                assert !app.chat.transcript.scrolled() && app.chat.history_offset == 0
+                assert app.file_menu && app.chat.editor.text == "@a" && app.chat.sent == ["prior"]
+            }
+            app.chat.transcript.scroll(true, 1)
+            on_key(mut app, .End)
+            assert app.chat.transcript.scrolled()
+            on_key(mut app, .Escape)
+            assert !app.file_menu && !app.paths.pending && app.chat.editor.text == "@a"
+            on_key(mut app, .End)
+            assert !app.chat.transcript.scrolled()
+        }
+    }
+}
+
+test "Esc closes suggestions or an empty picker before stopping work and restores the draft caret" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        submit(mut app, "task", false)
+        on_key(mut app, .Text("/th"))
+        on_key(mut app, .Left)
+        assert suggesting(app) && !stops_work(app, .Escape)
+        on_key(mut app, .Escape)
+        assert app.chat.session.busy() && !suggesting(app) && app.chat.editor.position() == 2
+        on_key(mut app, .Up)
+        on_key(mut app, .Interrupt)
+        on_key(mut app, .Text("/thinking"))
+        on_key(mut app, .Enter)
+        on_key(mut app, .Text("no such level"))
+        assert frame(mut app, 42, 8).contains("No matches") && !stops_work(app, .Escape)
+        on_key(mut app, .Enter)
+        on_key(mut app, .Shortcut("Ctrl+S"))
+        assert app.chat.screen is .Thinking && app.chat.session.queued() == 0
+        on_key(mut app, .Escape)
+        assert app.chat.screen is .Chat && app.chat.session.busy() && stops_work(app, .Escape)
+        assert app.chat.editor.text == "/th" && app.chat.editor.position() == 2
+        on_key(mut app, .Undo)
+        assert app.chat.editor.text.is_empty()
+    }
+}
+
+test "hidden input and confirmation resize retain their own cancellation rules" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.chat.screen = .ApiKey
+        on_key(mut app, .Paste("/model"))
+        on_key(mut app, .Tab)
+        let hidden = terminal_page(mut app, 80, 1).full()
+        assert hidden.contains("••••••") && !hidden.contains("/model") && !suggesting(app)
+        on_key(mut app, .Escape)
+        on_key(mut app, .Undo)
+        assert app.chat.screen is .Chat && app.chat.editor.text.is_empty()
+        on_key(mut app, .Text("!!example"))
+        on_key(mut app, .Enter)
+        let _ = frame(mut app, 80, 12)
+        on_key(mut app, .Down)
+        assert app.menu.index == 1
+        let _ = frame(mut app, 70, 10)
+        assert app.menu.index == 0 && after_resize(app, [.Down, .Enter]).is_none()
+        assert frame(mut app, 0, 0).contains("Resize to review") && app.menu.labels == ["Cancel"]
+        on_key(mut app, .Escape)
+        assert app.chat.screen is .Chat && app.local_shell.is_empty() && app.chat.editor.text == "!!example"
+    }
+}

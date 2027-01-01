@@ -1,0 +1,203 @@
+namespace tui
+
+@derive(Copy, Eq)
+priv struct Emphasis {
+    bold: bool = false
+    italic: bool = false
+    strike: bool = false
+    heading: bool = false
+    link: bool = false
+    code: bool = false
+}
+
+priv fn inline_style(e: Emphasis) -> Option<Style> {
+    if e == (Emphasis {}) { return .None }
+    if e == (Emphasis { bold: true }) { return .Some(.Bold) }
+    if e == (Emphasis { italic: true }) { return .Some(.Italic) }
+    if e == (Emphasis { strike: true }) { return .Some(.Strike) }
+    if e == (Emphasis { heading: true }) { return .Some(.Heading) }
+    if e == (Emphasis { link: true }) { return .Some(.Link) }
+    if e == (Emphasis { code: true }) { return .Some(.Inline) }
+    .Some(.Mixed(e))
+}
+
+priv fn inline_run(mut doc: Markdown, text: str, source: u64, effects: Emphasis, url: bool = false) {
+    if text.is_empty() { return }
+    let start = doc.text.len()
+    md_literal(mut doc, text, source)
+    let style = inline_style(effects) ?? (if url { Style.Bare } else { return })
+    doc.spans.push(Span { start, end: doc.text.len(), style, url_bytes: if url { text.len() } else { 0 } })
+}
+
+@derive(Copy)
+priv enum InlineKind { Literal, Open, Close, Escape, Code(u64), Math(Formula), Label(u64), Url }
+
+@derive(Copy)
+priv struct InlinePart { start: u64, end: u64, kind: InlineKind }
+
+priv fn run_end(line: str, start: u64) -> u64 {
+    let at = start + 1
+    while at < line.len() && line.byte(at) == line.byte(start) { at += 1 }
+    at
+}
+
+priv fn code_pairs(line: str) -> Map<u64, u64> {
+    let last: Map<u64, u64> = Map.new()
+    let pairs: Map<u64, u64> = Map.new()
+    let at: u64 = 0
+    while at < line.len() {
+        let start = line.find_from("`", at) ?? break
+        at = run_end(line, start)
+        let size = at - start
+        if last.lookup(size) is .Some(open) { pairs.insert(open, at) }
+        last.insert(size, start)
+    }
+    pairs
+}
+
+priv fn InlinePart.matches(part: InlinePart, line: str, at: u64, size: u64) -> bool {
+    line.byte(part.start) == line.byte(at) && part.end - part.start == size
+}
+
+priv fn delimiter(line: str, start: u64, end: u64, mut parts: Vec<InlinePart>, mut stack: Vec<u64>) {
+    let size = end - start
+    let mark = line.byte(start)
+    if size > 3 || (mark == 126 && size != 2) { return }
+    let before: u8 = if start > 0 { line.byte(start - 1) } else { 32 }
+    let after: u8 = if end < line.len() { line.byte(end) } else { 32 }
+    if before != 32 && (mark != 95 || !std.text.is_ascii_alnum(after)) && !stack.is_empty() {
+        let last = stack.len() - 1
+        let top = parts[stack[last]]
+        if top.matches(line, start, size) {
+            parts[stack[last]].kind = .Open
+            parts.push(InlinePart { start, end, kind: .Close })
+            stack.truncate(last)
+            return
+        }
+        let inner = top.end - top.start
+        if size == 3 && last > 0 && inner < size && line.byte(top.start) == mark && parts[stack[last - 1]].matches(line, start, size - inner) {
+            parts[stack[last]].kind = .Open
+            parts[stack[last - 1]].kind = .Open
+            parts.push(InlinePart { start, end: start + inner, kind: .Close })
+            parts.push(InlinePart { start: start + inner, end, kind: .Close })
+            stack.truncate(last - 1)
+            return
+        }
+    }
+    if after == 32 || (mark == 95 && std.text.is_ascii_alnum(before)) || stack.len() >= MARKDOWN_DEPTH { return }
+    stack.push(parts.len())
+    parts.push(InlinePart { start, end, kind: .Literal })
+}
+
+priv fn escapable(line: str, at: u64) -> bool {
+    let b = line.byte(at + 1)
+    if b == 92 && at + 2 < line.len() {
+        let next = line.byte(at + 2)
+        if next == 40 || next == 41 || next == 91 || next == 93 { return false }
+    }
+    b >= 33 && b <= 126 && !std.text.is_ascii_alnum(b)
+}
+
+priv fn inline_parts(line: str, rich: bool, links: bool) -> Vec<InlinePart> {
+    let parts: Vec<InlinePart> = []
+    let stack: Vec<u64> = []
+    let ticks = code_pairs(line)
+    let at: u64 = 0
+    while at < line.len() {
+        let start = at
+        let b = line.byte(at)
+        at += 1
+        let kind: InlineKind = .Literal
+        if b == 96 {
+            at = run_end(line, start)
+            let size = at - start
+            at = ticks.lookup(start) ?? continue
+            if !rich { continue }
+            kind = .Code(size)
+        } else if b == 36 || b == 92 {
+            if inline_formula(line, start) is .Some(f) {
+                kind = .Math(f)
+                at = f.end
+            } else if at < line.len() {
+                let c = line.byte(at)
+                if b == 92 && c == 91 && rich && link_bounds(line, at, ticks) is .Some((_, end)) {
+                    parts.push(InlinePart { start, end, kind: .Escape })
+                    at = end
+                    continue
+                }
+                if (b == 36 && c == 36) || (b == 92 && (c == 40 || c == 91)) { at += 1; continue }
+                if b != 92 { continue }
+                if rich && escapable(line, start) { kind = .Escape }
+                else { if c == 36 || c == 92 { at += 1 }; continue }
+                at += 1
+            } else { continue }
+        } else if !rich { continue }
+        else if b == 42 || b == 95 || b == 126 {
+            at = run_end(line, start)
+            delimiter(line, start, at, mut parts, mut stack)
+            continue
+        } else if links && b == 91 {
+            let (close, end) = link_bounds(line, start, ticks) ?? continue
+            at = end
+            if start > 0 && line.byte(start - 1) == 33 { continue }
+            kind = .Label(close)
+        } else if links && b == 104 && web(line[start..]) {
+            at = bare_end(line, start)
+            if !stack.is_empty() {
+                let open = parts[stack[stack.len() - 1]]
+                let marker = line[open.start..open.end]
+                if line[start..at].ends_with(marker) { at -= marker.len() }
+            }
+            if (start >= 2 && line.byte(start - 2) == 93 && line.byte(start - 1) == 40) || !safe_web(line[start..at]) { continue }
+            kind = .Url
+        } else { continue }
+        parts.push(InlinePart { start, end: at, kind })
+    }
+    parts
+}
+
+priv fn inline_text(mut doc: Markdown, line: str, source: u64 = 0, initial: Emphasis = Emphasis {}) {
+    let parts = inline_parts(line, !(doc.surface is .Prompt), !initial.link)
+    let stack: Vec<Emphasis> = []
+    let effects = initial
+    let plain_start: u64 = 0
+    for part in parts {
+        if part.kind is .Literal { continue }
+        let at = part.start
+        let end = part.end
+        inline_run(mut doc, line[plain_start..at], source + plain_start, effects)
+        match part.kind {
+            .Open => {
+                stack.push(effects)
+                if line.byte(at) == 126 { effects.strike = true }
+                else {
+                    if end - at != 1 { effects.bold = true }
+                    if end - at != 2 { effects.italic = true }
+                }
+            }
+            .Close => effects = stack.pop() ?? initial
+            .Escape => inline_run(mut doc, line[at + 1..end], source + at + 1, effects)
+            .Code(n) => {
+                let code = effects
+                code.code = true
+                let body = line[at + n..end - n]
+                let trim: u64 = if body.starts_with(" ") && body.ends_with(" ") && !std.text.trim_view(body).is_empty() { 1 } else { 0 }
+                inline_run(mut doc, body[trim..body.len() - trim], source + at + n + trim, code)
+            }
+            .Math(f) => {
+                if doc.options.latex && latex(line[f.body..f.close], false) is .Some(formula) && !formula.contains("\n") {
+                    let display = doc.text.len()
+                    doc.math.push(InlineMath { start: display, bytes: formula.len() })
+                    doc.text.push(formula)
+                    map_display(mut doc, source + at, end - at, display, true)
+                    if inline_style(effects) is .Some(style) { doc.spans.push(Span { start: display, end: doc.text.len(), style }) }
+                } else { inline_run(mut doc, line[at..end], source + at, effects) }
+            }
+            .Label(close) => inline_link(mut doc, line[at..end], close - at, source + at, effects)
+            .Url => inline_run(mut doc, line[at..end], source + at, effects, true)
+            .Literal => {}
+        }
+        plain_start = end
+    }
+    inline_run(mut doc, line[plain_start..], source + plain_start, effects)
+}

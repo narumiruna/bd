@@ -1,10 +1,10 @@
 namespace tui
 
 @derive(Copy, Eq)
-priv enum Style { Tag, Badge, Tool, Command, Error, Heading, Bold, Italic, Inline, Code, Language, Fence(syntax.Tone), Muted, Link, Node }
+priv enum Style { Tag, Badge, Tool, Command, Error, Heading, Bold, Italic, Strike, Inline, Code, Language, Fence(syntax.Tone), Muted, Link, Node, Mixed(Emphasis), Bare, Rule }
 
 @derive(Copy, Eq)
-priv struct Span { start: u64, end: u64, style: Style }
+priv struct Span { start: u64, end: u64, style: Style, url_offset: u64 = 0, url_bytes: u64 = 0 }
 
 @derive(Copy)
 priv enum Surface { Reply, Preview, Prompt }
@@ -25,8 +25,16 @@ priv struct Markdown {
     art: Vec<Illustration> = []
     math: Vec<InlineMath> = []
     nodes: Map<u64, NodeStyle> = Map.new()
-    lists: Map<u64, u64> = Map.new()
+    lists: Map<u64, Prefix> = Map.new()
     prose: Vec<u64> = []
+    tables: Vec<Table> = []
+    structured: bool = false
+    blocks: Vec<SourceRange> = []
+    ranges: Vec<SourceRange> = []
+    stable: u64 = 0
+    frozen: u64 = 0
+    rewind: u64 = 0
+    code: Option<OpenCode> = .None
 }
 
 priv fn styled(mut doc: Markdown, text: str, style: Style) {
@@ -46,125 +54,86 @@ priv fn illustration(mut doc: Markdown, start: u64, move source: str, kind: Illu
     doc.art.push(Illustration { start, end: doc.text.len(), width, source, kind })
 }
 
-priv fn web(target: str) -> bool {
-    (target.starts_with("https://") && target.len() > 8) || (target.starts_with("http://") && target.len() > 7)
-}
-
-priv fn Markdown.link(mut doc: Markdown, name: str, target: str, literal: str) {
-    if !name.is_empty() && web(target) && !target.contains(" ") && !target.contains("(") {
-        styled_math(mut doc, name, .Link)
-        doc.text.push(" ($target)")
-    } else if !name.is_empty() && name == target && !name.starts_with("/") &&
-        !name.contains(":") && !name.contains("(") && !name.starts_with("#") {
-        doc.text.push(name)
-    } else { doc.text.push(literal) }
-}
-
-// Only ASCII delimiters are sliced. Inline math takes priority over emphasis,
-// and code takes priority over both. No delimiter search crosses a newline.
-priv fn inline_text(mut doc: Markdown, line: str) {
-    let at: u64 = 0
-    let plain_start: u64 = 0
-    let next_link: u64 = 0
-    while at < line.len() {
-        let c = line.byte(at)
-        if c == 36 || c == 92 {
-            if c == 92 && at + 1 < line.len() && (line.byte(at + 1) == 36 || line.byte(at + 1) == 92) {
-                if line.byte(at + 1) == 36 && doc.surface is .Reply {
-                    doc.text.push(line[plain_start..at])
-                    plain_start = at + 1
-                }
-                at += 2
-                continue
-            }
-            if inline_formula(line, at) is .Some(f) {
-                doc.text.push(line[plain_start..at])
-                if doc.options.latex && latex(line[f.body..f.close], false) is .Some(formula) && !formula.contains("\n") {
-                    doc.math.push(InlineMath { start: doc.text.len(), bytes: formula.len() })
-                    doc.text.push(formula)
-                } else { doc.text.push(line[at..f.end]) }
-                at = f.end
-                plain_start = at
-                continue
-            }
-            let rest = line[at..]
-            if rest.starts_with(r"\(") || rest.starts_with(r"\[") || rest.starts_with(r"$$") { at += 2; continue }
-        }
-        if c == 91 && at >= next_link && doc.surface is .Reply {
-            let close = line.find_from("]", at + 1) ?? line.len()
-            next_link = close + 1
-            if close + 1 >= line.len() || line.byte(close + 1) != 40 { at += 1; continue }
-            let end = line.find_from(")", close + 2) ?? break
-            if at == 0 || line.byte(at - 1) != 33 {
-                doc.text.push(line[plain_start..at])
-                doc.link(line[at + 1..close], line[close + 2..end], line[at..end + 1])
-                plain_start = end + 1
-            }
-            at = end + 1
-            continue
-        }
-        if c != 96 && (c != 42 || !(doc.surface is .Reply)) { at += 1; continue }
-        let start = at
-        while at < line.len() && line.byte(at) == c { at += 1 }
-        let n = at - start
-        if n > 2 && c == 42 { continue }
-        let end = at
-        if c == 96 {
-            while end < line.len() {
-                end = line.find_from("`", end) ?? line.len()
-                let after = end
-                while after < line.len() && line.byte(after) == 96 { after += 1 }
-                if after - end == n { break }
-                end = after
-            }
-        }
-        while end < line.len() && line.byte(end) != c && line.byte(end) != 96 {
-            if (line.byte(end) == 36 || line.byte(end) == 92) && inline_formula(line, end) is .Some(f) { end = f.end }
-            else { end += 1 }
-        }
-        if end == line.len() { if c == 96 { break }; continue }
-        if line.byte(end) != c { continue }
-        at = end
-        while at < line.len() && line.byte(at) == c { at += 1 }
-        if at - end != n || !(doc.surface is .Reply) || (c == 96 && n > 1) { continue }
-        let body = line[start + n..end]
-        if c == 42 && (body.starts_with(" ") || body.ends_with(" ")) { continue }
-        doc.text.push(line[plain_start..start])
-        if c == 96 { styled(mut doc, body, .Inline) }
-        else { styled_math(mut doc, body, if n == 2 { .Bold } else { .Italic }) }
-        plain_start = at
+priv fn map_display(mut doc: Markdown, source: u64, bytes: u64, display: u64, generated: bool = false) {
+    if display < doc.text.len() {
+        doc.ranges.push(SourceRange { source, source_end: source + bytes, display, display_end: doc.text.len(), generated })
     }
-    doc.text.push(line[plain_start..line.len()])
 }
 
-priv fn Markdown.block(mut doc: Markdown, line: str) {
+priv fn md_literal(mut doc: Markdown, text: str, source: u64) {
+    if text.is_empty() { return }
+    let display = doc.text.len()
+    doc.text.push(text)
+    map_display(mut doc, source, text.len(), display)
+}
+
+priv const MARKDOWN_DEPTH: u64 = 16
+
+@derive(Copy)
+priv struct Prefix { bytes: u64 = 0, cells: u64 = 0 }
+
+priv fn list_marker(line: str) -> u64 {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") { return 2 }
+    let digits: u64 = 0
+    while digits < line.len() && digits < 9 && std.text.is_ascii_digit(line.byte(digits)) { digits += 1 }
+    if digits == 0 || digits + 2 > line.len() { return 0 }
+    if line[digits..].starts_with(". ") || line[digits..].starts_with(") ") { return digits + 2 }
+    0
+}
+
+priv fn Markdown.prefixes(mut doc: Markdown, line: str, source: u64) -> u64 {
+    let start = doc.text.len()
+    let at: u64 = 0
+    let list = false
+    for _ in 0..MARKDOWN_DEPTH {
+        let mark = at
+        while mark < line.len() && line.byte(mark) == 32 { mark += 1 }
+        let rest = line[mark..]
+        let marker = list_marker(rest)
+        if marker == 0 && !rest.starts_with(">") { break }
+        md_literal(mut doc, line[at..mark], source + at)
+        let display = doc.text.len()
+        if marker == 0 {
+            styled(mut doc, "│ ", .Muted)
+            at = mark + if rest.starts_with("> ") { 2 } else { 1 }
+        } else {
+            list = true
+            at = mark + marker
+            if marker == 2 { doc.text.push("• ") } else { doc.text.push(rest[..marker]) }
+            let task = std.text.trim_start_view(line[at..])
+            if (task.starts_with("[ ]") || task.starts_with("[x]") || task.starts_with("[X]")) && (task.len() == 3 || task.byte(3) == 32) {
+                let begin = line.len() - task.len()
+                doc.text.push(line[at..begin])
+                doc.text.push(if task.starts_with("[ ]") { "☐" } else { "☑" })
+                at = begin + 3
+                if at < line.len() { doc.text.push(" "); at += 1 }
+            }
+        }
+        map_display(mut doc, source + mark, at - mark, display, true)
+    }
+    if at > 0 && (doc.structured || list) {
+        doc.lists.insert(start, Prefix { bytes: doc.text.len() - start, cells: std.text.str_width(doc.text[start..]) })
+    }
+    at
+}
+
+priv fn Markdown.block(mut doc: Markdown, line: str, source: u64) {
     if !line.is_empty() && !line.contains("://") { doc.prose.push(doc.text.len()) }
-    if line.trim() == "---" || line.trim() == "***" || line.trim() == "___" {
-        styled(mut doc, std.text.repeat("─", 32), .Muted)
+    let offset = doc.prefixes(line, source)
+    let body = line[offset..]
+    let trimmed = std.text.trim_view(body)
+    if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+        let display = doc.text.len()
+        if doc.structured { styled(mut doc, "─", .Rule) }
+        else { styled(mut doc, std.text.repeat("─", 32), .Muted) }
+        map_display(mut doc, source + offset, body.len(), display, true)
         return
     }
     let n: u64 = 0
-    while n < line.len() && line.byte(n) == 35 { n += 1 }
-    if n > 0 && n <= 6 && n < line.len() && line.byte(n) == 32 {
-        styled_math(mut doc, line[n + 1..line.len()], .Heading)
-        return
-    }
-    let offset: u64 = 0
-    if line.starts_with("> ") {
-        styled(mut doc, "│ ", .Muted)
-        offset = 2
-    } else if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
-        doc.lists.insert(doc.text.len(), 2)
-        doc.text.push("• ")
-        offset = 2
-    } else {
-        let digits: u64 = 0
-        while digits < line.len() && line.byte(digits) >= 48 && line.byte(digits) <= 57 { digits += 1 }
-        if digits > 0 && digits + 2 <= line.len() && line.byte(digits) == 46 && line.byte(digits + 1) == 32 {
-            doc.lists.insert(doc.text.len(), digits + 2)
-        }
-    }
-    inline_text(mut doc, line[offset..line.len()])
+    while n < body.len() && body.byte(n) == 35 { n += 1 }
+    if n > 0 && n <= 6 && n < body.len() && body.byte(n) == 32 {
+        inline_text(mut doc, body[n + 1..], source + offset + n + 1, Emphasis { heading: true })
+    } else { inline_text(mut doc, body, source + offset) }
 }
 
 priv fn join_rows(lines: Vec<view str>, start: u64, end: u64) -> str {
@@ -186,6 +155,8 @@ priv fn fence_run(line: str) -> u64 {
 @derive(Copy)
 priv struct Fence { marker: u8, size: u64 }
 
+priv struct OpenCode { fence: Fence, lexer: syntax.Lexer, bytes: u64 }
+
 priv fn open_fence(raw: str) -> Option<(Fence, str)> {
     let line = std.text.trim_start_view(raw)
     let size = fence_run(line)
@@ -205,8 +176,7 @@ priv fn closes_fence(f: Fence, raw: str) -> bool {
     size >= f.size && row.byte(0) == f.marker && raw.len() - row.len() <= 3 && row[size..].trim().is_empty()
 }
 
-priv fn Markdown.fence(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u64 {
-    let .Some((mark, info)) = open_fence(lines[start]) else { return start }
+priv fn Markdown.fence(mut doc: Markdown, lines: Vec<view str>, start: u64, mark: Fence, info: str, source: u64) -> u64 {
     let end = start + 1
     while end < lines.len() && !closes_fence(mark, lines[end]) { end += 1 }
     let closed = end < lines.len()
@@ -214,157 +184,130 @@ priv fn Markdown.fence(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u
     let preview = doc.surface is .Preview
     let mode = doc.options.mermaid
     let lang = fence_lang(info)
-    if (preview || closed) && !(mode is .Off) && (!preview || mode is .Streaming) &&
-        std.text.ascii_lower_str(lang) == "mermaid" && render_diagram(mut doc, lines, start, end, next) { return next }
+    let diagram = !(mode is .Off) && (!preview || mode is .Streaming) && std.text.ascii_lower_str(lang) == "mermaid"
+    if diagram && (preview || closed) && render_diagram(mut doc, lines, start, end, next) { return next }
     if doc.surface is .Prompt || (!closed && !preview) { doc.text.push(join_rows(lines, start, next)); return next }
-    if preview { doc.text.push(lines[start]) }
-    else if !info.is_empty() { styled(mut doc, info, .Language) }
+    if !closed && !diagram { return start }
+    if !closed { doc.text.push(lines[start]) }
+    else if !info.is_empty() {
+        let display = doc.text.len()
+        let row = std.text.trim_start_view(lines[start])
+        let label = std.text.trim_start_view(row[mark.size..])
+        styled(mut doc, info, .Language)
+        map_display(mut doc, source + lines[start].len() - label.len(), info.len(), display)
+    }
     if start + 1 < end {
-        if preview || !info.is_empty() { doc.text.push("\r\n") }
+        let newline = source + lines[start].len()
+        if !closed { doc.text.push("\r\n") }
+        else if !info.is_empty() { md_literal(mut doc, "\r\n", newline) }
+        let display = doc.text.len()
         let code = Highlighter { lexer: syntax.start(lang) }
         for i in start + 1..end {
             if i > start + 1 { doc.text.push("\r\n") }
-            highlight_line(mut code, lines[i], doc.text.len(), mut doc.spans)
+            if !lines[i].is_empty() || i + 1 < lines.len() {
+                highlight_line(mut code, lines[i], doc.text.len(), mut doc.spans)
+            }
             doc.text.push(lines[i])
         }
+        if closed { map_display(mut doc, newline + 2, doc.text.len() - display, display) }
     }
-    if preview && closed { doc.text.push("\r\n"); doc.text.push(lines[end]) }
     next
 }
 
-priv fn markdown(text: str, options: MarkdownOptions = MarkdownOptions {}, surface: Surface = .Reply) -> Markdown {
-    let doc = Markdown { options, surface }
+priv fn pending_formula(lines: Vec<view str>, start: u64) -> bool {
+    let line = std.text.trim_start_view(lines[start])
+    if lines[start].len() - line.len() > 3 { return false }
+    let mark = if line.starts_with(r#"$$"#) { r#"$$"# } else if line.starts_with("\\[") { "\\]" } else { return false }
+    if math_boundary(line, mark, 2).is_some() { return false }
+    let bytes = line.len() - 2
+    for i in start + 1..lines.len() - 1 {
+        let row = std.text.trim_view(lines[i])
+        bytes += 2 + lines[i].len()
+        if bytes > 16384 || row.is_empty() || row.starts_with("```") || row.starts_with("~~~") ||
+            (row.contains("|") && lines[i + 1].contains("---")) || math_boundary(lines[i], mark, 0).is_some() { return false }
+    }
+    true
+}
+
+priv fn markdown(text: str, options: MarkdownOptions = MarkdownOptions {}, surface: Surface = .Reply,
+    structured: bool = false, code: Option<OpenCode> = .None) -> Markdown {
+    let doc = Markdown { options, surface, structured, code: code.clone() }
     let clean = plain(text)
     let lines = clean.split_views("\r\n")
+    let preview = surface is .Preview
+    let active: Option<Fence> = .None
+    let highlighter = Highlighter {}
+    let code_bytes: u64 = 0
+    if code is .Some(saved) {
+        for line in lines {
+            if closes_fence(saved.fence, line) { doc.rewind = saved.bytes; return move doc }
+        }
+        active = .Some(saved.fence)
+        highlighter.lexer = saved.lexer
+        code_bytes = saved.bytes
+    }
+    let pending = false
+    let source: u64 = 0
     let i: u64 = 0
     while i < lines.len() {
-        if i > 0 { doc.text.push("\r\n") }
-        let next = doc.fence(lines, i)
-        if next == i { next = display_formula(mut doc, lines, i) }
-        if next == i && surface is .Reply { next = doc.table(lines, i) }
-        if next > i { i = next; continue }
-        if surface is .Reply { doc.block(lines[i]) } else { inline_text(mut doc, lines[i]) }
-        i += 1
+        let line = lines[i]
+        let display = doc.text.len()
+        let first = doc.ranges.len()
+        let next = i + 1
+        if active.is_some() {
+            if !line.is_empty() || next < lines.len() { highlight_line(mut highlighter, line, display, mut doc.spans) }
+            doc.text.push(line)
+        } else if open_fence(line) is .Some((mark, info)) {
+            next = doc.fence(lines, i, mark, info, source)
+            if next == i {
+                active = .Some(mark)
+                highlighter.lexer = syntax.start(fence_lang(info))
+                doc.text.push(line)
+                next += 1
+            }
+        } else {
+            next = display_formula(mut doc, lines, i)
+            if next == i && !(surface is .Prompt) {
+                if preview && !pending && pending_formula(lines, i) { pending = true }
+                next = parse_table(mut doc, lines, i)
+                if preview && next > i && next + 1 >= lines.len() { pending = true }
+            } else if preview && next > i + 1 && next + 1 == lines.len() && lines[next - 1].contains("|") {
+                pending = true
+            }
+            if next == i {
+                if surface is .Prompt { inline_text(mut doc, line, source) }
+                else {
+                    if preview && i + 2 >= lines.len() && line.contains("|") { pending = true }
+                    doc.block(line, source)
+                }
+                next += 1
+            }
+        }
+        let source_end = source + line.len()
+        for j in i + 1..next { source_end += 2 + lines[j].len() }
+        let generated = clean[source..source_end] != doc.text[display..]
+        let block = SourceRange { source, source_end, display, display_end: doc.text.len(), generated }
+        doc.blocks.push(block)
+        if doc.ranges.len() == first && source_end > source { doc.ranges.push(block) }
+        if next == lines.len() && !doc.ranges.is_empty() {
+            let last = doc.ranges[doc.ranges.len() - 1]
+            if last.source_end < source_end {
+                doc.ranges.push(SourceRange { source: last.source_end, source_end, display: doc.text.len(), display_end: doc.text.len() })
+            }
+        }
+        if next < lines.len() {
+            md_literal(mut doc, "\r\n", source_end)
+            source = source_end + 2
+            if !pending {
+                doc.stable = source
+                doc.frozen = doc.text.len()
+                if active is .Some(fence) {
+                    code_bytes += line.len() + 2
+                    doc.code = .Some(OpenCode { fence, lexer: highlighter.lexer, bytes: code_bytes })
+                }
+            }
+        }
+        i = next
     }
     move doc
-}
-
-@derive(Copy)
-priv enum Alignment { Left, Center, Right }
-
-// Outer pipes are optional. Escaped pipes and pipes in inline code are data.
-priv fn table_cells(line: str, prices: bool = false) -> Vec<str> {
-    let row = line.trim()
-    let cells: Vec<str> = []
-    let at: u64 = if row.starts_with("|") { 1 } else { 0 }
-    let start = at
-    let cell = ""
-    let code = false
-    while at < row.len() {
-        let c = row.byte(at)
-        if !code && (c == 36 || c == 92) && inline_formula(row, at) is .Some(f) {
-            if prices && c == 36 && std.text.is_ascii_digit(row.byte(at + 1)) && row[f.body..f.close].contains("|") {
-                at += 1
-            } else { at = f.end }
-            continue
-        }
-        if c == 92 && at + 1 < row.len() {
-            if row.byte(at + 1) == 124 {
-                cell.push(row[start..at])
-                start = at + 1
-            }
-            at += 2
-            continue
-        }
-        if c == 96 { code = !code }
-        if c == 124 && !code {
-            cell.push(row[start..at])
-            cells.push(cell.trim())
-            cell = ""
-            start = at + 1
-        }
-        at += 1
-    }
-    if start < row.len() {
-        cell.push(row[start..])
-        cells.push(cell.trim())
-    }
-    cells
-}
-
-priv fn Markdown.border(mut doc: Markdown, widths: Vec<u64>, left: str, joint: str, right: str) {
-    let rule = left.clone()
-    for j in 0..widths.len() {
-        if j > 0 { rule.push(joint) }
-        rule.push(std.text.repeat("─", widths[j] + 2))
-    }
-    rule.push(right)
-    styled(mut doc, rule, .Muted)
-}
-
-priv fn Markdown.table(mut doc: Markdown, lines: Vec<view str>, start: u64) -> u64 {
-    if start + 1 >= lines.len() || !lines[start].contains("|") || !lines[start + 1].contains("-") { return start }
-    let align: Vec<Alignment> = []
-    for rule in table_cells(lines[start + 1]) {
-        let left = rule.starts_with(":")
-        let right = rule.ends_with(":")
-        let a: u64 = if left { 1 } else { 0 }
-        let b = rule.len() - (if right { 1 } else { 0 })
-        if b <= a { return start }
-        for i in a..b { if rule.byte(i) != 45 { return start } }
-        align.push(if left && right { .Center } else if right { .Right } else { .Left })
-    }
-    let count = align.len()
-    if count == 0 || (count == 1 && !lines[start + 1].contains("|")) { return start }
-    let widths: Vec<u64> = [1 for _ in 0..count]
-    let cells: Vec<Markdown> = []
-    let end = start
-    // Bound padding amplification from a single exceptionally long cell.
-    let width = 1 + 4 * count
-    while end < lines.len() && lines[end].contains("|") && !lines[end].starts_with("```") {
-        let row = table_cells(lines[end])
-        // Prefer math such as $2|x|$. If the columns don't match the rule,
-        // retry without pairing prices with a dollar in another cell.
-        if row.len() != count && lines[end].contains("$") { row = table_cells(lines[end], true) }
-        if row.len() != count { break }
-        for col in 0..count {
-            let cell = Markdown { options: doc.options }
-            inline_text(mut cell, row[col])
-            let w = std.text.str_width(cell.text)
-            if w > widths[col] {
-                width += w - widths[col]
-                widths[col] = w
-            }
-            if width > 240 { return start }
-            cells.push(move cell)
-        }
-        end += if end == start { 2 } else { 1 }
-    }
-    if cells.is_empty() { return start }
-    doc.border(widths, "╭", "┬", "╮")
-    doc.text.push("\r\n")
-    for i in 0..cells.len() {
-        let col = i % count
-        if col == 0 { styled(mut doc, "│", .Muted) }
-        let pad = widths[col] - std.text.str_width(cells[i].text)
-        let before = match align[col] { .Left => 0, .Center => pad / 2, .Right => pad }
-        doc.text.push(std.text.repeat(" ", before + 1))
-        let base = doc.text.len()
-        if i < count && cells[i].spans.is_empty() { styled(mut doc, cells[i].text, .Bold) }
-        else { doc.text.push(cells[i].text) }
-        for item in cells[i].math { doc.math.push(InlineMath { start: base + item.start, bytes: item.bytes }) }
-        for span in cells[i].spans {
-            doc.spans.push(Span { start: base + span.start, end: base + span.end, style: span.style })
-        }
-        doc.text.push(std.text.repeat(" ", pad - before + 1))
-        styled(mut doc, "│", .Muted)
-        if i + 1 == count && cells.len() > count {
-            doc.text.push("\r\n")
-            doc.border(widths, "├", "┼", "┤")
-        }
-        if col + 1 == count && i + 1 < cells.len() { doc.text.push("\r\n") }
-    }
-    doc.text.push("\r\n")
-    doc.border(widths, "╰", "┴", "╯")
-    end
 }

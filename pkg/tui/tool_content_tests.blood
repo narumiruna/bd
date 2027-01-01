@@ -1,0 +1,58 @@
+namespace tui
+
+test "expanded file excerpts use the file lexer, preserve whitespace and never interpret Markdown" {
+    for tool in ["Read", "Write"] {
+        let log = Transcript.new()
+        let row = ToolRow { tool: tool.clone(), file: "a.py", label: tool.clone() }
+        let code = "if enabled:\n    print('**literal**')\n\n# end\n"
+        log.push_activity(move row, "$tool   a.py", "ignored", [.Code(move code)])
+        let folded = log.render_scrollable(70, 15)
+        assert !folded.contains("enabled") && !log.contains("ignored")
+        log.toggle_tools()
+        let page = log.render_scrollable(70, 15)
+        assert page.contains("${code_color(.Keyword)}if") && page.contains("**literal**") && page.contains("${MUTED}# end")
+        assert log.contains("\r\n    print('**literal**')\r\n\r\n# end\r\n")
+        assert log.visible.len() == 6 && !log.detail_at(6)
+        for width in [1u64, 2, 15, 20] { assert !log.render_scrollable(width, 8).is_empty() }
+        assert log.render_scrollable(70, 15) == page
+        log.toggle_detail(3, 0)
+        assert log.render_scrollable(70, 15) == folded
+    }
+    let log = Transcript.new()
+    log.push_activity(ToolRow { tool: "Read", file: "data.no-language" }, "Read   data.no-language", "", [.Code("if **raw**")])
+    log.toggle_tools()
+    assert log.render(50, 6).contains("${OUTPUT}if **raw**")
+}
+
+test "replacement fragments and result sections keep status, order and literal controls" {
+    let log = Transcript.new()
+    log.push_activity(ToolRow { tool: "Edit", label: "Edit" }, "Edit   old", "", [.Removed("- before"), .Added("+ after")])
+    log.push_activity(ToolRow { tool: "CodeMode", label: "CodeMode", status: .Failed }, "CodeMode", "",
+        [.Heading("Console"), .Console("# literal\n\x1b[2J"), .Image { label: "[image]", png: [1, 2], width: 1, height: 1 }, .Error("failed")])
+    log.toggle_tools()
+    let page = log.render_scrollable(80, 24)
+    assert page.contains("${DELETION}- before") && page.contains("${ADDITION}+ after")
+    assert page.contains("${PRIMARY}Console") && page.contains("${MUTED}# literal") && page.contains("${ERROR}failed")
+    assert !log.detail_at(4) && log.detail_at(5) && log.detail_at(8)
+    assert log.contains("Console\r\n# literal\r\n␛[2J\r\n[image]\r\nfailed") && !page.contains("\x1b[2J")
+    assert page.split("[image]").len() == 2 && log.activities.values_view()[1].pictures.is_empty()
+}
+
+test "terminal images reserve only bounded expanded rows with an adjacent label" {
+    let log = Transcript.new()
+    log.kitty(true)
+    let parts: Vec<ToolPart> = [.Image { label: "PNG here", png: [65, 66, 67], width: 120, height: 80 }, .Text("after")]
+    log.push_activity(ToolRow { tool: "Read", label: "Read" }, "Read   a.png", "", move parts)
+    assert !log.contains("ABC") && !log.render_scrollable(80, 24).contains("PNG here")
+    log.toggle_tools()
+    let large = log.render_scrollable(80, 24)
+    assert large.contains("PNG here") && large.contains("after") && log.visible.len() == 10
+    for i in 0..10 { assert log.detail_at(i) }
+    let compact = log.render_scrollable(80, 7)
+    assert compact.contains("PNG here") && compact.contains("after") && log.visible.len() == 3
+    let narrow = log.render_scrollable(18, 12)
+    assert narrow.contains("PNG here") && narrow.contains("after") && log.visible.len() == 4
+    assert log.render_scrollable(80, 24) == large
+    log.toggle_detail(6, 2)
+    assert !log.render_scrollable(80, 24).contains("PNG here") && log.visible.len() == 2
+}

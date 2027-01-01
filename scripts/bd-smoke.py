@@ -1,6 +1,7 @@
 """Offline PTY smoke tests for built Linux and packaged Linux/macOS bd binaries."""
 
 import base64
+import codecs
 import fcntl
 import hashlib
 import io
@@ -19,6 +20,7 @@ import time
 import wave
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unicodedata import combining, east_asian_width
 from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
 
@@ -117,17 +119,172 @@ AUTH = "blocked:kind=auth"
 RELOADED = "✓ Reloaded · Conversation kept"
 
 
+VT_TOKEN = re.compile(r"\x1b\[([0-?]*)([@-~])|\x1b\][^\x1b\x07]*(?:\x07|\x1b\\)|\x1b_G[^\x1b]*\x1b\\|\x1b[78]|[\r\n]|[^\x1b\r\n]+")
+
+
+class Screen:
+    def __init__(self, rows, cols):
+        self.size = rows, cols
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.partial = ""
+        self.synchronized = self.hidden = self.dirty = False
+        self.x = self.y = 0
+        self.ink = ()
+        self.saved = (0, 0, ())
+        self.clear()
+
+    def clear(self):
+        rows, cols = self.size
+        self.cells = [[(" ", self.ink)] * cols for _ in range(rows)]
+        self.wrap = [False] * rows
+
+    @property
+    def cursor(self):
+        return None if self.hidden else (min(self.x + 1, self.size[1]), self.y + 1)
+
+    @property
+    def display(self):
+        return ["".join(char for char, _ in line).rstrip() for line in self.cells]
+
+    @property
+    def text(self):
+        return "".join(line + ("" if wrap else "\r\n") for line, wrap in zip(self.display, self.wrap))
+
+    def styled(self, text, ink):
+        return any(text in "".join(char if ink in style else " " for char, style in line) for line in self.cells)
+
+    def newline(self):
+        self.y += 1
+        rows, cols = self.size
+        if self.y == rows:
+            self.y -= 1
+            self.cells.pop(0)
+            self.cells.append([(" ", self.ink)] * cols)
+            self.wrap.pop(0)
+            self.wrap.append(False)
+
+    def draw(self, text):
+        cols = self.size[1]
+        for char in text:
+            if self.x > 0:
+                prev = self.x - 1
+                line = self.cells[self.y]
+                if prev and not line[prev][0]:
+                    prev -= 1
+                glyph, style = line[prev]
+                if combining(char) or char in "\u200d\ufe0f" or glyph.endswith("\u200d"):
+                    line[prev] = (glyph + char, style)
+                    continue
+            width = 2 if east_asian_width(char) in "WF" else 1
+            if self.x + width > cols:
+                self.wrap[self.y] = True
+                self.newline()
+                self.x = 0
+            self.cells[self.y][self.x] = (char, self.ink)
+            if width == 2 and self.x + 1 < cols:
+                self.cells[self.y][self.x + 1] = ("", self.ink)
+            self.x = min(cols, self.x + width)
+
+    def csi(self, params, op):
+        rows, cols = self.size
+        if op in ("H", "f"):
+            row, _, col = params.partition(";")
+            self.y = max(0, min(rows, int(row or 1)) - 1)
+            self.x = max(0, min(cols, int(col or 1)) - 1)
+        elif op == "G":
+            self.x = max(0, min(cols, int(params or 1)) - 1)
+        elif op == "A":
+            self.y = max(0, self.y - int(params or 1))
+        elif op == "m":
+            self.ink = () if params in ("", "0") else self.ink + (params,)
+        elif op in ("J", "K"):
+            first = 0 if op == "J" and params in ("1", "2") else self.y
+            last = rows if op == "J" and params != "1" else self.y + 1
+            for y in range(first, last):
+                start = self.x if y == self.y and params in ("", "0") else 0
+                end = min(cols, self.x + 1) if y == self.y and params == "1" else cols
+                self.cells[y][start:end] = [(" ", self.ink)] * (end - start)
+                if end == cols:
+                    self.wrap[y] = False
+        elif op in ("h", "l"):
+            if params == "?25":
+                self.hidden = op == "l"
+            elif params == "?2026":
+                self.synchronized = op == "h"
+            elif params == "?1049":
+                self.clear()
+                self.x = self.y = 0
+
+    def feed(self, data):
+        frames = []
+        text = self.partial + self.decoder.decode(data)
+        pos = 0
+        while token := VT_TOKEN.match(text, pos):
+            pos = token.end()
+            value = token[0]
+            if value.startswith(("\x1b]", "\x1b_G")):
+                continue
+            self.dirty = True
+            if token[2]:
+                self.csi(token[1], token[2])
+                if value == "\x1b[?2026l":
+                    frames.append(self.text.encode())
+            elif value == "\x1b7":
+                self.saved = self.x, self.y, self.ink
+            elif value == "\x1b8":
+                self.x, self.y, self.ink = self.saved
+            elif value == "\r":
+                self.x = 0
+            elif value == "\n":
+                self.newline()
+            else:
+                self.draw(value)
+        self.partial = text[pos:]
+        return frames
+
+    def complete(self):
+        return not (self.synchronized or self.partial or self.decoder.getstate()[0])
+
+
+def check_screen():
+    full = Screen(4, 12)
+    top = "\x1b[1;1H\x1b[1m好e\u0301👩‍💻\x1b[0m"
+    full.feed(("\x1b[2J" + top + "\x1b[2;1HXY\x1b[4;6H\x1b[?25h").encode())
+    patch = Screen(4, 12)
+    initial = ("\x1b[2J" + top + "\x1b[2;1HX stale\x1b[3;1Hremove").encode()
+    for byte in initial:
+        patch.feed(bytes([byte]))
+    patch.feed(b"\x1b[?2026h\x1b[2;2HY\x1b[K\x1b[3;1H\x1b[2K\x1b[4;6H")
+    assert not patch.complete()
+    patch.feed(b"\x1b[?2026l")
+    assert full.complete() and patch.complete()
+    assert patch.cells == full.cells and patch.cursor == full.cursor == (6, 4)
+    assert patch.styled("好e\u0301👩‍💻", "1") and patch.display == ["好e\u0301👩‍💻", "XY", "", ""]
+    full.feed(b"\x1b[2J\x1b[1;1Hmenu\x1b[?25l")
+    patch.feed(b"\x1b[?25l\x1b[1;1Hmenu\x1b[K\x1b[2;1H\x1b[K")
+    assert patch.complete() and patch.cursor is full.cursor is None
+    assert patch.cells == full.cells
+    patch.feed(b"\x1b[3;1H123456789012X")
+    assert patch.display[-2:] == ["123456789012", "X"] and "12X" in patch.text
+    full.feed(b"\x1b[48;2;1;2;3m\x1b[2J")
+    patch.feed(b"\x1b[48;2;1;2;3m\x1b[1;1H\x1b[K\x1b[2;1H\x1b[J")
+    assert patch.cells == full.cells and patch.cells[-1][-1] == (" ", ("48;2;1;2;3",))
+
+
 class Terminal:
     def __init__(self, root):
         self.root = root
         self.master, self.slave = pty.openpty()
         termios.tcsetwinsize(self.slave, (24, 110))
         self.before = termios.tcgetattr(self.slave)
+        self.screen = Screen(*termios.tcgetwinsize(self.slave))
         self.transcript = b""
         self.pending = b""
+        self.frames = None
 
-    def start(self, cwd="/mock/project", *args, stdin=None, wsl=False, private=False, legacy=False, disabled=None):
+    def start(self, cwd="/mock/project", *args, stdin=None, wsl=False, private=False, legacy=False, disabled=None, kitty=False):
         self.pending = b""
+        self.frames = None
         self.start_offset = len(self.transcript)
         mounts = []
         if cwd == "/mock/parent/project":
@@ -173,6 +330,8 @@ class Terminal:
                                "--ro-bind", adapter, RUNTIME / "runner.py"])
         elif RUNTIME.is_dir():
             mounts.extend(["--tmpfs", RUNTIME, "--remount-ro", RUNTIME])
+        if kitty:
+            mounts.extend(["--setenv", "TERM", "xterm-kitty"])
         if wsl:
             mounts.extend(["--setenv", "WSL_DISTRO_NAME", "Mock"])
         self.proc = subprocess.Popen(
@@ -189,6 +348,11 @@ class Terminal:
         )
 
     def send(self, keys):
+        while select.select([self.master], [], [], 0)[0]:
+            self.read(0)
+        self.screen.dirty = False
+        if self.frames is not None:
+            self.frames = b""
         os.write(self.master, keys if isinstance(keys, bytes) else keys.encode())
 
     def read(self, timeout):
@@ -196,6 +360,12 @@ class Terminal:
             data = os.read(self.master, 65536)
             self.pending += data
             self.transcript += data
+            size = termios.tcgetwinsize(self.slave)
+            if self.screen.size != size:
+                self.screen = Screen(*size)
+            frames = self.screen.feed(data)
+            if frames or self.screen.synchronized:
+                self.frames = (self.frames or b"") + b"".join(frames)
 
     def statuses(self):
         # Reads can split a report. Inspect the raw stream, not expect's consumed buffer.
@@ -205,42 +375,55 @@ class Terminal:
 
     def expect(self, text, *, raw=False, timeout=6):
         def output():
-            return self.pending if raw else STATUS.sub(b"", ANSI.sub(b"", self.pending))
+            if raw:
+                return self.pending
+            if self.frames is not None:
+                return self.frames
+            return STATUS.sub(b"", ANSI.sub(b"", self.pending))
 
         deadline = time.monotonic() + timeout
         while text.encode() not in output():
             if time.monotonic() >= deadline:
                 raise AssertionError(f"missing terminal output: {text}, exit: {self.proc.poll()}")
             self.read(0.1)
-        before, self.pending = output().split(text.encode(), 1)
+        before, tail = output().split(text.encode(), 1)
+        if not raw and self.frames is not None:
+            self.frames = tail
+            self.pending = b""
+        else:
+            self.pending = tail
+            if text == "\x1b[?1049l":
+                self.frames = None
         return before
 
     def highlight(self, label):
         seen = set()
         while True:
-            self.expect("→ ")
-            row = self.expect("\r\n").decode().strip()
+            self.chat_frame("→ ")
+            row = next(line.split("→ ", 1)[1].strip() for line in self.screen.display if "→ " in line)
             if label.casefold() in row.casefold():
                 return row
             assert row not in seen, f"missing menu item: {label}"
             seen.add(row)
             self.send(DOWN)
 
-    def chat_frame(self, *expected, reloads=None, timeout=6):
-        # Each redraw clears the screen and ends by showing the editor cursor.
-        # Match a single complete frame, never text left over from earlier redraws.
+    def chat_frame(self, *expected, reloads=None, cursor=..., timeout=6):
         deadline = time.monotonic() + timeout
+        if not self.screen.dirty:
+            self.read(0.08)
         while time.monotonic() < deadline:
-            _, clear, data = self.pending.rpartition(b"\x1b[2J")
-            raw, cursor, tail = data.partition(b"\x1b[?25h")
-            if clear and cursor:
-                frame = STATUS.sub(b"", ANSI.sub(b"", raw)).decode()
-                if all(text in frame for text in expected) and (reloads is None or frame.count(RELOADED) == reloads):
-                    self.pending = tail
-                    self.frame_raw = raw
-                    return frame
-            self.read(0.1)
-        raise AssertionError(f"missing chat frame: {expected}, reloads: {reloads}, exit: {self.proc.poll()}")
+            if self.screen.size == termios.tcgetwinsize(self.slave) and self.screen.complete():
+                frame = self.screen.text
+                if (all(text in frame for text in expected) and (reloads is None or frame.count(RELOADED) == reloads)
+                        and (cursor is ... or self.screen.cursor == cursor)):
+                    if not select.select([self.master], [], [], 0.002)[0]:
+                        self.screen.dirty = False
+                        self.pending = b""
+                        if self.frames is not None:
+                            self.frames = b""
+                        return frame
+            self.read(0.05)
+        raise AssertionError(f"missing chat frame: {expected}, reloads: {reloads}, exit: {self.proc.poll()}\n{self.screen.text}")
 
     def close(self, key=CTRL_D):
         self.send(key)
@@ -502,6 +685,213 @@ def discard_stopped(t, text, *, kind="Follow-up"):
     t.expect(kind + "  " + text)
     t.send(DELETE)
     t.chat_frame("Ask bd to work")
+
+
+COMPARISON = """以 **local coding agent** 的使用情境來說。
+
+## 1. 整體效能比較
+
+| 操作 | JSONL | SQLite | 較有優勢 |
+|---|---|---|---|
+| 建立新 Session | 建立空檔案 | 初始化 DB、schema | JSONL |
+| 追加一筆訊息 | 直接 append | SQL、transaction、寫入 pages | JSONL |
+| 批次寫入 | 循序 append | 單一 transaction | 視實作 |
+| 完整讀取所有歷史 | 連續讀取 | Table scan | JSONL 通常較簡單 |
+| 讀取最後 50 筆訊息 | 需要反向掃描或額外索引 | Index + LIMIT | SQLite |
+| 讀取特定訊息 | 通常需要掃描 | Primary key lookup | SQLite |
+| 恢復大型 Session | 目前 bd 需完整解析 | 可選擇性載入 | SQLite |
+| 切換歷史分支 | 可能需要重播歷史 | 可透過索引查詢 | SQLite |
+| 搜尋訊息 | 全文掃描 | FTS5 | SQLite |
+| 讀取 Session metadata | 解析檔案開頭 | 查詢 metadata table | 視實作 |
+| 列出數千個 Session | 開啟數千個檔案 | 開啟數千個 DB | JSONL 可能較快 |
+| 小型 Session 空間 | 很低 | 有固定 page 成本 | JSONL |
+| 大量圖片 | Base64 | 原生 BLOB | SQLite |
+| 記憶體用量 | 可串流，但 bd 目前完整載入 | 可按需載入 | SQLite 有較大最佳化空間 |
+| Crash recovery | 需要自行處理不完整紀錄 | Transaction | SQLite |
+
+## 2. 平常對話
+
+```text
+User: 幫我修正這個 bug
+```"""
+ANCHOR = ("| ID | English | 中文 |\n|---|---|---|\n"
+          "| row00 | many letters make this column wide | 雙 |\n"
+          + "".join(f"| row{i:02} | x | 雙 |\n" for i in range(1, 40)) + "\nlast")
+
+
+def table_request(t, rows, cols):
+    t.start()
+    t.expect("/login to sign in")
+    login_with_debug(t)
+    termios.tcsetwinsize(t.slave, (rows, cols))
+    t.send("**compare**\r")
+    assert users(t) == ["**compare**"]
+
+
+def comparison_grid(frame, cols, scrolled):
+    table = re.search(r"╭[─┬]+╮.*?╰[─┴]+╯", frame, re.S)
+    assert table, (cols, frame)
+    lines = table[0].splitlines()
+    if scrolled:
+        assert all(line[-1] in "│┃" for line in lines[:-1]), lines
+        lines[:-1] = [line[:-1].rstrip() for line in lines[:-1]]
+    top = lines[0]
+    widths = [len(part) for part in top[1:-1].split("┬")]
+    assert len(widths) == 4 and len(top) <= cols - int(scrolled), (cols, top)
+    assert lines[-1] == top.translate(str.maketrans("╭┬╮", "╰┴╯"))
+    separator = top.translate(str.maketrans("╭┬╮", "├┼┤"))
+    assert lines.count(separator) == 1
+    cells = []
+    for row in lines[1:-1]:
+        if row == separator:
+            continue
+        assert row.startswith("│") and row.endswith("│"), row
+        parts = row[1:-1].split("│")
+        assert [sum(2 if east_asian_width(c) in "WF" else 1 for c in part) for part in parts] == widths, row
+        cells.append(parts)
+    source = [row[2:-2].split(" | ") for row in COMPARISON.splitlines() if row.startswith("| ")]
+    for actual, expected in zip(zip(*cells), zip(*source), strict=True):
+        assert "".join(actual).replace(" ", "") == "".join(expected).replace(" ", ""), (cols, actual, expected)
+    if cols == 180:
+        assert len(lines) == 19 and len(top) == 111, lines
+    return lines
+
+
+def comparison_round(t):
+    def styled_frame(*expected):
+        frame = t.chat_frame(*expected, "Crash recovery", "User: 幫我修正這個 bug")
+        assert t.screen.styled("local coding agent", "1")
+        assert t.screen.styled("User: 幫我修正這個 bug", "48;2;28;27;26")
+        assert t.screen.styled("User: 幫我修正這個 bug", "38;2;226;226;226")
+        assert re.search(r"\r\ntext *[│┃]?\r\n", frame) and "```" not in frame, frame
+        return frame
+
+    table_request(t, 44, 180)
+    header, delimiter, rest = COMPARISON.partition("\n|---|---|---|---|")
+    t.chunk(event("output_text.delta", delta=header))
+    t.chat_frame("Streaming", "| 操作 | JSONL | SQLite | 較有優勢 |")
+    t.chunk(event("output_text.delta", delta=delimiter))
+    recognized = t.chat_frame("Streaming", "較有優勢")
+    t.chunk(event("output_text.delta", delta=rest))
+    first = styled_frame("Streaming", "**compare**")
+    t.send("draft")
+    t.chat_frame("❯ draft")
+    tail = "\n\n" + "\n".join(f"more {i}" for i in range(40))
+    t.chunk(event("output_text.delta", delta=tail))
+    t.chat_frame("more 39", "❯ draft")
+
+    def draft_frame(status):
+        frame = styled_frame(status, "↑ History", "❯ draft")
+        assert t.screen.cursor == (10, 42), t.screen.cursor
+        return frame
+
+    t.send(b"\x1b[5~")
+    preview = draft_frame("Streaming")
+    t.chunk(event("output_text.delta", delta="\nfinal tail"))
+    pending = draft_frame("Streaming")
+    journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
+
+    def saved():
+        entries = [json.loads(line) for line in journal.read_text().splitlines()]
+        return [item["content"] for item in entries if item.get("role") == "assistant"]
+
+    assert not saved()
+    source = COMPARISON + tail + "\nfinal tail"
+    t.respond(result(message(source)))
+    final = draft_frame("Ready")
+    assert saved() == [source]
+    t.send(CLEAR + b"/new\r")
+    t.chat_frame("What should we work on?")
+    t.send("/resume\r")
+    t.chat_frame("Type to filter", "**compare**")
+    t.send(ENTER)
+    t.chat_frame("final tail")
+    t.send(b"\x1b[5~")
+    replay = styled_frame("↑ History", "**compare**")
+    t.send("next request\r")
+    history = json.loads(t.request()[1])["input"]
+    assert user_texts(history) == ["**compare**", "next request"]
+    assert [m["content"][0]["text"] for m in history if m.get("role") == "assistant"] == [source]
+    t.respond(result(message("History checked")))
+    t.chat_frame("History checked")
+    t.close()
+    assert "┬" in recognized and "|---" not in recognized, recognized
+    grid = comparison_grid(final, 180, True)
+    for frame in (first, preview, pending, final, replay):
+        assert frame.count("local coding agent") == frame.count("Crash recovery") == 1, frame
+        assert "1. 整體效能比較" in frame and not any(token in frame for token in ("## ", "**local", "|---")), frame
+        assert comparison_grid(frame, 180, "↑ History" in frame) == grid
+
+
+def repaint_round(t):
+    table_request(t, 100, 180)
+    source = COMPARISON + "\n\nX"
+    t.chunk(event("output_text.delta", delta=source))
+    t.chat_frame("Streaming", "Crash recovery", "\r\nX\r\n")
+    before = t.screen.display
+    start = len(t.transcript)
+    t.chunk(event("output_text.delta", delta="Y"))
+    t.chat_frame("Streaming", "Crash recovery", "\r\nXY\r\n")
+    sent = t.transcript[start:]
+    changes = [(old, new) for old, new in zip(before, t.screen.display) if old != new]
+    assert changes == [("X", "XY")], changes
+    assert b"\x1b[2J" not in sent and b"Crash recovery" not in sent, len(sent)
+    assert sent.count(b"\x1b[?2026h") == sent.count(b"\x1b[?2026l") == 1
+    print(f"bd repaint: 180x100, X → XY, one content row, {len(sent)} bytes")
+    t.respond(result(message(source + "Y")))
+    t.chat_frame("Ready", "XY")
+    t.close()
+
+
+def table_resize_round(t):
+    table_request(t, 100, 180)
+    t.chunk(event("output_text.delta", delta=COMPARISON))
+    t.chat_frame("Streaming", "Crash recovery")
+    t.respond(result(message(COMPARISON)))
+    for scrolled in (False, True):
+        if scrolled:
+            t.send("more\r")
+            t.request()
+            t.respond(result(message("\n".join(f"more {i}" for i in range(120)))))
+            t.chat_frame("Ready", "more 119")
+            t.send(b"\x1b[5~" * 2)
+        frame = t.chat_frame("Ready", "幫我修正這個 bug")
+        original = comparison_grid(frame, 180, scrolled)
+        for cols in (112, 111, 110, 100, 80, 42, 180):
+            start = len(t.transcript)
+            termios.tcsetwinsize(t.slave, (100, cols))
+            frame = t.chat_frame("Ready", "幫我修正這個 bug")
+            assert b"\x1b[2J" in t.transcript[start:], cols
+            assert ("↑ History" in frame) == scrolled
+            grid = comparison_grid(frame, cols, scrolled)
+        assert grid == original
+    t.close()
+
+
+def table_anchor_round(t):
+    table_request(t, 18, 100)
+    t.chunk(event("output_text.delta", delta=ANCHOR))
+    t.chat_frame("Streaming", "row39", "last")
+    t.send(b"\x1b[5~")
+    frame = t.chat_frame("Streaming", "↑ History")
+    rows = re.findall(r"row\d\d", frame)
+    if rows[0] == "row22":
+        page = len(rows) - 1
+        assert (page + 1) % 3 == 0
+        t.send(b"\x1b[<64;8;8M" * ((page + 1) // 3) + b"\x1b[6~")
+        frame = t.chat_frame("Streaming", "↑ History", "row21", "row32")
+    assert re.findall(r"row\d\d", frame)[0] == "row21", frame
+    t.respond(result(message(ANCHOR)))
+    final = t.chat_frame("Ready", "↑ History")
+    assert re.findall(r"row\d\d", final)[0] == "row21", final
+    assert "│ row21 │" in frame and "│ row21 │" in final
+    for cols in (42, 100):
+        termios.tcsetwinsize(t.slave, (18, cols))
+        resized = t.chat_frame("Ready", "↑ History")
+        assert re.findall(r"row\d\d", resized)[0] == "row21", resized
+    t.send(b"\x1b[F")
+    assert "↑ History" not in t.chat_frame("row39", "last")
+    t.close()
 
 
 def stream_round(t):
@@ -916,7 +1306,7 @@ def cancelled_provider_round(t):
     t.highlight("Account")
     t.send(ENTER)
     t.expect("Paste redirect URL")
-    url = re.findall(rb"https://openrouter.ai/auth\?[^\r\n]+", t.transcript)[-1].decode()
+    url = re.findall(r"https://openrouter.ai/auth\?[^\r\n]+", t.screen.text)[-1]
     query = parse_qs(urlsplit(url).query)
     t.send(f"{query['callback_url'][0]}?code=dummy-cancel&state={query['state'][0]}\r")
     assert "openrouter.ai/api/v1/auth/keys" in t.request()[0]
@@ -1064,7 +1454,7 @@ def openrouter_round(t):
     t.highlight("Account")
     t.send(ENTER)
     t.expect("Paste redirect URL")
-    url = re.findall(rb"https://openrouter.ai/auth\?[^\r\n]+", t.transcript)[-1].decode()
+    url = re.findall(r"https://openrouter.ai/auth\?[^\r\n]+", t.screen.text)[-1]
     query = parse_qs(urlsplit(url).query)
     assert query["code_challenge_method"] == ["S256"]
     state, = query["state"]
@@ -1107,7 +1497,7 @@ def openrouter_round(t):
     t.expect("Sign out · remove local login")
     t.expect("→ OpenRouter")
     t.send(ESC)
-    t.chat_frame("openrouter · openai/gpt-oss-120b")
+    t.chat_frame("openrouter · openai/gpt-oss-120b", "Ask bd to work")
     assert set(json.loads(auth.read_text())) == {"openrouter"}
     t.send("/login\r\rprivate-tail")
     t.expect("→ Sign in with an account")
@@ -1124,7 +1514,7 @@ def openrouter_round(t):
     t.send(ESC)
     t.expect("Select authentication method")
     t.send(ESC)
-    t.chat_frame("openrouter · openai/gpt-oss-120b")
+    t.chat_frame("openrouter · openai/gpt-oss-120b", "Ask bd to work")
     for tail in (b"private-tail", b"dummy-method", b"dummy-hidden"):
         assert tail not in t.transcript
     t.send("/login openrouter\r")
@@ -1323,8 +1713,10 @@ def login_with_debug(t):
     t.expect("••••••")
     t.send(ENTER)
     t.expect("Key saved")
-    t.send(b"\x1f")
-    t.chat_frame("Ask bd to work", "gpt-6.2-sol")
+    t.send(b"\x1f.")
+    t.chat_frame("❯ .", "gpt-6.2-sol")
+    t.send(CLEAR)
+    t.chat_frame("Ask bd to work")
     save_model(t, "openai/gpt-5.4-mini")
     assert b"sk-dummy-private" not in t.transcript
     return log
@@ -1333,7 +1725,7 @@ def login_with_debug(t):
 def login_codex(t, account="dummy"):
     t.send("/login openai-codex\r")
     t.expect("Paste redirect URL")
-    url = re.findall(rb"https://auth.openai.com/[^\r\n]+", t.transcript)[-1].decode()
+    url = re.findall(r"https://auth.openai.com/[^\r\n]+", t.screen.text)[-1]
     state = parse_qs(urlsplit(url).query)["state"][0]
     t.send(f"http://localhost:1455/auth/callback?code=dummy-code&state={state}\r")
     raw, data = t.request()
@@ -1383,6 +1775,55 @@ PNG_PIXELS = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPgyqv4DwADZgHws0G8gAAAAABJRU5ErkJggg==",
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoOuHmAAAFMQHRrn7KOwAAAABJRU5ErkJggg==",
 )
+
+
+def image_display_round(t, kitty):
+    png = PNG_PIXELS[0]
+    (t.root / "project" / "plot.png").write_bytes(base64.b64decode(png))
+    t.start(kitty=kitty)
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    t.send("inspect plot\r")
+    t.request()
+    t.respond(result(call("read", "plot", path="plot.png")))
+    model = json.loads(t.request()[1])["input"]
+    assert "data:image/png;base64," + png in json.dumps(model[-1])
+    t.respond(result(message("Plot checked")))
+    t.chat_frame("Plot checked", "Ready", "plot.png")
+    assert b"\x1b_G" not in t.transcript
+
+    def expand():
+        start = len(t.transcript)
+        t.send(b"\x0f")
+        frame = t.chat_frame("Read image file plot.png", "Plot checked")
+        sent = t.transcript[start:]
+        assert png not in frame
+        assert (b"\x1b_Ga=T" in sent) == (png.encode() in sent) == kitty
+
+    expand()
+    start = len(t.transcript)
+    t.send(b"\x0f")
+    t.chat_frame("Ctrl+O expand")
+    assert (b"\x1b_Ga=d" in t.transcript[start:]) == kitty
+    (t.root / "project" / "plot.png").unlink()
+    t.send("/new\r")
+    t.chat_frame("What should we work on?")
+    t.send("/resume\r")
+    t.chat_frame("Type to filter", "inspect plot")
+    t.send(ENTER)
+    t.chat_frame("Plot checked", "Ctrl+O expand")
+    expand()
+    start = len(t.transcript)
+    termios.tcsetwinsize(t.slave, (11, 80))
+    t.chat_frame("Read image file plot.png", "Plot checked")
+    assert (b"\x1b_Ga=d" in t.transcript[start:]) == kitty
+    assert png.encode() not in t.transcript[start:]
+    termios.tcsetwinsize(t.slave, (24, 110))
+    t.chat_frame("Read image file plot.png", "Plot checked")
+    start = len(t.transcript)
+    t.close()
+    assert (b"\x1b_Ga=d" in t.transcript[start:]) == kitty
+    assert png not in log.read_text()
 
 
 def imagegen_round(t):
@@ -1779,13 +2220,12 @@ def voice_round(t):
     t.start(wsl=True)
     t.chat_frame("openai · gpt-5.4-mini")
     t.send(F8)
-    t.expect("Select microphone")
+    t.chat_frame("Select microphone", cursor=None)
     t.send(ESC)
     t.chat_frame("Dictation cancelled.", "Ctrl+D exit")
     assert starts.read_bytes() == b"xxxxxxx"
     t.send(F8)
-    t.expect("Select microphone")
-    t.expect("2: USB")
+    t.chat_frame("Select microphone", "2: USB", cursor=None)
     t.send(DOWN + ENTER)
     t.expect("Recording · OpenAI Codex · F8 / Enter stops")
     t.send(ENTER * 4)
@@ -1960,15 +2400,13 @@ def action_hints_round(t):
             assert ("gpt-5.4-mini" in frame) == (cols == 110)
         t.send(ENTER)
         receipt = t.chat_frame(RELOADED, "Docs pass.", "/help", "Ctrl+D exit", reloads=1)
-        assert re.search(RELOADED + r"[│┃]?\r\n  Settings \+ skills · YOLO · Debug on", receipt)
+        assert re.search(RELOADED + r" *[│┃]?\r\n  Settings \+ skills · YOLO · Debug on", receipt)
         t.send("draft")
         assert "Ctrl+D exit" not in t.chat_frame("draft", "Ctrl+C clear")
         t.send(CLEAR)
         t.chat_frame("/help", "Ctrl+D exit")
         t.send("/help\r")
-        t.expect("bd help")
-        t.expect("Ctrl+D")
-        t.expect("Esc back")
+        t.chat_frame("bd help", "Ctrl+D", "Esc back", cursor=None)
         t.send(b"\x1b[F")
         t.expect("Exit bd")
         t.send(ESC)
@@ -2067,23 +2505,25 @@ def resume_projects_round(t):
     t.start("/mock/team-a/api")
     t.chat_frame("Ask bd to work")
     t.send("/resume\r")
-    t.expect("Resume   Current   All")
-    t.expect("1/1")
-    assert t.expect("↑↓ move").decode().split() == f"→ {prompt} 2000-01-01 00:00Z".split()
-    t.expect("Type to filter")
+
+    def resume_rows(count, query):
+        frame = t.chat_frame(count, "❯ " + query, "↑↓ move")
+        return frame.split("❯ " + query, 1)[1].split("↑↓ move", 1)[0].strip().splitlines()
+
+    row, = resume_rows("1/1", "Type to filter")
+    assert "Resume   Current   All" in t.screen.text
+    assert row.split() == f"→ {prompt} 2000-01-01 00:00Z".split()
     t.send("THis")
     t.expect("❯ THis")
     t.send("\t")
-    t.expect("2/2")
-    rows = t.expect("↑↓ move").decode().strip().splitlines()
+    rows = resume_rows("2/2", "THis")
     assert [row.split() for row in rows] == [
         f"{prompt} team-b/api 2000-01-02 00:00Z".split(),
         f"→ {prompt} team-a/api 2000-01-01 00:00Z".split(),
     ]
     termios.tcsetwinsize(t.slave, (12, 42))
     t.send(UP)
-    t.expect("1/2")
-    rows = t.expect("↑↓ move").decode().strip().splitlines()
+    rows = resume_rows("1/2", "THis")
     assert [row.split() for row in rows] == [
         f"→ {prompt}".split(), "team-b/api 2000-01-02 00:00Z".split(),
         prompt.split(), "team-a/api 2000-01-01 00:00Z".split(),
@@ -2254,9 +2694,10 @@ def agents_round(t):
     assert t.chat_frame("main · writer · idle · you", "/agent new [name]").count(" · idle") == 1
     t.send("/agent new\r")
     assert "main · writer" not in t.chat_frame("○ main", "Same tools as main", "Ask bd to work")
+    start = len(t.transcript)
     t.send("/agent rename Bob\r")
     t.chat_frame("○ main", "○ Bob", "to Bob.")
-    assert "\x1b[38;2;10;10;10;48;2;242;54;82m○ Bob\x1b[0m".encode() in t.frame_raw
+    assert "\x1b[38;2;10;10;10;48;2;242;54;82m○ Bob\x1b[0m".encode() in t.transcript[start:]
     t.send("/agent\r")
     assert "/agent stop" not in t.chat_frame("▸ /agent commands · Ctrl+O")
     t.send(b"\x0f")
@@ -2678,11 +3119,11 @@ def editor_round(t):
     long = "start " + "abcdefghijklmnopqrstuvwxyz" * 2 + " 你好 e\u0301 👩‍💻"
     t.send(long)
     t.chat_frame("start", "你好 e\u0301 👩‍💻")
-    narrow = t.frame_raw
-    assert long.encode() not in narrow
+    narrow = t.screen.cursor
+    assert narrow and long not in "\n".join(t.screen.display)
     t.send(UP + DOWN + b"\x0f")
     t.chat_frame("start", "你好 e\u0301 👩‍💻")
-    assert narrow.rsplit(b"\x1b[", 1)[1] == t.frame_raw.rsplit(b"\x1b[", 1)[1]
+    assert narrow == t.screen.cursor
     termios.tcsetwinsize(t.slave, (24, 110))
     t.chat_frame(long)
     t.send("\ncut me\x15one two three\x1bb\x0b")  # Ctrl+U, Alt+B, Ctrl+K
@@ -3040,8 +3481,7 @@ def skills_round(t):
     t.expect("Explicit turn complete")
     t.expect("Ask bd to work on this project")
     t.send(UP)
-    t.expect("Thinking:")  # The editor follows the status line, after the transcript.
-    t.expect(command)
+    t.chat_frame("Thinking:", "❯ " + command)
     t.send(b"\x15")
     t.expect("Ask bd to work on this project")
     t.send("Continue the workflow\r")
@@ -3248,10 +3688,7 @@ def enable_auto(t):
 
 def tool_details_round(t):
     def mouse(text, index=0):
-        raw = t.frame_raw
-        pos = [m.start() for m in re.finditer(re.escape(text.encode()), raw)][index]
-        cursor = list(re.finditer(rb"\x1b\[(\d+);1H", raw[:pos]))[-1]
-        row = int(cursor[1]) + raw[cursor.end():pos].count(b"\r\n")
+        row = [y for y, line in enumerate(t.screen.display, 1) if text in line][index]
         return f"\x1b[<0;6;{row}M\x1b[<0;6;{row}m"
 
     def click(text, index=0):
@@ -3261,7 +3698,7 @@ def tool_details_round(t):
         frame = t.chat_frame(*labels, *(f"item-{name}" for name in names))
         assert {n for n in "abcde" if f"item-{n}" in frame} == set(names), frame
         assert t.statuses()[-1] == "working"
-        return frame.replace("│", "").replace("┃", "")
+        return "\r\n".join(line.rstrip() for line in frame.replace("│", "").replace("┃", "").splitlines())
 
     for name in "cde":
         (t.root / "project" / f"{name}.txt").write_text(f"item-{name}")
@@ -3371,10 +3808,9 @@ def run(t):
     t.expect("outside the project")
     t.expect("with your permissions.")
     termios.tcsetwinsize(t.slave, (15, 70))
-    t.expect("\x1b[14;1H", raw=True)
-    t.expect("Ask bd to work on this project")
+    t.chat_frame("Ask bd to work on this project", cursor=(5, 13))
     termios.tcsetwinsize(t.slave, (24, 110))
-    t.expect("\x1b[23;1H", raw=True)
+    t.chat_frame("Ask bd to work", cursor=(5, 22))
     t.send("/settings\r")
     t.expect("No account connected")
     t.send(ESC)
@@ -3526,10 +3962,9 @@ def run(t):
         "required": ["command"], "additionalProperties": False,
     }
     termios.tcsetwinsize(t.slave, (18, 82))
-    t.expect("\x1b[17;1H", raw=True)
-    t.expect("Enter steer")
+    t.chat_frame("Enter steer", cursor=(5, 16))
     termios.tcsetwinsize(t.slave, (24, 110))
-    t.expect("\x1b[23;1H", raw=True)
+    t.chat_frame("Enter steer", cursor=(5, 22))
     t.send("next\x1b\r")
     t.expect("Follow-up  next")
     t.send("change\r")
@@ -3564,11 +3999,11 @@ def run(t):
     t.send(b"\x0f")
     # A long command and a tiny window must not reintroduce the review screen.
     termios.tcsetwinsize(t.slave, (6, 40))
-    t.expect("\x1b[5;1H", raw=True)
+    t.chat_frame("Esc stop", cursor=(3, 5))
     long_call = call("bash", "long", command="printf ok # " + "x" * 160)
     yolo = tool_round(t, yolo, long_call, "Exit status: 0\nok")
     termios.tcsetwinsize(t.slave, (24, 110))
-    t.expect("\x1b[23;1H", raw=True)
+    t.chat_frame("Enter steer", cursor=(5, 22))
     t.respond(result(message("Tests passed")))
     t.expect("Tests passed")
     assert json.loads(t.request()[1])["input"][-1]["content"][0]["text"] == "next"
@@ -3719,7 +4154,7 @@ def run(t):
     t.chat_frame("Follow-up  not now", "Esc stop")
     t.send(ESC)
     discard_stopped(t, "not now")
-    assert b"Interrupted response" in t.frame_raw
+    assert "Interrupted response" in t.screen.text
     assert not (project / "never-written").exists()
     t.send("/settings\r")
     t.expect("Settings  ·  openai-codex")
@@ -4379,7 +4814,7 @@ return "no"''')
             outputs.append((item["call_id"], expected))
     t.respond(result(message("Report checked")))
     frame = t.chat_frame("Report checked", "▎ ✓ Tool · CodeMode")
-    parts = re.findall(r"▎ (✓|!|skip) Tool · (Read|Write|Edit|Bash)[^\r\n]*\r\n▎   (?:\$ )?([^\r\n]+?)[│┃]?\r\n", frame)
+    parts = re.findall(r"▎ (✓|!|skip) Tool · (Read|Write|Edit|Bash)[^\r\n]*\r\n▎   (?:\$ )?([^\r\n]+?) *[│┃]?\r\n", frame)
     assert [(f"{status} {name}", detail) for status, name, detail in parts] == steps, frame
     t.send(b"\x0f")
     t.chat_frame("Report checked", "1 file updated")
@@ -5058,9 +5493,9 @@ def default_trust_input(t):
     t.expect("→ Ask")
     assert not settings.exists() or "defaultProjectTrust" not in json.loads(settings.read_text())
     termios.tcsetwinsize(t.slave, (4, 30))
-    t.expect("Resize to review")
+    t.chat_frame("Resize to review", cursor=None)
     t.send(DOWN + ENTER)
-    t.expect("Resize to review")
+    t.chat_frame("Resize to review", cursor=None)
     assert not settings.exists() or "defaultProjectTrust" not in json.loads(settings.read_text())
     termios.tcsetwinsize(t.slave, (12, 42))
     t.expect("without asking.")
@@ -5527,7 +5962,7 @@ return [body.length,load("cursor").url]''')
     assert json.loads(saved) == [40_000 + len(url), url]
     t.send(b"\x0f")
     frame = t.chat_frame("▎ ✓ Tool · Read", "left.txt", "right.txt", "padding", reference)
-    paths = re.findall(r"▎ ✓ Tool · Read[^\r\n]*\r\n▎   ([^\r\n]+?)[│┃]?\r\n", frame)
+    paths = re.findall(r"▎ ✓ Tool · Read[^\r\n]*\r\n▎   ([^\r\n]+?) *[│┃]?\r\n", frame)
     assert sorted(paths) == sorted(["padding", reference, "left.txt", "right.txt"]), paths
     image = "data:image/png;base64," + PNG_PIXELS[0]
     label, picture = receive(submit("mixed", f'''
@@ -5647,7 +6082,7 @@ def mcp_malformed_content(t):
     t.expect("MCP servers")
     t.expect("docs  ·  failed")
     t.send(ESC)
-    t.chat_frame("Check the server")
+    t.chat_frame("Check the server", "Ask bd to work")
     t.close()
 
 
@@ -5734,7 +6169,7 @@ def mcp_round(t, mode="bundled"):
         (t.root / "wat-runner.py").write_text(WAT_RUNNER)
         (t.root / "wat-replies").touch()
     mcp_settings(t)
-    termios.tcsetwinsize(t.slave, (40, 120))
+    termios.tcsetwinsize(t.slave, (52, 120))
     t.start(legacy=not bundled)
     t.expect("/login to sign in", timeout=15)
     log = login_with_debug(t)
@@ -5760,6 +6195,7 @@ def mcp_round(t, mode="bundled"):
     sessions = t.root / "home/.bd/sessions"
     journal, = sessions.glob("*.jsonl")
     assert "✓ Tool · CodeMode" in frame and MCP_INDEX in frame and MCP_SEARCH in frame
+    assert "docs · get_page · Result" in frame and "Structured content" in frame
     if mode != "Blood":
         mcp_peer(t, wat, expected)
         mcp_settings(t, revoked=True)
@@ -5908,6 +6344,7 @@ class PackagedTerminal(Terminal):
         self.router = router
         self.legacy = legacy
         self.pending = b""
+        self.frames = None
         self.start_offset = len(self.transcript)
         termios.tcsetwinsize(self.slave, (48, 130))
         home = self.root / "home"
@@ -5999,7 +6436,7 @@ return "no"'''
         assert actual == {"role": "tool", "tool_call_id": uid, "content": expected}, output
         frame = t.chat_frame(f"Checked {uid}", "✓ Tool · CodeMode", "▎   blood-script", target)
         steps.extend(["index.txt", target])
-        assert re.findall(r"▎ ✓ Tool · Read[^\r\n]*\r\n▎   ([^\r\n]+?)[│┃]?\r\n", frame) == steps, frame
+        assert re.findall(r"▎ ✓ Tool · Read[^\r\n]*\r\n▎   ([^\r\n]+?) *[│┃]?\r\n", frame) == steps, frame
         journal, = (t.root / "home/.bd/sessions").glob("*.jsonl")
         assert "cm-private-" not in journal.read_text()
         elapsed = (time.monotonic() - start) * 1000
@@ -6147,6 +6584,7 @@ esac
 
 
 def default_smoke():
+    check_screen()
     for args, code, text in [(["--help"], 0, b"Usage: bd"), (["--bad"], 2, b"Usage: bd"),
                              (["-h"], 0, b"bd update"),
                              (["--version"], 0, b"bd "), (["update", "--help"], 0, b"Usage: bd update"),
@@ -6157,6 +6595,11 @@ def default_smoke():
         assert b"\x1b]7501" not in run_cli.stdout + run_cli.stderr
     smoke(update_round)
     smoke(run)
+    smoke(comparison_round)
+    smoke(repaint_round)
+    smoke(table_resize_round)
+    for _ in range(3):
+        smoke(table_anchor_round)
     smoke(openrouter_round)
     smoke(cancelled_provider_round)
     smoke(refused_login_round)
@@ -6164,6 +6607,8 @@ def default_smoke():
     smoke(llama_router_round)
     smoke(provider_round)
     smoke(imagegen_round)
+    for kitty in (False, True):
+        smoke(lambda t: image_display_round(t, kitty))
     smoke(media_refresh_round)
     smoke(voice_round)
     smoke(voice_submit_round)

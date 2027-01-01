@@ -1,0 +1,61 @@
+namespace coding_agent
+
+priv fn terminal_page(mut app: App, width: u64, height_hint: u64) -> tui.Frame {
+    let (page, tabs) = prepare_frame(mut app, width, height_hint)
+    publish_frame(mut app, move tabs)
+    move page
+}
+
+priv fn frame(mut app: App, width: u64, height_hint: u64) -> str {
+    let tabs: Vec<tui.MouseRegion> = []
+    let parts = draw_frame(mut app, width, height_hint, mut tabs)
+    publish_frame(mut app, move tabs)
+    themed(app.light, "\x1b[?25l\x1b[0m\x1b[2J${std.text.join(parts, "")}")
+}
+
+test "a streamed tail changes one row without repainting the table or editor" {
+    let app = sample_app()
+    let _ = app.chat.session.submit("compare", false)
+    let text = "Operation | A | B | Advantage\n---|---|---|---\n"
+    for i in 0..14 { text.push("row$i | 你好 | 👩‍💻 | B\n") }
+    text.push("Crash recovery | history | transaction | B\n\nX")
+    preview_reply(mut app, text)
+    app.chat.editor.apply(.Text("draft"))
+    let before = terminal_page(mut app, 180, 100)
+    assert before.full().contains("Crash recovery") && before.full().contains("draft")
+    preview_reply(mut app, "Y")
+    let after = terminal_page(mut app, 180, 100)
+    let delta = after.changes(before)
+    assert after.changed_rows(before) == 1 && delta.contains("XY") && !delta.contains("\x1b[2J")
+    assert !delta.contains("Crash recovery") && !delta.contains("draft")
+    assert terminal_page(mut app, 180, 100).changes(after).is_empty()
+    app.chat.editor.apply(.Left)
+    let cursor = terminal_page(mut app, 180, 100)
+    assert cursor.changed_rows(after) == 0 && !cursor.changes(after).is_empty()
+    let narrow = terminal_page(mut app, 42, 16)
+    assert narrow.changes(cursor) == narrow.full() && narrow.full().contains("draft")
+    let restore = terminal_page(mut app, 180, 100)
+    assert restore.changes(cursor).is_empty() && restore.changes(narrow) == cursor.full()
+}
+
+test "the screen cache compares rendered rows across tabs, themes, hidden fields and help" {
+    let app = sample_app()
+    line(mut app, "", "main only")
+    let main = terminal_page(mut app, 80, 20)
+    add_agent(mut app, "Bob")
+    let peer = terminal_page(mut app, 80, 20)
+    assert !peer.full().contains("main only") && peer.changes(main).contains("Bob")
+    focus_agent(mut app, MAIN_ID)
+    let back = terminal_page(mut app, 80, 20)
+    assert back.changes(peer).contains("main only")
+    app.light = true
+    let light = terminal_page(mut app, 80, 20)
+    assert light.changes(back) == light.full()
+    app.chat.screen = .ApiKey
+    app.chat.editor.apply_hidden(.Text("private"))
+    let hidden = terminal_page(mut app, 80, 20)
+    assert !hidden.full().contains("private") && hidden.changes(light).contains("••••••")
+    app.chat.screen = .Help
+    let help = terminal_page(mut app, 80, 20)
+    assert !help.changes(hidden).contains("\x1b[?25h") && !help.full().contains("private")
+}

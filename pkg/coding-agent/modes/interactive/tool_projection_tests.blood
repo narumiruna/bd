@@ -1,0 +1,126 @@
+namespace coding_agent
+
+test "CodeMode sections distinguish partial failures, genuine console trailers and spill notices without interpreting source text" {
+    provide { std.sys.MemFs } {
+        let output = codemode.host.ScriptOutput { items: [.Text("**one**\r\n"), .Text("two\r\n"), .Console("third\x1b[2J")] }
+        let result = script_format(move output, failed("failure"), 0, 10000, ScriptFiles {}, ["1. bash: failed"])
+        let display = activity(example_guest("return 1", "blood-script"), .Yolo)
+        let log = tui.Transcript.new()
+        completed(mut log, display, result.output, result.status)
+        log.toggle_tools()
+        let page = log.render(120, 40)
+        assert page.contains("${tui.PRIMARY}Script failed") && page.contains("${tui.METADATA}third\\u001b[2J")
+        assert page.contains("${tui.ERROR}Script error:") && log.contains("1. bash: failed")
+        assert log.contains("**one**\r\n==> text 2/2 <==\r\ntwo\r\n<console_output>")
+        let spill = "${SCRIPT_HEADER}Warning: truncated output (original token count: 22)\nstart…end\n\n[Full output: bd-spill://local/item (read with offset/limit)]"
+        let short = script_parts(spill, .Ok, true, [], false)
+        assert short.len() == 4 && short[2] is .Text("start…end\n") && short[3] is .Heading(label) && label.contains("bd-spill://local/item")
+        assert script_parts("partial\n<console_output>\nnot framed", .Ok, false, [], false).is_empty()
+        let fake = "${SCRIPT_HEADER}literal\n<console_output>\nstill literal"
+        assert script_parts(fake, .Ok, false, [], false)[1] is .Text("literal\n<console_output>\nstill literal")
+        assert script_parts(fake, .Error, false, [], false).is_empty()
+    }
+}
+
+test "typed MCP failures retain identity and result order while excluding media bytes from every view" {
+    provide { std.sys.MemFs } {
+        let request = call("mcp__docs__open_page", "{}")
+        let item = mcp_client.CallResult {
+            content: r#"[{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"},{"type":"text","text":"refused\u001b[2J"},{"type":"resource","resource":{"uri":"file:///example","blob":"c2VjcmV0"}}]"#
+            is_error: true
+        }
+        let result = mcp_output(item, false)
+        let live = tui.Transcript.new()
+        completed(mut live, activity(request, .Yolo), result.output, result.status)
+        assert !live.contains("iVBORw") && !live.contains("c2VjcmV0")
+        let folded = plain_screen(live.render(120, 20))
+        assert folded.contains("! Tool · MCP") && folded.contains("MCP tool error") && !folded.contains("iVBORw")
+        let app = sample_app()
+        let playback = replay_chat("test", [
+            .Call { name: request.name.clone(), call_id: "test", arguments: "{}" }
+            .Output { call_id: "test", status: .Some(.Error), output: result.output.clone() }
+        ])?
+        install_chat(mut app, move playback, Journal {})?
+        live.toggle_tools()
+        app.chat.transcript.toggle_tools()
+        let page = live.render(120, 20)
+        assert page == app.chat.transcript.render(120, 20)
+        assert page.contains("${tui.ERROR}docs · open_page · Error") && page.contains("refused␛[2J")
+        assert page.find("[image: image/png]")? < page.find("refused")? && page.find("refused")? < page.find("[binary resource]")?
+        assert !page.contains("\x1b]8;") && !page.contains("\x1b_G") && !page.contains("c2VjcmV0") && !page.contains("iVBORw")
+        assert app.chat.session.history[2] is .Output { output, is_error: true, .. } && output == result.output
+        assert mcp_parts("docs · open_page", r#"{"data":"ok"}"#, .Ok, false, false).is_empty()
+        assert mcp_parts("docs · open_page", r#"{"content":[{"type":"text","text":"ok"}],"isError":true}"#, .Ok, false, false).is_empty()
+    }
+}
+
+test "truncated MCP JSON stays literal except for binary payloads" {
+    let long = std.text.repeat("a", OUTPUT_LIMIT + 500)
+    for media in [false, true] {
+        let data = if media { "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$long\"}" }
+            else { "{\"type\":\"text\",\"text\":\"begin $long end\"}" }
+        let result = mcp_output(mcp_client.CallResult { content: "[$data]", is_error: false }, false)
+        assert result.truncated && result.output.contains(OMITTED)
+        let log = tui.Transcript.new()
+        completed(mut log, activity(call("mcp__docs__open_page", "{}"), .Yolo), result.output, .Ok, result.truncated)
+        if media { assert log.contains("binary data omitted") && !log.contains("aaaa") }
+        else { assert log.contains("begin ") && log.contains(" end") && log.contains(OMITTED.trim()) }
+    }
+}
+
+test "a truncated MCP result cannot expose the binary tail after losing its type field" {
+    let before = std.text.repeat("x", OUTPUT_LIMIT)
+    let data = std.text.repeat("c2VjcmV0", 8192)
+    let content = "[{\"type\":\"text\",\"text\":\"$before\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$data\"}]"
+    let result = mcp_output(mcp_client.CallResult { content, is_error: false }, false)
+    assert result.truncated && !result.output.contains("image") && result.output.contains("c2VjcmV0")
+    let log = tui.Transcript.new()
+    completed(mut log, activity(call("mcp__docs__open_page", "{}"), .Yolo), result.output, .Ok, true)
+    assert log.contains("binary data omitted") && !log.contains("c2VjcmV0")
+}
+
+test "legacy output does not authorize excerpts, syntax sections or graphics" {
+    provide { std.sys.MemFs } {
+        let app = sample_app()
+        app.kitty = true
+        let call = example_guest("return 1", "blood-script")
+        let raw = "${SCRIPT_HEADER}<console_output>\n**literal**\n</console_output>"
+        let playback = replay_chat("test", [
+            .Call { name: "write", call_id: "file", arguments: r#"{"path":"old.py","content":"private body"}"# }
+            .Call { name: "codemode", call_id: "guest", arguments: move call.arguments }
+            .Call { name: "mcp__docs__index", call_id: "legacy", arguments: "{}" }
+            .Output { call_id: "file", output: "legacy write" }
+            .Output { call_id: "guest", output: raw.clone() }
+            .Output { call_id: "legacy", output: r#"{"data":"ok"}"# }
+        ])?
+        install_chat(mut app, move playback, Journal {})?
+        app.chat.transcript.toggle_tools()
+        let screen = app.chat.transcript.render(120, 40)
+        assert screen.contains("legacy write") && !screen.contains("private body") && screen.contains("**literal**")
+        assert !screen.contains("${tui.METADATA}**literal**") && screen.contains(r#"{"data":"ok"}"#) && !screen.contains("\x1b_G")
+        assert app.chat.session.history[5] is .Output { output, .. } && output == raw
+    }
+}
+
+test "only bounded validated PNG bytes reach graphics; mixed blocks retain all labels in position" {
+    let mixed = mixed_result(.Error)?
+    for enabled in [false, true] {
+        let parts = script_parts(mixed.output, .Error, false, mixed.blocks, enabled)
+        assert parts.len() == 4 && parts[0] is .Text("Error: literal 字") && parts[2] is .Text("after\\u001bprivate")
+        assert parts[1] is .Image { label, png, width, height } && label.contains("image/png") && !png.is_empty() == enabled && (width == 1 && height == 1) == enabled
+        assert parts[3] is .Image { label, png, .. } && label.contains("image/gif") && png.is_empty()
+    }
+    for w in [2000u32, 2001u32] {
+        let pixels = image.Image { w, h: 1, pixels: Vec.filled(w.to_u64() * 4, 255) }
+        let pic = ai.Image { format: .Png, data: image.png_encode(pixels)? }
+        assert image_part(pic, "image", true) is .Image { png, .. } && png.is_empty() == (w > 2000)
+    }
+    let bad = decode_image(JOURNAL_PNG.replace("AQU", "BQU"))?
+    let large = ai.Image { format: .Png, data: Vec.filled(SCRIPT_IMAGE_BASE64 / 4 * 3 + 1, 0) }
+    for pic in [bad, large] {
+        assert image_part(pic, "Read image file pic [image/png]", true) is .Image { label, png, .. } && png.is_empty() && label.starts_with("Read image")
+    }
+    let read = activity(call("read", r#"{"path":"page.txt"}"#), .Yolo)
+    let parts = tool_parts(read, "[Image saved to /not-a-file (image/png)]", .Ok, false, [], .None, true)
+    assert parts.len() == 1 && parts[0] is .Code(_)
+}

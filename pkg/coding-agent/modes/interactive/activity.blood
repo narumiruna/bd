@@ -15,7 +15,9 @@ priv struct Activity {
     ranged: Option<bool> = .None
     edit_count: Option<u64> = .None
     stats: str = ""
-    diff: str = ""
+    fragments: Vec<tui.ToolPart> = []
+    script: bool = false
+    mcp: str = ""
     duration_ms: u64 = 0
 }
 
@@ -24,14 +26,14 @@ priv fn activity(call: ai.Call, approval: Approval, peers: Vec<Chat> = []) -> Ac
     if call.name == "codemode" {
         for dialect in [codemode.host.Dialect.Script, .Blood] {
             if guest_source(call, approval, dialect).is_some() {
-                return Activity { tool: "CodeMode", literal: "CodeMode   ${dialect.name()}" }
+                return Activity { tool: "CodeMode", literal: "CodeMode   ${dialect.name()}", script: dialect == .Script }
             }
         }
         return Activity { tool: "CodeMode", literal: "CodeMode" }
     }
     if call.name == "tool_search" { return Activity { tool: "Tool search", literal: "Tool search" } }
     if call.name.starts_with("mcp__") {
-        return Activity { tool: "MCP", literal: "MCP   ${tui.label(call.name, 64)}" }
+        return Activity { tool: "MCP", literal: "MCP   ${tui.label(call.name, MCP_ALIAS_LIMIT)}", mcp: mcp_display_name(call.name) }
     }
     if communication(call.name) {
         if call.name == "agent_list" { return Activity { tool: "List agents", literal: "List agents" } }
@@ -60,6 +62,7 @@ priv fn activity(call: ai.Call, approval: Approval, peers: Vec<Chat> = []) -> Ac
     let a = Activity { tool: tool.clone(), literal: tool.clone() }
     let args = arguments(call, approval) ?? return a
     if tool == "Edit" { edit_preview(mut a, args) }
+    if tool == "Write" && args.get_view("content") is .Some(content) { write_preview(mut a, content) }
     let value = args.get_view(if tool == "Bash" { "command" } else { "path" }) ?? return a
     if tool == "Bash" {
         if value.trim().is_empty() || value.contains("\u{0}") { return a }
@@ -165,7 +168,7 @@ priv fn preview_tools(mut app: App) {
 }
 
 priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str, status: ToolStatus = .Ok,
-    truncated: bool = false) -> Outcome {
+    truncated: bool = false, blocks: Vec<ai.ToolBlock> = [], picture: Option<view ai.Image> = .None, legacy: bool = false) -> Outcome {
     let row = activity_row(a, false)
     let result: Outcome = .Ok
     if status == .Interrupted { row.status = .Interrupted; result = .Cancelled }
@@ -177,13 +180,14 @@ priv fn completed(mut transcript: tui.Transcript, a: Activity, output: str, stat
     }
     if row.note.is_empty() && row.status != .Success && row.status != .Interrupted {
         let first = output[0..output.find("\n") ?? output.len()]
-        row.note = tui.label(first, 256)
+        row.note = if a.tool == "MCP" && output.starts_with("{") { "MCP tool error" } else { tui.label(first, 256) }
     }
     if row.status == .Success || row.status == .Failed { row.duration_ms = a.duration_ms }
-    if row.status == .Success && !a.stats.is_empty() {
-        row.flags = a.stats.clone()
-        transcript.push_activity(move row, a.literal, "$output${a.diff}")
-    } else { transcript.push_activity(move row, a.literal, output) }
+    if row.status == .Success && !a.stats.is_empty() { row.flags = a.stats.clone() }
+    let parts = if a.tool == "MCP" { mcp_parts(a.mcp, output, status, truncated, legacy) }
+        else if legacy { [] }
+        else { tool_parts(a, output, status, truncated, blocks, picture, transcript.images()) }
+    transcript.push_activity(move row, a.literal, output, move parts)
     result
 }
 

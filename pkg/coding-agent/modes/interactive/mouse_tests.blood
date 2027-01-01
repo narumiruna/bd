@@ -1,0 +1,43 @@
+namespace coding_agent
+
+test "unpainted frames do not publish tab or tool targets" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc } {
+        let app = sample_app()
+        app.chat.transcript.push_activity(tui.ToolRow { tool: "Read", label: "Read", target: "one" }, "Read   one", "result-one")
+        let _ = terminal_page(mut app, 80, 24)
+        assert app.tabs.is_empty() && app.disclosures.len() == 2
+        let first = app.disclosures[0]
+        let .Ok(peer) = create_agent(mut app, "Bob", true) else { assert false; return }
+        app.chat.transcript.push_activity(tui.ToolRow { tool: "Read", label: "Read", target: "two" }, "Read   two", "result-two")
+        let (pending, tabs) = prepare_frame(mut app, 80, 24)
+        assert pending.full().contains("Bob") && pending.full().contains("two")
+        assert app.tabs.is_empty() && app.disclosures.len() == 2
+        let click = tui.Key.Click { col: tabs[1].col, row: tabs[1].row }
+        assert tab_target(app, click).is_none()
+        publish_frame(mut app, move tabs)
+        assert tab_target(app, click) == .Some(peer) && app.disclosures.len() == 4
+        assert tui.mouse_target(app.disclosures, 1, first.row + 2).is_none()
+        assert tui.mouse_target(app.disclosures, 81, first.row).is_none()
+        on_key(mut app, .Click { col: first.col, row: first.row })
+        assert app.disclosures.is_empty()
+        on_key(mut app, .Click { col: first.col, row: first.row + 3 })
+        let page = terminal_page(mut app, 80, 24).full()
+        assert page.contains("result-one") && !page.contains("result-two")
+        on_key(mut app, click)
+        assert app.chat.id == peer && app.disclosures.is_empty()
+    }
+}
+
+test "one-based mouse regions clip to the painted rows and exclude the scrollbar" {
+    let area = tui.MouseRegion { col: 4, row: 2, width: std.u64.MAX, target: 3 }
+    assert area.clipped(3, 2).is_none() && area.clipped(12, 1).is_none()
+    let .Some(clipped) = area.clipped(12, 2) else { assert false; return }
+    assert tui.mouse_target([clipped], 12, 2) == .Some(3) && tui.mouse_target([clipped], 13, 2).is_none()
+    let log = tui.Transcript.new()
+    log.push_activity(tui.ToolRow { tool: "Read" }, "Read   wide", std.text.repeat("raw\n", 30))
+    log.toggle_tools()
+    let _ = log.render_scrollable(44, 8)
+    let targets = log.disclosures(3, 9)
+    assert targets.len() == 7 && tui.mouse_target(targets, 43, 9).is_some()
+    assert tui.mouse_target(targets, 44, 9).is_none() && tui.mouse_target(targets, 2, 10).is_none()
+}
