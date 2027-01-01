@@ -388,7 +388,7 @@ Edit summaries count removed and added lines in the replacement fragments, not t
 
 `◆ Agent` and the agent name mark a new reply. Restored replies show `◆ Agent` without a name because the journal does not store the original author. A red line runs down the left of each tool call and its output, including wrapped lines. When there is room, a heading such as `✓ Tool · Bash` appears above the command. `…` marks a running operation. `!` marks a failure or warning.
 
-The collapsed view shows command names for completed Bash calls, for example `git status ; gh pr view 37`. If `bd` cannot summarize a command, it shows `…`. Each completed call has a separate block, even when several calls read the same file or you resume a conversation.
+The collapsed view shows command names for completed Bash calls, for example `git status ; gh pr view 37`. If `bd` cannot summarize a command, it shows `…`. Each completed call has its own block, even when several calls read the same file or you resume a conversation. One blank line separates adjacent tool blocks, whether expanded or collapsed. Small terminals keep this line. Clicking it does nothing.
 
 Click the heading, command or output of a completed call to expand or collapse only that block. You can keep several results open for comparison. Clicking a running preview does nothing. If the screen redraws before bd receives a complete click, click again on the new screen. If a long result takes you away from the latest output, scroll to the bottom or press **End** to follow new output again.
 

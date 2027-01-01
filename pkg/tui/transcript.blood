@@ -22,7 +22,7 @@ pub struct Transcript {
     priv overrides: Set<u64> = Set.new()
     priv visible: Vec<u64> = []
     priv scroll_width: u64 = 0
-    priv gaps: Set<u64> = Set.new()
+    priv optional_gaps: Set<u64> = Set.new()
     priv tight: bool = false
     priv prompts: Map<u64, u64> = Map.new()
     priv prompt_rows: Map<u64, u64> = Map.new()
@@ -132,7 +132,7 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
     // Leave a trailing cell before the screen edge or scrollbar if space permits.
     let body = if budget >= 12 { budget - 3 } else if budget >= 4 { budget - 2 } else { budget }
     while at < t.text.len() {
-        if t.tight && t.gaps.contains(at) { at += 2; continue }
+        if t.tight && t.optional_gaps.contains(at) { at += 2; continue }
         if t.prompts.lookup(at) is .Some(stop) {
             prompt_end = stop
             prompt_first = t.starts.len()
@@ -191,7 +191,7 @@ priv fn Transcript.wrap(mut t: Transcript, start: u64) {
 
 priv fn Transcript.wrap_live(mut t: Transcript) {
     let base = t.text.len()
-    if !t.tight && base < t.latest { t.starts.push(base) }
+    if base < t.latest && (!t.tight || !t.optional_gaps.contains(base)) { t.starts.push(base) }
     if t.activities.get_view(t.latest) is .Some(block) {
         index_tool(block, mut t.starts, t.latest, t.live[t.latest - base..], t.cols, t.tight, t.expanded)
         return
@@ -252,10 +252,18 @@ priv fn Transcript.needs_gap(t: Transcript) -> bool {
     last.style is .Fence(_) && last.end == t.text.len()
 }
 
-priv fn Transcript.gap(mut t: Transcript) {
-    if !t.needs_gap() { return }
-    let _ = t.gaps.insert(t.text.len())
-    t.text.push("\r\n")
+priv fn Transcript.reserve_gap(mut t: Transcript, activity: bool) -> bool {
+    if activity {
+        if t.activities.contains(t.latest) { return true }
+        if t.text.len() != t.message_end { return false }
+    }
+    if !t.needs_gap() { return false }
+    let _ = t.optional_gaps.insert(t.text.len())
+    true
+}
+
+priv fn Transcript.gap(mut t: Transcript, activity: bool = false) {
+    if t.reserve_gap(activity) { t.text.push("\r\n") }
 }
 
 pub fn Transcript.push_prompt(mut t: Transcript, text: str, tag: str = "", options: MarkdownOptions = MarkdownOptions {}) {
@@ -447,7 +455,7 @@ pub fn Transcript.dismiss_preview(mut t: Transcript) {
     let .Some(previous) = t.preview.take() else { return }
     if !t.live.is_empty() {
         let _ = t.activities.remove(t.latest)
-        let _ = t.gaps.remove(t.text.len())
+        let _ = t.optional_gaps.remove(t.text.len())
         t.live = ""
         t.live_source = ""
         t.clear_live_rendering()
@@ -622,7 +630,7 @@ pub fn Transcript.render(mut t: Transcript, cols: u64, height: u64) -> str {
 pub fn Transcript.render_scrollable(mut t: Transcript, cols: u64, height: u64, toggle_key: str = "") -> str {
     if t.tight != (height < 8) {
         t.tight = height < 8
-        if cols > 0 && (!t.gaps.is_empty() || !t.activities.is_empty()) { t.reindex(cols) }
+        if cols > 0 && (!t.optional_gaps.is_empty() || !t.activities.is_empty()) { t.reindex(cols) }
     }
     if cols < 3 || height < 2 || t.is_empty() {
         t.scroll_width = 0
@@ -665,7 +673,7 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: b
     for i in first..end {
         let start = t.starts[i]
         let stop = t.starts.get_cloned(i + 1) ?? (t.text.len() + t.live.len())
-        if t.tight && stop >= 2 && t.gaps.contains(stop - 2) { stop -= 2 }
+        if t.tight && stop >= 2 && t.optional_gaps.contains(stop - 2) { stop -= 2 }
         let live = start >= t.text.len()
         if !live && (t.preview.is_none() || start < t.latest) { t.visible.push(start) }
         let narrow = t.narrow.get_view(i)
@@ -736,7 +744,7 @@ priv fn Transcript.viewport(mut t: Transcript, cols: u64, height: u64, gutter: b
 pub fn Transcript.push_activity(mut t: Transcript, move row: ToolRow, literal: str, body: str) {
     t.dismiss_preview()
     let block = t.text.len()
-    if block == t.message_end { t.gap() }
+    t.gap(true)
     let start = t.text.len()
     let activity = tool_block(mut t.text, move row, literal)
     if !body.is_empty() {
@@ -757,10 +765,7 @@ priv fn Transcript.begin_live(mut t: Transcript, message: bool) {
     t.dismiss_preview()
     t.preview = .Some(t.latest)
     let base = t.text.len()
-    if (message || base == t.message_end) && t.needs_gap() {
-        let _ = t.gaps.insert(base)
-        t.live = "\r\n"
-    }
+    if t.reserve_gap(!message) { t.live = "\r\n" }
     t.latest = base + t.live.len()
 }
 
