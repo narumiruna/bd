@@ -65,6 +65,35 @@ test "login listener cancels while idle and rebinds an ephemeral loopback port" 
     }
 }
 
+test "an occupied IPv6 loopback prevents launch and a successful listener releases both families" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        assert !ipv6_unavailable(std.sys.io(.Other { code: std.os.EADDRINUSE }, ""))
+        assert !ipv6_unavailable(std.sys.io(.Denied, ""))
+        assert ipv6_unavailable(std.sys.io(.Other { code: std.os.EAFNOSUPPORT }, ""))
+        let options = std.sys.ListenOptions { v6_only: .Some(true) }
+        let occupied = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), options) catch {
+            e => { assert ipv6_unavailable(e); return }
+        }
+        let port = std.sys.Net.local_port(occupied) ?? 0
+        let listener = LoginListener.new()
+        defer listener.close()
+        let bound = listener.start(port)
+        std.sys.Net.close_quiet(move occupied)
+        assert port != 0 && !bound && listener.server.is_none() && listener.server6.is_none()
+        assert listener.start(port) && listener.server.is_some() && listener.server6.is_some()
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(port), std.sys.poll_timespec(.Some(1_000_000_000)))?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let path = "/auth/callback?code=fixture&state=example"
+        std.sys.Net.send(client, "GET $path HTTP/1.1\r\nHost: localhost:$port\r\n\r\n")?
+        assert login_fixture_poll(mut listener, 0) == .Some("http://localhost:$port$path")
+        assert login_fixture_reply(client)? == LOGIN_HTTP_REPLY
+        listener.stop()
+        assert listener.server.is_none() && listener.server6.is_none()
+        assert listener.start(port)
+    }
+}
+
 test "login listener ignores stray requests and preserves both providers' raw callbacks" {
     provide { std.sys.Net.Live, std.sys.Clock.Live } {
         let listener = LoginListener.new()

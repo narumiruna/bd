@@ -19,6 +19,7 @@ priv const LOGIN_HTTP_REPLY: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain;
 
 priv linear struct LoginListener {
     server: Option<std.os.Fd> = .None
+    server6: Option<std.os.Fd> = .None
     client: Option<std.os.Fd> = .None
     port: u16 = 0
     accepted_ms: u64 = 0
@@ -28,7 +29,8 @@ priv linear struct LoginListener {
 pub fn LoginListener.new() -> LoginListener { LoginListener {} }
 
 pub fn LoginListener.close(move listener: LoginListener) needs { std.sys.Net } {
-    let LoginListener { server, client, .. } = move listener
+    let LoginListener { server, server6, client, .. } = move listener
+    if move server6 is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     if move client is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     if move server is .Some(fd) { std.sys.Net.close_quiet(move fd) }
 }
@@ -44,19 +46,31 @@ priv fn login_socket(mut slot: Option<std.os.Fd>, move fd: std.os.Fd) needs { st
 
 pub fn LoginListener.start(mut listener: LoginListener, port: u16 = 1455) -> bool needs { std.sys.Net } {
     listener.stop()
-    let addr = std.sys.SocketAddr.localhost(port)
-    let server = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 }) ?? return false
-    if (try std.sys.Net.set_nonblocking(server, true)).is_err() {
-        std.sys.Net.close_quiet(move server)
-        return false
-    }
-    listener.port = std.sys.Net.local_port(server) ?? 0
-    if listener.port == 0 {
-        std.sys.Net.close_quiet(move server)
-        return false
-    }
-    login_socket(mut listener.server, move server)
+    listener.bind(port) ?? return false
     true
+}
+
+priv fn ipv6_unavailable(error: std.sys.IoError) -> bool {
+    error.kind is .Other { code } && (code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT || code == std.os.EADDRNOTAVAIL)
+}
+
+priv fn LoginListener.bind(mut listener: LoginListener, port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4 })?
+    errdefer std.sys.Net.close_quiet(move server)
+    std.sys.Net.set_nonblocking(server, true)?
+    let actual = std.sys.Net.local_port(server)?
+    if actual == 0 { fail std.sys.io(.Invalid, "") }
+    let options = std.sys.ListenOptions { backlog: 4, v6_only: .Some(true) }
+    match try std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(actual), options) {
+        .Ok(server6) => {
+            errdefer std.sys.Net.close_quiet(move server6)
+            std.sys.Net.set_nonblocking(server6, true)?
+            login_socket(mut listener.server6, move server6)
+        }
+        .Err(e) => { if !ipv6_unavailable(e) { fail e } }
+    }
+    listener.port = actual
+    login_socket(mut listener.server, move server)
 }
 
 priv fn login_request_url(request: str, port: u16) -> Option<str> {
@@ -101,11 +115,16 @@ priv fn LoginListener.disconnect(mut listener: LoginListener) needs { std.sys.Ne
     listener.request = std.bytes.Bytes.new()
 }
 
+priv fn login_accept(server: Option<std.os.Fd>, mut client: Option<std.os.Fd>) -> bool needs { std.sys.Net } {
+    let .Some(fd) = server.view_of() else { return false }
+    let connection = std.sys.Net.accept_nonblocking(fd) ?? return false
+    login_socket(mut client, move connection)
+    true
+}
+
 pub fn LoginListener.poll(mut listener: LoginListener, now_ms: u64) -> Option<str> needs { std.sys.Net } {
     if listener.client.is_none() {
-        let .Some(server) = listener.server.view_of() else { return .None }
-        let client = std.sys.Net.accept_nonblocking(server) ?? return .None
-        login_socket(mut listener.client, move client)
+        if !login_accept(listener.server, mut listener.client) && !login_accept(listener.server6, mut listener.client) { return .None }
         listener.accepted_ms = now_ms
     }
     if now_ms < listener.accepted_ms || now_ms - listener.accepted_ms >= LOGIN_CONNECTION_MS {
@@ -129,7 +148,7 @@ pub fn LoginListener.poll(mut listener: LoginListener, now_ms: u64) -> Option<st
         return .None
     }
     let url = login_request_url(listener.request.to_str_ascii() ?? "", listener.port)
-    let sent = url.is_some() && (try std.sys.Net.send(client, LOGIN_HTTP_REPLY)).is_ok()
-    listener.disconnect()
-    if sent { url } else { .None }
+    defer listener.disconnect()
+    if url.is_some() { std.sys.Net.send(client, LOGIN_HTTP_REPLY) ?? return url }
+    url
 }

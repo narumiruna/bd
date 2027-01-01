@@ -1616,6 +1616,39 @@ def cancelled_provider_round(t):
     check_login_privacy(t, log, b"dummy-cancel")
 
 
+def peer_cancel_login_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    auth = log.parent / "auth.json"
+    original = auth.read_bytes()
+    t.send("/agent new Bob\r")
+    t.chat_frame("Bob · Same tools as main")
+    t.send("smoke-private-Bob\r")
+    t.request("bob-")
+    t.send(ESC + b"1")
+    t.chat_frame("● Bob", "openai · gpt-5.4-mini")
+    t.send("/agent new Alice\r")
+    t.chat_frame("Alice · Same tools as main")
+    t.send("/login openai-codex\r")
+    _, redirect, state = browser_prompt(t)
+    t.send(f"{redirect}?code=dummy-peer-cancel&state={state}\r")
+    assert "oauth/token" in t.request()[0]
+    t.chat_frame("Signing in…  ·  Ctrl+C cancel")
+    t.send(b"\x1b[200~dummy-incomplete")
+    t.read(0.1)
+    assert "Cancelled agent IDs: [3]." == agent_call(t, "agent_cancel", "cancel-login", prefix="bob-", to=[3])
+    t.chat_frame("Cancelled by Bob.", "Ask bd to work")
+    t.send(b"-tail\x1b[201~/settings\r")
+    t.chat_frame("Settings  ·  openai")
+    t.send(ESC)
+    t.respond(result(message("done")), prefix="bob-")
+    t.chat_frame("✓ Bob", "Ask bd to work")
+    t.close()
+    assert auth.read_bytes() == original
+    check_login_privacy(t, log, b"dummy-peer-cancel", b"dummy-incomplete", b"-tail")
+
+
 def refused_login_round(t):
     t.start()
     t.expect("/login to sign in")
@@ -6911,6 +6944,7 @@ def default_smoke():
     for desktop in ("busy", "missing", "ready"):
         smoke(lambda t: browser_round(t, desktop))
     smoke(cancelled_provider_round)
+    smoke(peer_cancel_login_round)
     smoke(refused_login_round)
     smoke(model_argument_round)
     smoke(llama_router_round)
