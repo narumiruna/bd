@@ -43,7 +43,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 blood lint
 ```
 
-Run `bash scripts/build-bd.sh` before native host tests, including after changing the interpreter. It builds `bin/blood-script.wasm` without SIMD, embeds it in the locked Rust static library and links that library into `bin/bd`. On macOS, use Homebrew LLVM and LLD, or set `BLOOD_CC` and `BLOOD_WASM_LD` to the WebAssembly tools.
+Run `bash scripts/build-bd.sh` before native host tests, including after changing the interpreter. It builds `bin/blood-script.wasm` without SIMD, embeds it in the locked Rust static library and links that library into `bin/bd`. On macOS, the WebAssembly build uses `BLOOD_CC` and `BLOOD_WASM_LD` if set. For each tool without an override, it prefers the Homebrew executable if available, then `clang` or `wasm-ld` on `PATH`. If `wasm-ld` is still missing, it looks for the linker bundled with the active Rust toolchain.
 
 The integration tests launch `./bin/codemode-worker` and `./bin/host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
 

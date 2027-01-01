@@ -82,7 +82,7 @@ Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30),
 
 - Linux x86-64: Clang 16.
 - Linux arm64: Clang 18.
-- Apple silicon Mac: Apple Clang 17 or Clang 18. Use `brew install llvm lld` for the WebAssembly build.
+- Apple silicon Mac: Apple Clang 17 or Clang 18. The build can use Apple Clang and the `wasm-ld` bundled with Rust. Homebrew LLVM and LLD are optional.
 
 From the repository root, run:
 
