@@ -13,7 +13,9 @@ priv struct ReplyStream {
 }
 
 @derive(Copy)
-priv struct Reading { offset: u64, cell: Option<TablePoint> }
+priv enum ReadingPart { Gap, Heading(u64), Body { source: u64, inset: u64 } }
+
+priv struct Reading { part: ReadingPart, cell: Option<TablePoint> = .None }
 
 priv fn pin(mut t: Transcript, row: u64) {
     t.top = .Some(row)
@@ -41,8 +43,27 @@ priv fn locate(mut t: Transcript) {
 priv fn preview_position(t: Transcript) -> Option<Reading> {
     let pos = t.anchor ?? return .None
     let base = t.text.len() + t.stream.body
-    if t.stream.body == 0 || pos < base { return .None }
-    .Some(Reading { offset: source_at(t.stream.ranges, pos - base), cell: t.cell })
+    if t.stream.body == 0 || pos < t.text.len() { return .None }
+    if pos < t.latest { return .Some(Reading { part: .Gap }) }
+    if pos < base { return .Some(Reading { part: .Heading(pos - t.latest) }) }
+    let source = source_at(t.stream.ranges, pos - base)
+    let inset = (pos - base).saturating_sub(display_at(t.stream.ranges, source))
+    .Some(Reading { part: .Body { source, inset }, cell: t.cell })
+}
+
+priv fn reading_target(loc: Reading, start: u64, heading: u64, body: u64, ranges: Vec<SourceRange>, skip: u64 = 0) -> u64 {
+    match loc.part {
+        .Gap => start
+        .Heading(offset) => std.num.min(heading + offset, body)
+        .Body { source, inset } => body + display_at(ranges, source.saturating_sub(skip), inset)
+    }
+}
+
+priv fn restore_preview(mut t: Transcript, loc: Reading) {
+    let start = t.text.len()
+    t.anchor = .Some(reading_target(loc, start, t.latest, start + t.stream.body, t.stream.ranges))
+    t.cell = loc.cell
+    locate(mut t)
 }
 
 priv fn attach(mut t: Transcript, move doc: Markdown, base: u64, live: bool) {
@@ -165,10 +186,7 @@ priv fn extend_reply(mut t: Transcript, tag: str, delta: str, options: MarkdownO
     }
     if t.cols > 0 {
         if first { wrap_live(mut t) } else { wrap_content(mut t, from, true) }
-        if reading is .Some(loc) {
-            t.anchor = .Some(base + body + display_at(t.stream.ranges, loc.offset))
-            locate(mut t)
-        }
+        if reading is .Some(loc) { restore_preview(mut t, loc) }
     }
     parsed
 }
@@ -178,11 +196,7 @@ pub fn Transcript.insert_notice(mut t: Transcript, label: str, text: str, option
     t.dismiss_preview()
     t.push(label, text)
     t.append_preview(tag, reply, options)
-    if reading is .Some(loc) {
-        t.cell = loc.cell
-        t.anchor = .Some(t.text.len() + t.stream.body + display_at(t.stream.ranges, loc.offset))
-        locate(mut t)
-    }
+    if reading is .Some(loc) { restore_preview(mut t, loc) }
 }
 
 pub fn Transcript.append_preview(mut t: Transcript, tag: str, delta: str, options: MarkdownOptions = MarkdownOptions {}) {
