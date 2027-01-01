@@ -1,3 +1,41 @@
+## 0.0.15
+
+### Patch Changes
+
+- Sign in to OpenAI Codex and OpenRouter through a local browser. In bd, press Ctrl+X to copy the sign-in URL or paste the full redirect URL if the browser cannot return automatically.
+
+- Use `/help` and `/session` or browse `/mcp` in `main` without interrupting a running bd task. MCP settings stay read-only until all agents are idle, including during manual compaction.
+
+- Keep navigation in bd’s file search while results are pending or the window is too small to show them.
+
+- Show a scrollbar in bd help when the shortcuts do not fit on screen.
+
+- In bd, click a tool result, incoming agent message or `/agent` command list to toggle only that entry. Consecutive inspections now appear separately. Ctrl+O still toggles all details in the selected tab.
+
+- Preview validated PNG tool results when expanded in Kitty or Ghostty. Other terminals and small windows keep the text label.
+
+- Enter Azure, Cloudflare and llama.cpp settings in separate hidden fields. You can still paste the combined value into the first field.
+
+- Type `/login ` to search providers by name, ID or sign-in method. Press Tab to complete a provider ID without starting login.
+
+- Build bd on macOS with Apple Clang and Rust’s bundled wasm-ld when Homebrew LLVM and LLD are unavailable.
+
+- Render nested Markdown styles, task lists, quotes, code spans and links in bd replies.
+
+- Reduce terminal flicker in bd by updating changed rows together and restoring the cursor after each update.
+
+- Format Markdown as assistant replies arrive in bd. Keep the original text in conversation history and use a literal preview above 64 KiB.
+
+- Wrap table cells to fit the terminal and keep the row you are reading in view when a reply finishes or the window changes size.
+
+- Use `/tool` in bd to compare tool call counts on the active branch and see the tools offered to the model. During a request, the list reflects the tools available when it started. Both `/tool` and `/session` restore your draft after you clear a recalled message.
+
+- Show syntax-colored file excerpts, marked edit fragments and separate command, status and output sections in expanded bd tool results, including CodeMode and MCP.
+
+- bd now leaves one blank line between consecutive tool results, even when they are collapsed or the terminal is small.
+
+- Build bd and CodeMode with Blood 0.0.30 and its matching packages. For `bd --codemode blood` on Linux, replace Blood 0.0.28 at `/opt/blood` with 0.0.30 and reinstall the optional runtime. The bundled interpreter needs no extra setup. Blood callers of `tui.Terminal.open()` must now pass standard input with `tui.Terminal.open(std.os.from_raw(0))?`.
+
 ## 0.0.14
 
 ### Patch Changes
