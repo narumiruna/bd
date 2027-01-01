@@ -1,0 +1,154 @@
+namespace bd
+
+priv fn close_listener(move listener: std.sync.Mutex<LoginListener>) needs { std.sys.Net } {
+    let server = listener.into_inner()
+    server.close()
+}
+
+priv layer LocalLogin: coding_agent.LoginCallbacks needs { std.sys.Net } {
+    let listener: std.sync.Mutex<LoginListener> = std.sync.Mutex.new(LoginListener.new())
+    defer close_listener(move listener)
+    fn start() -> bool { listener.with { mut server => server.start() } }
+    fn poll(now: u64) -> Option<str> { listener.with { mut server => server.poll(now) } }
+    fn stop() { listener.with { mut server => server.stop() } }
+}
+
+priv const LOGIN_REQUEST_LIMIT: u64 = 16_384
+priv const LOGIN_CONNECTION_MS: u64 = 2_000
+priv const LOGIN_HTTP_REPLY: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nReturn to bd to check your login status.\n"
+
+priv linear struct LoginListener {
+    server: Option<std.os.Fd> = .None
+    server6: Option<std.os.Fd> = .None
+    client: Option<std.os.Fd> = .None
+    port: u16 = 0
+    accepted_ms: u64 = 0
+    request: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn LoginListener.new() -> LoginListener { LoginListener {} }
+
+pub fn LoginListener.close(move listener: LoginListener) needs { std.sys.Net } {
+    let LoginListener { server, server6, client, .. } = move listener
+    if move server6 is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move client is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move server is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+pub fn LoginListener.stop(mut listener: LoginListener) needs { std.sys.Net } {
+    let previous = std.mem.replace(mut listener, LoginListener.new())
+    previous.close()
+}
+
+priv fn login_socket(mut slot: Option<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net } {
+    if std.mem.replace(mut slot, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+}
+
+pub fn LoginListener.start(mut listener: LoginListener, port: u16 = 1455) -> bool needs { std.sys.Net } {
+    listener.stop()
+    listener.bind(port) ?? return false
+    true
+}
+
+priv fn ipv6_unavailable(error: std.sys.IoError) -> bool {
+    error.kind is .Other { code } && (code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT || code == std.os.EADDRNOTAVAIL)
+}
+
+priv fn LoginListener.bind(mut listener: LoginListener, port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4 })?
+    errdefer std.sys.Net.close_quiet(move server)
+    std.sys.Net.set_nonblocking(server, true)?
+    let actual = std.sys.Net.local_port(server)?
+    if actual == 0 { fail std.sys.io(.Invalid, "") }
+    let options = std.sys.ListenOptions { backlog: 4, v6_only: .Some(true) }
+    match try std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(actual), options) {
+        .Ok(server6) => {
+            errdefer std.sys.Net.close_quiet(move server6)
+            std.sys.Net.set_nonblocking(server6, true)?
+            login_socket(mut listener.server6, move server6)
+        }
+        .Err(e) => { if !ipv6_unavailable(e) { fail e } }
+    }
+    listener.port = actual
+    login_socket(mut listener.server, move server)
+}
+
+priv fn login_request_url(request: str, port: u16) -> Option<str> {
+    let head = request.strip_suffix("\r\n\r\n") ?? return .None
+    let lines = head.splitn("\r\n", 66)
+    if lines.len() < 2 || lines.len() > 65 { return .None }
+    let parts = lines[0].splitn(" ", 4)
+    if parts.len() != 3 || parts[0] != "GET" || parts[2] != "HTTP/1.1" { return .None }
+    let target = parts[1]
+    let path = target.split_once("?") ?? return .None
+    if !(path.before is "/auth/callback" | "/openrouter/callback") || path.after.is_empty() { return .None }
+    if std.bytes.ByteSet.ascii_ctrl_or(" #\\\x7f").contains_any(target) { return .None }
+    let authority = "localhost:$port"
+    let host = false
+    let punctuation = std.bytes.ByteSet.of(r"!#$%&'*+-.^_`|~")
+    for i in 1..lines.len() {
+        let field = lines[i].split_once(":") ?? return .None
+        if field.before.is_empty() { return .None }
+        for j in 0..field.before.len() {
+            let b = field.before.byte(j)
+            if !std.text.is_ascii_alnum(b) && !punctuation.contains(b) { return .None }
+        }
+        for j in 0..field.after.len() {
+            let b = field.after.byte(j)
+            if b != '\t' && (b < 32 || b > 126) { return .None }
+        }
+        match std.text.ascii_lower_str(field.before) {
+            "host" => {
+                if host || !std.text.eq_ignore_ascii_case(field.after.trim(), authority) { return .None }
+                host = true
+            }
+            "content-length" | "transfer-encoding" => return .None
+            _ => {}
+        }
+    }
+    if !host { return .None }
+    .Some("http://$authority$target")
+}
+
+priv fn LoginListener.disconnect(mut listener: LoginListener) needs { std.sys.Net } {
+    if listener.client.take() is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    listener.request = std.bytes.Bytes.new()
+}
+
+priv fn login_accept(server: Option<std.os.Fd>, mut client: Option<std.os.Fd>) -> bool needs { std.sys.Net } {
+    let .Some(fd) = server.view_of() else { return false }
+    let connection = std.sys.Net.accept_nonblocking(fd) ?? return false
+    login_socket(mut client, move connection)
+    true
+}
+
+pub fn LoginListener.poll(mut listener: LoginListener, now_ms: u64) -> Option<str> needs { std.sys.Net } {
+    if listener.client.is_none() {
+        if !login_accept(listener.server, mut listener.client) && !login_accept(listener.server6, mut listener.client) { return .None }
+        listener.accepted_ms = now_ms
+    }
+    if now_ms < listener.accepted_ms || now_ms - listener.accepted_ms >= LOGIN_CONNECTION_MS {
+        listener.disconnect()
+        return .None
+    }
+    let .Some(client) = listener.client.view_of() else { return .None }
+    let room = LOGIN_REQUEST_LIMIT - listener.request.len()
+    let received = match try std.sys.Net.recv_upto(client, mut listener.request, room) {
+        .Ok(n) => n
+        .Err(e) if e.kind == .WouldBlock => return .None
+        .Err(_) => 0
+    }
+    if received == 0 {
+        listener.disconnect()
+        return .None
+    }
+    let size = listener.request.len()
+    if std.bytes.find(listener.request, 0, size, "\r\n\r\n") == size {
+        if size == LOGIN_REQUEST_LIMIT { listener.disconnect() }
+        return .None
+    }
+    let url = login_request_url(listener.request.to_str_ascii() ?? "", listener.port)
+    defer listener.disconnect()
+    if url.is_some() { std.sys.Net.send(client, LOGIN_HTTP_REPLY) ?? return url }
+    url
+}

@@ -1,0 +1,86 @@
+namespace coding_agent
+
+@derive(Copy, Eq)
+priv enum LoginField { First, Account, Gateway, AzureKey, RouterKey }
+
+priv struct LoginFields {
+    step: LoginField = .First
+    token: str = ""
+    scope: str = ""
+}
+
+priv fn login_field_prompt(app: App) -> str {
+    match app.accounts.fields.step {
+        .First => match app.key_provider {
+            .Azure => "Azure resource name"
+            .CloudflareAIGateway | .CloudflareWorkersAI => "Cloudflare API token"
+            .LlamaCpp => "Loopback server URL"
+            _ => key_prompt(app.key_provider)
+        }
+        .Account => "Account ID"
+        .Gateway => "Gateway ID"
+        .AzureKey => "API key"
+        .RouterKey => "Optional router key"
+    }
+}
+
+priv fn back_login_field(mut app: App) -> bool {
+    match app.accounts.fields.step {
+        .First => return false
+        .Gateway => {
+            app.accounts.fields.scope = ""
+            app.accounts.fields.step = .Account
+        }
+        _ => app.accounts.fields = LoginFields {}
+    }
+    true
+}
+
+priv fn valid_login_scope(value: str, provider: ai.Provider) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && (c != '_' || provider is .Azure) { return false }
+    }
+    true
+}
+
+priv fn submit_login_field(mut app: App, secret: str) needs { std.sys.Fs, std.sys.Clock } {
+    let provider = app.key_provider
+    match app.accounts.fields.step {
+        .First => match provider {
+            .Azure if valid_login_scope(secret, provider) => {
+                app.accounts.fields = LoginFields { step: .AzureKey, scope: secret.clone() }
+            }
+            .CloudflareAIGateway | .CloudflareWorkersAI if !secret.is_empty() && !secret.contains("/") => {
+                app.accounts.fields = LoginFields { step: .Account, token: secret.clone() }
+            }
+            .LlamaCpp if !secret.is_empty() && !secret.contains(" ") => {
+                if (try ai.llama_credential(secret, "")).is_err() { return finish_secret(mut app, secret) }
+                app.accounts.fields = LoginFields { step: .RouterKey, scope: secret.clone() }
+            }
+            _ => finish_secret(mut app, secret)
+        }
+        .Account | .Gateway => {
+            if !valid_login_scope(secret, provider) { return finish_secret(mut app, "") }
+            if app.accounts.fields.step == .Gateway {
+                let key = "${app.accounts.fields.scope}/$secret/${app.accounts.fields.token}"
+                finish_secret(mut app, key)
+            } else if provider is .CloudflareAIGateway {
+                app.accounts.fields.scope = secret.clone()
+                app.accounts.fields.step = .Gateway
+            } else {
+                let key = "$secret/${app.accounts.fields.token}"
+                finish_secret(mut app, key)
+            }
+        }
+        .AzureKey => {
+            let key = "${app.accounts.fields.scope}/$secret"
+            finish_secret(mut app, key)
+        }
+        .RouterKey => {
+            let setup = "${app.accounts.fields.scope} $secret"
+            finish_secret(mut app, setup)
+        }
+    }
+}

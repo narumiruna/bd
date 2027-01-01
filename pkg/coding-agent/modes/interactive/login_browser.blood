@@ -1,0 +1,108 @@
+namespace coding_agent
+
+pub service LoginCallbacks {
+    fn start() -> bool
+    fn poll(now: u64) -> Option<str>
+    fn stop()
+}
+
+priv layer ManualLogin: LoginCallbacks {
+    fn start() -> bool { false }
+    fn poll(now: u64) -> Option<str> { .None }
+    fn stop() {}
+}
+
+priv const BROWSER_TIMEOUT_MS: u64 = 600_000
+
+@derive(Copy)
+priv enum BrowserPhase { Idle, Manual, Opening, Listening, Opened }
+
+priv struct BrowserLogin {
+    phase: BrowserPhase = .Idle
+    started_ms: u64 = 0
+    panel: tui.Transcript = tui.Transcript.new()
+}
+
+priv fn browser_panel(mut app: App, cols: u64, height: u64) -> str {
+    let .Some(login) = app.login else { return "" }
+    if !app.browser.panel.is_empty() { return app.browser.panel.render(cols, height) }
+    let hint = match app.browser.phase {
+        .Manual => "Cannot listen on localhost:1455. Open this URL on another device or retry /login."
+        .Opening => "Opening your browser…"
+        .Opened => "Waiting for browser sign-in."
+        _ => "Open this URL in your browser:"
+    }
+    app.browser.panel.push("  login  ", hint)
+    app.browser.panel.push("", "Ctrl+X copies the sign-in URL. If sign-in does not return here, paste the full localhost redirect URL.")
+    app.browser.panel.push("", login.url)
+    let first = app.browser.panel.render(cols, height)
+    app.browser.panel.scroll(true, std.u64.MAX)
+    if app.browser.panel.scrolled() { return app.browser.panel.render(cols, height) }
+    first
+}
+
+priv fn end_browser(mut app: App, reason: str) {
+    app.login = .None
+    app.login_attempt += 1
+    app.chat.editor = tui.Editor.new()
+    app.chat.screen = .Chat
+    app.chat.notice = ""
+    app.browser.panel = tui.Transcript.new()
+    app.accounts = Accounts {}
+    app.chat.foreground = .Error
+    line(mut app, "  ! ", reason)
+}
+
+priv fn browser_callback(mut app: App, url: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !(app.chat.screen is .Callback) { return }
+    let .Some(login) = app.login else { return }
+    if !(login.callback(url) is .Invalid) { submit_secret(mut app, url) }
+}
+
+priv fn drive_browser(mut app: App, mut actions: LoginActions) -> bool needs { LoginCallbacks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !(app.chat.screen is .Callback) || app.login.is_none() {
+        if !(app.browser.phase is .Idle) {
+            LoginCallbacks.stop()
+            app.browser = BrowserLogin {}
+        }
+        if !(app.chat.screen is .Device) && (actions.browser.child.is_some() || actions.clipboard.child.is_some()) { actions.stop() }
+        return false
+    }
+    let now = std.sys.Clock.now() / 1_000_000
+    let changed = false
+    if app.browser.phase is .Idle {
+        app.browser.panel = tui.Transcript.new()
+        app.browser.started_ms = now
+        app.browser.phase = if !LoginCallbacks.start() { .Manual }
+            else if app.login is .Some(login) && actions.browser.start(.Open, login.url) { .Opening }
+            else { .Listening }
+        changed = true
+    }
+    if actions.browser.poll() is .Some(opened) {
+        app.browser.phase = if opened { .Opened } else { .Listening }
+        app.browser.panel = tui.Transcript.new()
+        changed = true
+    }
+    if app.accounts.copy_url {
+        app.accounts.copy_url = false
+        if actions.clipboard.child.is_none() && app.login is .Some(login) && !actions.clipboard.start(.Copy, login.url) {
+            app.chat.notice = "Cannot copy. Open the URL manually."
+            changed = true
+        }
+    }
+    if actions.clipboard.poll() is .Some(copied) {
+        app.chat.notice = if copied { "Sign-in URL copied." } else { "Cannot copy. Open the URL manually." }
+        changed = true
+    }
+    if now < app.browser.started_ms || now - app.browser.started_ms >= BROWSER_TIMEOUT_MS {
+        end_browser(mut app, "Sign-in timed out. Try /login again.")
+    } else if !(app.browser.phase is .Manual) && LoginCallbacks.poll(now) is .Some(url) {
+        browser_callback(mut app, url)
+    }
+    if app.login.is_some() { return changed }
+    LoginCallbacks.stop()
+    actions.stop()
+    app.browser = BrowserLogin {}
+    app.chat.notice = ""
+    true
+}

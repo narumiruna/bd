@@ -65,6 +65,67 @@ done
 /usr/bin/cat ${prefix}reply
 /usr/bin/rm ${prefix}reply
 """
+LOGIN_DESKTOP = r"""#!/usr/bin/python3 -I
+import errno, hashlib, os, socket, sys, time
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+root = Path("/mock")
+address = ("127.0.0.1", 1455)
+assert os.environ["DISPLAY"] == ":99" and "WAYLAND_DISPLAY" not in os.environ
+if sys.argv[0] == "/mock/desktop":
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(address)
+        except OSError as e:
+            if e.errno != errno.ENETUNREACH:
+                raise
+            (root / "no-loopback").touch()
+    if sys.argv[1] == "busy":
+        busy = socket.socket()
+        try:
+            busy.bind(address)
+            busy.listen()
+            busy.set_inheritable(True)
+        except OSError as e:
+            if e.errno != errno.EADDRNOTAVAIL:
+                raise
+    os.execvp("bd", ["bd", *sys.argv[2:]])
+
+if sys.argv[0] == "/usr/bin/xclip":
+    assert sys.argv[1:] == ["-selection", "clipboard"]
+    (root / "clipboard").write_text(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())
+    sys.exit(int((root / "fail-copy").exists()))
+
+assert sys.argv[0] == "/usr/bin/xdg-open"
+url, = sys.argv[1:]
+with (root / "opened").open("a") as opened:
+    print(hashlib.sha256(url.encode()).hexdigest(), file=opened)
+if (root / "auto").exists():
+    query = parse_qs(urlsplit(url).query)
+    state, = query["state"]
+    redirect, = query.get("redirect_uri") or query["callback_url"]
+    assert redirect in ("http://localhost:1455/auth/callback", "http://localhost:1455/openrouter/callback")
+    target = urlsplit(redirect).path + "?" + urlencode({"code": "dummy-auto-code", "state": state})
+    with socket.socket() as client:
+        client.settimeout(0.5)
+        client.connect(address)
+        if os.fork():
+            sys.exit(0)
+        for _ in range(150):
+            if (root / "submit").exists():
+                (root / "submit").unlink()
+                break
+            time.sleep(0.01)
+        else:
+            sys.exit(1)
+        client.sendall(f"GET {target} HTTP/1.1\r\nHost: localhost:1455\r\n\r\n".encode())
+        with client.makefile("rb") as reply:
+            assert reply.readline().startswith(b"HTTP/1.1 200 ")
+            assert b"dummy-" not in reply.read()
+        with (root / "callbacks").open("a") as out:
+            print(urlsplit(redirect).path, file=out)
+"""
 FFMPEG = r"""#!/bin/bash
 set -eu
 if [[ -v WSL_DISTRO_NAME ]]; then
@@ -282,7 +343,7 @@ class Terminal:
         self.pending = b""
         self.frames = None
 
-    def start(self, cwd="/mock/project", *args, stdin=None, wsl=False, private=False, legacy=False, disabled=None, kitty=False):
+    def start(self, cwd="/mock/project", *args, stdin=None, wsl=False, private=False, legacy=False, disabled=None, kitty=False, desktop=None):
         self.pending = b""
         self.frames = None
         self.start_offset = len(self.transcript)
@@ -334,15 +395,29 @@ class Terminal:
             mounts.extend(["--setenv", "TERM", "xterm-kitty"])
         if wsl:
             mounts.extend(["--setenv", "WSL_DISTRO_NAME", "Mock"])
+        command = ["bd", *args]
+        if desktop:
+            tool = self.root / "desktop"
+            tool.write_text(LOGIN_DESKTOP)
+            tool.chmod(0o700)
+            mounts.extend(["--setenv", "DISPLAY", ":99", "--tmpfs", "/usr/bin"])
+            for name in ("bash", "cat", "grep", "mv", "rm", "sleep", "python3"):
+                mounts.extend(["--ro-bind", f"/usr/bin/{name}", f"/usr/bin/{name}"])
+            if desktop != "missing":
+                mounts.extend(["--ro-bind", tool, "/usr/bin/xdg-open", "--ro-bind", tool, "/usr/bin/xclip"])
+            command = ["/mock/desktop", desktop, *args]
+        mounts.extend(["--ro-bind", self.root / "curl", "/usr/bin/curl"])
+        if desktop:
+            mounts.extend(["--remount-ro", "/usr/bin"])
         self.proc = subprocess.Popen(
             [
                 "bwrap", "--unshare-all" if private else "--unshare-net", "--die-with-parent", "--clearenv",
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
                 "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
                 "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-                "--bind", self.root, "/mock", "--ro-bind", self.root / "curl", "/usr/bin/curl",
+                "--bind", self.root, "/mock",
                 "--setenv", "HOME", "/mock/home", "--setenv", "PATH", "/mock/home/.local/bin:/usr/bin",
-                *mounts, "--chdir", cwd, "bd", *args,
+                *mounts, "--chdir", cwd, *command,
             ],
             stdin=self.slave if stdin is None else stdin, stdout=self.slave, stderr=self.slave,
         )
@@ -1290,6 +1365,215 @@ def capacity_round(t):
     assert not (t.root / "request").exists()
 
 
+ROUTER_METHODS = "Select authentication method for OpenRouter:"
+ROUTER_SIGN_IN = "Sign in with OpenRouter"
+KEY_SIGN_IN = "Sign in with an API key"
+LOOPBACK_FIELD = "Loopback server URL (hidden)"
+ROUTER_KEY_FIELD = "Optional router key (hidden)"
+
+
+def browser_prompt(t, *, router=False):
+    origin = "https://openrouter.ai/auth" if router else "https://auth.openai.com/oauth/authorize"
+    frame = t.chat_frame("Paste redirect URL (hidden)", origin)
+    assert "Device code" not in frame and t.statuses()[-1] == AUTH
+    url, = re.findall(re.escape(origin) + r"\?\S+", frame)
+    query = parse_qs(urlsplit(url).query)
+    assert query["code_challenge_method"] == ["S256"]
+    state, = query["state"]
+    redirect, = query["callback_url" if router else "redirect_uri"]
+    assert redirect == "http://localhost:1455/" + ("openrouter" if router else "auth") + "/callback"
+    return url, redirect, state
+
+
+def check_login_privacy(t, log, *secrets):
+    records = [log.read_bytes(), *(p.read_bytes() for p in (log.parent / "sessions").glob("*.jsonl"))]
+    for secret in secrets:
+        assert all(secret not in data for data in (t.transcript, *records))
+    for part in (b"auth.openai.com/oauth/authorize", b"openrouter.ai/auth?", b"code_challenge=", b"&state="):
+        assert all(part not in data for data in records)
+        assert part.decode() not in t.screen.text
+
+
+def login_fields_round(t):
+    termios.tcsetwinsize(t.slave, (32, 110))
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    auth = log.with_name("auth.json")
+    saved = auth.read_bytes()
+    t.send("/login\r")
+    t.chat_frame("→ Sign in with an account")
+    t.send(DOWN + ENTER)
+    menu = t.chat_frame("→ Radius", "OpenRouter", "Amazon Bedrock", "PgUp/PgDn")
+    assert menu.index("→ Radius") < menu.index("OpenRouter") < menu.index("Amazon Bedrock")
+    termios.tcsetwinsize(t.slave, (12, 42))
+    t.chat_frame("Select provider", "→ Radius", "Esc")
+    t.send(b"\x1b[6~")
+    t.expect("→ ")
+    assert "→ Radius" not in t.screen.text
+    t.send("openai")
+    t.chat_frame("❯ openai", "→ OpenAI · configured")
+    t.send(ENTER)
+    t.expect("openai API key (hidden)")
+    t.send(ESC)
+    t.chat_frame("❯ openai", "→ OpenAI · configured")
+    t.send(ESC)
+    t.expect("Select authentication method")
+    t.send(ESC)
+    termios.tcsetwinsize(t.slave, (32, 110))
+    t.chat_frame("Ask bd to work")
+    assert auth.read_bytes() == saved
+
+    t.send("/login azure\r")
+    t.expect("Azure resource name (hidden)")
+    t.send("dummy-resource\r\rdummy-repeat\r")
+    t.chat_frame("azure API key (hidden)")
+    assert auth.read_bytes() == saved
+    t.send(b"dummy-azure-key\x07")
+    t.expect("External editor unavailable for hidden input.")
+    t.send(ENTER + b"\x1b[200~dummy-final")
+    t.chat_frame("Key saved for azure", "Current model: openai · gpt-5.4-mini")
+    assert json.loads(auth.read_text())["azure"]["key"] == "dummy-resource/dummy-azure-key"
+    saved = auth.read_bytes()
+    t.send(b"-tail\x1b[201~/login cloudflare-ai-gateway\r")
+    t.expect("Cloudflare API token (hidden)")
+    t.send(b"dummy-cf-token\r\x1b[200~dummy-cross")
+    t.chat_frame("Account ID (hidden)")
+    t.send(b"-tail\x1b[201~dummy-old\r")
+    t.chat_frame("Gateway ID (hidden)")
+    t.send("dummy-abandoned")
+    t.expect("••••")
+    t.send(ESC)
+    t.chat_frame("Account ID (hidden)")
+    assert auth.read_bytes() == saved
+    t.send("dummy-account\r\r")
+    t.chat_frame("Gateway ID (hidden)")
+    t.send("dummy-gateway\r")
+    t.chat_frame("Key saved for cloudflare-ai-gateway", "openai · gpt-5.4-mini")
+    assert json.loads(auth.read_text())["cloudflare-ai-gateway"]["key"] == "dummy-account/dummy-gateway/dummy-cf-token"
+
+    saved = auth.read_bytes()
+    t.send("/login llama.cpp\r")
+    t.expect(LOOPBACK_FIELD)
+    t.send("http://remote.invalid:9012\r")
+    t.chat_frame("Invalid loopback URL or key.")
+    t.send("/login llama.cpp\r")
+    t.expect(LOOPBACK_FIELD)
+    t.send("http://localhost:9012\r\r")
+    t.chat_frame(ROUTER_KEY_FIELD)
+    t.send(CLEAR)
+    t.chat_frame(LOOPBACK_FIELD)
+    assert auth.read_bytes() == saved and not (t.root / "curl-count").exists()
+    t.send("http://localhost:9013/v1\r")
+    t.chat_frame(ROUTER_KEY_FIELD)
+    t.send("dummy-local-key\r")
+    for path, payload in (("/models", {"data": [{"id": "smoke", "status": {"value": "loaded"}}]}), ("/props", {})):
+        raw, _ = t.request(get=True)
+        assert f'url = "http://127.0.0.1:9013{path}"' in raw and "Authorization: Bearer dummy-local-key" in raw
+        assert auth.read_bytes() == saved
+        t.respond(json.dumps(payload))
+    t.chat_frame("Saved local llama.cpp router.", "openai · gpt-5.4-mini")
+    assert json.loads(auth.read_text())["llama.cpp"]["key"] == "llama.cpp:http://127.0.0.1:9013|dummy-local-key"
+    t.close()
+    check_login_privacy(t, log, b"dummy-", b"-tail", b"remote.invalid", b"localhost:901")
+
+
+def browser_round(t, desktop):
+    termios.tcsetwinsize(t.slave, (32, 110))
+    t.start(private=True, desktop=desktop)
+    t.expect("/login to sign in")
+    log = enable_debug(t)
+    opened = t.root / "opened"
+    clipboard = t.root / "clipboard"
+    loopback = not (t.root / "no-loopback").exists()
+    t.send("/login OpenAI Codex\r\rdummy-repeat\r")
+    url, redirect, state = browser_prompt(t)
+    digest = hashlib.sha256(url.encode()).hexdigest()
+    unavailable = "Cannot listen on localhost:1455."
+    if desktop == "busy" or (not loopback and unavailable in t.screen.text):
+        assert unavailable in t.screen.text and "another device" in t.screen.text
+        assert not opened.exists()
+    elif desktop == "missing":
+        assert "Open this URL in your browser:" in t.screen.text
+    else:
+        t.chat_frame("Waiting for browser sign-in.")
+        assert opened.read_text().splitlines() == [digest]
+    assert not clipboard.exists()
+    if desktop != "ready":
+        if desktop == "missing":
+            t.send(b"\x18")
+            t.expect("Cannot copy. Open the URL manually.")
+            assert not clipboard.exists()
+        t.send(f"\x1b[200~{redirect}?code=dummy-")
+        t.read(0.08)
+        t.send(f"code&state={state}\x1b[201~\r")
+        finish_codex(t, "dummy-manual", "dummy-code")
+        t.chat_frame("Current model: openai-codex · gpt-6.2-sol")
+        assert not opened.exists()
+    else:
+        termios.tcsetwinsize(t.slave, (12, 42))
+        t.chat_frame("Paste redirect URL")
+        termios.tcsetwinsize(t.slave, (32, 110))
+        assert browser_prompt(t)[0] == url
+        t.send("dummy-hidden-callback")
+        t.expect("••••")
+        t.send(b"\x18")
+        t.expect("Sign-in URL copied.")
+        assert clipboard.read_text() == digest
+        clipboard.unlink()
+        (t.root / "fail-copy").touch()
+        t.send(b"\x18")
+        t.expect("Cannot copy. Open the URL manually.")
+        assert clipboard.read_text() == digest and url in t.screen.text
+        t.send(ESC)
+        frame = t.chat_frame("Ask bd to work")
+        assert "auth.openai.com" not in frame and state not in frame and t.statuses()[-1] == "idle"
+        assert not (t.root / "curl-count").exists()
+        if loopback:
+            (t.root / "auto").touch()
+            t.send("/login openai-codex\r")
+            new_url, _, new_state = browser_prompt(t)
+            t.chat_frame("Waiting for browser sign-in.")
+            assert new_state != state and new_url != url
+            (t.root / "submit").touch()
+            finish_codex(t, "dummy-auto", "dummy-auto-code")
+            t.chat_frame("Current model: openai-codex · gpt-6.2-sol")
+            assert t.statuses()[-3:] == [AUTH, "working", "idle"]
+            t.send("/login openrouter\r")
+            t.chat_frame(ROUTER_METHODS, "→ " + ROUTER_SIGN_IN, KEY_SIGN_IN)
+            t.send(DOWN)
+            t.chat_frame("→ " + KEY_SIGN_IN)
+            t.send(UP)
+            t.chat_frame("→ " + ROUTER_SIGN_IN)
+            assert len(opened.read_text().splitlines()) == 2
+            t.send(ENTER)
+            router_url, _, router_state = browser_prompt(t, router=True)
+            t.chat_frame("Waiting for browser sign-in.")
+            assert router_state != new_state
+            assert opened.read_text().splitlines() == [digest, hashlib.sha256(new_url.encode()).hexdigest(),
+                                                        hashlib.sha256(router_url.encode()).hexdigest()]
+            (t.root / "submit").touch()
+            raw, body = t.request()
+            assert "openrouter.ai/api/v1/auth/keys" in raw and json.loads(body)["code"] == "dummy-auto-code"
+            t.chat_frame("Signing in…  ·  Ctrl+C cancel")
+            t.send(b"\x1b[200~dummy-background")
+            t.read(0.08)
+            t.respond(json.dumps({"key": "dummy-auto-router"}))
+            t.chat_frame("Key saved for openrouter", "openai-codex · gpt-6.2-sol")
+            assert t.statuses()[-3:] == [AUTH, "working", "idle"]
+            t.send(b"-tail\x1b[201~/settings\r")
+            t.chat_frame("Settings  ·  openai-codex")
+            t.send(ESC)
+            t.chat_frame("Ask bd to work")
+            assert json.loads(log.with_name("auth.json").read_text())["openrouter"]["key"] == "dummy-auto-router"
+            assert (t.root / "curl-count").read_bytes() == b"xx"
+            assert (t.root / "callbacks").read_text().splitlines() == ["/auth/callback", "/openrouter/callback"]
+        else:
+            print("Skipping automatic callbacks: no IPv4 loopback in the Bubblewrap network namespace")
+    t.close()
+    check_login_privacy(t, log, b"dummy-", b"-tail", b"/callback?code=")
+
+
 def cancelled_provider_round(t):
     t.start()
     t.expect("/login to sign in")
@@ -1303,19 +1587,17 @@ def cancelled_provider_round(t):
     t.send(ESC + b"1")
     t.chat_frame("● Bob", "openai · gpt-5.4-mini")
     t.send("/login openrouter\r")
-    t.highlight("Account")
+    t.chat_frame(ROUTER_METHODS, "→ " + ROUTER_SIGN_IN, KEY_SIGN_IN)
     t.send(ENTER)
-    t.expect("Paste redirect URL")
-    url = re.findall(r"https://openrouter.ai/auth\?[^\r\n]+", t.screen.text)[-1]
-    query = parse_qs(urlsplit(url).query)
-    t.send(f"{query['callback_url'][0]}?code=dummy-cancel&state={query['state'][0]}\r")
+    _, redirect, state = browser_prompt(t, router=True)
+    t.send(f"{redirect}?code=dummy-cancel&state={state}\r")
     assert "openrouter.ai/api/v1/auth/keys" in t.request()[0]
     t.send(CLEAR)
-    t.chat_frame("Cancelled.", "● Bob")
+    assert "openrouter.ai/auth" not in t.chat_frame("Cancelled.", "● Bob")
     for i, text in enumerate(["after cancellation", "during router lookup"], 1):
         if i == 2:
             t.send("/login llama.cpp\r")
-            t.expect("Local router (hidden)")
+            t.expect(LOOPBACK_FIELD)
             t.send(ENTER)
             assert "127.0.0.1:9931/models" in t.request(get=True)[0]
         receipt = agent_call(t, "agent_send", f"send-{i}", prefix="bob-", to=[1], message=text)
@@ -1331,7 +1613,41 @@ def cancelled_provider_round(t):
     t.chat_frame("✓ main  ↙ Bob")
     t.close()
     assert auth.read_bytes() == original
-    assert b"dummy-cancel" not in log.read_bytes() and b"dummy-cancel" not in t.transcript
+    check_login_privacy(t, log, b"dummy-cancel")
+
+
+def peer_cancel_login_round(t):
+    t.start()
+    t.expect("/login to sign in")
+    log = login_with_debug(t)
+    auth = log.parent / "auth.json"
+    original = auth.read_bytes()
+    t.send("/agent new Bob\r")
+    t.chat_frame("Bob · Same tools as main")
+    t.send("smoke-private-Bob\r")
+    t.request("bob-")
+    t.send(ESC + b"1")
+    t.chat_frame("● Bob", "openai · gpt-5.4-mini")
+    t.send("/agent new Alice\r")
+    t.chat_frame("Alice · Same tools as main")
+    t.send("/login openai-codex\r")
+    _, redirect, state = browser_prompt(t)
+    t.send(f"{redirect}?code=dummy-peer-cancel&state={state}\r")
+    assert "oauth/token" in t.request()[0]
+    t.chat_frame("Signing in…  ·  Ctrl+C cancel")
+    t.send(b"\x1b[200~dummy-incomplete")
+    t.read(0.1)
+    assert "Cancelled agent IDs: [3]." == agent_call(t, "agent_cancel", "cancel-login", prefix="bob-", to=[3])
+    t.chat_frame("Cancelled by Bob.", "Ask bd to work")
+    t.respond(result(message("done")), prefix="bob-")
+    t.chat_frame("✓ Bob", "Ask bd to work")
+    t.send(b"-tail\x1b[201~/settings\r")
+    t.chat_frame("Settings  ·  openai")
+    t.send(ESC)
+    t.chat_frame("Ask bd to work")
+    t.close()
+    assert auth.read_bytes() == original
+    check_login_privacy(t, log, b"dummy-peer-cancel", b"dummy-incomplete", b"-tail")
 
 
 def refused_login_round(t):
@@ -1394,7 +1710,7 @@ def model_argument_round(t):
     t.start()
     t.expect("/login to sign in")
     t.send("/login cloudflare-workers-ai\r")
-    t.expect("cloudflare-workers-ai API key (hidden)")
+    t.expect("Cloudflare API token (hidden)")
     t.send("demo/dummy-cloudflare-key\r")
     t.chat_frame("Key saved for cloudflare-workers-ai")
     (t.root / "project/cf/openai").mkdir(parents=True)
@@ -1418,7 +1734,7 @@ def llama_router_round(t):
     t.start()
     t.expect("/login to sign in")
     t.send("/login llama.cpp\r")
-    t.expect("Local router (hidden)")
+    t.expect(LOOPBACK_FIELD)
     t.send(ENTER)
     refresh("downloading")
     t.chat_frame("Saved local llama.cpp router.")
@@ -1450,22 +1766,33 @@ def openrouter_round(t):
     t.expect("/login to sign in")
     log = enable_debug(t)
     auth = log.parent / "auth.json"
-    t.send("/login openrouter\r")
-    t.highlight("Account")
+    termios.tcsetwinsize(t.slave, (32, 110))
+    t.send("/login ")
+    suggestions = t.chat_frame("→ radius", "OpenRouter · Account / API key", "Amazon Bedrock")
+    assert suggestions.index("→ radius") < suggestions.index("OpenRouter") < suggestions.index("Amazon Bedrock")
+    assert suggestions.count("OpenRouter ·") == 1
+    t.send("opnrtr\r")
+    frame = t.chat_frame("❯ /login openrouter")
+    assert ROUTER_METHODS not in frame and t.statuses()[-1] == "idle"
     t.send(ENTER)
-    t.expect("Paste redirect URL")
-    url = re.findall(r"https://openrouter.ai/auth\?[^\r\n]+", t.screen.text)[-1]
-    query = parse_qs(urlsplit(url).query)
-    assert query["code_challenge_method"] == ["S256"]
-    state, = query["state"]
-    redirect, = query["callback_url"]
-    t.send(f"{redirect}?code=dummy-router-code&state={state}\r")
+    t.chat_frame(ROUTER_METHODS, "→ " + ROUTER_SIGN_IN, KEY_SIGN_IN)
+    t.send("account")
+    assert KEY_SIGN_IN not in t.chat_frame("❯ account", "→ " + ROUTER_SIGN_IN)
+    t.send(ENTER)
+    url, redirect, state = browser_prompt(t, router=True)
+    t.send(ESC)
+    frame = t.chat_frame(ROUTER_METHODS, "❯ account", "→ " + ROUTER_SIGN_IN)
+    assert KEY_SIGN_IN not in frame and "openrouter.ai/auth" not in frame and state not in frame
+    t.send(ENTER)
+    new_url, redirect, new_state = browser_prompt(t, router=True)
+    assert url != new_url and state != new_state and not (t.root / "curl-count").exists()
+    t.send(f"{redirect}?code=dummy-router-code&state={new_state}\r")
     raw, data = t.request()
     assert 'url = "https://openrouter.ai/api/v1/auth/keys"' in raw and "Authorization:" not in raw
     grant = json.loads(data)
     assert grant["code"] == "dummy-router-code" and grant["code_challenge_method"] == "S256"
     t.respond(json.dumps({"key": "dummy-router-account"}))
-    t.expect("Key saved for openrouter")
+    assert "openrouter.ai/auth" not in t.chat_frame("Key saved for openrouter")
     assert set(json.loads(auth.read_text())) == {"openrouter"}
     t.send("/model openrouter/openai/gpt-oss-120b\r")
     t.chat_frame("openrouter · openai/gpt-oss-120b")
@@ -1518,7 +1845,9 @@ def openrouter_round(t):
     for tail in (b"private-tail", b"dummy-method", b"dummy-hidden"):
         assert tail not in t.transcript
     t.send("/login openrouter\r")
-    t.highlight("API key")
+    t.chat_frame(ROUTER_METHODS, ROUTER_SIGN_IN + " · configured", KEY_SIGN_IN + " · configured")
+    t.send("key")
+    t.chat_frame("→ " + KEY_SIGN_IN, "❯ key")
     t.send(ENTER)
     t.expect("openrouter API key (hidden)")
     t.send("dummy-router-replacement\r")
@@ -1530,8 +1859,9 @@ def openrouter_round(t):
     t.close()
     assert json.loads(auth.read_text()) == {}
     journal, = (log.parent / "sessions").glob("*.jsonl")
-    for secret in (b"dummy-router-code", b"dummy-router-account", b"dummy-router-replacement", b"other+variant", grant["code_verifier"].encode()):
-        assert all(secret not in data for data in (t.transcript, journal.read_bytes(), log.read_bytes()))
+    assert journal.is_file()
+    check_login_privacy(t, log, b"dummy-router-code", b"dummy-router-account", b"dummy-router-replacement",
+                        b"other+variant", grant["code_verifier"].encode())
 
 
 def provider_round(t):
@@ -1724,17 +2054,23 @@ def login_with_debug(t):
 
 def login_codex(t, account="dummy"):
     t.send("/login openai-codex\r")
-    t.expect("Paste redirect URL")
-    url = re.findall(r"https://auth.openai.com/[^\r\n]+", t.screen.text)[-1]
-    state = parse_qs(urlsplit(url).query)["state"][0]
-    t.send(f"http://localhost:1455/auth/callback?code=dummy-code&state={state}\r")
+    _, redirect, state = browser_prompt(t)
+    t.send(f"{redirect}?code=dummy-code&state={state}\r")
+    return finish_codex(t, account, "dummy-code")
+
+
+def finish_codex(t, account, code):
     raw, data = t.request()
-    assert "oauth/token" in raw and "code=dummy-code" in data
+    assert 'url = "https://auth.openai.com/oauth/token"' in raw and f"code={code}" in data
+    grant = parse_qs(data)
+    assert grant["code"] == [code] and grant["redirect_uri"] == ["http://localhost:1455/auth/callback"]
     t.expect("Signing in…  ·  Ctrl+C cancel")
+    assert "auth.openai.com" not in t.screen.text and t.statuses()[-1] == "working"
     claims = json.dumps({"https://api.openai.com/auth": {"chatgpt_account_id": account}}).encode()
     token = base64.urlsafe_b64encode(claims).decode().rstrip("=")
     t.respond(json.dumps({"access_token": f"a.{token}.dummy", "refresh_token": "dummy-refresh", "expires_in": 3600}))
     t.expect("Signed in with OpenAI")
+    assert "auth.openai.com" not in t.screen.text and grant["code_verifier"][0].encode() not in t.transcript
     return token
 
 
@@ -2263,7 +2599,7 @@ def model_controls_round(t):
     auth = log.with_name("auth.json")
     saved = settings.read_bytes()
     t.send("/login azure\r")
-    t.expect("azure API key (hidden)")
+    t.expect("Azure resource name (hidden)")
     t.send(CTRL_L + CTRL_P + SHIFT_TAB + CTRL_S + b"demo/dummy-azure-key\r")
     t.chat_frame("gpt-5.4-mini", "Key saved")
     credentials = auth.read_bytes()
@@ -3830,7 +4166,8 @@ def run(t):
         t.send(ENTER)
         t.expect(prompt)
         t.send(ESC)
-        t.expect("Select provider")
+        frame = t.chat_frame("Select provider", "❯ " + query)
+        assert "auth.openai.com" not in frame
         t.send(ESC)
         t.expect("Select authentication method")
         t.send(ESC)
@@ -4119,9 +4456,9 @@ def run(t):
     assert not (t.root / "request").exists()
     saved = (home / "auth.json").read_bytes()
     t.send("/login openai-codex\r")
-    t.expect("Paste redirect URL")
+    browser_prompt(t)
     t.send("http://localhost:1455/auth/callback?code=failed-code&state=wrong\r")
-    t.expect("Invalid redirect URL")
+    assert "auth.openai.com" not in t.chat_frame("Invalid redirect URL")
     assert (home / "auth.json").read_bytes() == saved
     assert not (t.root / "request").exists()
     token = login_codex(t)
@@ -6383,8 +6720,10 @@ class PackagedTerminal(Terminal):
         assert "bd can edit files and run commands without asking." in frame, frame
         assert "runs as you, without a sandbox." in frame and "Commands can change files outside this project." in frame, frame
         self.send("/login llama.cpp\r")
-        self.expect("Local router (hidden)")
+        self.expect(LOOPBACK_FIELD)
         self.send(f"http://127.0.0.1:{self.router.server_port}\r")
+        self.expect(ROUTER_KEY_FIELD)
+        self.send(ENTER)
         self.exchange("/models", {"data": [{"id": "smoke", "status": {"value": "loaded"}}]})
         self.exchange("/props", {})
         self.chat_frame("Saved local llama.cpp router.")
@@ -6602,7 +6941,11 @@ def default_smoke():
     for _ in range(3):
         smoke(table_anchor_round)
     smoke(openrouter_round)
+    smoke(login_fields_round)
+    for desktop in ("busy", "missing", "ready"):
+        smoke(lambda t: browser_round(t, desktop))
     smoke(cancelled_provider_round)
+    smoke(peer_cancel_login_round)
     smoke(refused_login_round)
     smoke(model_argument_round)
     smoke(llama_router_round)

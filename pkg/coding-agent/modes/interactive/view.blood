@@ -11,9 +11,12 @@ priv fn destination(app: App) -> str {
 }
 
 priv fn status(app: App) -> str {
-    if app.chat.screen is .ApiKey && app.key_provider is .LlamaCpp { return "Local router (hidden) · Enter save · Esc cancel" }
-    if app.chat.screen is .ApiKey { return "${app.key_provider.id()} API key (hidden)  ·  Enter save  ·  Esc cancel" }
-    if app.chat.screen is .Callback { return "Paste redirect URL (hidden)  ·  Enter sign in  ·  Esc cancel" }
+    if app.chat.screen is .ApiKey {
+        let field = login_field_prompt(app)
+        let label = if field == "API key" { "${app.key_provider.id()} $field" } else { field }
+        return "$label (hidden)  ·  Enter continue  ·  Esc back"
+    }
+    if app.chat.screen is .Callback { return "Paste redirect URL (hidden)  ·  Ctrl+X copy sign-in URL  ·  Enter sign in  ·  Esc back" }
     if app.binding.is_none() { return "/login to sign in  ·  /settings" }
     "${destination(app)}  ·  Thinking: ${thinking_name(effective_thinking(app.settings))}"
 }
@@ -403,7 +406,7 @@ priv fn suggestions(app: App, row: u64, count: u64, cells: u64) -> str {
         let width = std.text.str_width(command)
         if !app.file_menu && cells >= 28 && cells > width + 2 {
             text.push(std.text.repeat(" ", std.num.max(14, width + 2) - width))
-            text.push(command_description(app, name))
+            text.push(if login_argument(app.chat.editor) { login_suggestion_description(name) } else { command_description(app, name) })
         }
         let line = tui.label(text, cells)
         out.push("\x1b[${row + i - start};1H\x1b[K")
@@ -492,6 +495,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64, mut tabs: Vec<tui
     app.progress_row = 0
     app.transcript_row = 0
     if app.chat.screen is .Help { out.push(help_page(app, cols, rows)); return out }
+    if app.chat.screen is .Device { out.push(device_page(app, cols, rows)); return out }
     if app.chat.screen is .VoiceCapture { out.push(voice_capture_page(app, cols, rows)); return out }
     if app.chat.screen is .ConfirmImage { out.push(image_page(mut app, cols, rows)); return out }
     let details: Vec<str> = []
@@ -517,7 +521,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64, mut tabs: Vec<tui
         else if focus is .Suggestions && available == 2 { 1 }
         else { std.num.min(2, available) }
     let welcome_notices = app.chat.startup_notices && app.chat.screen is .Chat && !(focus is .Suggestions)
-    let warning = startup_warning(app, rows, controls, welcome_notices)
+    let warning = if app.chat.screen is .Callback { [] } else { startup_warning(app, rows, controls, welcome_notices) }
     let count = if focus is .Suggestions { std.num.min(app.chat.suggestions.labels.len(), suggestion_page_size(rows, warning.len())) } else { 0 }
     let height = available - controls - count
     let multi = app.chat.screen is .Chat && !app.peers.is_empty() && cells > 0
@@ -576,7 +580,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64, mut tabs: Vec<tui
     app.chat.transcript.diagram_links(app.diagram_links)
     if app.file_links { app.chat.transcript.file_links(app.cwd) }
     // Keep the sign-in URL soft-wrapped so it can be copied intact.
-    let content = if app.chat.screen is .Callback { app.chat.transcript.render(cols, height) }
+    let content = if app.chat.screen is .Callback { browser_panel(mut app, cols, height) }
         else { app.chat.transcript.render_scrollable(cols, height, key_label(app, .ToggleTools)) }
     app.progress_visible = top > 1 || app.progress_row > 0
     if top > 1 { out.push(header(app, cells)) }
@@ -627,7 +631,7 @@ priv fn draw_frame(mut app: App, width: u64, height_hint: u64, mut tabs: Vec<tui
         out.push("\x1b[${rows};1H$DIM$hints$RESET")
     }
     let hidden = focus is .Hidden
-    let hint = if hidden { "Esc cancel" }
+    let hint = if app.chat.screen is .Callback { "Ctrl+X copy URL · Esc back" } else if hidden { "Esc back" }
         else if app.voice_enter { "" }
         else if count > 0 { suggestion_hint(app, count, cells, framed) }
         else if inline_steer(app, cells) { "${key_label(app, .Enter)} steer" }

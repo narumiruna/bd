@@ -1,0 +1,128 @@
+namespace coding_agent
+
+test "Login opens one HTTPS argument with a fixed browser launcher and a clean environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", ".:/project/bin")
+        std.sys.Env.Test.set("BROWSER", "/project/browser")
+        std.sys.Env.Test.set("LD_PRELOAD", "/project/library")
+        std.sys.Env.Test.set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/test/bus;unixexec:path=/project/helper")
+        std.sys.Env.Test.set("XAUTHORITY", "./auth")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "./runtime")
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("DISPLAY", ":1")
+        let url = "https://login.invalid/authorize?scope=a+b&state=example%20value"
+        for os in [std.os.Os.MacOs, .Linux] {
+            assert login_desktop_action(os, .Open, url) { cmd, input =>
+                assert cmd.args == [url.clone()] && input.is_empty()
+                assert cmd.cwd == "/" && cmd.stdout is .Null && cmd.stderr is .Null
+                assert cmd.timeout_ns > 0 && cmd.timeout_ns <= 1_000_000_000
+                if os is .MacOs {
+                    assert cmd.program == "/usr/bin/open"
+                    assert cmd.env == .Some(["PATH=/usr/bin:/bin", "HOME=/home/test"])
+                } else {
+                    assert cmd.program == "/usr/bin/xdg-open"
+                    assert cmd.env == .Some(["PATH=/usr/bin:/bin", "HOME=/home/test", "DISPLAY=:1"])
+                }
+                true
+            }
+        }
+    }
+}
+
+test "Login clipboard gets only the selected URL or device code on stdin" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("DISPLAY", ":1")
+        let url = "https://login.invalid/authorize?state=example"
+        assert login_desktop_action(.MacOs, .Copy, url) { cmd, input =>
+            assert cmd.program == "/usr/bin/pbcopy" && cmd.args.is_empty() && input == url
+            assert cmd.env == .Some(["PATH=/usr/bin:/bin"])
+            true
+        }
+        assert login_desktop_action(.Linux, .Copy, url) { cmd, input =>
+            assert cmd.program == "/usr/bin/xclip" && cmd.args == ["-selection", "clipboard"] && input == url
+            assert cmd.env == .Some(["PATH=/usr/bin:/bin", "DISPLAY=:1"])
+            assert cmd.cwd == "/" && cmd.stdout is .Null && cmd.stderr is .Null
+            assert cmd.timeout_ns > 0 && cmd.timeout_ns <= 1_000_000_000
+            true
+        }
+        std.sys.Env.Test.unset("DISPLAY")
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-0")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/test")
+        std.sys.Env.Test.set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/test/bus")
+        assert login_desktop_action(.Linux, .Copy, "ABCD-1234") { cmd, input =>
+            assert cmd.program == "/usr/bin/wl-copy" && cmd.args == ["--type", "text/plain;charset=utf-8"]
+            assert cmd.env == .Some(["PATH=/usr/bin:/bin", "WAYLAND_DISPLAY=wayland-0", "XDG_RUNTIME_DIR=/run/test", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/test/bus"])
+            assert input == "ABCD-1234"
+            true
+        }
+    }
+}
+
+test "Login desktop actions do not launch in SSH, headless Linux or unsupported environments" {
+    provide { std.sys.Env.Test } {
+        let url = "https://login.invalid/verify"
+        for action in [LoginDesktopAction.Open, .Copy] {
+            std.sys.Env.Test.set("DISPLAY", "")
+            assert !login_desktop_action(.Linux, action, url) { _, _ => true }
+            assert !login_desktop_action(.Windows, action, url) { _, _ => true }
+            std.sys.Env.Test.set("DISPLAY", ":1")
+            for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
+                std.sys.Env.Test.set(key, "remote")
+                assert !login_desktop_action(.Linux, action, url) { _, _ => true }
+                assert !login_desktop_action(.MacOs, action, url) { _, _ => true }
+                std.sys.Env.Test.unset(key)
+            }
+        }
+    }
+}
+
+test "Login desktop actions reject callback data, malformed URLs and options before running a helper" {
+    provide { std.sys.Env.Test } {
+        for value in ["", "http://localhost:1455/auth/callback?code=example", "file:///tmp/a",
+            "https://user@login.invalid/", "https:///x", "https://login.invalid/\n"] {
+            assert !login_desktop_action(.MacOs, .Open, value) { _, _ => true }
+            assert !login_desktop_action(.MacOs, .Copy, value) { _, _ => true }
+        }
+        assert !login_desktop_action(.MacOs, .Open, "--help") { _, _ => true }
+    }
+}
+
+test "desktop helpers report exit status without waiting and cancel outstanding processes" {
+    provide { std.sys.Host } {
+        let actions = LoginActions {}
+        defer actions.close()
+        for program in ["/usr/bin/true", "/usr/bin/false"] {
+            let cmd = std.sys.command(program)
+            cmd.timeout_ns = 1_000_000_000
+            assert spawn_login_helper(mut actions.browser, cmd, "")
+            let .Some(child) = actions.browser.child.take() else { assert false; return }
+            let ready = try child.wait_within(1_000_000_000)
+            if std.mem.replace(mut actions.browser.child, .Some(move child)) is .Some(extra) { extra.abort() }
+            assert ready is .Ok(.Some(_))
+            assert actions.browser.poll() == .Some(program == "/usr/bin/true")
+            assert actions.browser.poll().is_none()
+        }
+        let slow = std.sys.argv_command(["/bin/sleep", "10"])
+        slow.timeout_ns = 1_000_000_000
+        assert spawn_login_helper(mut actions.clipboard, slow, "dummy")
+        assert actions.clipboard.poll().is_none()
+        actions.stop()
+        assert actions.clipboard.child.is_none()
+        assert spawn_login_helper(mut actions.browser, slow, "")
+        actions.browser.deadline = 0
+        assert actions.browser.poll() == .Some(false) && actions.browser.child.is_none()
+    }
+}
+
+test "Login falls back to manual actions when helpers fail or native spawning is denied" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("DISPLAY", ":1")
+        let url = "https://login.invalid/verify"
+        assert !login_desktop_action(.Linux, .Open, url) { _, _ => false }
+        assert !login_desktop_action(.Linux, .Copy, "ABCD-1234") { _, _ => false }
+        let actions = LoginActions {}
+        defer actions.close()
+        assert !actions.browser.start(.Open, url)
+        assert !actions.clipboard.start(.Copy, "ABCD-1234")
+    }
+}

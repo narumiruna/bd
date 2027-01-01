@@ -24,7 +24,9 @@ test "Codex PKCE and callback exchange use the same verifier and redirect" {
         assert login.url.contains("&state=AAAAAAAAAAAAAAAAAAAAAA&")
         assert login.url.split("&").contains("originator=bd")
         assert !login.url.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
-        let credential = login_with(login, "$REDIRECT?code=A%2BB%26C%3D&state=AAAAAAAAAAAAAAAAAAAAAA&scope=openid")?
+        let callback = "$REDIRECT?code=A%2BB%26C%3D&state=AAAAAAAAAAAAAAAAAAAAAA&scope=openid"
+        assert login.callback(callback) is .Accepted && Probe.requests().is_empty()
+        let credential = login_with(login, callback)?
         let .OAuth { refresh, expires, account_id, .. } = credential else { assert false; return }
         assert refresh == "REFRESH" && expires == 60000 && account_id == "ACCOUNT"
         let calls = Probe.requests()
@@ -41,7 +43,11 @@ test "bad callback fails before sending any authorization code" {
     provide { ZeroRandom, std.sys.Clock.Fixed, Endpoint(.Ok("SECRET")) } {
         let login = begin_login()?
         let state = "state=AAAAAAAAAAAAAAAAAAAAAA"
+        let denial = "$REDIRECT?error=access_denied&$state"
+        assert login.callback(denial) is .Denied
+        assert (try login_with(login, denial)) is .Err(.InvalidCallback)
         for bad in [
+            "$denial&error=other", "$denial&$state", "$REDIRECT?error=access_denied&state=other",
             "SECRET", "http://localhost:1455/auth/callback/other?code=SECRET&$state",
             "https://other.invalid/?code=SECRET&$state", "$REDIRECT?code=SECRET",
             "$REDIRECT?code=SECRET&state=wrong", "$REDIRECT?$state", "$REDIRECT?$state&code=",
@@ -49,6 +55,7 @@ test "bad callback fails before sending any authorization code" {
             "$REDIRECT?code=SECRET&$state#error", "$REDIRECT?error=SECRET&$state&code=x",
             "$REDIRECT?$state&code=SECRET%xx", "$REDIRECT?$state&code=SECRET%0a"
         ] {
+            assert login.callback(bad) is .Invalid
             assert (try login_with(login, bad)) is .Err(.InvalidCallback)
         }
         assert Probe.requests().is_empty()

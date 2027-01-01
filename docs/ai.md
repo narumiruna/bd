@@ -36,7 +36,7 @@ Pass `.None` for the adapter default, not `.Some(.Off)`. The latter explicitly r
 
 `provider.auth()` describes the request credential, not the available sign-in methods. `provider.supports_account()` is true for [OpenAI Codex](#codex-oauth) and [OpenRouter](#openrouter-account-sign-in). OpenAI (`openai`) takes an API key, not a Codex login. See [account requirements and limitations](provider-login.md).
 
-Use `ai.Credential.ApiKey { key: ... }` for a literal cloud API key or manual token. In `bd`, use the hidden key field in [`/login`](bd.md#first-session). Do not include a `Bearer ` prefix. `provider.check_credential(credential)?` checks the format locally, not account access. The following providers need a specific format:
+Use `ai.Credential.ApiKey { key: ... }` for a literal cloud API key or manual token. In `bd`, use the hidden key field in [`/login`](bd.md#first-session). Do not include a `Bearer ` prefix. `provider.check_credential(credential)?` checks the format locally, not account access. The table shows the value to store. For Azure, bd asks for the resource name and key separately. For Cloudflare, bd asks for the token first, then the account ID and any required gateway ID. You can still paste each combined value into the first prompt.
 
 | Provider | Value |
 | --- | --- |
@@ -66,6 +66,8 @@ pub fn ask_openai(key: str, prompt: str) -> ai.Completion
 ## Codex OAuth
 
 Call `let login = ai.Provider.OpenAICodex.begin_login()?` with `std.sys.Random`. The existing `ai.begin_login()` is a Codex shortcut. Open `login.url` in the user's browser. Your application must collect the full redirect URL at `http://localhost:1455/auth/callback` and pass it to `ai.finish_login(login, callback)?`. The library does not start a listener. Keep the returned credential for ChatGPT Codex requests.
+
+For Codex and OpenRouter, `login.callback(url)` returns `ai.LoginCallback` without sending a request. Only `.Accepted` has the expected redirect, one matching state and one code. A matching OAuth error without a code yields `.Denied`. Ignore `.Invalid` requests to the listener. Stop listening when the attempt ends. Pass only the first accepted return to `ai.finish_login`, which repeats validation before exchanging the code. Do not retry a spent code.
 
 The library identifies itself as `bd` in the `originator` query parameter during sign-in and in the `originator` header on Codex requests. OpenAI API key requests do not include this header.
 

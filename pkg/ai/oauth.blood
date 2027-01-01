@@ -46,17 +46,32 @@ priv fn unform(value: str) -> str fails { Error } {
     result
 }
 
-priv fn callback_code(login: Login, callback: str) -> str fails { Error } {
+@derive(Copy)
+pub enum LoginCallback { Accepted, Denied, Invalid }
+
+pub fn Login.callback(login: Login, callback: str) -> LoginCallback {
+    match try callback_code(login, callback) {
+        .Ok(.Some(_)) => .Accepted
+        .Ok(.None) => .Denied
+        .Err(_) => .Invalid
+    }
+}
+
+priv fn callback_code(login: Login, callback: str) -> Option<str> fails { Error } {
     if !callback.starts_with("${login.redirect}?") || callback.contains("#") || !visible(callback) {
         fail .InvalidCallback
     }
     let code = ""
     let matched = false
+    let denied = false
     for pair in callback[login.redirect.len() + 1..].clone().split("&") {
         let eq = pair.find("=") ?? fail .InvalidCallback
         let name = unform(pair[0..eq])?
         let value = unform(pair[eq + 1..pair.len()])?
-        if name == "error" { fail .InvalidCallback }
+        if name == "error" {
+            if denied || !visible(value) { fail .InvalidCallback }
+            denied = true
+        }
         if name == "state" {
             if matched || value != login.state { fail .InvalidCallback }
             matched = true
@@ -66,8 +81,10 @@ priv fn callback_code(login: Login, callback: str) -> str fails { Error } {
             code = move value
         }
     }
-    if !matched || code.is_empty() { fail .InvalidCallback }
-    code
+    if !matched { fail .InvalidCallback }
+    if denied && code.is_empty() { return .None }
+    if denied || code.is_empty() { fail .InvalidCallback }
+    .Some(move code)
 }
 
 @derive(std.Json)
@@ -115,7 +132,7 @@ priv fn codex_exchange(body: str) -> Credential needs { Transport, std.sys.Clock
 }
 
 priv fn login_with(login: Login, callback: str) -> Credential needs { Transport, std.sys.Clock } fails { Error } {
-    let code = callback_code(login, callback)?
+    let code = callback_code(login, callback)? ?? fail .InvalidCallback
     if login.provider is .OpenRouter { return openrouter_exchange(code, login.verifier)? }
     if !(login.provider is .OpenAICodex) { fail .WrongCredential }
     let body = "grant_type=authorization_code&code=${form(code)}&code_verifier=${login.verifier}"

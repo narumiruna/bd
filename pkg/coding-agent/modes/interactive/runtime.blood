@@ -91,6 +91,7 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
         let was_confirming = confirming(app.chat.screen) || llama_confirming(app)
         let previous = app.chat.screen
         let auth_command = submits_account_command(app, key)
+        let field = app.accounts.fields.step
         let provider = app.settings.provider.clone()
         let binding = app.binding
         chat_key(mut app, pins, key)
@@ -117,7 +118,8 @@ priv fn input(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut
             render(mut app, mut terminal)?
             return .None
         }
-        let auth_boundary = auth_command || (app.chat.screen != previous && (account_screen(previous) || account_screen(app.chat.screen)))
+        let auth_boundary = auth_command || field != app.accounts.fields.step ||
+            (app.chat.screen != previous && (account_screen(previous) || account_screen(app.chat.screen)))
         if auth_boundary { terminal.discard_partial_paste() }
         if app.lifecycle is .Quit || app.chat.job.is_some() { return .None }
         if auth_boundary || app.settings.provider != provider || app.binding != binding { break }
@@ -238,8 +240,8 @@ priv fn branch_name() -> str needs { std.sys.Process } {
 // Only one summary runs at a time. Waiting snapshots stay with their owners.
 // Replacing a conversation cancels its summary, never another chat's model or tools.
 priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut scan: PathScan,
-    project: std.os.Fd, slots: [Lane], gate: std.sync.Channel<bool>, links: [McpLink]) needs {
-    std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
+    mut actions: LoginActions, project: std.os.Fd, slots: [Lane], gate: std.sync.Channel<bool>, links: [McpLink]) needs {
+    LoginCallbacks, std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
 } fails { std.sys.IoError, StorageError } {
     let jobs = std.sync.Channel.new<Snapshot>(1)
@@ -275,6 +277,12 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
                 redraw = true
             }
             if mcp_collect(mut app, links) { mcp_restrict(mut app); redraw = true }
+            if app.chat.screen is .Device && device_action(mut app, mut actions) { redraw = true }
+            if drive_browser(mut app, mut actions) {
+                if !(app.chat.screen is .Callback) { terminal.discard_partial_paste() }
+                redraw = true
+            }
+            let signing_in = modal_job(app.chat)
             if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
             let pending = [peer.id for peer in app.peers]
             for id in pending {
@@ -287,6 +295,7 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
                 }
                 if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
             }
+            if signing_in && !modal_job(app.chat) { terminal.discard_partial_paste() }
             if app.chat.image_review.is_some() && app.chat.screen is .Chat {
                 open_image_review(mut app, 0)
                 redraw = true
@@ -295,13 +304,13 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
             let busy = polling(app)
             if !busy && (app.chat.notice == BUSY_EXIT || app.chat.notice == BUSY_COMMAND) { app.chat.notice = "" }
             if redraw { render(mut app, mut terminal)? }
-            let timed = busy || app.mcp.versions.len() < links.len() || app.chat.screen is .Mcp
+            let timed = busy || app.mcp.versions.len() < links.len() || app.chat.screen is .Mcp | .Callback | .Device
             redraw = !timed
             if input(mut app, mut pins, mut terminal, mut scan, timed, slots)? is .Some(key) {
                 let lane = app.chat.lane
-                let provider_job = key is .Interrupt && modal_job(app.chat)
+                let provider_job = !(key is .Eof) && modal_job(app.chat)
                 let _ = poll_job(mut app, slots[lane], true)?
-                if provider_job { cancel_provider_job(mut app) }
+                if provider_job { cancel_provider_job(mut app); terminal.discard_partial_paste() }
                 else { on_key(mut app, key) }
                 save_session(mut app)
                 redraw = true
@@ -311,7 +320,7 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
 }
 
 priv fn event_loop(mut app: App, prompt: str) needs {
-    codemode.host.ScriptEngine,
+    codemode.host.ScriptEngine, LoginCallbacks,
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
 } fails { std.sys.IoError, StorageError } {
@@ -323,6 +332,9 @@ priv fn event_loop(mut app: App, prompt: str) needs {
     defer script_close(move script_lease)
     let scan = PathScan.new(project)
     defer scan.close()
+    let actions = LoginActions {}
+    defer actions.close()
+    defer { if !(app.browser.phase is .Idle) { LoginCallbacks.stop() } }
     let terminal = tui.Terminal.open(std.os.from_raw(0))?
     defer terminal.close()
     errdefer write_status(mut app, .Error)
@@ -386,7 +398,7 @@ priv fn event_loop(mut app: App, prompt: str) needs {
             }
             defer workers.cancel()
             while app.lifecycle is .Running {
-                pump(mut app, mut pins, mut terminal, mut scan, project, slots, gate, links)?
+                pump(mut app, mut pins, mut terminal, mut scan, mut actions, project, slots, gate, links)?
             }
             if app.lifecycle is .Quit {
                 for i in 0..app.peers.len() {
@@ -462,6 +474,14 @@ priv fn options(args: Vec<str>) -> Option<Options> {
 
 pub fn run(args: Vec<str>) -> u8 needs {
     codemode.host.ScriptEngine,
+    std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
+    std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
+} {
+    provide { ManualLogin } { run_with_callbacks(args) }
+}
+
+pub fn run_with_callbacks(args: Vec<str>) -> u8 needs {
+    codemode.host.ScriptEngine, LoginCallbacks,
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
 } {

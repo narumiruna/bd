@@ -1,6 +1,6 @@
 # Development
 
-[`cmd/bd`](../cmd/bd/) installs runtime services, handles `bd update` and `bd --version`, and passes other arguments to `coding_agent.run`. [`pkg/coding-agent`](../pkg/coding-agent/) is the application. Its directories share the `coding_agent` namespace:
+[`cmd/bd`](../cmd/bd/) installs runtime services, handles `bd update` and `bd --version`, and passes other arguments to `coding_agent.run_with_callbacks`. [`pkg/coding-agent`](../pkg/coding-agent/) is the application. Its directories share the `coding_agent` namespace:
 
 - [`core/`](../pkg/coding-agent/core/) owns project tools, the MCP catalog and dispatch policy, prompts, skills, settings, trust, session storage and replay, teammate rules and worker scheduling. Pass it the data it needs, not the interactive state or terminal widgets.
 - [`modes/interactive/`](../pkg/coding-agent/modes/interactive/) owns `App` and `Chat`, the event loop, commands, tabs, pickers and terminal output. It maps application events to [TUI components](../pkg/tui/). The [picker layout](../pkg/coding-agent/modes/interactive/picker_view.blood) sets the visible page size for both rendering and keyboard navigation. `Menu.page_start` centers the selection where possible. `Menu.render_items` draws the visible choices without the title or key hints.
@@ -22,6 +22,8 @@ The offline [PTY suite](../scripts/bd-smoke.py) reconstructs the visible screen 
 ## Update a Blood dependency on `coding_agent`
 
 The old dependency grant for project tools alone no longer covers the application. If your Blood workspace depends on `coding_agent`, add `.Env`, `.Scheduler`, `.Stdio` and `.Tty` to the existing `.Clock`, `.Fs`, `.Process` and `.Random` capabilities in both the caller's `caps` and its `Dep.caps`. Set `allow_ffi: true` on the dependency for the external editor's `bd_editor_interrupt` signal handler and the linked engine. Callers of `coding_agent.run` must also depend on `codemode.host` with `allow_ffi: true` and provide `codemode.host.ScriptEngine`. See [the CLI manifest](../cmd/bd/package.blood) for the complete grant.
+
+The existing `coding_agent.run` uses manual browser returns and needs no additional permissions. For automatic returns, call `coding_agent.run_with_callbacks` with a `coding_agent.LoginCallbacks` layer. The [bd layer](../cmd/bd/login_listener.blood) uses `.Net` only in `cmd/bd`, not in the library or model tools. Start the listener before opening a browser. Return false if binding fails. Poll without blocking, return the full redirect URL, and release both sockets on stop and layer teardown.
 
 These are package grants. They do not change the services required by individual tool functions or the permissions that `bd` gives to model tools. If you only run `bd`, no migration is needed.
 
@@ -46,6 +48,8 @@ Run `bash scripts/build-bd.sh` before native host tests, including after changin
 The integration tests launch `./bin/codemode-worker` and `./bin/host` and inspect `/proc`. Rebuild both binaries before running the tests. Like [CI](../.github/workflows/ci.yml), disable cached test results so the tests use the current binaries and example scripts.
 
 On Apple silicon Macs, build the binaries as above and run `BLOOD_NO_VERDICT_CACHE=1 blood test cmd/bd pkg/coding-agent pkg/codemode/host pkg/mcp` instead of the full Linux suite. These tests check self-updates, the configuration directory, project tools, MCP, CodeMode host, skills and session storage. On macOS, `bd` uses volume and file IDs to access open files and directories on APFS. It checks each ID before use. On Linux, it uses `/proc/self/fd`. Blood callers of `coding_agent.local_bash` must provide both `std.sys.Fs` and `std.sys.Process`.
+
+For [provider login](provider-login.md), also run `BLOOD_NO_VERDICT_CACHE=1 blood test pkg/ai/oauth*_tests.blood pkg/ai/login_modes_tests.blood pkg/tui/input_tests.blood`. The CLI tests bind only ephemeral loopback ports. The Linux `uv run --no-project scripts/bd-smoke.py` tests use a private network namespace, fake desktop commands and fake curl. If the namespace has no IPv4 loopback, the automatic callback test reports a skip. Do not count a skip as a successful browser return.
 
 To run only the standalone interpreter tests, use `blood test pkg/codemode/*_tests.blood --engine vm`. This does not require either executable. `blood test pkg/codemode` also selects the native host tests.
 

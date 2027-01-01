@@ -1,0 +1,146 @@
+namespace bd
+
+test "login HTTP callbacks require a single local Host and exact GET target" {
+    let line = "GET /auth/callback?code=example&state=fixture HTTP/1.1"
+    let host = "Host: localhost:1455"
+    for request in [
+        "$line\r\n\r\n", "$line\r\n$host\r\nhost: localhost:1455\r\n\r\n",
+        "$line\r\nHost: 127.0.0.1:1455\r\n\r\n", "$line\r\nHost: localhost:1456\r\n\r\n",
+        "$line\r\nHost: localhost:1455.example\r\n\r\n", "$line\r\nHost : localhost:1455\r\n\r\n",
+        "$line\r\n$host\r\n folded: value\r\n\r\n", "$line\r\n$host\r\nX: a\nb\r\n\r\n",
+        "$line\r\n$host\r\nTransfer-Encoding: chunked\r\n\r\n", "$line\r\n$host\r\nContent-Length: 1\r\n\r\n",
+        "$line\r\n$host\r\n\r\nbody", "$line\r\n$host\r\n\r\n$line\r\n$host\r\n\r\n",
+        "POST /auth/callback?x=y HTTP/1.1\r\n$host\r\n\r\n", "GET /auth/callback?x=y HTTP/2\r\n$host\r\n\r\n"
+    ] {
+        assert login_request_url(request, 1455).is_none()
+    }
+    for target in ["/", "/auth/callback", "/auth/callback?", "/auth/callback/?x=y", "/openrouter/other?x=y",
+        "/auth/callback?x=y#other", "/auth/callback?x=y\tz", "http://localhost:1455/auth/callback?x=y"] {
+        assert login_request_url("GET $target HTTP/1.1\r\n$host\r\n\r\n", 1455).is_none()
+    }
+}
+
+priv fn login_fixture_client(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.sys.poll_timespec(.Some(1_000_000_000)))?
+    errdefer std.sys.Net.close_quiet(move client)
+    std.sys.Net.set_nonblocking(client, true)?
+    move client
+}
+
+priv fn login_fixture_poll(mut listener: LoginListener, now: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..250 {
+        let url = listener.poll(now)
+        if url.is_some() || listener.client.is_none() { return url }
+        std.time.sleep(std.time.millis(1))
+    }
+    assert false
+    .None
+}
+
+priv fn login_fixture_reply(client: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let reply = std.bytes.Bytes.new()
+    for _ in 0..250 {
+        let count = std.sys.Net.recv_upto(client, mut reply, 1024) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.time.sleep(std.time.millis(1)); continue }
+            e => fail e
+        }
+        if count == 0 { return reply.to_str()? }
+    }
+    assert false
+    ""
+}
+
+test "login listener cancels while idle and rebinds an ephemeral loopback port" {
+    provide { std.sys.Net.Live } {
+        let listener = LoginListener.new()
+        defer listener.close()
+        assert listener.start(0)
+        let port = listener.port
+        assert port != 0 && listener.poll(0).is_none()
+        let other = LoginListener.new()
+        defer other.close()
+        assert !other.start(port)
+        listener.stop()
+        assert listener.poll(1).is_none() && other.start(port)
+    }
+}
+
+test "an occupied IPv6 loopback prevents launch and a successful listener releases both families" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        assert !ipv6_unavailable(std.sys.io(.Other { code: std.os.EADDRINUSE }, ""))
+        assert !ipv6_unavailable(std.sys.io(.Denied, ""))
+        assert ipv6_unavailable(std.sys.io(.Other { code: std.os.EAFNOSUPPORT }, ""))
+        let options = std.sys.ListenOptions { v6_only: .Some(true) }
+        let occupied = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), options) catch {
+            e => { assert ipv6_unavailable(e); return }
+        }
+        let port = std.sys.Net.local_port(occupied) ?? 0
+        let listener = LoginListener.new()
+        defer listener.close()
+        let bound = listener.start(port)
+        std.sys.Net.close_quiet(move occupied)
+        assert port != 0 && !bound && listener.server.is_none() && listener.server6.is_none()
+        assert listener.start(port) && listener.server.is_some() && listener.server6.is_some()
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(port), std.sys.poll_timespec(.Some(1_000_000_000)))?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let path = "/auth/callback?code=fixture&state=example"
+        std.sys.Net.send(client, "GET $path HTTP/1.1\r\nHost: localhost:$port\r\n\r\n")?
+        assert login_fixture_poll(mut listener, 0) == .Some("http://localhost:$port$path")
+        assert login_fixture_reply(client)? == LOGIN_HTTP_REPLY
+        listener.stop()
+        assert listener.server.is_none() && listener.server6.is_none()
+        assert listener.start(port)
+    }
+}
+
+test "login listener ignores stray requests and preserves both providers' raw callbacks" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = LoginListener.new()
+        defer listener.close()
+        assert listener.start(0)
+        let port = listener.port
+        let stray = login_fixture_client(port)?
+        defer std.sys.Net.close_quiet(move stray)
+        std.sys.Net.send(stray, "GET /other?code=stray HTTP/1.1\r\nHost: localhost:$port\r\n\r\n")?
+        assert login_fixture_poll(mut listener, 1).is_none()
+        for target in ["/auth/callback?code=fixture%2Bvalue&state=synthetic", "/openrouter/callback?state=synthetic&error=access_denied"] {
+            let client = login_fixture_client(port)?
+            defer std.sys.Net.close_quiet(move client)
+            std.sys.Net.send(client, "GET $target HTTP/1.1\r\nhOsT:\tLOCALHOST:$port\r\n")?
+            assert listener.poll(2).is_none()
+            std.sys.Net.send(client, "User-Agent: fixture\r\n\r\n")?
+            assert login_fixture_poll(mut listener, 3) == .Some("http://localhost:$port$target")
+            let reply = login_fixture_reply(client)?
+            assert reply == LOGIN_HTTP_REPLY && !reply.contains("synthetic") && !reply.contains(target)
+            assert listener.poll(4).is_none()
+        }
+        listener.stop()
+        assert listener.start(port)
+    }
+}
+
+test "login listener bounds partial requests and discards them on timeout or cancel" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = LoginListener.new()
+        defer listener.close()
+        assert listener.start(0)
+        let port = listener.port
+        let idle = login_fixture_client(port)?
+        defer std.sys.Net.close_quiet(move idle)
+        assert listener.poll(1).is_none() && listener.client.is_some()
+        assert listener.poll(1 + LOGIN_CONNECTION_MS).is_none() && listener.client.is_none()
+        assert login_fixture_reply(idle)?.is_empty()
+        let large = login_fixture_client(port)?
+        defer std.sys.Net.close_quiet(move large)
+        std.sys.Net.send(large, std.text.repeat("x", LOGIN_REQUEST_LIMIT))?
+        assert login_fixture_poll(mut listener, 10_000).is_none() && listener.request.is_empty()
+        let partial = login_fixture_client(port)?
+        defer std.sys.Net.close_quiet(move partial)
+        std.sys.Net.send(partial, "GET /auth/callback?code=partial")?
+        assert listener.poll(10_001).is_none() && listener.client.is_some()
+        listener.stop()
+        assert listener.request.is_empty() && listener.client.is_none()
+        assert listener.start(port) && listener.poll(10_002).is_none()
+    }
+}

@@ -63,7 +63,7 @@ test "login matches exact names before fuzzy search, supports cancellation and k
         assert app.chat.screen is .Providers
         on_key(mut app, .Escape)
         assert app.chat.screen is .Chat && provider_bindings(dir)?.is_empty()
-        add_key(mut app, "Azure", "missing-resource")
+        add_key(mut app, "Azure", "/missing-resource")
         assert app.binding.is_none() && provider_bindings(dir)?.is_empty()
         add_key(mut app, "typesafe", "dummy-only")
         assert app.binding.is_none() && saved_identity(dir, "typesafe")?.is_some()
@@ -99,7 +99,7 @@ test "Esc returns to a filtered login method even when it is the only match" {
             on_key(mut app, .Escape)
             assert app.chat.screen is .Providers && app.accounts.query.text == query
             let providers = plain_screen(frame(mut app, 80, 24))
-            assert providers.contains("❯ $query") && providers.contains("Select provider") && !providers.contains("dummy-hidden")
+            assert providers.contains("❯ $query") && providers.contains("Select authentication method for OpenRouter:") && !providers.contains("dummy-hidden")
             assert app.login.is_none() && app.chat.editor.text.is_empty() && app.menu.labels.len() == 1
             on_key(mut app, .KillStart)
             assert app.accounts.rows.len() == 2
@@ -198,7 +198,7 @@ test "a pending account exchange owns the terminal and keeps the original provid
         assert saved_identity(app.dir, "openrouter")? == .Some(identity(key))
         assert saved_identity(app.dir, "anthropic")? == .Some(identity(.ApiKey { key: "original" }))
         app.accounts.bindings = provider_bindings(app.dir)?
-        assert receive(mut app, .Login { target, result: .Ok(.ApiKey { key: "outdated" }) }) is .StorageError
+        assert receive(mut app, .Login { target, result: .Ok(.ApiKey { key: "outdated" }) }) is .Cancelled
         assert saved_identity(app.dir, "openrouter")? == .Some(identity(key)) && app.settings.provider == "openai"
     }
 }
@@ -340,6 +340,31 @@ test "peer traffic cannot authorize a provider change or deliver to a disconnect
         submit(mut app, "@all ignored", false)
         assert !app.chat.session.busy() && !app.peers[0].session.busy()
         assert app.chat.transcript.contains("Not sent.")
+    }
+}
+
+test "cancelling a pending exchange and immediately reopening rejects late success and error replies" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        for cancel in [tui.Key.Escape, .Interrupt] {
+            submit(mut app, "/login openai-codex", false)
+            let target = login_target(app)
+            let old = "http://localhost:1455/auth/callback?code=dummy&${login_state(app)}"
+            submit_secret(mut app, old)
+            assert app.chat.job.is_some() && stops_work(app, cancel)
+            on_key(mut app, cancel)
+            assert app.chat.job.is_none() && program_status(app) == .Idle
+            submit(mut app, "/login openai-codex", false)
+            browser_callback(mut app, old)
+            assert app.chat.screen is .Callback && app.chat.job.is_none()
+            assert receive(mut app, .Login { target, result: .Ok(fake_account()) }) is .Cancelled
+            assert receive(mut app, .Login { target, result: .Err(.Timeout) }) is .Cancelled
+            assert saved_identity(app.dir, "openai-codex")?.is_none()
+            assert app.login.is_some() && program_status(app) == .Auth
+            on_key(mut app, .Escape)
+        }
     }
 }
 
