@@ -6,11 +6,11 @@ priv fn catalog_visible(text: str) -> bool {
 
 priv fn catalog_rows(move playback: Playback, positions: [u64]) -> Vec<protocol.SerializedRow> fails { StorageError } {
     let recovery = move playback.recovery
-    catalog_history_rows(playback.session.history, recovery.received, recovery.attachments, recovery.skill_commands, move recovery.results, positions)?
+    catalog_history_rows(playback.session.history, recovery.received, recovery.attachments, recovery.skill_commands, result_summaries(move recovery.results), positions)?
 }
 
 priv fn catalog_history_rows(history: [ai.Item], received: Set<u64>, attachments: Map<u64, u64>,
-    skill_commands: Map<u64, str>, move results: std.VecDeque<ResultInfo>, positions: [u64]) -> Vec<protocol.SerializedRow> fails { StorageError } {
+    skill_commands: Map<u64, str>, results: Map<u64, ResultSummary>, positions: [u64]) -> Vec<protocol.SerializedRow> fails { StorageError } {
     let rows: Vec<protocol.SerializedRow> = []
     let pending = std.VecDeque.new<u64>()
     for i in 0..history.len() {
@@ -27,23 +27,19 @@ priv fn catalog_history_rows(history: [ai.Item], received: Set<u64>, attachments
                 } else { "assistant: ${msg.content}" }
             }
             .Call(_) => { pending.push_back(i); continue }
-            .Output { output, .. } | .ImageOutput { output, .. } => {
+            .Output { call_id, .. } | .ImageOutput { call_id, .. } => {
                 item_id = pending.pop_front() ?? fail .StorageUnavailable
                 let .Call(call) = history[item_id] else { fail .StorageUnavailable }
+                if call.call_id != call_id { fail .StorageUnavailable }
                 let name = if valid_agent_name(call.name) { call.name.clone() } else { "tool" }
-                let result = if results.front() is .Some(info) && info.at == i {
-                    let status = info.status
-                    let _ = results.pop_front()
-                    match status {
+                let result = if results.lookup(i) is .Some(info) {
+                    match info.status {
                         .Ok => "ok"
                         .Error => "error"
                         .Skipped => "skipped"
                         .Interrupted => agent.INTERRUPTED.clone()
                     }
-                } else if output == agent.INTERRUPTED { agent.INTERRUPTED.clone() }
-                else if output.starts_with("Error:") { "error" }
-                else if output.starts_with("Skipped:") || output.starts_with("Skipped by model:") { "skipped" }
-                else { "completed" }
+                } else { "unknown" }
                 "$name: $result"
             }
         }
