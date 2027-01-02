@@ -26,7 +26,13 @@ test "same-agent journal swaps cannot be read, resumed, copied or confirmed duri
             assert older.sessions[1].inherited_choice != older.sessions[1].selected_choice
             older.sessions[1].selected_choice = .None
             let entries = decode_journal(std.sys.Fs.read_text("$dir/sessions/${second.session_id}.jsonl")?)?
-            check_history_header(.Some(older), second.session_id, entries[0])?
+            assert (try check_history_header(.Some(older), second.session_id, entries[0])) is .Err(.StorageUnavailable)
+            let .Message { role, content, root_agent_id, agent_id, choice, .. } = entries[0] else { fail StorageError.StorageUnavailable }
+            let legacy = SessionEntry.Message {
+                role, content: content.clone(), images: [], root_agent_id: root_agent_id.clone()
+                agent_id: agent_id.clone(), choice: choice.clone()
+            }
+            check_history_header(.Some(older), second.session_id, legacy)?
             check_rejected_swap(root, ctx, first.session_id, second.session_id)?
         }?
     }
@@ -72,6 +78,42 @@ test "child replacements bind the initial inherited provider even after later se
             assert explicit.inherited_choice == a.inherited_choice && explicit.selected_choice == b.inherited_choice
             check_rejected_swap(root, ctx, first, second)?
         }?
+    }
+}
+
+test "first-prompt forks bind each new journal to its own session even for the same provider" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        for different in [true, false] {
+            communication_fixture { mut root, mut ids, ctx =>
+                save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+                let parent = root.owners[0].runtime.key.clone()
+                let child = child_session(mut root, mut ids, parent, false, "review")?
+                evict_idle(mut root, 0)?
+                let key = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+                attach_owner(mut root, key, 10)?
+                assert claim_controller(mut root, 10)
+                let frames: Vec<DeliveryFrame> = []
+                saved_exchange(mut root, ctx.project, ctx.cwd, "source one")?
+                let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .Fork(1), mut frames)?
+                let first = root.owners[0].runtime.key.session_id.clone()
+                saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+                if different {
+                    let _ = model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
+                }
+                let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .New, mut frames)?
+                saved_exchange(mut root, ctx.project, ctx.cwd, "source two")?
+                let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .Fork(1), mut frames)?
+                let second = root.owners[0].runtime.key.session_id.clone()
+                saved_exchange(mut root, ctx.project, ctx.cwd, "second")?
+                let a = tree_binding(root.tree, first)?
+                let b = tree_binding(root.tree, second)?
+                assert a.forked_from_session_id.is_some() && b.forked_from_session_id.is_some()
+                assert a.selected_choice.is_none() && b.selected_choice.is_none()
+                assert a.inherited_choice.is_some() && b.inherited_choice.is_some()
+                assert (a.inherited_choice != b.inherited_choice) == different
+                check_rejected_swap(root, ctx, first, second)?
+            }?
+        }
     }
 }
 

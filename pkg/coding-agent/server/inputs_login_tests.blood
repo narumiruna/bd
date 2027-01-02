@@ -1,0 +1,83 @@
+namespace coding_agent
+
+test "unbound owners cannot start a group but a single offline input still stages" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-unbound-input") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let _ = load_owner(mut root, mut ids, lineage_id(2))?
+            let _ = load_owner(mut root, mut ids, lineage_id(6))?
+            let group = address_pair(root)
+            assert begin_submission(mut root, 10, group, home)? is .Reply(r) && r.outcome is .Rejected { error: .Forbidden }
+            assert owner_idle(root.owners[0]) && owner_idle(root.owners[1]) && root.saving.is_none()
+            let single = protocol.Submit { command: test_command(root, 2), text: "one" }
+            assert begin_submission(mut root, 10, single, home)? is .Save(job) && job.inputs.len() == 1
+            assert owner_idle(root.owners[1])
+        }?
+    }
+}
+
+test "group admission checks the selected login of both recipients before staging either prompt" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for selected in [1u64, 0] {
+            communication_fixture { mut root, mut ids, ctx =>
+                let parent = root.owners[0].runtime.key.clone()
+                let child = child_session(mut root, mut ids, parent, true, "review")?
+                let key = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+                save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+                let _ = model_action(mut root, selected, ctx, "openai-codex", "gpt-6.3-astra", .None)?
+                let frames: Vec<DeliveryFrame> = []
+                let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+                root.owners[1].idle_since = .Some(1)
+                let before = root.clone()
+                let submit = protocol.Submit {
+                    command: test_command(root, 1), text: "shared"
+                    recipients: [protocol.Recipient { agent_id: key.agent_id.clone(), session_id: key.session_id.clone() }]
+                }
+                for (counter, expected) in [(1u64, protocol.Error.Forbidden), (2, .ProjectMismatch)] {
+                    if expected == .Forbidden {
+                        remove_login(ctx.dir, .OpenAICodex, identity(fake_account()))?
+                    } else {
+                        let other = ai.Credential.OAuth { access: "OTHER", refresh: "DUMMY", expires: 1, account_id: "B" }
+                        save_login(ctx.dir, account_settings(), other, .None, false)?
+                    }
+                    validate_context(ctx)?
+                    submit.command = test_command(root, counter)
+                    let method = protocol.Method.RunStart(submit.clone())
+                    let failed = live_command(mut root, mut ids, ctx, 10, method, mut frames)?
+                    assert failed.outcome is .Rejected { error } && error == expected
+                    assert receipt_status(root, submit.command.command_id)? == failed
+                    save_login(ctx.dir, account_settings(), rotated_account(), .None, false)?
+                    assert live_command(mut root, mut ids, ctx, 10, method, mut frames)? == failed
+                    let conflict = submit.clone()
+                    conflict.text = "different"
+                    assert (try begin_submission(mut root, 10, conflict, ctx.cwd)) is .Err(.CommandConflict)
+                    assert root.saving.is_none() && root.tree == before.tree && !root.store.blocked
+                    assert read_agent_tree(ctx.dir, ctx.config_path, parent.agent_id)? == before.tree
+                    for i in 0..root.owners.len() {
+                        let owner = root.owners[i]
+                        let r = owner.runtime
+                        let old = before.owners[i].runtime
+                        assert owner_idle(owner) && owner.idle_since == before.owners[i].idle_since
+                        assert r.key == old.key && r.revision == old.revision && r.paused == old.paused && r.binding == old.binding
+                        assert r.events.is_empty() && r.session.history.len() == 1 && r.journal.saved == 0 && r.journal.unsaved.is_empty()
+                        assert !std.sys.Fs.exists("${ctx.dir}/sessions/${r.journal.name}")?
+                        assert advance_owner(mut root.owners[i], ctx.project, 2) is .Wait
+                    }
+                }
+                submit.command = test_command(root, 3)
+                let method = protocol.Method.RunStart(submit.clone())
+                let accepted = live_command(mut root, mut ids, ctx, 10, method, mut frames)?
+                assert accepted.outcome is .Accepted { run_id: .Some(1) }
+                assert live_command(mut root, mut ids, ctx, 10, method, mut frames)? == accepted
+                for i in 0..root.owners.len() {
+                    let .Dispatch(batch) = advance_owner(mut root.owners[i], ctx.project, 3) else { assert false; return }
+                    assert batch.read_only == (i == 1) && root.owners[i].runtime.journal.saved == 2
+                    assert batch.jobs[0] is .Model { model, binding, .. } && model.provider == before.owners[i].runtime.model.provider &&
+                        binding == before.owners[i].runtime.binding
+                    assert advance_owner(mut root.owners[i], ctx.project, 4) is .Wait
+                }
+            }?
+        }
+    }
+}

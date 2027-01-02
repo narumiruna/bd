@@ -19,6 +19,7 @@ priv struct SwitchJob {
     model: ai.Model
     writer: bool
     approval: Approval
+    paused: bool
     staged: Option<JournalCommit> = .None
 }
 
@@ -71,6 +72,7 @@ priv fn begin_switch(mut root: RootRegistry, mut ids: std.uuid.Sequence, target:
     SwitchJob {
         ticket, revision: target.revision, action, store: root.store.clone(), previous: root.tree.clone(), tree
         source: r.journal.clone(), key, model: r.model.clone(), writer: r.writer, approval: r.approval
+        paused: r.paused && (!r.model_required || playback_was_interrupted(r))
     }
 }
 
@@ -98,13 +100,17 @@ priv fn switch_history(mut job: SwitchJob, action: HistoryAction, prompt: str, c
 
 priv fn prepare_switch(mut job: SwitchJob, prompt: str, cwd: str) -> SwitchView
     needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
-    match job.action {
+    let view = match job.action {
         .New | .Resume(_) => SwitchView {
             runtime: read_session(job.store, job.tree, job.key, prompt, job.model, job.approval, job.writer)?
         }
         .Fork(at) => switch_history(mut job, .Fork(at), prompt, cwd)?
         .Branch(at) => switch_history(mut job, .Branch(at), prompt, cwd)?
     }
+    let at = tree_open_index(job.tree, job.key.agent_id)?
+    view.runtime.paused = job.tree.agents[at].paused || job.paused || view.runtime.paused
+    job.tree.agents[at].paused = view.runtime.paused
+    move view
 }
 
 priv fn publish_switch(mut job: SwitchJob, move view: SwitchView) -> SwitchView
@@ -138,7 +144,7 @@ priv fn run_context_switch(mut job: SwitchJob, ctx: ExecutionContext) -> SwitchV
     validate_context(ctx)?
     if ctx.dir != job.store.dir || job.store.project != ctx.id { fail .ConfigChanged }
     let view = prepare_switch(mut job, context_prompt(ctx, job.writer), ctx.cwd)?
-    if view.runtime.journal.choice.is_none() && (job.action is .Resume(_) || view.runtime.journal.bytes > 0) {
+    if view.runtime.journal.choice.is_none() && !(job.action is .New) {
         view.runtime.model = settings_provider(ctx.settings)?.model(ctx.settings.model) ?? fail .InvalidSettings
     }
     configure_session(mut view.runtime, ctx)?
@@ -173,7 +179,6 @@ priv fn finish_switch(mut root: RootRegistry, move job: SwitchJob, move result: 
     let view = result?
     let current = view.runtime.key.clone()
     let old = std.mem.replace(mut root.owners[i].runtime, move view.runtime)
-    root.owners[i].runtime.paused = root.owners[i].runtime.paused || old.paused
     script_clear(mut old.files)
     let notice = SwitchNotice {
         previous: old.key, current, subscribers: root.owners[i].subscribers.clone(), draft: view.draft

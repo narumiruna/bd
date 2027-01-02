@@ -118,9 +118,66 @@ test "resume preserves both interrupted playback and an existing pause against p
             assert !root.owners[0].runtime.paused
             let _ = transition(mut root, mut ids, .Resume(source.session_id.clone()), home)?
             assert playback_was_interrupted(root.owners[0].runtime) && root.owners[0].runtime.paused
-            assert (try reserve_delivery(mut root, lineage_id(1), root.tree.agents[2].handle)) is .Err(.StorageBusy)
+            assert read_agent_tree(root.store.dir, root.store.config_path, lineage_id(1))?.agents[2].paused
+            assert (try reserve_delivery(mut root, lineage_id(1), root.tree.agents[2].handle)) is .Err(.StorageUnavailable)
             let _ = transition(mut root, mut ids, .Resume(alternate.current.session_id.clone()), home)?
             assert !playback_was_interrupted(root.owners[0].runtime) && root.owners[0].runtime.paused
+            evict_idle(mut root, 0)?
+            let _ = load_owner(mut root, mut ids, alternate.current.session_id)?
+            assert root.owners[0].runtime.paused
+        }?
+    }
+}
+
+test "a recovered interruption blocks peer wake after switching to a clean session and eviction until a user restart" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, parent, false, "review")?
+            evict_idle(mut root, 0)?
+            let _ = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+            let queued = journal_record(.Queued { content: "pending", follow: true })
+            let pending = stage_journal_tail(root.owners[0].runtime.journal, move queued)?
+            evict_idle(mut root, 0)?
+            commit_journal(ctx.dir, ctx.config_path, mut pending)?
+            let recovered = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            assert root.owners[0].runtime.paused && !tree_record(root.tree, child.agent_id)?.paused
+            attach_owner(mut root, recovered, 10)?
+            assert claim_controller(mut root, 10)
+            let frames: Vec<DeliveryFrame> = []
+            let before = root.tree.clone()
+            let target = at_owner(root)
+            let job = begin_switch(mut root, mut ids, target, .New)?
+            job.approval = if ctx.settings.approval == .Yolo { .Auto } else { .Yolo }
+            let rejected = try run_context_switch(mut job, ctx)
+            assert (try finish_switch(mut root, move job, move rejected)) is .Err(.ApprovalChanged)
+            assert root.owners[0].runtime.paused && root.tree == before && read_agent_tree(ctx.dir, ctx.config_path, parent.agent_id)? == before
+            let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .New, mut frames)?
+            let clean = root.owners[0].runtime.key.clone()
+            assert root.owners[0].runtime.paused && !playback_was_interrupted(root.owners[0].runtime)
+            let tree = read_agent_tree(ctx.dir, ctx.config_path, parent.agent_id)?
+            assert tree == root.tree && tree_record(tree, child.agent_id)?.paused
+            assert detach_owner(mut root, clean, 10)
+            evict_idle(mut root, 0)?
+            let _ = load_current(mut root, mut ids, ctx, parent.session_id, true)?
+            let sent = peer_tool(mut root, mut ids, ctx, 0, direct(child.handle, "wake"))?
+            assert sent.status == .Error && sent.output.contains("stopped") && root.messages == 0 && root.owners.len() == 1
+            assert !std.sys.Fs.exists("${ctx.dir}/sessions/${clean.session_id}.jsonl")?
+            let current = load_current(mut root, mut ids, ctx, clean.session_id, true)?
+            assert current.runtime_id != clean.runtime_id && root.owners[1].runtime.paused
+            attach_owner(mut root, current, 10)?
+            assert claim_controller(mut root, 10)
+            let command = protocol.Command {
+                root_agent_id: parent.agent_id, agent_id: current.agent_id, session_id: current.session_id
+                revision: root.owners[1].runtime.revision
+                command_id: protocol.CommandId { runtime_id: current.runtime_id, control_epoch: root.control_epoch, counter: 1 }
+            }
+            let start = protocol.Method.RunStart(protocol.Submit { command, text: "restart" })
+            let receipt = live_command(mut root, mut ids, ctx, 10, start, mut frames)?
+            assert receipt.outcome is .Accepted { .. } && !root.owners[1].runtime.paused
+            let restarted = read_agent_tree(ctx.dir, ctx.config_path, root.tree.root_agent_id)?
+            assert restarted == root.tree && !tree_record(restarted, child.agent_id)?.paused
         }?
     }
 }
@@ -243,6 +300,7 @@ test "switch rejects obsolete control and pending decisions, and keeps the old b
             root.owners[0].decision = .None
             assert (try transition(mut root, mut ids, .Resume(lineage_id(2)), home)).is_err()
             let old = root.tree.clone()
+            root.owners[0].runtime.paused = true
             let job = begin_switch(mut root, mut ids, target, .New)?
             let guard = tree_guard(job.store, job.tree)
             let file = "${root.store.dir}/agents/${lineage_id(1)}.json"
@@ -250,7 +308,7 @@ test "switch rejects obsolete control and pending decisions, and keeps the old b
             let result = try run_switch(mut job, "instructions", home)
             assert result.is_err() && (try finish_switch(mut root, move job, move result)).is_err()
             assert root.store.blocked && root.owners[0].runtime.storage_error
-            assert root.tree == old && owner_slot(root, key)? == 0
+            assert root.tree == old && owner_slot(root, key)? == 0 && root.owners[0].runtime.paused
             assert root.store.guard == .Some(guard.clone()) && scan_guards(root.store.dir, root.store.config_path)? == [guard]
             assert std.sys.Fs.read_text(file)? == "{}"
         }?

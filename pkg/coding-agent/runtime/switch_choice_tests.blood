@@ -49,13 +49,14 @@ priv fn evict_first_fork(mut host: AgentHost, project: ProjectRequest, choice: M
 priv fn fork_choices() -> Vec<ModelChoice> {
     [
         ModelChoice { provider: "retired", model: "gpt-5.4", thinking: .Some(.High) }
+        ModelChoice { provider: "openai", model: "gpt-5.4", thinking: .Some(.Minimal) }
         ModelChoice { provider: "openai-codex", model: "gpt-6.3-astra", thinking: .Some(.Low) }
     ]
 }
 
 test "warm and evicted peer wake use startup defaults after resuming, branching or forking history without a choice" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
-        let actions: Vec<SwitchAction> = [.Resume(CATALOG_LEGACY.clone()), .Branch(2), .Fork(3)]
+        let actions: Vec<SwitchAction> = [.Resume(CATALOG_LEGACY.clone()), .Branch(2), .Fork(3), .Fork(1)]
         for action in actions {
             for unload in [false, true] {
                 std.r#test.with_temp_dir_in("/tmp", "bd-switch-legacy") { home =>
@@ -92,7 +93,12 @@ test "warm and evicted peer wake use startup defaults after resuming, branching 
                     assert runtime_choice(root.owners[0].runtime) == other && !root.owners[0].runtime.paused
                     let _ = execute_switch(mut root, mut host.registry.ids, ctx, 10, 0, action.clone(), mut frames)?
                     let current = root.owners[0].runtime.key.clone()
-                    assert root.owners[0].runtime.journal.file.is_some() && root.owners[0].runtime.journal.choice.is_none()
+                    let journal = root.owners[0].runtime.journal
+                    assert journal.choice.is_none() && journal.file.is_none() == (action is .Fork(1))
+                    if action is .Fork(1) {
+                        let binding = tree_binding(read_agent_tree(ctx.dir, ctx.config_path, current.agent_id)?, current.session_id)?
+                        assert !binding.has_history && binding.inherited_choice == .Some(saved_model_choice(startup))
+                    }
                     assert detach_owner(mut root, current, 10)
                     if unload { evict_idle(mut root, 0)? }
                     let (sender, recipient) = if unload { (0u64, 1u64) } else { (1u64, 0u64) }
@@ -123,9 +129,16 @@ test "peer wake of an evicted first-prompt fork cannot use the startup provider"
                 let sent = peer_tool(mut root, mut host.registry.ids, ctx, 0, call)?
                 let r = root.owners[1].runtime
                 assert r.key.session_id == key.session_id && r.key.runtime_id != key.runtime_id && r.journal.choice == .Some(choice.clone())
-                if choice.provider == "retired" {
+                if choice.provider == "retired" || choice.thinking == .Some(.Minimal) {
                     assert sent.status == .Error && root.messages == 0 && r.paused && r.model_required && r.binding.is_none()
                     assert owner_idle(root.owners[1]) && !std.sys.Fs.exists("${ctx.dir}/sessions/${r.journal.name}")?
+                    assert !tree_record(root.tree, key.agent_id)?.paused
+                    let current = r.key.clone()
+                    attach_owner(mut root, current, 10)?
+                    assert claim_controller(mut root, 10)
+                    let frames: Vec<DeliveryFrame> = []
+                    let _ = execute_switch(mut root, mut host.registry.ids, ctx, 10, 1, .Resume(CATALOG_LEGACY.clone()), mut frames)?
+                    assert !root.owners[1].runtime.paused && !tree_record(root.tree, key.agent_id)?.paused
                 } else {
                     assert sent.status == .Ok && peer_letter(ctx, root.owners[1])?.message == "wake"
                     let batch = peer_dispatch(mut root, ctx, 1)?
@@ -172,7 +185,7 @@ test "peer wake after restart uses the explicit blank fork selection instead of 
     }
 }
 
-test "a cold blank fork requires an explicit replacement for a retired choice and journals only the first real submission" {
+test "a cold blank fork requires an explicit replacement for a retired model or unsupported effort and journals only the first real submission" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
         for choice in fork_choices() {
             std.r#test.with_temp_dir_in("/tmp", "bd-fork-cold") { home =>
@@ -190,7 +203,7 @@ test "a cold blank fork requires an explicit replacement for a retired choice an
                 let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
                 let frames: Vec<DeliveryFrame> = []
                 let expected = choice.clone()
-                if choice.provider == "retired" {
+                if choice.provider == "retired" || choice.thinking == .Some(.Minimal) {
                     let blocked = protocol.Method.RunStart(protocol.Submit { command: test_command(root, 1), text: "blocked" })
                     let receipt = live_command(mut root, mut host.registry.ids, ctx, 10, blocked, mut frames)?
                     assert receipt.outcome is .Rejected { error: .Forbidden }

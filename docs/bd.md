@@ -66,9 +66,9 @@ If `bd ls` reports `review_required`, run `bd recover ROOT_AGENT_ID` with the ro
 
 1. Check the listed files, unfinished tools, undelivered inputs and any processes that may still be running. Check the effects on your project. Do not resume the conversation or remove the guard manually.
 2. If you can verify the history and account for all processes and effects, run `bd recover ROOT_AGENT_ID --confirm REVIEW_ID` with the review ID from that inspection. This checks the files again, syncs the retained data and removes only the matching guard. It does not stop processes, undo changes, replay work or grant approval.
-3. If the evidence changes or storage is busy, inspect the guard again. The daemon keeps the guard if it cannot verify the files. The journal must match its Agent and the model selected before the first message. For a child’s `/new` Session, this includes the inherited model unless you selected another one.
+3. If the evidence changes or storage is busy, inspect the guard again. The daemon keeps the guard if it cannot verify the files. The daemon checks the Agent and the recorded initial model. New daemon-managed journals also record the Session ID. Recovery rejects a journal with a different ID, even if both Sessions belong to the same Agent.
 
-Keep the original files for review. Do not mix journals and Agent metadata from different backups. Do not open them in an older client that does not enforce guards.
+Older journals have no Session ID in the header. The daemon does not rewrite them and cannot detect every file swap. Keep the original files for review. Do not mix journals and Agent metadata from different backups. Do not open them in an older client that does not enforce guards.
 
 The service uses a private Unix socket at `~/.bd/daemon.sock` and holds `~/.bd/daemon.lock` while running. Both endpoints check the peer's user ID. While a chat is open, the terminal holds a shared lock on `~/.bd/execution.lock`. This prevents an execution-capable daemon from taking over the same files. It does not block the history service or other terminals. Use a short absolute home path and keep `~/.bd` private (mode `0700`). Do not remove a live socket or lock file.
 

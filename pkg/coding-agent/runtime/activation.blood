@@ -140,11 +140,11 @@ priv fn context_prompt(ctx: ExecutionContext, writer: bool) -> str {
     if writer { ctx.skills.prompt(true) } else { ctx.skills.teammate_prompt() }
 }
 
-priv fn configure_session(mut runtime: SessionRuntime, ctx: ExecutionContext)
+priv fn configure_session(mut runtime: SessionRuntime, ctx: ExecutionContext, idle: Option<view IdleSession> = .None)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { StorageError } {
     validate_context(ctx)?
     runtime.revision = std.bytes.load_u64_le(std.hash.blake3(runtime.key.runtime_id), 0) >> 1
-    runtime.effort = ctx.settings.thinking
+    runtime.effort = if idle is .Some(previous) { previous.effort } else { ctx.settings.thinking }
     runtime.model_required = false
     if runtime.journal.choice is .Some(choice) {
         if (try ai.provider(choice.provider)) is .Ok(provider) && (try provider.model(choice.model)) is .Ok(model) {
@@ -156,8 +156,18 @@ priv fn configure_session(mut runtime: SessionRuntime, ctx: ExecutionContext)
         }
     }
     if runtime.effort is .Some(level) && !runtime.model.efforts.contains(level) { runtime.effort = .None }
+    if runtime.journal.bytes == 0 && runtime.journal.choice is .Some(initial) && initial != runtime_choice(runtime) {
+        runtime.model_required = true
+        runtime.paused = true
+    }
     runtime.threshold = ctx.settings.compaction_threshold
-    runtime.binding = if runtime.model_required { .None } else { saved_identity(ctx.dir, runtime.model.provider.id())? }
+    let binding: Option<[u8; 32]> = if runtime.model_required { .None } else { saved_identity(ctx.dir, runtime.model.provider.id())? }
+    if idle is .Some(previous) {
+        runtime.paused = runtime.paused || previous.paused
+        if previous.model_required || previous.binding.is_none() || previous.binding != binding ||
+            previous.model != runtime.model || previous.effort != runtime.effort { runtime.model_required = true }
+    }
+    runtime.binding = if runtime.model_required { .None } else { binding }
     prepare_runtime_files(mut runtime, ctx)?
     errdefer script_clear(mut runtime.files)
     refresh_offers(mut runtime, ctx)?
@@ -173,10 +183,13 @@ priv fn load_current(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: Ex
         .Load(key) => key.clone()
     }
     errdefer { let _ = release_load(mut root, key) }
-    let writer = record_can_write(tree_record(root.tree, key.agent_id)?, allow_write)
-    let model = settings_provider(ctx.settings)?.model(ctx.settings.model) ?? fail .InvalidSettings
+    let idle = root.idle_sessions.get_view(id)
+    let can_write = record_can_write(tree_record(root.tree, key.agent_id)?, allow_write)
+    let (model, writer) = if idle is .Some(previous) {
+        (previous.model.clone(), can_write && previous.writer)
+    } else { (settings_provider(ctx.settings)?.model(ctx.settings.model) ?? fail .InvalidSettings, can_write) }
     let runtime = read_session(root.store, root.tree, key, context_prompt(ctx, writer), model, ctx.settings.approval, writer)?
-    configure_session(mut runtime, ctx)?
+    configure_session(mut runtime, ctx, idle)?
     activate_session(mut root, move runtime)?
     move key
 }

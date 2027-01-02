@@ -18,7 +18,8 @@ priv enum StartResult {
     Reply(protocol.Receipt)
 }
 
-priv fn submit_targets(root: RootRegistry, owner: u64, submit: protocol.Submit) -> Vec<u64> fails { protocol.Error } {
+priv fn submit_targets(root: RootRegistry, owner: u64, submit: protocol.Submit) -> Vec<u64>
+    needs { std.sys.Fs } fails { protocol.Error } {
     if root.saving.is_some() || root.store.blocked { fail .Busy }
     if submit.text.trim().is_empty() || submit.recipients.len() >= AGENT_LIMIT { fail .InvalidParams }
     let indices: Vec<u64> = [owner]
@@ -38,11 +39,23 @@ priv fn submit_targets(root: RootRegistry, owner: u64, submit: protocol.Submit) 
         tree_check_owner(root.tree, r.key.session_id, r.journal.root_agent_id, r.journal.agent_id) ?? fail .StorageError
         if r.journal.name != "${r.key.session_id}.jsonl" { fail .StorageError }
     }
+    if indices.len() > 1 {
+        let lock = lock_dir(root.store.dir, .SharedNonBlocking) catch { e => fail live_error(e) }
+        defer std.sys.Fs.close_quiet(move lock)
+        for index in indices {
+            let r = root.owners[index].runtime
+            let _ = bound_login(root.store.dir, r.model.provider, r.binding) catch {
+                StorageError.LoginRequired => fail .Forbidden
+                StorageError.LoginChanged => fail .ProjectMismatch
+                e => fail live_error(e)
+            }
+        }
+    }
     move indices
 }
 
 priv fn stage_submission(mut root: RootRegistry, owner: u64, submit: protocol.Submit, cwd: str)
-    -> SubmissionJob fails { protocol.Error } {
+    -> SubmissionJob needs { std.sys.Fs } fails { protocol.Error } {
     let indices = submit_targets(root, owner, submit)?
     let tree = root.tree.clone()
     let inputs: Vec<RecipientInput> = []
@@ -79,7 +92,7 @@ priv fn stage_submission(mut root: RootRegistry, owner: u64, submit: protocol.Su
 }
 
 priv fn begin_submission(mut root: RootRegistry, client: u64, submit: protocol.Submit, cwd: str)
-    -> StartResult fails { protocol.Error } {
+    -> StartResult needs { std.sys.Fs } fails { protocol.Error } {
     let method = protocol.Method.RunStart(submit.clone())
     match admit_command(mut root, client, method)? {
         .Existing(receipt) => .Reply(move receipt)
