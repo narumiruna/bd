@@ -61,7 +61,7 @@ priv fn mcp_shutdown(links: [McpLink], dir: str, path: str) needs { std.sys.Proc
             if live.auth == auth { live.client.take() } else { .None }
         }
         if move active is .Some(client) {
-            client.close_checked(deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end) }
+            client.close_checked(deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end) { true } }
         }
     }
 }
@@ -108,11 +108,11 @@ priv fn mcp_guard(link: McpLink, dir: str, path: str, deadline: u64)
 }
 
 priv fn mcp_exchange_guard(link: McpLink, dir: str, path: str, auth: str, deadline: u64,
-    review: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
+    allowed: () -> bool)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     mcp_guard(link, dir, path, deadline)?
     mcp_check_access(dir, link.server, deadline, auth)?
-    if review.load(.Acquire) { fail .Cancelled }
+    if !allowed() { fail .Cancelled }
 }
 
 priv fn mcp_publish(link: McpLink, move catalog: McpCatalog, problem: str = "", login_id: str = "") {
@@ -129,25 +129,28 @@ priv fn mcp_publish(link: McpLink, move catalog: McpCatalog, problem: str = "", 
 }
 
 priv fn mcp_refresh_tools(link: McpLink, mut live: McpLive, dir: str, path: str, deadline: u64,
-    review: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
+    allowed: () -> bool)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { mcp_client.Error } {
-    if review.load(.Acquire) { fail .Cancelled }
+    if !allowed() { fail .Cancelled }
     mcp_guard(link, dir, path, deadline)?
     let pin = mcp_pin(path, link.cwd, link.server.revision)
-    let (config, login_id) = mcp_access(dir, link.server, deadline, .Some(move pin), review)?
-    if review.load(.Acquire) { fail .Cancelled }
+    let (config, login_id) = mcp_access_checked(dir, link.server, deadline, .Some(move pin), allowed)?
+    if !allowed() { fail .Cancelled }
     let auth = mcp_connection_key(config, login_id)
     if auth != live.auth { mcp_disconnect(mut live, deadline) }
     let client = match live.client.take() {
         .Some(existing) => move existing
-        .None => mcp_client.connect_checked(config, deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end, review) }?
+        .None => mcp_client.connect_checked(config, deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end, allowed) }?
     }
-    errdefer client.abort(deadline)
-    let tools = client.list_tools_checked(deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end, review) }?
+    let tools = client.list_tools_checked(deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end, allowed) } catch {
+        e => { client.abort(deadline); fail e }
+    }
     let updated = mcp_catalog(link.server, tools, client.unsupported_names())
-    mcp_exchange_guard(link, dir, path, auth, deadline, review)?
+    let checked = try mcp_exchange_guard(link, dir, path, auth, deadline, allowed)
+    if checked is .Err(e) && (e != .Cancelled || std.tasks.scope_cancelled()) { client.abort(deadline); fail e }
     live.auth = move auth
     mcp_store(mut live, move client)
+    checked?
     mcp_publish(link, move updated, "", login_id)
 }
 
@@ -170,13 +173,13 @@ priv fn mcp_watch_step(link: McpLink, dir: str, path: str, review: std.sync.Atom
             if !refresh && live.client.take() is .Some(client) {
                 let auth = live.auth.clone()
                 let changed = try client.poll_checked(deadline) { end =>
-                    try mcp_exchange_guard(link, dir, path, auth, end, review)
+                    try mcp_exchange_guard(link, dir, path, auth, end) { !review.load(.Acquire) }
                 }
                 if changed.is_err() { client.abort(deadline) } else { mcp_store(mut live, move client) }
                 refresh = changed?
             }
             if refresh {
-                mcp_refresh_tools(link, mut live, dir, path, deadline, review)?
+                mcp_refresh_tools(link, mut live, dir, path, deadline) { !review.load(.Acquire) }?
                 next = std.sys.Clock.now() + 30_000_000_000
             }
         } catch {
@@ -205,17 +208,21 @@ priv fn mcp_matches(report: McpReport, entry: McpEntry) -> bool {
 priv fn mcp_send(link: McpLink, mut live: McpLive, entry: McpEntry, arguments: str,
     dir: str, path: str, deadline: u64, allowed: () -> bool) -> mcp_client.CallResult
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
-    mcp_refresh_tools(link, mut live, dir, path, deadline) catch {
+    mcp_refresh_tools(link, mut live, dir, path, deadline, allowed) catch {
+        mcp_client.Error.Cancelled if !std.tasks.scope_cancelled() => fail .Cancelled
         e => { mcp_link_failed(link, mut live, e, deadline); fail e }
     }
     if !link.report.with(|mut report| mcp_matches(report, entry)) { fail .InvalidConfig }
     if !allowed() { fail .Cancelled }
     let .Some(client) = live.client.take() else { fail .Unavailable }
     let response = try client.call_checked(entry.tool.name, arguments, deadline) { end =>
-        try mcp_exchange_guard(link, dir, path, live.auth, end)
+        try mcp_exchange_guard(link, dir, path, live.auth, end, allowed)
     }
     mcp_store(mut live, move client)
-    if response is .Err(e) && e != .Remote && e != .InvalidArguments { mcp_link_failed(link, mut live, e, deadline) }
+    if response is .Err(e) && e != .Remote && e != .InvalidArguments {
+        if e == .Cancelled && !std.tasks.scope_cancelled() { mcp_disconnect(mut live, deadline) }
+        else { mcp_link_failed(link, mut live, e, deadline) }
+    }
     response?
 }
 
@@ -227,7 +234,7 @@ priv fn mcp_invoke(link: McpLink, entry: McpEntry, arguments: str, dir: str, pat
 priv fn mcp_invoke_checked(link: McpLink, entry: McpEntry, arguments: str, dir: str, path: str, deadline: u64, allowed: () -> bool)
     -> mcp_client.CallResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     loop {
-        if std.tasks.scope_cancelled() { fail .Cancelled }
+        if std.tasks.scope_cancelled() || !allowed() { fail .Cancelled }
         if std.sys.Clock.now() >= deadline { fail .Timeout }
         let result = link.live.try_with { mut live =>
             try mcp_send(link, mut live, entry, arguments, dir, path, deadline, allowed)

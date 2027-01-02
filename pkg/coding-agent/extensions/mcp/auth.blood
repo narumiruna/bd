@@ -103,7 +103,7 @@ priv fn mcp_finish(dir: str, pin: McpPin, server: McpServer, login: mcp_client.L
 }
 
 priv fn mcp_refresh(dir: str, pin: McpPin, server: McpServer, token: mcp_client.OAuthToken, deadline: u64,
-    review: std.sync.Atomic<bool>) -> mcp_client.OAuthToken
+    allowed: () -> bool) -> mcp_client.OAuthToken
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     if token.refresh.is_empty() { fail .Unauthorized }
     let retired = token.clone()
@@ -111,7 +111,7 @@ priv fn mcp_refresh(dir: str, pin: McpPin, server: McpServer, token: mcp_client.
     retired.refresh = ""
     retired.expires_ms = 0
     mcp_auth_check(deadline)?
-    if review.load(.Acquire) { fail .Cancelled }
+    if !allowed() { fail .Cancelled }
     mcp_auth_replace(dir, server, .Some(token.clone()), .Some(retired.clone()), .Some(pin.clone())) ?? fail .Unauthorized
     let updated = token.renew_checked(deadline) { end => try mcp_token_guard(dir, pin, server, .Some(retired.clone()), end) }?
     mcp_auth_check(deadline)?
@@ -123,8 +123,13 @@ priv fn mcp_login_id(token: mcp_client.OAuthToken) -> str {
     if token.login_id.is_empty() { mcp_digest(token.access) } else { token.login_id.clone() }
 }
 
-priv fn mcp_access(dir: str, server: McpServer, deadline: u64, refresh: Option<McpPin> = .None,
-    review: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> (mcp_client.Config, str)
+priv fn mcp_access(dir: str, server: McpServer, deadline: u64, refresh: Option<McpPin> = .None) -> (mcp_client.Config, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    mcp_access_checked(dir, server, deadline, refresh) { true }?
+}
+
+priv fn mcp_access_checked(dir: str, server: McpServer, deadline: u64, refresh: Option<McpPin>,
+    allowed: () -> bool) -> (mcp_client.Config, str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     mcp_auth_check(deadline)?
     if !server.enabled || !server.problem.is_empty() { fail .InvalidConfig }
@@ -135,7 +140,7 @@ priv fn mcp_access(dir: str, server: McpServer, deadline: u64, refresh: Option<M
     let .Some(token) = saved else { return (move config, "") }
     if !token.client.matches(server.name, config.url, server.client_id) || !token.valid() { fail .Unauthorized }
     if refresh is .Some(pin) && token.expired() {
-        token = mcp_refresh(dir, pin, server, token, std.num.min(deadline, mcp_auth_deadline(server)), review)?
+        token = mcp_refresh(dir, pin, server, token, std.num.min(deadline, mcp_auth_deadline(server)), allowed)?
     }
     mcp_auth_check(deadline)?
     if token.expired() { fail .Unauthorized }

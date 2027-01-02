@@ -200,9 +200,19 @@ priv fn link_login(dir: str, server: McpServer) needs { std.sys.Fs } fails { Sto
     mcp_auth_replace(dir, server, .None, .Some(move token))?
 }
 
+priv fn mcp_perform(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, writer: bool, guest: bool,
+    dir: str, path: str, deadline: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+    provide { CheckScriptAccess } { mcp_perform_checked(snapshot, links, call, writer, guest, dir, path, deadline)? }
+}
+
+priv fn mcp_dispatch(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, writer: bool, guest: bool,
+    dir: str, path: str, deadline: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    provide { CheckScriptAccess } { mcp_dispatch_checked(snapshot, links, call, writer, guest, dir, path, deadline) }
+}
+
 priv fn link_refresh(link: McpLink, dir: str, path: str, deadline: u64)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
-    let result = link.live.with { mut live => try mcp_refresh_tools(link, mut live, dir, path, deadline) }
+    let result = link.live.with { mut live => try mcp_refresh_tools(link, mut live, dir, path, deadline) { true } }
     result?
 }
 
@@ -255,7 +265,7 @@ while (my $line = <STDIN>) {
 
 test "MCP stdio rechecks project settings and trust after a split notification before a call or another page" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        for phase in ["call", "guest", "page", "unchanged", "session", "replacement"] {
+        for phase in ["call", "guest", "page", "unchanged", "session", "replacement", "review"] {
             let home = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close_quiet(move home)
             let log = home.join("requests")?
@@ -268,14 +278,28 @@ test "MCP stdio rechecks project settings and trust after a split notification b
             let deadline = std.sys.Clock.now() + 10_000_000_000
             let offered = link_declarations(mut app, links, deadline)?
             offered.guest = phase == "guest"
+            let review = std.sync.Atomic.new(false)
             scope {
-                let worker = fork { try mcp_perform(offered, links, link_call("docs"), true, offered.guest, app.dir, app.config_path, deadline) }
+                let worker = fork {
+                    let call = link_call("docs")
+                    let action: Result<ToolResult, mcp_client.Error> = if phase == "review" {
+                        let response = try mcp_perform_known(links, offered.catalog.tools[0], call.arguments, app.dir, app.config_path, deadline) {
+                            !review.load(.Acquire)
+                        }
+                        match move response {
+                            .Ok(reply) => .Ok(mcp_output(reply, false))
+                            .Err(error) => .Err(error)
+                        }
+                    } else { try mcp_perform(offered, links, call, true, offered.guest, app.dir, app.config_path, deadline) }
+                    move action
+                }
                 errdefer worker.cancel()
                 let stop = std.tasks.scope_token()
                 while !std.sys.Fs.exists("$log.ready")? {
                     assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
                 }
-                if phase == "replacement" {
+                if phase == "review" { review.store(true, .Release) }
+                else if phase == "replacement" {
                     std.sys.write_text("${app.cwd}/.bd/mcp.json", r#"{"mcpServers":{"docs":{"command":"replacement"}}}"#)?
                 } else if phase != "unchanged" { save_project_decision(app.dir, app.cwd, false)? }
                 std.sys.write_text("$log.resume", "")?
@@ -287,7 +311,8 @@ test "MCP stdio rechecks project settings and trust after a split notification b
                     assert result is .Ok(output) && output.status == .Ok
                 } else {
                     assert requests == listed
-                    assert result is .Err(.InvalidConfig)
+                    if phase == "review" { assert result is .Err(.Cancelled) }
+                    else { assert result is .Err(.InvalidConfig) }
                 }
             }
         }

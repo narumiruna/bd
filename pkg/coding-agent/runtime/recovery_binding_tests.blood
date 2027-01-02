@@ -1,0 +1,44 @@
+namespace coding_agent
+
+test "same-agent journal swaps cannot be read, resumed, copied or confirmed during recovery" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let first = root.owners[0].runtime.key.clone()
+            attach_owner(mut root, first, 10)?
+            assert claim_controller(mut root, 10)
+            let _ = model_action(mut root, 0, ctx, "openai", "gpt-5.4-mini", .None)?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+            let _ = model_action(mut root, 0, ctx, "openai", "gpt-5.4", .Some(.High))?
+            let frames: Vec<DeliveryFrame> = []
+            let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .Fork(1), mut frames)?
+            let second = root.owners[0].runtime.key.clone()
+            assert second.agent_id == first.agent_id && second.session_id != first.session_id
+            let _ = model_action(mut root, 0, ctx, "openai", "gpt-5.4", .Some(.High))?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "second")?
+            let dir = ctx.config_path.clone()
+            let a = "$dir/sessions/${first.session_id}.jsonl"
+            let b = "$dir/sessions/${second.session_id}.jsonl"
+            let guard = tree_guard(root.store, root.tree)
+            let original = inspect_recovery(dir, dir, guard)?
+            assert !original.review_id.is_empty()
+            let registry = AgentRegistry {}
+            let copy = RootIntent.Copy(first.session_id.clone())
+            let plan = plan_root(mut registry, root.store.clone(), copy, ctx.cwd, true, true)?
+            assert plan.history is .Some(j) && j.choice == root.tree.sessions[1].selected_choice
+            assert catalog_page(dir, first.session_id)?.rows[0].data == "user: first"
+            std.sys.Fs.rename(a, "$dir/tmp")?
+            std.sys.Fs.rename(b, a)?
+            std.sys.Fs.rename("$dir/tmp", b)?
+            let review = inspect_recovery(dir, dir, guard)?
+            assert review.review_id.is_empty()
+            assert (try resolve_recovery(dir, dir, guard, confirm_review(original))).is_err()
+            for id in [first.session_id, second.session_id] {
+                assert (try catalog_page(dir, id)) is .Err(.StorageError)
+                for intent in [RootIntent.Copy(id.clone()), .Open(id.clone())] {
+                    assert (try plan_root(mut registry, root.store.clone(), intent, ctx.cwd, true, true)) is .Err(.StorageUnavailable)
+                }
+            }
+            assert scan_guards(dir, dir)? == [guard] && list_agent_trees(dir, dir)? == [root.tree.clone()]
+        }?
+    }
+}

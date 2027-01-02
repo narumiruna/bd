@@ -21,7 +21,7 @@ test "compiled guest Bash receives each managed context's explicit environment" 
             defer std.sync.Channel.release(move events)
             let run = GuestRun { approval: ctx.settings.approval, dialect: ctx.options.dialect, deadline: 0 }
             let deadline = std.sys.Clock.now() + codemode.host.TIMEOUT_NS
-            let result = provide { CheckScriptAccess, ContextAccess(ctx) } {
+            let result = provide { CheckScriptAccess, ContextAccess(ctx, std.sync.Atomic.new(false)) } {
                 dispatch_compiled(mut run, request, deadline, ctx.project, ctx.dir, events, ctx.config_path, McpSnapshot {}, ctx.links.view_linear())
             }
             assert result is .Ok(reply) && reply.status == .Ok && reply.output == "Exit status: 0\n$label:$label"
@@ -48,9 +48,15 @@ test "compiled guest rechecks trust, approval and project identity between callb
         let deadline = std.sys.Clock.now() + codemode.host.TIMEOUT_NS
         let read = codemode.host.Call { id: 1, name: "read", args_json: r#"{"path":"marker","offset":null,"limit":null}"# }
         let write = codemode.host.Call { id: 2, name: "write", args_json: r#"{"path":"marker","content":"unexpected"}"# }
-        provide { CheckScriptAccess, ContextAccess(ctx) } {
+        provide { CheckScriptAccess, ContextAccess(ctx, std.sync.Atomic.new(false)) } {
             let first = dispatch_compiled(mut run, read, deadline, ctx.project, ctx.dir, events, ctx.config_path, McpSnapshot {}, links)
             assert first is .Ok(reply) && reply.status == .Ok
+        }
+        provide { CheckScriptAccess, ContextAccess(ctx, std.sync.Atomic.new(true)) } {
+            assert dispatch_compiled(mut run, write, deadline, ctx.project, ctx.dir, events, ctx.config_path, McpSnapshot {}, links) is .Err("interrupted")
+        }
+        provide { CheckScriptAccess, ContextAccess(ctx, std.sync.Atomic.new(false)) } {
+            assert dispatch_compiled(mut run, read, deadline, ctx.project, ctx.dir, events, ctx.config_path, McpSnapshot {}, links) is .Ok(reply) && reply.status == .Ok
             save_project_decision(dir, path, false)?
             assert dispatch_compiled(mut run, write, deadline, ctx.project, ctx.dir, events, ctx.config_path, McpSnapshot {}, links) is .Err("interrupted")
             save_project_decision(dir, path, true)?

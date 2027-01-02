@@ -146,13 +146,14 @@ priv fn watch_context_mcp(ctx: ExecutionContext, review: std.sync.Atomic<bool> =
     }
 }
 
-priv layer ContextAccess(ctx: ExecutionContext): ScriptAccess needs { ScriptAccess, std.sys.Fs } {
+priv layer ContextAccess(ctx: ExecutionContext, review: std.sync.Atomic<bool>): ScriptAccess needs { ScriptAccess, std.sys.Fs } {
+    fn paused() -> bool { review.load(.Acquire) }
     fn bash_env() -> Option<Vec<str>> { .Some(ctx.env.expose().to_owned()) }
 
     fn check(run: GuestRun, gate: std.sync.Mutex<ScriptGate>, call: ai.Call, now: u64) -> ToolStatus {
         let status = ScriptAccess.check(run, gate, call, now)
         if status != .Ok { return status }
-        if (try validate_context(ctx)).is_err() { return .Interrupted }
+        if (try validate_context(ctx)).is_err() || review.load(.Acquire) { return .Interrupted }
         .Ok
     }
 }
@@ -172,12 +173,12 @@ priv fn prepare_context_batch(ctx: ExecutionContext, mut batch: Batch) needs { s
 
 priv fn run_context_lane(ctx: ExecutionContext, lane: Lane, gate: std.sync.Channel<bool>)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine } {
-    provide { ProviderWork } { run_managed_lane(ctx, lane, gate) }
+    provide { ProviderWork } { run_managed_lane(ctx, lane, gate, std.sync.Atomic.new(false)) }
 }
 
-priv fn run_managed_lane(ctx: ExecutionContext, lane: Lane, gate: std.sync.Channel<bool>)
+priv fn run_managed_lane(ctx: ExecutionContext, lane: Lane, gate: std.sync.Channel<bool>, review: std.sync.Atomic<bool>)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine, ModelWork } {
-    provide { CheckScriptAccess, ContextAccess(ctx) } {
+    provide { CheckScriptAccess, ContextAccess(ctx, review) } {
         run_scoped_lane(lane, ctx.project, ctx.dir, ctx.config_path, gate, ctx.links.view_linear(), .Some(ctx))
     }
 }

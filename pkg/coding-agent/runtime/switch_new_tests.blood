@@ -1,0 +1,78 @@
+namespace coding_agent
+
+test "a child replacement keeps its own model across cold loads and resuming an older blank session" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-new-child") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(19))?
+            defer close_agent_host(move host)
+            save_login(host.dir, key_settings(), fake_key())?
+            save_login(host.dir, account_settings(), fake_account(), .None, false)?
+            let parent = open_root(mut host, project, .Start, true)?
+            let ctx = host.contexts.view_linear()[0]
+            let root = host.registry.roots.pop()?
+            let child = child_session(mut root, mut host.registry.ids, parent, false, "child")?
+            let original = load_current(mut root, mut host.registry.ids, ctx, child.current_session_id, true)?
+            attach_owner(mut root, original, 10)?
+            assert claim_controller(mut root, 10)
+            let frames: Vec<DeliveryFrame> = []
+            let _ = execute_switch(mut root, mut host.registry.ids, ctx, 10, 1, .New, mut frames)?
+            let _ = model_action(mut root, 1, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
+            let expected = runtime_choice(root.owners[1].runtime)
+            let _ = execute_switch(mut root, mut host.registry.ids, ctx, 10, 1, .New, mut frames)?
+            let current = root.owners[1].runtime.key.clone()
+            let binding = tree_binding(root.tree, current.session_id)?
+            assert binding.forked_from_session_id.is_none() && binding.selected_choice.is_none()
+            assert binding.inherited_choice == .Some(expected.clone()) && !binding.has_history
+            let _ = execute_switch(mut root, mut host.registry.ids, ctx, 10, 1, .Resume(original.session_id), mut frames)?
+            assert runtime_choice(root.owners[1].runtime) == saved_model_choice(ctx.settings)
+            host.registry.roots.push(move root)
+            drain_host(mut host)?
+            project.confirmed = true
+            let restored = open_root(mut host, project, .Open(current.session_id.clone()), true)?
+            let r = host.registry.roots[0].owners[0].runtime
+            assert restored.agent_id == child.agent_id && restored.runtime_id != current.runtime_id
+            assert runtime_choice(r) == expected && r.binding == .Some(identity(fake_account()))
+            assert !std.sys.Fs.exists("${host.dir}/sessions/${current.session_id}.jsonl")?
+            drain_host(mut host)?
+        }?
+    }
+}
+
+test "a child new session uses the same selected provider for warm and evicted peer wakeups" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        for unload in [false, true] {
+            communication_fixture { mut root, mut ids, ctx =>
+                save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+                let parent = root.owners[0].runtime.key.clone()
+                let child = child_session(mut root, mut ids, parent, true, "peer")?
+                let original = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+                attach_owner(mut root, parent, 10)?
+                attach_owner(mut root, original, 10)?
+                assert claim_controller(mut root, 10)
+                let _ = model_action(mut root, 1, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
+                let choice = runtime_choice(root.owners[1].runtime)
+                let frames: Vec<DeliveryFrame> = []
+                assert execute_switch(mut root, mut ids, ctx, 10, 1, .New, mut frames)? is .Switched { .. }
+                let current = root.owners[1].runtime.key.clone()
+                let displayed = published_model(root.owners[1].runtime)
+                assert current.agent_id == original.agent_id && current.session_id != original.session_id
+                assert !root.owners[1].runtime.paused && !root.owners[1].runtime.writer
+                let file = "${ctx.dir}/sessions/${current.session_id}.jsonl"
+                assert !std.sys.Fs.exists(file)? && detach_owner(mut root, current, 10)
+                if unload { evict_idle(mut root, 1)? }
+                let sent = peer_tool(mut root, mut ids, ctx, 0, direct(child.handle, "wake"))?
+                assert sent.status == .Ok && peer_letter(ctx, root.owners[1])?.message == "wake"
+                let r = root.owners[1].runtime
+                assert r.key.session_id == current.session_id && (r.key.runtime_id != current.runtime_id) == unload
+                assert published_model(r) == displayed && runtime_choice(r) == choice
+                let entries = decode_journal(std.sys.Fs.read_text(file)?)?
+                assert entries.len() == 2 && entries[0] is .Message { choice: .Some(initial), .. } && initial == choice
+                let batch = peer_dispatch(mut root, ctx, 1)?
+                assert batch.read_only && batch.jobs[0] is .Model { model, effort, binding, .. } &&
+                    model.provider == .OpenAICodex && model.id == choice.model && effort == choice.thinking &&
+                    binding == .Some(identity(fake_account()))
+            }?
+        }
+    }
+}

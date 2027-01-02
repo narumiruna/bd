@@ -78,6 +78,7 @@ priv fn tree_validate(tree: AgentTree) fails { StorageError } {
         agents.insert(record.agent_id.clone(), i)
     }
     let owners = Map.new<str, str>()
+    let bound = Set.new<str>()
     let origin = tree.sessions[0].forked_from_session_id
     for i in 0..tree.sessions.len() {
         let binding = tree.sessions[i]
@@ -90,8 +91,9 @@ priv fn tree_validate(tree: AgentTree) fails { StorageError } {
             }
         } else if !valid_lineage_id(binding.session_id) { fail .StorageUnavailable }
         if binding.inherited_choice is .Some(choice) {
-            if i == 0 || binding.forked_from_session_id.is_none() || !safe_choice_id(choice.provider) ||
-                !safe_choice_id(choice.model) { fail .StorageUnavailable }
+            if !bound.contains(binding.agent_id) || !safe_choice_id(choice.provider) || !safe_choice_id(choice.model) {
+                fail .StorageUnavailable
+            }
         }
         if binding.selected_choice is .Some(choice) {
             if binding.legacy || choice.provider.is_empty() || choice.model.is_empty() || choice.provider.trim() != choice.provider ||
@@ -104,6 +106,7 @@ priv fn tree_validate(tree: AgentTree) fails { StorageError } {
                 if !valid_session_id(source) || agents.contains(source) { fail .StorageUnavailable }
             } else if owners.get_view(source) != .Some(binding.agent_id) { fail .StorageUnavailable }
         } else if i != 0 && binding.agent_id == tree.root_agent_id { fail .StorageUnavailable }
+        let _ = bound.insert(binding.agent_id.clone())
         owners.insert(binding.session_id.clone(), binding.agent_id.clone())
     }
     for record in tree.agents {
@@ -168,6 +171,18 @@ priv fn tree_check_owner(tree: AgentTree, session_id: str, root_agent_id: Option
     } else if root_agent_id != .Some(tree.root_agent_id.clone()) || agent_id != .Some(binding.agent_id.clone()) {
         fail .StorageUnavailable
     }
+}
+
+priv fn check_history_header(tree: Option<view AgentTree>, id: str, header: SessionEntry) fails { StorageError } {
+    let .Message { root_agent_id, agent_id, choice, .. } = header else { fail .StorageUnavailable }
+    let .Some(owner) = tree else {
+        if root_agent_id.is_some() || agent_id.is_some() { fail .StorageUnavailable }
+        return
+    }
+    tree_check_owner(owner, id, root_agent_id, agent_id)?
+    let binding = tree_binding(owner, id)?
+    if !binding.has_history || (binding.inherited_choice.is_some() && choice.is_none()) ||
+        (binding.selected_choice.is_some() && binding.selected_choice != choice) { fail .StorageUnavailable }
 }
 
 priv fn record_can_write(record: AgentRecord, allow_write: bool) -> bool {
