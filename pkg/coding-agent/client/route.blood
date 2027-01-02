@@ -1,5 +1,10 @@
 namespace coding_agent
 
+priv fn route_matches(agent: protocol.Agent, root: str, name: str) -> bool {
+    agent.root_agent_id == root && !agent.closed && (if name == "/root" { agent.agent_id == root }
+        else { std.text.lower(agent.name) == std.text.lower(name) })
+}
+
 priv fn terminal_route(mut client: DaemonClient, mut state: ConversationView, project: protocol.Project,
     selected: protocol.Subscription, text: str) -> protocol.Subscription
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
@@ -10,14 +15,24 @@ priv fn terminal_route(mut client: DaemonClient, mut state: ConversationView, pr
     let body = text[end..].trim()
     if !use_tab && !stop && (body.is_empty() || skill_credentials(body)) { fail .InvalidParams }
     let source = view_target(state, selected.session_id)?
+    if source.runtime_id != selected.runtime_id { fail .RuntimeGone }
     let root = source.agent.root_agent_id.clone()
     let control = source.control.clone()
     if !use_tab && control.controller != .Some(state.client_id) { fail .NotController }
+    if use_tab {
+        if state.uncertain.is_some() { fail .OutcomeUnknown }
+        let live = state.sessions.find_index { s =>
+            s.status == .Live && s.snapshot.control == control && s.snapshot.agent.current_session_id == s.snapshot.session_id &&
+                route_matches(s.snapshot.agent, root, name)
+        }
+        if live is .Some(i) {
+            let target = view_reconnect(state, state.sessions[i].snapshot.session_id)?
+            view_select(mut state, target.session_id)?
+            return move target
+        }
+    }
     let .Agents(list) = conversation_rpc(mut client, mut state, .AgentList)? else { fail .InvalidResponse }
-    let index = list.agents.find_index { a =>
-        a.root_agent_id == root && !a.closed && (if name == "/root" { a.agent_id == root }
-            else { std.text.lower(a.name) == std.text.lower(name) })
-    } ?? fail .NotFound
+    let index = list.agents.find_index { a => route_matches(a, root, name) } ?? fail .NotFound
     let agent = list.agents[index]
     let id = agent.current_session_id.clone()
     let previous = state.selected.clone()

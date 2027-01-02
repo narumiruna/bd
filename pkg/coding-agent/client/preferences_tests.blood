@@ -1,0 +1,109 @@
+namespace coding_agent
+
+test "shared model menu uses saved providers, scoped navigation and filtered commands without saving defaults" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        app.shared = true
+        app.settings.thinking = .Some(.High)
+        app.chat.scope = ["openai/gpt-5.4-mini", "openai/gpt-5.4", "openai/gpt-5.4-nano"]
+        app.chat.editor.apply(.Text("draft"))
+        let before = app.settings.clone()
+        assert client_preferences(mut app, "/model")
+        assert app.chat.screen is .Models && app.picker.visible == app.chat.scope
+        assert !plain_screen(frame(mut app, 100, 24)).contains("Ctrl+S")
+        assert !client_preference_key(mut app, .Text("nano"))
+        on_key(mut app, .Text("nano"))
+        assert app.picker.visible == ["openai/gpt-5.4-nano"]
+        assert client_preference_key(mut app, .Shortcut("Ctrl+S")) && app.remote_command.is_empty()
+        assert client_preference_key(mut app, .Enter) && app.chat.screen is .Chat
+        assert terminal_action(std.mem.take(mut app.remote_command))? == .Model { provider: "openai", model: "gpt-5.4-nano", effort: .Some(.High) }
+        let select_key = bound_key(app, .Shortcut("Ctrl+L"))
+        assert client_preference_key(mut app, select_key) && app.chat.screen is .Models
+        assert !client_preference_key(mut app, .Escape)
+        on_key(mut app, .Escape)
+        let next = bound_key(app, .Shortcut("Ctrl+P"))
+        let previous = bound_key(app, .Shortcut("Alt+P"))
+        assert client_preference_key(mut app, next) && std.mem.take(mut app.remote_command) == "/model openai gpt-5.4 high"
+        assert client_preference_key(mut app, previous) && std.mem.take(mut app.remote_command) == "/model openai gpt-5.4-nano high"
+        assert client_preferences(mut app, "/model openai/gpt-5.4") && app.remote_command == "/model openai gpt-5.4 high"
+        assert app.settings == before && load_settings(app.dir)? == key_settings() && app.chat.editor.text == "draft"
+    }
+}
+
+test "shared thinking filters map to the right level and keep the remote choice until confirmation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        app.shared = true
+        app.settings.thinking = .Some(.Medium)
+        assert client_preferences(mut app, "/thinking") && app.chat.screen is .Thinking
+        assert app.menu.labels[app.menu.index].contains("medium · current")
+        on_key(mut app, .Text("xhigh"))
+        assert client_preference_key(mut app, .Shortcut("Ctrl+S")) && app.remote_command.is_empty()
+        assert client_preference_key(mut app, .Enter) && app.chat.screen is .Chat
+        assert terminal_action(std.mem.take(mut app.remote_command))? is .Model { model: "gpt-5.4-mini", effort: .Some(.Xhigh), .. }
+        let cycle = bound_key(app, .Shortcut("Shift+Tab"))
+        assert client_preference_key(mut app, cycle) && std.mem.take(mut app.remote_command) == "/model openai gpt-5.4-mini high"
+        assert client_preferences(mut app, "/thinking off") && std.mem.take(mut app.remote_command) == "/model openai gpt-5.4-mini off"
+        assert client_preferences(mut app, "/thinking max") && app.remote_command.is_empty()
+        assert app.chat.notice.contains("Unsupported")
+        assert app.settings.thinking == .Some(.Medium) && load_settings(app.dir)? == key_settings()
+    }
+}
+
+test "shared settings filter selects the right daemon-backed submenu and never writes local settings" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        app.shared = true
+        app.settings.compaction_threshold = 1
+        app.settings.approval = .Auto
+        let before = app.settings.clone()
+        assert client_preferences(mut app, "/settings") && app.chat.screen is .Settings
+        assert client_preference_key(mut app, .Enter) && app.chat.screen is .Models
+        on_key(mut app, .Escape)
+        assert client_preferences(mut app, "/settings")
+        on_key(mut app, .Text("thinking"))
+        assert client_preference_key(mut app, .Enter) && app.chat.screen is .Thinking
+        on_key(mut app, .Escape)
+        assert client_preferences(mut app, "/settings")
+        on_key(mut app, .Text("approval"))
+        assert client_preference_key(mut app, .Enter) && app.chat.screen is .Approval && app.menu.index == 1
+        assert !client_preference_key(mut app, .Up)
+        on_key(mut app, .Up)
+        assert client_preference_key(mut app, .Enter) && app.chat.screen is .Chat
+        assert terminal_action(std.mem.take(mut app.remote_command))? == .Settings { approval: .Some(.Yolo), compaction_threshold: .None }
+        assert client_preferences(mut app, "/settings")
+        on_key(mut app, .Text("compact"))
+        assert client_preference_key(mut app, .Enter) && app.chat.screen is .Threshold && app.menu.index == 1
+        on_key(mut app, .Up)
+        assert client_preference_key(mut app, .Enter) && app.chat.screen is .Chat
+        assert terminal_action(app.remote_command)? == .Settings { approval: .None, compaction_threshold: .Some(0) }
+        assert app.settings == before && load_settings(app.dir)? == key_settings()
+    }
+}
+
+test "shared preferences leave explicit CLI actions, unrelated keys and empty filters alone" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        app.shared = true
+        for text in ["/model openai gpt-5.4", "/model openai gpt-5.4 high", "/settings approval auto", "/settings threshold 12", "/login", "Hello"] {
+            assert !client_preferences(mut app, text)
+        }
+        assert !client_preference_key(mut app, .Enter)
+        assert client_preferences(mut app, "/model sk-FAKE") && app.chat.notice == CREDENTIAL_WARNING
+        app.chat.working = "Streaming"
+        assert client_preference_key(mut app, .Shortcut("cycle_thinking")) && app.chat.notice == BUSY_COMMAND
+        app.chat.working = ""
+        app.binding = .None
+        assert client_preferences(mut app, "/thinking") && app.chat.notice.contains("/login")
+        assert client_preferences(mut app, "/settings")
+        on_key(mut app, .Text("missing"))
+        assert client_preference_key(mut app, .Enter) && app.chat.screen is .Settings
+        assert app.remote_command.is_empty() && app.menu.labels.is_empty()
+    }
+}

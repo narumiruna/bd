@@ -120,12 +120,22 @@ priv fn saved_chats(app: App, first_only: bool = false) -> Vec<SavedChat> needs 
 }
 
 priv struct ResumePicker {
-    chats: Vec<SavedChat>
+    chats: Vec<SavedChat> = []
+    sessions: Vec<protocol.Session> = []
+    target: Option<PickerTarget> = .None
     query: tui.Editor = tui.Editor.new()
     rows: Vec<u64> = []
     projects: Map<str, str> = Map.new()
     project_cells: u64 = 0
     all: bool = false
+}
+
+priv fn resume_count(picker: ResumePicker) -> u64 {
+    if picker.target.is_some() { picker.sessions.len() } else { picker.chats.len() }
+}
+
+priv fn resume_cwd(chats: [SavedChat], sessions: [protocol.Session], i: u64) -> view str from { chats, sessions } {
+    if sessions.is_empty() { chats[i].cwd } else { sessions[i].cwd }
 }
 
 priv fn fit_project_label(move label: str, cells: u64) -> str {
@@ -149,11 +159,12 @@ priv fn project_label(path: str, shared_suffix: u64, cells: u64) -> str {
     fit_project_label(move name, cells)
 }
 
-priv fn project_labels(chats: [SavedChat], cells: u64) -> Map<str, str> {
+priv fn project_labels(chats: [SavedChat], cells: u64, sessions: [protocol.Session] = []) -> Map<str, str> {
     let labels = Map.new<str, str>()
     let paths: Vec<(Vec<u8>, u64)> = []
-    for i in 0..chats.len() {
-        let cwd: view str = chats[i].cwd
+    let count = if sessions.is_empty() { chats.len() } else { sessions.len() }
+    for i in 0..count {
+        let cwd = resume_cwd(chats, sessions, i)
         if cwd.is_empty() || labels.contains(cwd) { continue }
         labels.insert(cwd.to_owned(), "")
         let suffix = std.bytes.of_str(cwd)
@@ -166,7 +177,7 @@ priv fn project_labels(chats: [SavedChat], cells: u64) -> Map<str, str> {
     let _ = used.insert(unknown.clone())
     labels.insert("", move unknown)
     for i in 0..paths.len() {
-        let path: view str = chats[paths[i].1].cwd
+        let path = resume_cwd(chats, sessions, paths[i].1)
         let shared: u64 = 0
         if i > 0 { shared = std.bytes.common_prefix_len(paths[i].0, paths[i - 1].0) }
         if i + 1 < paths.len() {
@@ -192,13 +203,16 @@ priv fn show_resumes(mut app: App, move picker: ResumePicker) {
     picker.rows.clear()
     let labels: Vec<str> = []
     let selected: u64 = 0
-    for i in 0..picker.chats.len() {
-        let chat: view SavedChat = picker.chats[i]
-        if !picker.all && (chat.cwd.is_empty() || chat.cwd != app.cwd) { continue }
-        if !query.is_empty() && !std.text.lower(chat.title).contains(query) { continue }
+    let remote = picker.target.is_some()
+    for i in 0..resume_count(picker) {
+        let cwd = resume_cwd(picker.chats, picker.sessions, i)
+        if !picker.all && (cwd.is_empty() || cwd != app.cwd) { continue }
+        let title = if remote { client_resume_label(picker.sessions[i]) } else { picker.chats[i].title.clone() }
+        if !query.is_empty() && !std.text.lower(title).contains(query) &&
+            !(remote && (std.text.lower(cwd).contains(query) || activity_name(picker.sessions[i].activity).contains(query))) { continue }
         if preferred == .Some(i) { selected = labels.len() }
         picker.rows.push(i)
-        labels.push(chat.title.clone())
+        labels.push(move title)
     }
     app.resumes = .Some(move picker)
     choose(mut app, .Resumes, "Resume", move labels, selected)
@@ -209,7 +223,7 @@ priv fn resume_key(mut app: App, key: tui.Key) -> bool needs { std.sys.Fs } {
     let .Some(picker) = app.resumes.take() else { return false }
     match key {
         .Tab => {
-            refresh_project_location(mut app)
+            if !app.shared { refresh_project_location(mut app) }
             picker.all = !picker.all
         }
         .Text(text) | .Paste(text) => {
@@ -262,6 +276,7 @@ priv fn resume_by_id(mut app: App, id: str) needs { std.sys.Fs } fails { Storage
 
 priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
     let .Some(picker) = app.resumes.take() else { return }
+    if app.shared || picker.target.is_some() { return }
     if chat_busy(app.chat) {
         return line(mut app, "  ! ", "Message received. Finish this turn before resuming another conversation.")
     }

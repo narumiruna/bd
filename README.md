@@ -50,11 +50,13 @@ By default, `bd` starts one [local daemon](docs/bd.md#manage-the-local-daemon) p
 
 ## Working with bd
 
-Enter `/help` for shared chat commands. Use `/detach` to leave a task running. It can still change files and incur charges. Use **Esc** to interrupt it instead. Check `bd ls` for Session IDs, `bd watch ID` for read-only output and `bd daemon status` for the service status.
+Type `/` to browse commands or enter `/help` for shortcuts. In a shared chat, use `/model` (**Ctrl+L**), `/thinking` and `/settings` to open the pickers. Use `/resume` to find conversations, `/tree` to revisit a message or `/fork` to edit a previous prompt in a new session. Add an agent with `/agent new Bob`. Click a tab or press **Alt+1–9** to switch without losing your draft.
+
+Enter `/session` to see the Session ID and who has control. Use `/detach` to leave a task running. It can still change files and incur charges. Use **Esc** to close a menu or interrupt the selected task. Check `bd ls` for Session IDs, `bd watch ID` for read-only output and `bd daemon status` for the service status.
 
 ### Standalone terminal
 
-Use `bd --no-daemon` for the pickers, tabs and shortcuts below. It neither starts nor connects to the daemon. [Standalone sessions](docs/bd.md#standalone-mode) can have a separate history.
+Use `bd --no-daemon` to run tasks in the terminal process. It neither starts nor connects to the daemon. [Standalone sessions](docs/bd.md#standalone-mode) can have a separate history. The table below describes this mode, including standalone-only actions such as retrieving queued messages.
 
 | Task | Action |
 | --- | --- |

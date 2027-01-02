@@ -1,0 +1,115 @@
+namespace coding_agent
+
+priv fn client_agent_command(app: App, text: str) -> str needs { std.sys.Random } {
+    if text.starts_with("/agent new") && text.trim() == "/agent new" {
+        if random_agent_name(app) is .Some(name) { return "/agent new $name" }
+        let n = 1u64
+        while named_agent(app, "agent-$n").is_some() { n += 1 }
+        return "/agent new agent-$n"
+    }
+    if text.starts_with("/agent switch ") {
+        let name = text[14..].trim()
+        if !name.is_empty() { return "/agent use $name" }
+    }
+    text.clone()
+}
+
+priv fn client_tab(app: App, mut state: ConversationView, id: str) -> Chat {
+    let chat = Chat {
+        remote_id: id.clone(), id: app.next_id, scope: app.chat.scope.clone()
+        parked_model: current_choice(app), parked_binding: app.binding
+    }
+    if app.detailed_ui { chat.transcript.toggle_tools() }
+    if (try view_slot(state, id)) is .Ok(i) { chat.editor = terminal_draft(mut state.sessions[i]) }
+    move chat
+}
+
+priv fn client_focus_tab(mut app: App, mut state: ConversationView, slot: u64) -> bool {
+    let id = state.sessions[slot].snapshot.session_id.clone()
+    if (app.peers.find_index { peer => peer.remote_id == id }) is .Some(i) {
+        let target = app.peers[i].id
+        focus_agent(mut app, target)
+        return false
+    }
+    if app.chat.remote_id.is_empty() {
+        app.chat.remote_id = move id
+        app.chat.editor = terminal_draft(mut state.sessions[slot])
+    } else {
+        let chat = client_tab(app, mut state, id)
+        let target = chat.id
+        app.peers.push(move chat)
+        focus_agent(mut app, target)
+    }
+    true
+}
+
+priv fn client_tab_roster(mut app: App, mut state: ConversationView, slot: u64, agents: [protocol.Agent]) fails { protocol.Error } {
+    let selected = state.sessions[slot].snapshot.agent.clone()
+    let old = std.mem.take(mut app.peers)
+    app.next_id = ROOT_ID + 1
+    app.chat.id = if selected.agent_id == selected.root_agent_id { ROOT_ID } else { 0 }
+    for agent in agents {
+        if agent.root_agent_id != selected.root_agent_id { continue }
+        let id = if agent.agent_id == selected.root_agent_id { ROOT_ID } else { app.next_id }
+        if id != ROOT_ID { app.next_id += 1 }
+        if agent.agent_id == selected.agent_id { app.chat.id = id; continue }
+        if agent.closed { continue }
+        let session = agent.current_session_id
+        let peer = if (old.find_index { p => p.remote_id == session }) is .Some(i) {
+            old.swap_remove(i) ?? fail .InvalidResponse
+        } else { client_tab(app, mut state, session) }
+        peer.id = id
+        peer.name = agent.name.clone()
+        peer.writer = agent.writer
+        peer.paused = agent.paused
+        app.peers.push(move peer)
+    }
+    if app.chat.id == 0 { app.chat.id = app.next_id; app.next_id += 1 }
+    for peer in move old {
+        if !peer.draft.text.is_empty() {
+            view_draft(mut state, peer.remote_id, move peer.draft.text, peer.draft.literal)?
+        } else if !peer.editor.text.is_empty() {
+            let recalled = peer.history_offset > 0 && peer.history_offset <= peer.sent.len() &&
+                peer.literal_sent.contains(peer.sent.len() - peer.history_offset)
+            view_draft(mut state, peer.remote_id, move peer.editor.text, peer.editor.literal || recalled)?
+        }
+    }
+}
+
+priv fn client_tab_status(mut chat: Chat, session: SessionView) {
+    chat.remote_active = session.snapshot.activity != .Idle || session.snapshot.run_id.is_some()
+    chat.tab_turn = TabTurn {}
+    if chat.remote_active { chat.paused = false }
+    else if session.completion is .Some(done) {
+        chat.paused = done.outcome != .Success
+        if done.outcome == .Success { chat.tab_turn.outcome = .Answered }
+        if done.outcome == .Failed { chat.tab_turn.outcome = .Failed }
+    }
+}
+
+priv fn client_tabs(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let slot = view_slot(state, target.session_id)?
+    let attached = app.chat.remote_id != target.session_id && client_focus_tab(mut app, mut state, slot)
+    if attached || state.sessions[slot].tabs_dirty {
+        state.sessions[slot].tabs_dirty = false
+        errdefer { state.sessions[slot].tabs_dirty = true }
+        let .Agents(list) = conversation_rpc(mut client, mut state, .AgentList)? else { fail .InvalidResponse }
+        client_tab_roster(mut app, mut state, slot, list.agents)?
+    }
+    let selected: view SessionView = state.sessions[slot]
+    app.chat.name = selected.snapshot.agent.name.clone()
+    app.chat.writer = selected.snapshot.agent.writer
+    app.chat.paused = selected.snapshot.agent.paused
+    client_tab_status(mut app.chat, selected)
+    for peer in mut app.peers {
+        peer.working = ""
+        peer.remote_active = false
+        let i = view_slot(state, peer.remote_id) ?? continue
+        let session: view SessionView = state.sessions[i]
+        if session.status != .Live { continue }
+        client_tab_status(mut peer, session)
+        if peer.remote_active || session.completion.is_some() { peer.foreground = .Idle }
+        if peer.remote_active { peer.working = activity_name(session.snapshot.activity) }
+    }
+}

@@ -1,0 +1,142 @@
+namespace coding_agent
+
+priv fn client_picker_fixture() -> (App, ConversationView, protocol.Subscription) fails { protocol.Error } {
+    let app = sample_app()
+    let state = ConversationView { client_id: 1 }
+    let snap = view_fixture("11111111-1111-4111-8111-111111111111")
+    app.shared = true
+    app.cwd = snap.cwd.clone()
+    app.chat.remote_id = snap.session_id.clone()
+    app.chat.remote_runtime = snap.runtime_id.clone()
+    app.chat.remote_revision = snap.revision
+    view_snapshot(mut state, move snap)?
+    app.chat.remote_generation = state.sessions[0].generation
+    view_select(mut state, app.chat.remote_id)?
+    let target = view_reconnect(state, app.chat.remote_id)?
+    (move app, move state, move target)
+}
+
+test "daemon resume uses session/list and filters by scope, project, activity and ID without opening a journal" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (app, state, target) = client_picker_fixture()?
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let current = protocol.Session {
+            session_id: target.session_id.clone(), agent_id: "root", revision: 4, forked_from_session_id: .None
+            cwd: app.cwd.clone(), residency: .Loaded, activity: .Idle, subscribers: 1, storage: .Healthy
+        }
+        let other = protocol.Session {
+            session_id: CATALOG_LEGACY, cwd: "/other/Unsafe\x1b[2J\nname", activity: .Running, ..current.clone()
+        }
+        let local = protocol.Session { session_id: WATCH_FIXTURE_ID, agent_id: "agent-local", ..current.clone() }
+        let list = protocol.Sessions { sessions: [current, other, local] }
+        std.sys.Net.send(peer, "${protocol.encode_response(1, .Sessions(move list))?}\n")?
+        assert !client_picker(mut app, mut client, mut state, target, "/resume $WATCH_FIXTURE_ID")?
+        assert client_picker(mut app, mut client, mut state, target, "/resume")?
+        assert expect_daemon_bytes(peer, "${protocol.encode_request(1, .SessionList)?}\n")
+        assert app.chat.screen is .Resumes && app.menu.labels.len() == 1 && app.menu.labels[0].contains(WATCH_FIXTURE_ID)
+        assert !client_picker_key(mut app, .Tab)
+        on_key(mut app, .Tab)
+        assert app.menu.index == 1 && app.menu.labels.len() == 2
+        let narrow = plain_screen(frame(mut app, 42, 14))
+        assert narrow.contains("Unsafe␛[2J↵name") && narrow.contains("running")
+        on_key(mut app, .Text("AgeNT-loc"))
+        assert app.menu.labels.len() == 1 && app.menu.labels[0].contains(WATCH_FIXTURE_ID)
+        on_key(mut app, .KillStart)
+        on_key(mut app, .Paste("uNsAFe"))
+        assert app.menu.labels.len() == 1 && app.menu.labels[0].contains(CATALOG_LEGACY)
+        on_key(mut app, .Tab)
+        assert app.menu.labels.is_empty() && client_picker_key(mut app, .Enter) && app.remote_command.is_empty()
+        on_key(mut app, .Tab)
+        assert app.menu.labels.len() == 1
+        on_key(mut app, .KillStart)
+        on_key(mut app, .Text("RUNNING"))
+        assert app.menu.labels.len() == 1
+        on_key(mut app, .KillStart)
+        on_key(mut app, .Text("q3J9X"))
+        assert client_picker_key(mut app, .Enter) && app.remote_command == "/resume $CATALOG_LEGACY"
+        assert app.chat.screen is .Chat && app.resumes.is_none() && client.next_id == 2
+        app.remote_command = ""
+        let old = protocol.Session {
+            session_id: CATALOG_LEGACY, agent_id: "", revision: 1, forked_from_session_id: .None
+            cwd: "", residency: .Unloaded, activity: .Idle, subscribers: 0, storage: .Healthy
+        }
+        let open = protocol.Session { session_id: WATCH_FIXTURE_ID, cwd: app.cwd.clone(), ..old.clone() }
+        app.peers.push(Chat { remote_id: WATCH_FIXTURE_ID, id: 2 })
+        let saved = protocol.Sessions { sessions: [open, old] }
+        std.sys.Net.send(peer, "${protocol.encode_response(2, .Sessions(move saved))?}\n")?
+        assert client_picker(mut app, mut client, mut state, target, "/resume")?
+        assert app.menu.labels.is_empty() && frame(mut app, 80, 14).contains("Show 1 conversation")
+        on_key(mut app, .Tab)
+        assert app.menu.labels == [CATALOG_LEGACY] && frame(mut app, 80, 14).contains("Unknown project")
+        app.menu.labels[0] = WATCH_FIXTURE_ID
+        assert client_picker_key(mut app, .Enter) && app.remote_command.is_empty() && app.chat.screen is .Chat
+    }
+}
+
+test "daemon tree and fork filter the current history and select sparse item IDs instead of list indexes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (app, state, target) = client_picker_fixture()?
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        state.sessions[0].history = [
+            protocol.SerializedRow { item_id: 3, data: "user: First prompt" }
+            protocol.SerializedRow { item_id: 9, data: "bash: ok" }
+            protocol.SerializedRow { item_id: 18, data: "assistant: first reply" }
+            protocol.SerializedRow { item_id: 33, data: "user: Second prompt" }
+            protocol.SerializedRow { item_id: 51, data: "assistant: user: not a prompt" }
+        ]
+        assert !client_picker(mut app, mut client, mut state, target, "/tree 33")?
+        assert !client_picker(mut app, mut client, mut state, target, "/settings")?
+        assert client_picker(mut app, mut client, mut state, target, "/tree")?
+        assert app.chat.screen is .Tree && app.menu.index == 4 && app.menu.labels[4].starts_with("● #51")
+        on_key(mut app, .Text("REPLY first"))
+        assert app.menu.labels.len() == 1 && app.menu.labels[0].contains("#18")
+        assert !client_picker_key(mut app, .Escape)
+        on_key(mut app, .Escape)
+        assert app.chat.screen is .Tree && app.menu.index == 2 && app.menu.labels.len() == 5
+        assert client_picker_key(mut app, .Enter) && app.remote_command == "/tree 18"
+        app.remote_command = ""
+        assert client_picker(mut app, mut client, mut state, target, "/fork")?
+        assert app.chat.screen is .Fork && app.menu.labels.len() == 2 && app.menu.index == 1
+        on_key(mut app, .Paste("prompt SECOND"))
+        assert app.menu.labels.len() == 1 && app.menu.labels[0].contains("#33")
+        assert client_picker_key(mut app, .Enter) && app.remote_command == "/fork 33"
+        assert app.chat.screen is .Chat && app.branches.is_none() && client.next_id == 1
+    }
+}
+
+test "daemon picker cancels on Escape and refuses stale revisions, incorrect bindings and mismatched rows" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (app, state, target) = client_picker_fixture()?
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        state.sessions[0].history = [protocol.SerializedRow { item_id: 13, data: "user: hello" }]
+        app.chat.editor.text = "unsent"
+        assert client_picker(mut app, mut client, mut state, target, "/tree")?
+        on_key(mut app, .Escape)
+        assert app.chat.screen is .Chat && app.branches.is_none() && app.chat.editor.text == "unsent"
+        for change in ["revision", "generation", "runtime", "binding", "row", "screen"] {
+            assert client_picker(mut app, mut client, mut state, target, "/fork")?
+            if change == "revision" { app.chat.remote_revision += 1 }
+            else if change == "generation" { app.chat.remote_generation += 1 }
+            else if change == "runtime" { app.chat.remote_runtime = "new" }
+            else if change == "binding" { app.chat.remote_id = "other" }
+            else if change == "row" { app.menu.index = 100 }
+            else { app.chat.screen = .Tree }
+            assert client_picker_key(mut app, .Enter) && app.remote_command.is_empty()
+            assert app.chat.screen is .Chat && app.branches.is_none() && app.chat.notice.contains("changed")
+            app.chat.remote_revision = state.sessions[0].snapshot.revision
+            app.chat.remote_generation = state.sessions[0].generation
+            app.chat.remote_runtime = target.runtime_id.clone()
+            app.chat.remote_id = target.session_id.clone()
+        }
+        assert client.next_id == 1
+    }
+}

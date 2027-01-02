@@ -1,0 +1,89 @@
+namespace coding_agent
+
+test "the daemon and standalone welcome use the same framed and compact chat layout" {
+    let local = sample_app()
+    local.binding = .None
+    let shared = sample_app()
+    shared.binding = .None
+    shared.shared = true
+    shared.chat.remote_id = "s"
+    for (cols, rows) in [(91u64, 48u64), (42, 12), (18, 5)] {
+        let expected = terminal_page(mut local, cols, rows).full()
+        let actual = terminal_page(mut shared, cols, rows).full()
+        assert actual == expected
+        assert !actual.contains("Session: ") && !actual.contains("Size: ")
+    }
+}
+
+test "daemon history, queued inputs and streaming use chat widgets without starting a local turn" {
+    provide { std.sys.Host, std.os.Libc } {
+        let state = ConversationView { client_id: 1 }
+        let snapshot = streaming_fixture()
+        snapshot.model = .Some(protocol.ActiveModel {
+            provider: "openai", model: "gpt-5.4-mini", effort: .Some(.High), approval: .Auto, compaction_threshold: 45
+        })
+        snapshot.queue = [protocol.QueueItem { text: "next task", follow_up: true, sender_agent_id: .None }]
+        view_snapshot(mut state, move snapshot)?
+        state.sessions[0].history = [
+            protocol.SerializedRow { item_id: 1, data: "user: question" }
+            protocol.SerializedRow { item_id: 2, data: "assistant: **answer**" }
+            protocol.SerializedRow { item_id: 3, data: "user: /exit" }
+        ]
+        let app = sample_app()
+        app.shared = true
+        app.chat.remote_id = "s"
+        client_present(mut app, state.sessions[0], true)
+        assert app.settings.model == "gpt-5.4-mini" && app.settings.thinking == .Some(.High)
+        assert app.settings.approval == .Auto && app.settings.compaction_threshold == 45
+        assert program_status(app) == .Working && !app.chat.session.busy() && app.chat.job.is_none()
+        let page = plain_screen(frame(mut app, 91, 48))
+        assert page.contains("◆ Agent root") && page.contains("answer") && !page.contains("**answer**")
+        assert page.contains("Steer the current task") && page.contains("next task") && !page.contains("retrieve")
+        assert view_notify(mut state, client_delta(8, "stream")) == .Applied
+        client_present(mut app, state.sessions[0], true)
+        client_key(mut app, .Text("draft"))
+        assert view_notify(mut state, client_delta(9, "ing")) == .Applied
+        client_present(mut app, state.sessions[0], true)
+        assert app.chat.transcript.contains("streaming") && app.chat.sent == ["question", "/exit"]
+        assert app.chat.editor.text == "draft" && app.chat.remote_rows == 3
+        client_key(mut app, .Up)
+        assert app.chat.editor.text == "/exit" && literal_input(app) && !suggesting(app)
+        client_key(mut app, .Down)
+        assert app.chat.editor.text == "draft"
+        client_key(mut app, .AltEnter)
+        assert app.remote_submit.take() == .Some(true) && app.chat.session.queued() == 0
+        let reset = view_fixture()
+        reset.event_seq = 10
+        reset.control.controller = .Some(2)
+        reset.control.control_epoch += 1
+        view_snapshot(mut state, move reset)?
+        client_present(mut app, state.sessions[0], false)
+        assert app.chat.transcript.is_empty() && app.chat.sent.is_empty() && app.chat.remote_queue.is_empty()
+        assert !chat_busy(app.chat) && app.chat.editor.text == "draft" && app.remote_hint.contains("Read only")
+    }
+}
+
+test "daemon command completion sends an intent, not a local operation or a partial detach" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        app.shared = true
+        app.chat.remote_id = "s"
+        let _ = frame(mut app, 91, 48)
+        client_key(mut app, .Text("/"))
+        assert suggesting(app) && app.chat.suggestions.labels.contains("/detach")
+        assert !app.chat.suggestions.labels.contains("/compact")
+        client_key(mut app, .Text("det"))
+        client_key(mut app, .Enter)
+        assert app.chat.editor.text == "/detach" && app.remote_submit.is_none()
+        client_key(mut app, .Enter)
+        assert app.remote_submit.take() == .Some(false) && app.lifecycle is .Running
+        client_clear(mut app)
+        for text in ["!echo local", "/new", "ordinary text"] {
+            client_key(mut app, .Text(text.clone()))
+            client_key(mut app, .Enter)
+            assert app.remote_submit.take() == .Some(false) && app.chat.screen == .Chat
+            assert app.local_shell.is_empty() && !app.chat.session.busy() && app.chat.job.is_none()
+            client_clear(mut app)
+        }
+    }
+}

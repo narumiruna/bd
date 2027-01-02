@@ -10,98 +10,31 @@ priv fn terminal_line(mut page: tui.Frame, row: u64, cols: u64, text: str) {
     page.push(escaped[..n])
 }
 
-priv struct ClientHistory {
-    runtime: str = ""
-    generation: u64 = 0
-    revision: u64 = 0
-    transcript: tui.Transcript = tui.Transcript.new()
-    preview: str = ""
-}
-
-priv fn client_history(mut history: ClientHistory, s: SessionView, cols: u64, height: u64) -> str {
-    if history.runtime != s.snapshot.runtime_id || history.generation != s.generation || history.revision != s.snapshot.revision {
-        history = ClientHistory { runtime: s.snapshot.runtime_id.clone(), generation: s.generation, revision: s.snapshot.revision }
-        for entry in s.history { history.transcript.push("#${entry.item_id} ", entry.data) }
-    }
-    let partial: view str = s.snapshot.partial
-    if !partial.starts_with(history.preview) {
-        history.transcript.dismiss_preview()
-        history.preview.clear()
-    }
-    if partial.len() > history.preview.len() {
-        let delta = partial[history.preview.len()..]
-        history.transcript.append_preview("assistant: ", delta)
-        history.preview.push(delta)
-    }
-    history.transcript.render_scrollable(cols, height)
-}
-
-priv fn client_help(cols: u64, rows: u64) -> tui.Frame {
+priv fn client_review(mut app: App, mut terminal: tui.Terminal, snap: protocol.Snapshot, controller: bool) -> bool
+    needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let (cols, rows) = terminal.size()
+    app.chat.screen = .Chat
+    dismiss_completion(mut app)
+    app.cols = cols
+    app.rows = rows
     let page = tui.Frame.new(cols, rows)
-    let lines = [
-        "Shared daemon  ·  Commands", "/login [PROVIDER]  ·  /logout", "/model PROVIDER MODEL [EFFORT]",
-        "/new  ·  /resume ID  ·  /tree ITEM  ·  /fork ITEM", "/control [claim|release]",
-        "/agent new|use|rename|stop NAME  ·  /agent close", "@NAME MESSAGE",
-        "/trust accept|deny  ·  /reload", "/mcp enable|disable|reconnect NAME",
-        "/settings threshold PERCENT  ·  /settings approval auto|yolo", "/recover  ·  /exit  ·  /detach (work continues)",
-        "Enter send or steer  ·  Alt+Enter queue  ·  Esc interrupt", "Page Up / Page Down scroll",
-        "For the standalone interface, run bd --no-daemon."
-    ]
-    if rows > 0 {
-        for j in 0..std.num.min(rows - 1, lines.len()) { terminal_line(mut page, j + 1, cols, lines[j]) }
-        terminal_line(mut page, rows, cols, "Esc back")
-    }
-    move page
-}
-
-priv fn client_frame(mut history: ClientHistory, s: SessionView, controller: bool, editor: tui.Editor, notice: str, cols: u64, rows: u64) -> tui.Frame {
-    let page = tui.Frame.new(cols, rows)
-    if rows < 5 || cols < 5 { return move page }
-    let role = if controller { "controller" } else { "observer" }
-    let activity = activity_name(s.snapshot.activity)
-    terminal_line(mut page, 1, cols, "Session: ${s.snapshot.session_id}")
-    terminal_line(mut page, 2, cols, "${s.snapshot.agent.name} | $role | $activity")
-    terminal_line(mut page, 3, cols, "Size: ${cols}x${rows}")
-    let request = review_lines(s.snapshot, cols, rows)
-    if s.snapshot.decisions.len() == 1 {
+    let request = review_lines(snap, cols, rows)
+    if rows >= 5 && cols >= 5 {
+        let role = if controller { "controller" } else { "observer" }
+        terminal_line(mut page, 1, cols, "◆ bd · Review request")
+        terminal_line(mut page, 2, cols, "${snap.agent.name} · $role · waiting")
         for j in 0..request.len() { terminal_line(mut page, j + 4, cols, request[j]) }
-        if request.is_empty() { terminal_line(mut page, 4, cols, "Full review unavailable. Enlarge the window or deny.") }
-    } else {
-        if rows > 5 {
-            let source = if s.snapshot.restored { "Restored" } else { "Live" }
-            terminal_line(mut page, 4, cols, "$source: ${s.snapshot.cwd}")
-        }
-        if rows > 6 && s.snapshot.model is .Some(m) {
-            terminal_line(mut page, 5, cols, "${m.provider}/${m.model} | approval ${std.json.encode(m.approval)} | threshold ${m.compaction_threshold}%")
-        } else if rows > 6 {
-            terminal_line(mut page, 5, cols, "Saved model unavailable. Use /model before sending.")
-        }
-        if rows > 7 {
-            if s.history.is_empty() && s.snapshot.partial.is_empty() {
-                terminal_line(mut page, 6, cols, "Bash runs as you, without a sandbox. Use /login to sign in.")
-            } else {
-                page.push("\x1b[6;1H")
-                page.push(client_history(mut history, s, cols - 1, rows - 7))
-            }
-        }
+        if request.is_empty() { terminal_line(mut page, 3, cols, "Full review unavailable. Enlarge the window or deny.") }
+        let id = review_label(snap, snap.decisions[0])
+        let hint = if !app.chat.notice.is_empty() { app.chat.notice.clone() }
+            else if !app.remote_hint.is_empty() { app.remote_hint.clone() }
+            else if request.is_empty() { "/deny $id" } else { "/allow or /deny followed by $id" }
+        terminal_line(mut page, rows - 1, cols, hint)
+        page.push("\x1b[${rows};1H")
+        page.push(app.chat.editor.field(false, cols - 1, "Enter a decision…", ""))
     }
-    let question = if !s.snapshot.decisions.is_empty() && controller {
-        let id = review_label(s.snapshot, s.snapshot.decisions[0])
-        if request.is_empty() { "/deny $id" } else { "/allow or /deny followed by $id" }
-    } else { "" }
-    let hint = if !notice.is_empty() { notice.clone() }
-        else if s.status == .Retired { "Session switched. Use /resume or /detach." }
-        else if s.snapshot.storage != .Healthy { "Storage error. Use /recover." }
-        else if !question.is_empty() { move question }
-        else if controller && !s.tools.is_empty() { "Running ${s.tools[0].name}   Esc stop   /detach leaves work running" }
-        else if controller && s.completion is .Some(c) && c.outcome == .Failed { "Run failed. Check your login and model before retrying." }
-        else if controller { "Enter send   Esc stop   /help   /detach leaves work running" }
-        else if s.snapshot.control.controller.is_none() { "No controller   /control claim   /detach to leave" }
-        else { "Read only   /control for status   /detach to leave" }
-    terminal_line(mut page, rows - 1, cols, hint)
-    page.push("\x1b[${rows};1H")
-    page.push(editor.field(false, cols - 1, "Ask bd to work on this project…", ""))
-    move page
+    terminal.paint(move page)?
+    !request.is_empty()
 }
 
 priv fn terminal_events(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
@@ -228,94 +161,83 @@ priv fn terminal_submit(mut client: DaemonClient, mut state: ConversationView, p
     target.clone()
 }
 
-priv fn run_terminal_client(mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
-    project: protocol.Project, move target: protocol.Subscription, account: |mut tui.Terminal, mut DaemonClient, mut ConversationView, str| -> str fails E)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net } fails { std.sys.IoError, protocol.Error, E } {
-    let editor = tui.Editor.new()
-    let notice = ""
-    let help = false
-    let history = ClientHistory {}
-    loop {
+@derive(Copy)
+priv enum LocalInput { Account, Editor }
+
+priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    project: protocol.Project, move target: protocol.Subscription,
+    local: |mut App, mut tui.Terminal, mut DaemonClient, mut ConversationView, protocol.Subscription, LocalInput| -> () fails E)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { std.sys.IoError, protocol.Error, StorageError, E } {
+    let cwd = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move cwd)
+    let scan = PathScan.new(cwd)
+    defer scan.close()
+    defer client_save_drafts(app, mut state)
+    defer { app.lifecycle = .Quit; report_status(mut app) }
+    while app.lifecycle is .Running {
         conversation_heartbeat(mut client, mut state)?
         terminal_events(mut client, mut state, target)?
+        client_tabs(mut app, mut client, mut state, target)?
         let i = view_slot(state, target.session_id)?
-        let selected: view SessionView = state.sessions[i]
-        let control = selected.snapshot.control.controller == .Some(state.client_id)
-        let (cols, rows) = terminal.size()
-        if !selected.snapshot.decisions.is_empty() { help = false }
-        if help { terminal.paint(client_help(cols, rows))? }
-        else { terminal.paint(client_frame(mut history, selected, control, editor, notice, cols, rows))? }
-        let keys = terminal.read(selected.snapshot.activity != .Idle)?
-        for key in move keys {
-            notice = ""
-            if key is .Eof { view_draft(mut state, target.session_id, move editor.text, editor.literal)?; return }
-            if help {
-                if key is .Escape | .Interrupt | .Enter { help = false; break }
+        let control = state.sessions[i].snapshot.control.controller == .Some(state.client_id)
+        client_present(mut app, state.sessions[i], control)
+        let _ = poll_paths(mut app, mut scan)
+        report_status(mut app)
+        let review = !state.sessions[i].snapshot.decisions.is_empty()
+        let visible = if review { client_review(mut app, mut terminal, state.sessions[i].snapshot, control)? }
+            else { render(mut app, mut terminal)?; false }
+        let keys = terminal.read(app.chat.remote_active || app.paths.pending)?
+        if keys.is_empty() { continue }
+        let resized = terminal.size() != (app.cols, app.rows)
+        if resized {
+            if review && keys.contains(.Enter) { continue }
+            keys = after_resize(app, move keys) ?? continue
+        }
+        check_config(app)?
+        for physical in keys {
+            let key = bound_key(app, physical)
+            if key is .Eof { return }
+            if key is .CtrlD && app.chat.screen == .Chat && app.chat.editor.text.is_empty() {
+                if client_may_exit(app, state) { return }
+                app.chat.notice = "Work or drafts remain. Use /detach to leave work running."
                 continue
             }
-            if key is .PageUp | .PageDown { history.transcript.page(key is .PageUp); continue }
-            if key is .WheelUp | .WheelDown { history.transcript.scroll(key is .WheelUp, 3); continue }
-            let command = terminal_command(editor)
-            if key is .CtrlD || (key is .Enter && command == "/exit") {
-                if (key is .CtrlD && !editor.text.is_empty()) ||
-                    (state.sessions.any { s => s.status == .Live && (s.snapshot.activity != .Idle ||
-                        !s.snapshot.decisions.is_empty() || s.snapshot.storage != .Healthy || !s.draft.is_empty()) }) {
-                    notice = "Work or drafts remain. Use /detach to leave work running."
-                    continue
+            if key is .Escape && input_focus(app) is .Chat && app.chat.remote_active {
+                if control && state.sessions[i].snapshot.run_id is .Some(id) {
+                    terminal_interrupt(mut client, mut state, target, id, mut app.chat.notice)?
                 }
-                return
-            }
-            if key is .Escape || key is .Interrupt {
-                if state.sessions[i].snapshot.run_id is .Some(id) && control {
-                    terminal_interrupt(mut client, mut state, target, id, mut notice)?
-                } else { editor = tui.Editor.new() }
                 break
             }
-            if key is .Enter | .AltEnter {
-                if editor.text.trim().is_empty() { continue }
-                if command == "/detach" { return }
-                if account_input(command) {
-                    if !control || (state.sessions.any { s => s.status == .Live && s.snapshot.activity != .Idle }) {
-                        notice = "Sign in from the controller when idle."
-                        break
-                    }
-                    if skill_credentials(command) { notice = CREDENTIAL_WARNING.clone(); break }
-                    notice = account(mut terminal, mut client, mut state, command.to_owned())?
-                    editor = tui.Editor.new()
-                    break
+            if review {
+                app.chat.notice = ""
+                if key is .Enter {
+                    if app.chat.editor.text.trim().is_empty() { continue }
+                    app.remote_submit = .Some(false)
                 }
-                if command == "/help" || command == "/" {
-                    help = true
-                    editor = tui.Editor.new()
-                    break
-                }
-                if command == "/recover" {
-                    let snap = state.sessions[i].snapshot
-                    notice = if snap.storage == .Healthy { "Storage is healthy." } else { "Use /recover recheck, /recover export or /recover abandon." }
-                    editor = tui.Editor.new()
-                    break
-                }
-                if command == "/recover abandon" {
-                    notice = "Discard unsaved work in this tree: /recover abandon ${target.runtime_id}"
-                    editor = tui.Editor.new()
-                    break
-                }
-                let visible = !review_lines(state.sessions[i].snapshot, cols, rows).is_empty()
-                let updated = terminal_submit(mut client, mut state, project, target, editor, key is .AltEnter, visible, mut notice) catch {
-                    std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
-                    error => {
-                        if client.failed { fail error }
-                        notice = if state.uncertain.is_some() { "Command outcome unknown. Do not resend." }
-                            else { "Request rejected: ${std.json.encode(error)}" }
-                        break
-                    }
-                }
-                target = move updated
-                let index = view_slot(state, target.session_id)?
-                editor = terminal_draft(mut state.sessions[index])
+                else if key is .Interrupt { client_clear(mut app) }
+                else { app.chat.editor.apply(key) }
+            } else if key is .External && app.chat.screen == .Chat {
+                if chat_busy(app.chat) || peers_busy(app) { app.chat.notice = BUSY_COMMAND.clone(); continue }
+                local(mut app, mut terminal, mut client, mut state, target, .Editor)?
+                break
+            } else { client_key(mut app, key) }
+            if app.remote_submit.is_none() && app.remote_command.is_empty() { continue }
+            if app.remote_submit.is_some() && !literal_input(app) && account_input(terminal_command(app.chat.editor).trim()) {
+                app.remote_submit = .None
+                local(mut app, mut terminal, mut client, mut state, target, .Account)?
                 break
             }
-            editor.apply(key)
+            target = client_send(mut app, mut client, mut state, project, target, review, visible && !resized) catch {
+                std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+                error => {
+                    if client.failed { fail error }
+                    app.chat.notice = if state.uncertain.is_some() { "Command outcome unknown. Do not resend." }
+                        else { "Request rejected: ${std.json.encode(error)}" }
+                    break
+                }
+            }
+            break
         }
     }
 }

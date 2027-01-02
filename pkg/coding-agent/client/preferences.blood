@@ -1,0 +1,72 @@
+namespace coding_agent
+
+priv fn client_model_command(mut app: App, choice: ModelChoice) {
+    if !safe_choice_id(choice.model) || choice.model.contains(" ") {
+        app.chat.notice = "Model unavailable. Use /model to select another."
+        return
+    }
+    app.remote_command = "/model ${choice.provider} ${choice.model}"
+    if choice.thinking.is_some() { app.remote_command.push(" ${thinking_name(choice.thinking)}") }
+}
+
+priv fn client_settings_menu(mut app: App) {
+    let model = if app.settings.model.is_empty() { "Choose a configured provider" } else { settings_id(app.settings) }
+    let threshold = if app.settings.compaction_threshold == 0 { "Off" } else { "${app.settings.compaction_threshold}%" }
+    choose_options(mut app, .Settings, "Settings", [
+        "Model  ·  $model"
+        "Thinking  ·  ${thinking_name(app.settings.thinking)}"
+        "Approval  ·  ${approval_name(app.settings.approval)}"
+        "Auto compact  ·  $threshold"
+    ], 0)
+}
+
+priv fn client_preferences(mut app: App, text: str) -> bool needs { std.sys.Fs } {
+    if !app.shared || !text.starts_with("/") { return false }
+    let end = command_end(text)
+    let name = std.text.lower(text[..end])
+    if !(name is "/model" | "/thinking" | "/settings") { return false }
+    let arg = text[end..].trim()
+    if skill_credentials(arg) { app.chat.notice = CREDENTIAL_WARNING.clone(); return true }
+    if (name == "/settings" && !arg.is_empty()) || (name == "/model" && command_end(arg) < arg.len()) { return false }
+    if chat_busy(app.chat) { app.chat.notice = BUSY_COMMAND.clone(); return true }
+    app.chat.notice = ""
+    if name == "/model" { select_model(mut app, arg) }
+    else if name == "/thinking" { thinking_command(mut app, arg) }
+    else { client_settings_menu(mut app) }
+    true
+}
+
+priv fn client_setting_select(mut app: App) needs { std.sys.Fs } {
+    let screen = app.chat.screen
+    let index = if screen is .Settings { app.options.rows.get_cloned(app.menu.index) ?? return } else { app.menu.index }
+    app.chat.screen = .Chat
+    if screen is .Approval {
+        app.remote_command = if index == 1 { "/settings approval auto" } else { "/settings approval yolo" }
+    } else if screen is .Threshold {
+        app.remote_command = "/settings threshold $index"
+    } else if index == 0 { model_menu(mut app) }
+    else if index == 1 { thinking_command(mut app, "") }
+    else if index == 2 { approval_menu(mut app) }
+    else {
+        let labels: Vec<str> = ["Off"]
+        for n in 1..101 { labels.push("$n%") }
+        choose(mut app, .Threshold, "Auto compact", move labels, app.settings.compaction_threshold)
+    }
+}
+
+priv fn client_preference_key(mut app: App, key: tui.Key) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    if !app.shared { return false }
+    let screen = app.chat.screen
+    if key is .Shortcut(action) {
+        if picker_screen(screen) && action == "Ctrl+S" { return true }
+        if screen != .Chat || !(action is "select_model" | "cycle_model" | "cycle_model_back" | "cycle_thinking") { return false }
+        if chat_busy(app.chat) { app.chat.notice = BUSY_COMMAND.clone(); return true }
+        on_key(mut app, key)
+        return true
+    }
+    if !(key is .Enter) { return false }
+    if screen is .Models | .Thinking { picker_select(mut app, false) }
+    else if screen is .Settings | .Approval | .Threshold { client_setting_select(mut app) }
+    else { return false }
+    true
+}
