@@ -151,7 +151,7 @@ test "live history uses catalog display rows and rejects a stale revision, offse
     let page = published_page(owner, read, 5)?
     assert page.revision == 8 && page.rows.len() == 4
     assert [row.item_id for row in page.rows] == [1, 2, 3, 5]
-    assert [row.data.clone() for row in page.rows] == ["user: /skill:help", "user: edit", "read: completed", "[redacted]"]
+    assert [row.data.clone() for row in page.rows] == ["user: /skill:help", "user: edit", "read: unknown", "[redacted]"]
     let bad = protocol.Read { session_id: "s", cursor: .Some(protocol.PageCursor { revision: 8, item_id: 1, offset: 4096 }) }
     assert (try published_page(owner, bad, 5)) is .Err(.StaleCursor)
     assert (try published_page(owner, protocol.Read { session_id: "other" }, 5)) is .Err(.StaleCursor)
@@ -165,6 +165,34 @@ test "live history uses catalog display rows and rejects a stale revision, offse
     assert publish_events(mut owner).is_empty()
     let fresh = subscription_snapshot(owner)
     assert fresh.event_seq == 0 && fresh.runtime_id == "next" && fresh.cursor.is_none()
+}
+
+test "published and replayed tool outcomes never guess from output prefixes" {
+    let r = offline_session()?
+    r.journal = history_journal(4)
+    r.session.history.push(.Message(ai.Message { role: .User, content: "inspect" }))
+    let values = ["Error: literal", "Skipped: literal", "Warning: literal", "plain", "plain", "plain", "Error: legacy"]
+    let statuses = [ToolStatus.Ok, .Ok, .Ok, .Error, .Skipped, .Interrupted]
+    for i in 0..values.len() {
+        r.session.history.push(.Call(ai.Call { call_id: "c$i", name: "read", arguments: "{}" }))
+        if i < statuses.len() {
+            r.journal.results.push_back(ResultInfo { at: r.session.history.len(), status: statuses[i], truncated: i == 2 })
+        }
+        r.session.history.push(.Output { call_id: "c$i", output: values[i].clone() })
+    }
+    let staged = stage_journal(r.journal, r.session, r.commands, "/project")?
+    let path = session_path(decode_journal(staged.tail)?)
+    let offline = catalog_rows(replay_chat("prompt", path.clone())?, staged.candidate.positions)?
+    r.journal = move staged.candidate
+    let view_rows = PublishedView {}
+    publish_history(mut view_rows, r, r.session.history.len())
+    let expected = ["user: inspect", "read: ok", "read: ok", "read: ok", "read: error", "read: skipped", "read: ${agent.INTERRUPTED}", "read: unknown"]
+    assert [row.data.clone() for row in offline] == expected
+    assert [row.data.clone() for row in view_rows.rows] == expected && r.journal.outcomes.get(7)?.truncated
+    let restored = Journal { positions: r.journal.positions.clone() }
+    install_history(mut r, replay_chat("prompt", move path)?, move restored)
+    publish_history(mut view_rows, r, r.session.history.len())
+    assert [row.data.clone() for row in view_rows.rows] == expected && r.journal.outcomes.get(7)?.truncated
 }
 
 test "a blocked run rejects the second 9 MiB prompt before saving and stays reconnectable" {

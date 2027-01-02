@@ -796,6 +796,54 @@ def streaming_reports(tty, router, journal):
     header(tty, 'controller', journal.stem, size='110x48', details=('Total · 1 request · 72 input · 9 output',))
 
 
+def tool_parity(shared):
+    with command_home(shared) as (home, router, flags, sessions):
+        (home / 'sample.txt').write_text('Error: literal text')
+        with terminal(home, *flags, '-p', 'inspect sample') as tty:
+            for name, args in [('read', {'path': 'sample.txt'}), ('bash', {'command': 'printf sample'})]:
+                call = {'index': 0, 'id': name + '_sample', 'type': 'function',
+                        'function': {'name': name, 'arguments': json.dumps(args)}}
+                event = {'choices': [{'delta': {'tool_calls': [call]}, 'finish_reason': 'tool_calls'}]}
+                router_reply(router, '/v1/chat/completions', 'data: ' + json.dumps(event) + '\n\ndata: [DONE]\n\n', tty)
+            request = chat_reply(tty, router, 'Inspection finished.')
+            check_tool_frames(tty, shared)
+            assert [m['content'] for m in request['messages'] if m['role'] == 'tool'] == [
+                'File contents:\nError: literal text', 'Exit status: 0\nsample']
+            leave(tty, b'/exit\r')
+        journal, = sessions.glob('*.jsonl')
+        before = journal.read_bytes()
+        if shared:
+            daemon['command'](home, 'stop')
+        with terminal(home, *flags, '-r', journal.stem) as tty:
+            check_tool_frames(tty, shared)
+            leave(tty, b'/exit\r')
+        assert journal.read_bytes() == before
+
+
+def check_tool_frames(tty, shared):
+    folded = tty.chat_frame('Inspection finished.', 'Ask bd to work', 'Ctrl+O expand', timeout=TIMEOUT)
+    assert 'literal text' not in folded and 'Exit status:' not in folded
+    if not shared:
+        assert 'sample.txt' in folded and 'printf' in folded, folded
+    label = 'Tool · read' if shared else 'Tool · Read'
+    row = next(i for i, line in enumerate(tty.screen.display, 1) if label in line)
+    tty.send(f'\x1b[<0;6;{row}M\x1b[<0;6;{row}m')
+    detail = '▎   ok' if shared else 'Error: literal text'
+    clicked = tty.chat_frame(detail, 'Ctrl+O expand')
+    assert 'Exit status:' not in clicked and clicked.count(detail) == 1, clicked
+    tty.send(b'\x0f')
+    expanded = tty.chat_frame(detail, 'Ctrl+O collapse')
+    termios.tcsetwinsize(tty.slave, (24, 45))
+    narrow = tty.chat_frame('Inspection finished.', detail)
+    for frame in (expanded, narrow):
+        if shared:
+            assert frame.count(detail) == 2 and 'sample.txt' not in frame and 'Exit status:' not in frame, frame
+        else:
+            assert all(s in frame for s in ('sample.txt', '$ printf sample', 'Exit status: 0')), frame
+    termios.tcsetwinsize(tty.slave, (24, 110))
+    tty.chat_frame('Ctrl+O collapse')
+
+
 def command_matrix(shared):
     with command_chat(shared) as (tty, router, journal):
         command_help(tty, shared)
@@ -1490,6 +1538,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-upgrade-') as tmp:
         upgrade_sessions(Path(tmp).resolve())
     for shared in (False, True):
+        tool_parity(shared)
         command_matrix(shared)
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-local-') as tmp:
         with HTTPServer(('127.0.0.1', 0), smoke['LocalRouter']) as router:
