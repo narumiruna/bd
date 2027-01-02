@@ -561,6 +561,33 @@ def fork_and_restore(fixture, session):
         leave(first, b'\x04')
 
 
+def closed_tab_draft(fixture):
+    with fixture.client() as owner:
+        root = header(owner, 'controller')
+        owner.send('/agent new Bob\r')
+        child = header(owner, 'controller', name='Bob')
+        with fixture.client(child) as observer:
+            header(observer, 'observer', child, name='Bob')
+            observer.send(b'private draft\x1b1')
+            header(observer, 'observer', root)
+            owner.send('/agent close\r')
+            header(owner, 'controller', root)
+            assert 'private draft' not in owner.screen.text
+            deadline = time.monotonic() + TIMEOUT
+            while 'Bob' in observer.screen.display[1] and time.monotonic() < deadline:
+                observer.read(0.05)
+            assert 'Bob' not in observer.screen.display[1]
+            observer.send(b'\x04')
+            observer.chat_frame('Use /draft', timeout=TIMEOUT)
+            observer.send('/draft\r')
+            observer.chat_frame('private draft', 'Draft from Bob', timeout=TIMEOUT)
+            assert 'private draft' in observer.screen.display[-3]
+            observer.send(b'\x03')
+            observer.chat_frame('Ask bd to work', timeout=TIMEOUT)
+            leave(observer, b'\x04')
+        leave(owner, b'\x04')
+
+
 def busy_child(fixture):
     with fixture.client() as first:
         root = header(first, 'controller')
@@ -756,6 +783,7 @@ if __name__ == '__main__':
         assert path.read_bytes() == journal
         assert fixture.note.read_bytes() == b'new'
         with fixture.serve():
+            closed_tab_draft(fixture)
             busy_child(fixture)
         assert path.read_bytes() == journal and fixture.note.read_bytes() == b'new'
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:

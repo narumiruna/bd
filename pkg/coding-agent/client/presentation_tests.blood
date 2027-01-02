@@ -88,23 +88,37 @@ test "daemon history replaces diverged branches and preserves parked drafts and 
     }
 }
 
-test "a rejected daemon exit restores the draft parked before prompt recall" {
+test "daemon commands after history recall keep the parked editor and never close over a draft" {
     provide { std.sys.Host, std.os.Libc } {
-        let (app, state, target) = client_picker_fixture()?
-        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
-        defer std.sys.Net.close_quiet(move peer)
-        let client = DaemonClient { socket: move socket }
-        defer close_daemon_client(move client)
-        let project = protocol.Project { cwd: "/fixture", dev: 1, inode: 1, env: [] }
-        app.chat.sent.push("old")
-        client_key(mut app, .Text("draft"))
-        client_key(mut app, .Up)
-        assert app.chat.editor.text == "old"
-        app.chat.editor.text = "/exit"
-        app.remote_submit = .Some(false)
-        let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
-        assert app.lifecycle is .Running && app.chat.notice.contains("drafts remain")
-        assert app.chat.editor.text == "draft" && app.chat.history_offset == 0
+        for command in ["/exit", "/help", "/session", "/agent close", "/agent use root", "/draft"] {
+            let (app, state, target) = client_picker_fixture()?
+            let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            let client = DaemonClient { socket: move socket }
+            defer close_daemon_client(move client)
+            let project = protocol.Project { cwd: "/fixture", dev: 1, inode: 1, env: [] }
+            app.chat.sent.push("old")
+            let _ = frame(mut app, 91, 48)
+            client_key(mut app, .Text("draft"))
+            client_key(mut app, .Up)
+            assert app.chat.editor.text == "old"
+            client_key(mut app, .Interrupt)
+            client_key(mut app, .Text(command.clone()))
+            client_key(mut app, .Enter)
+            assert app.remote_submit.is_some()
+            let selected = client_send(mut app, mut client, mut state, project, target, false, false)?
+            assert selected == target && client.next_id == 1 && app.lifecycle is .Running
+            if command == "/help" || command == "/session" {
+                assert app.chat.screen is .Help
+                client_key(mut app, .Escape)
+            }
+            if command == "/exit" || command == "/agent close" || command == "/draft" {
+                assert app.chat.notice.contains("draft")
+            }
+            assert app.chat.editor.text == "draft" && app.chat.history_offset == 0
+            client_key(mut app, .Undo)
+            assert app.chat.editor.text.is_empty()
+        }
     }
 }
 

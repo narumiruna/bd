@@ -15,9 +15,10 @@ priv fn client_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Rando
 }
 
 priv fn client_clear(mut app: App) {
-    app.chat.editor = tui.Editor.new()
+    app.chat.editor = std.mem.replace(mut app.chat.draft, tui.Editor.new())
     reset_recall(mut app)
     dismiss_completion(mut app)
+    if !app.chat.editor.text.is_empty() { complete(mut app) }
 }
 
 priv fn client_local(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription, text: str)
@@ -51,6 +52,15 @@ priv fn client_local(mut app: App, mut client: DaemonClient, mut state: Conversa
     }
     if client_preferences(mut app, text) { return true }
     client_picker(mut app, mut client, mut state, target, text)?
+}
+
+priv fn retired_draft(state: ConversationView) -> Option<u64> {
+    state.sessions.find_index { s => s.status == .Retired && !s.draft.is_empty() }
+}
+
+priv fn client_exit_hint(state: ConversationView) -> str {
+    if retired_draft(state).is_some() { return "Use /draft to retrieve a draft from a closed tab." }
+    "Work or drafts remain. Use /detach to leave work running."
 }
 
 priv fn client_may_exit(app: App, state: ConversationView) -> bool {
@@ -113,20 +123,28 @@ priv fn client_send(mut app: App, mut client: DaemonClient, mut state: Conversat
     let literal = typed.is_some() && literal_input(app)
     let text = if literal || typed.is_none() { "" } else { terminal_command(app.chat.editor).trim() }
     if text == "/detach" || text == "/exit" {
-        if text == "/exit" && !client_may_exit(app, state) {
-            app.chat.notice = "Work or drafts remain. Use /detach to leave work running."
-            app.chat.editor = std.mem.replace(mut app.chat.draft, tui.Editor.new())
-            reset_recall(mut app)
-            dismiss_completion(mut app)
-        } else {
-            app.lifecycle = .Quit
-            client_clear(mut app)
-        }
+        if text == "/exit" && !client_may_exit(app, state) { app.chat.notice = client_exit_hint(state) }
+        else { app.lifecycle = .Quit }
+        client_clear(mut app)
         return target.clone()
     }
-    if !review && client_local(mut app, mut client, mut state, target, text)? {
+    if (text == "/agent close" || text == "/draft") && !app.chat.draft.text.is_empty() {
         client_clear(mut app)
-        if app.remote_command.is_empty() { return target.clone() }
+        app.chat.notice = "Review the current draft first."
+        return target.clone()
+    }
+    if !review && text == "/draft" {
+        client_clear(mut app)
+        if retired_draft(state) is .Some(i) {
+            app.chat.editor = terminal_draft(mut state.sessions[i])
+            app.chat.editor.literal = true
+            app.chat.notice = "Draft from ${state.sessions[i].snapshot.agent.name} · not sent · Ctrl+C clear"
+        } else { app.chat.notice = "No drafts from closed tabs." }
+        return target.clone()
+    }
+    if !review && client_local(mut app, mut client, mut state, target, text)? && app.remote_command.is_empty() {
+        client_clear(mut app)
+        return target.clone()
     }
     let editor = tui.Editor.new()
     editor.literal = literal
@@ -142,7 +160,7 @@ priv fn client_send(mut app: App, mut client: DaemonClient, mut state: Conversat
     if typed.is_some() { client_clear(mut app) }
     if updated == target {
         let slot = view_slot(state, target.session_id)?
-        if !state.sessions[slot].draft.is_empty() { app.chat.editor = terminal_draft(mut state.sessions[slot]) }
+        if app.chat.editor.text.is_empty() && !state.sessions[slot].draft.is_empty() { app.chat.editor = terminal_draft(mut state.sessions[slot]) }
         if !editor.literal && editor.text == "/reload" {
             if (try client_reload(mut app)) is .Err(e) { notice = storage_message(e) }
         }
