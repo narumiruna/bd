@@ -88,8 +88,16 @@ priv fn client_account(mut app: App, mut terminal: tui.Terminal, mut client: Dae
     std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Net
 } fails { std.sys.IoError, StorageError, protocol.Error } {
     let text = terminal_command(app.chat.editor).trim()
-    let snap = view_target(state, target.session_id)?
-    if snap.control.controller != .Some(state.client_id) || (state.sessions.any { s => s.status == .Live && s.snapshot.activity != .Idle }) {
+    let snap = view_target(state, target.session_id) catch {
+        protocol.Error.RuntimeGone | protocol.Error.StaleBinding | protocol.Error.StaleRevision => {
+            client_clear(mut app)
+            app.chat.notice = "Session unavailable. Switch tabs or use /resume."
+            return
+        }
+        e => fail e
+    }
+    if snap.runtime_id != target.runtime_id || snap.control.controller != .Some(state.client_id) ||
+        (state.sessions.any { s => s.status == .Live && s.snapshot.activity != .Idle }) {
         app.chat.notice = "Sign in from the controller when idle."
         return
     }
@@ -128,7 +136,8 @@ priv fn client_send(mut app: App, mut client: DaemonClient, mut state: Conversat
         client_clear(mut app)
         return target.clone()
     }
-    if (text == "/agent close" || text == "/draft") && !app.chat.draft.text.is_empty() {
+    if !app.chat.draft.text.is_empty() && (text == "/agent close" || text == "/draft" ||
+        std.text.lower(text[..command_end(text)]) == "/tree") {
         client_clear(mut app)
         app.chat.notice = "Review the current draft first."
         return target.clone()

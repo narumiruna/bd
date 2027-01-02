@@ -362,11 +362,15 @@ def production_run(home, router):
             respond('/models', {'data': [{'id': 'smoke', 'status': {'value': 'loaded'}}]})
             respond('/props', {})
             setup.chat_frame('/model PROVIDER MODEL', timeout=TIMEOUT)
-            setup.send('/model\r')
+            setup.send(b'first draft\x1b[D\x0c')
             setup.chat_frame('Type to filter', 'smoke', timeout=TIMEOUT)
             setup.send('\r')
+            setup.chat_frame('llama.cpp · smoke', 'first draft', timeout=TIMEOUT)
+            setup.send(b'!\x05')
+            setup.chat_frame('first draf!t', timeout=TIMEOUT)
+            setup.send(b'\x03')
             header(setup, 'controller')
-            setup.send(b'\x0c')
+            setup.send('/model\r')
             setup.chat_frame('Type to filter', 'smoke', timeout=TIMEOUT)
             setup.send(b'\x1b')
             setup.chat_frame('Ask bd to work', timeout=TIMEOUT)
@@ -535,7 +539,9 @@ def fork_and_restore(fixture, session):
                               stdout=subprocess.PIPE, start_new_session=True) as watch:
             try:
                 fixture.loaded(f'{session} idle 2')
-                first.send('/tree\r')
+                first.send(b'parked draft\x1b[A\x03/tree\r')
+                first.chat_frame('Review the current draft first.', 'parked draft', timeout=TIMEOUT)
+                first.send(b'\x03/tree\r')
                 first.chat_frame('Session tree', '#1 user: update note', 'Updated.')
                 first.send(b'\x1b')
                 first.chat_frame('Ask bd to work')
@@ -584,6 +590,32 @@ def closed_tab_draft(fixture):
             assert 'private draft' in observer.screen.display[-3]
             observer.send(b'\x03')
             observer.chat_frame('Ask bd to work', timeout=TIMEOUT)
+            leave(observer, b'\x04')
+        leave(owner, b'\x04')
+
+
+def closed_selected_tab(fixture):
+    with fixture.client() as owner:
+        root = header(owner, 'controller')
+        owner.send('/agent new Bob\r')
+        child = header(owner, 'controller', name='Bob')
+        with fixture.client(root, binary=BD) as observer:
+            header(observer, 'observer', root)
+            observer.send(b'root draft\x1b2')
+            header(observer, 'observer', child, name='Bob')
+            owner.send('/agent close\r')
+            header(owner, 'controller', root)
+            observer.chat_frame('Session switched.', timeout=TIMEOUT)
+            for command in ('/login', '/logout'):
+                observer.send(command)
+                observer.chat_frame('❯ ' + command, timeout=TIMEOUT)
+                observer.send('\r')
+                observer.chat_frame('Session unavailable.', 'Ask bd to work', timeout=TIMEOUT)
+            observer.send(b'\x1b1')
+            observer.chat_frame('root draft', 'Read only', timeout=TIMEOUT)
+            assert 'root draft' in observer.screen.display[-3]
+            observer.send(b'\x03')
+            header(observer, 'observer', root)
             leave(observer, b'\x04')
         leave(owner, b'\x04')
 
@@ -784,6 +816,8 @@ if __name__ == '__main__':
         assert fixture.note.read_bytes() == b'new'
         with fixture.serve():
             closed_tab_draft(fixture)
+            closed_selected_tab(fixture)
+        with fixture.serve():
             busy_child(fixture)
         assert path.read_bytes() == journal and fixture.note.read_bytes() == b'new'
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:

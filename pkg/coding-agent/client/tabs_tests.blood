@@ -63,6 +63,38 @@ test "daemon tabs reuse live chats, preserve edits and update background runs wi
     }
 }
 
+test "retired tab navigation cannot send commands or route from a stale runtime" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let state = ConversationView { client_id: 1 }
+        view_snapshot(mut state, view_fixture())?
+        view_snapshot(mut state, view_fixture("c", "child", "rt2"))?
+        view_select(mut state, "c")?
+        let target = view_reconnect(state, "c")?
+        let project = protocol.Project { cwd: "/fixture", dev: 1, inode: 1, env: [] }
+        let closed = state.sessions[1].snapshot.agent.clone()
+        closed.closed = true
+        let change = protocol.AgentChange { event: client_event(8, "c", "child", "rt2"), agent: closed, previous_session_id: "c" }
+        assert view_notify(mut state, .AgentChanged(change)) == .Retired
+        let editor = tui.Editor.new()
+        let notice = ""
+        for input in ["@root work", "/agent stop root", "text", "/control claim"] {
+            editor.text = input.clone()
+            let rejected: Option<protocol.Subscription> = try terminal_submit(mut client, mut state, project, target, editor, false, false, mut notice)
+            assert rejected.is_none() && state.selected == .Some("c") && client.next_id == 1
+        }
+        editor.text = "/agent use root"
+        let stale = protocol.Subscription { session_id: "c", runtime_id: "old" }
+        let rejected: Option<protocol.Subscription> = try terminal_submit(mut client, mut state, project, stale, editor, false, false, mut notice)
+        assert rejected.is_none() && state.selected == .Some("c") && client.next_id == 1
+        let root = terminal_submit(mut client, mut state, project, target, editor, false, false, mut notice)?
+        assert root == view_reconnect(state, "s")? && state.selected == .Some("s") && client.next_id == 1
+    }
+}
+
 test "daemon tabs track agent changes and save literal drafts across tree and session changes" {
     provide { std.sys.Host } {
         let (socket, peer) = std.sys.Unix.pair_nonblocking()?
