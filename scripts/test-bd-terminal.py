@@ -673,6 +673,10 @@ def observer_input(fixture):
             owner.chat_frame('Esc stop', timeout=TIMEOUT)
             frame = observer.chat_frame('Steer the current task', 'Read only', timeout=TIMEOUT)
             assert 'Esc stop' not in frame
+            owner.send(b'\x0csteering draft')
+            owner.chat_frame('❯ steering draft', timeout=TIMEOUT)
+            owner.send(b'\x03')
+            owner.chat_frame('Steer the current task', timeout=TIMEOUT)
             owner.send(b'\x1b')
             header(owner, 'controller', root)
             owner.send(b'\x1b[A')
