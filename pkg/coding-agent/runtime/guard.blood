@@ -12,12 +12,19 @@ priv struct RecoveryGuard {
     sessions: Vec<str>
 }
 
+priv struct GuardAttempt {
+    guard: RecoveryGuard
+    directory: std.sys.FileId
+    staged: std.sys.Stat
+}
+
 priv struct TreeStore {
     dir: str
     config_path: str
     instance_id: str
     project: std.sys.FileId
     guard: Option<RecoveryGuard> = .None
+    guard_attempt: Option<GuardAttempt> = .None
     blocked: bool = false
 }
 
@@ -34,7 +41,7 @@ priv fn validate_guard(guard: RecoveryGuard, name: str) fails { StorageError } {
     }
 }
 
-priv fn read_guard(folder: std.os.Fd, name: str) -> Option<RecoveryGuard>
+priv fn read_guard(folder: std.os.Fd, name: str, resync: Option<GuardAttempt> = .None) -> Option<RecoveryGuard>
     needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
     let path = "${directory_path(folder)?}/$name"
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
@@ -48,6 +55,15 @@ priv fn read_guard(folder: std.os.Fd, name: str) -> Option<RecoveryGuard>
     let bytes = std.sys.Fs.read_regular_bounded_fd(fd, STORAGE_LIMIT) ?? fail .StorageUnavailable
     let guard = std.json.decode<RecoveryGuard>(bytes.to_str() ?? fail .StorageUnavailable) ?? fail .StorageUnavailable
     validate_guard(guard, name)?
+    if resync is .Some(attempt) {
+        if (std.sys.Fs.stat_fd(folder) ?? fail .StorageUnavailable).file_id() != .Some(attempt.directory) ||
+            stat.file_id().is_none() || stat.file_id() != attempt.staged.file_id() || stat.modified != attempt.staged.modified ||
+            guard != attempt.guard || !std.bytes.eq(bytes, std.json.encode(guard)) { fail .ConfigChanged }
+        std.sys.Fs.sync(fd, .Stable) ?? fail .StorageUnavailable
+        std.sys.Fs.sync(folder, .Stable) ?? fail .StorageUnavailable
+        let current = std.sys.Fs.read_regular_bounded_fd(fd, STORAGE_LIMIT) ?? fail .StorageUnavailable
+        if !std.bytes.eq(current, bytes) { fail .ConfigChanged }
+    }
     if (std.sys.Fs.lstat(path) ?? fail .StorageUnavailable) != stat { fail .ConfigChanged }
     .Some(move guard)
 }
@@ -91,11 +107,21 @@ priv fn publish_guard(mut store: TreeStore, move next: RecoveryGuard) needs { st
     defer std.sys.Fs.close_quiet(move folder)
     if read_guard(folder, name)? != store.guard { fail .ConfigChanged }
     if publish {
-        write_private("${directory_path(folder)?}/$name", std.json.encode(next))?
+        let directory = (std.sys.Fs.stat_fd(folder) ?? fail .StorageUnavailable).file_id() ?? fail .StorageUnavailable
+        let file = stage_private("${directory_path(folder)?}/$name", std.json.encode(next))?
+        let staged = std.sys.stat_meta(file.borrow_fd().fstat() ?? {
+            std.sys.AtomicFile.abort(move file)
+            fail .StorageUnavailable
+        })
+        let result = try std.sys.AtomicFile.commit_durable_staged(move file, .Stable)
+        if result is .Err(error) && !(error is .SyncDir { .. }) { fail .StorageUnavailable }
+        store.guard_attempt = .Some(GuardAttempt { guard: next.clone(), directory, staged })
+        if result.is_err() { fail .StorageUnavailable }
         std.sys.Fs.sync(folder, .Stable) ?? fail .StorageUnavailable
         if read_guard(folder, name)? != .Some(next.clone()) { fail .ConfigChanged }
     }
     check_metadata_dir(store.dir, store.config_path, "recovery", folder)?
+    store.guard_attempt = .None
     store.guard = .Some(move next)
 }
 

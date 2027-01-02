@@ -1,0 +1,42 @@
+namespace coding_agent
+
+priv fn clean_collateral(owner: SessionOwner, flight: SessionFlight) -> bool {
+    let r = owner.runtime
+    let j = r.journal
+    let .Some(batch) = flight.returned.view_of() else { return false }
+    flight.joining && flight.model && flight.done.is_empty() && batch.jobs.len() == 1 && batch.jobs[0] is .Model { .. } &&
+        r.running && r.turn_open && (r.stopping is .None | .Some(.Interrupted)) && !r.action_failed &&
+        !r.storage_error && !owner.view.history_error && !j.failed && !j.deferred &&
+        j.file.is_some() && j.saved == r.session.history.len() && j.generation == r.session.generation() &&
+        j.unsaved.is_empty() && j.results.is_empty() && j.meters.is_empty() && j.summary.is_none() &&
+        r.session.queued() == 0 && r.session.pending_call(0).is_none() && r.commit.is_none() && r.staged.is_empty() &&
+        r.retry.is_none() && r.prepared.is_none() && r.image.is_none() && r.summary.is_none() &&
+        r.compact.active.is_none() && r.compact.queued.is_none() && !r.compact.waiting && owner.summaries == 0 &&
+        !owner.closing && owner.unsaved.is_none() && owner.pending_model.is_none() && owner.waiting_for.is_none() &&
+        owner.failed_peer_group.is_none() && owner.mailbox.is_empty() && owner.deliveries.is_empty() &&
+        owner.decision.is_none() && owner.question.is_none()
+}
+
+priv fn drain_collateral(mut owner: SessionOwner) -> bool {
+    let .Some(flight) = owner.runtime.flight.take() else { return false }
+    if owner.lane.is_some() {
+        let cancel = !flight.joining
+        flight.joining = true
+        owner.runtime.flight = .Some(move flight)
+        return cancel
+    }
+    if !clean_collateral(owner, flight) {
+        owner.runtime.flight = .Some(move flight)
+        return false
+    }
+    let committed = owner.runtime.session.history.len()
+    let _ = owner.runtime.session.stop_inputs()
+    owner.runtime.session.history.truncate(committed)
+    owner.runtime.streaming = ""
+    owner.runtime.stopping = .None
+    owner.runtime.turn_open = false
+    owner.runtime.running = false
+    runtime_emit(mut owner.runtime, .TurnCompleted)
+    runtime_emit(mut owner.runtime, .RunCompleted(.Interrupted))
+    false
+}

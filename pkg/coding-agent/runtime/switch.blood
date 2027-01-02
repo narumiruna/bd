@@ -103,10 +103,18 @@ priv fn prepare_switch(mut job: SwitchJob, prompt: str, cwd: str) -> SwitchView
 
 priv fn publish_switch(mut job: SwitchJob, move view: SwitchView) -> SwitchView
     needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
-    errdefer {
-        script_clear(mut view.runtime.files)
-        job.store.blocked = true
+    errdefer script_clear(mut view.runtime.files)
+    if job.action is .Fork(_) && view.runtime.journal.bytes == 0 {
+        let i = job.previous.sessions.len()
+        if i >= job.tree.sessions.len() || job.tree.sessions[i].session_id != job.key.session_id { fail .StorageUnavailable }
+        let r = view.runtime
+        let choice = r.journal.choice.clone() ?? ModelChoice {
+            provider: r.model.provider.id(), model: r.model.id.clone(), thinking: r.effort
+        }
+        job.tree.sessions[i].inherited_choice = .Some(move choice)
+        tree_validate(job.tree)?
     }
+    errdefer { job.store.blocked = true }
     if job.staged.take() is .Some(staged) {
         staged.candidate = std.mem.replace(mut view.runtime.journal, Journal {})
         let guard = tree_guard(job.store, job.tree)

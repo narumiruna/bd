@@ -61,15 +61,21 @@ uv run --no-project scripts/test-bd-terminal.py
 
 The fixture uses the same socket, Session runtime, file tools and client adapter as the native integration tests. It runs an offline scripted model and a separate test terminal loop. The script creates a private temporary home, starts a foreground server and opens two pseudoterminals. Both clients detach before the model can finish. While the first request is blocked, the test checks that SIGTERM and a stop request do not discard it. A third client checks the result. The script then stops the server and reads the history after a restart.
 
+Both CodeMode dialects use the managed project's tool environment. Nested calls recheck the project directory, trust and approval settings. The compiled callback tests do not require the optional Linux runner.
+
 The fixture limits each JSON-RPC message to 16 MiB before the newline. Use `protocol.json_size(value)` to count bytes in an encoded JSON value, excluding the JSON-RPC envelope. It reserves 12 MiB for the encoded input queue and 2 MiB for an inline preview. Larger previews use pages. A branch or fork that cannot return its draft in a receipt fails before changing history. A tool row selects the end of its completed group. If a preference changed but the daemon could not confirm the save or reload, check the setting and use `/reload`.
 
 If the saved provider or model is unavailable, the fixture shows the history but blocks new input and peer wakeups. Select a replacement with `/model PROVIDER MODEL` before sending. Session switches check the destination configuration before changing the journal or the current Session.
 
 The fixture rejects a stale fork before creating a recovery guard. When copying all branches it preserves each branch's provider, model and thinking level. The copy fails if it cannot preserve a branch's model selection. This includes a blank copy with an explicit saved model but no delivered message. After recovery, `/tree` cannot change branches until the next save records the interrupted tool results. An independent `/fork` can still select an earlier prompt.
 
-If saving Agent metadata fails while waking a recipient, the sender and affected recipients stay blocked together. A controller can confirm abandonment after their workers stop. Unrelated unsaved work still prevents abandonment. If a queue save fails during a worker call, a successful storage recheck does not restart the interrupted sequence. The run stops before any remaining tool calls.
+When `/fork` selects the first prompt, private Session metadata preserves the inherited model and thinking level across unloads. Older blank forks without this information require an explicit model selection. The first submission creates the journal and records the selected model.
 
-An abandoned tree leaves a recovery guard. Until explicit recovery succeeds, other loaded trees in the same project reject new work and pause new dispatches. Clients can still read history, check receipts and interrupt runs. Other projects can continue.
+If saving Agent metadata fails while waking a recipient, the sender and affected recipients stay blocked together. A controller can confirm abandonment after their workers stop. A cancelled model call with no pending input or results does not block abandonment. Unrelated unsaved work still blocks abandonment.
+
+If a guard replacement is visible but its directory sync failed, abandonment requires a match on file identity and contents and a successful sync. If a queue save fails during a worker call, a successful storage recheck does not restart the interrupted sequence. The run stops before any remaining tool calls.
+
+An abandoned tree leaves a recovery guard. Until explicit recovery succeeds, other loaded trees in the same project reject new work and pause new dispatches. The scheduler checks for a pending review before dispatch, including after another Session finishes saving. Clients can still read history, check receipts and interrupt runs. Other projects can continue.
 
 A separate crash test uses the fixture's `serve-managed` mode to run a fixed Bash command in the temporary project. The test kills the server, checks that the child still answers through a private pipe, and verifies that the replacement server blocks a prompt. It lets the child exit before it confirms recovery. The resumed history must show an interrupted call without a replay. A second pair of terminals tests an image approval with a dummy account. The observer claims control after the first terminal detaches. It checks that the old approval is rejected and denies the current request. The test never generates an image. These offline checks do not replace the production TUI smoke tests.
 

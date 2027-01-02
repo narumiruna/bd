@@ -1,0 +1,163 @@
+namespace coding_agent
+
+priv fn open_fork_source(mut host: AgentHost, project: ProjectRequest, move choice: ModelChoice) -> WorkKey
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError } {
+    save_login(host.dir, key_settings(), fake_key())?
+    save_login(host.dir, account_settings(), fake_account(), .None, false)?
+    let text = journal_record(.Message {
+        role: .Developer, content: "old", images: [], cwd: .Some(project.cwd.clone()), choice: .Some(move choice)
+    })
+    text.push(journal_record(.Message { role: .User, content: "first", images: [] }))
+    text.push(journal_record(.Message { role: .Assistant, content: "reply", images: [] }))
+    text.push(journal_record(.Selection { choice: saved_model_choice(key_settings()) }))
+    let staged = stage_journal_tail(Journal { name: "$CATALOG_LEGACY.jsonl" }, move text)?
+    commit_journal(host.dir, host.dir, mut staged)?
+    let key = open_root(mut host, project, .Open(CATALOG_LEGACY.clone()), true)?
+    attach_owner(mut host.registry.roots[0], key, 10)?
+    assert claim_controller(mut host.registry.roots[0], 10)
+    move key
+}
+
+priv fn evict_first_fork(mut host: AgentHost, project: ProjectRequest, choice: ModelChoice) -> WorkKey
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError, protocol.Error, std.sys.IoError } {
+    let source = open_fork_source(mut host, project, choice.clone())?
+    let ctx = host.contexts.view_linear()[0]
+    let root = host.registry.roots.pop() ?? fail StorageError.StorageUnavailable
+    let child = child_session(mut root, mut host.registry.ids, source, false, "review")?
+    let _ = load_current(mut root, mut host.registry.ids, ctx, child.current_session_id, true)?
+    let frames: Vec<DeliveryFrame> = []
+    let result = execute_switch(mut root, mut host.registry.ids, ctx, 10, 0, .Fork(1), mut frames)?
+    assert result is .Switched { draft: .Some("first"), .. }
+    let key = root.owners[0].runtime.key.clone()
+    let binding = tree_binding(read_agent_tree(ctx.dir, ctx.config_path, key.agent_id)?, key.session_id)?
+    assert !binding.has_history && binding.inherited_choice == .Some(choice.clone())
+    assert !std.sys.Fs.exists("${ctx.dir}/sessions/${key.session_id}.jsonl")?
+    assert detach_owner(mut root, key, 10)
+    evict_idle(mut root, 0)?
+    assert root.owners.len() == 1 && root.owners[0].runtime.key.agent_id == child.agent_id
+    host.registry.roots.push(move root)
+    move key
+}
+
+priv fn fork_choices() -> Vec<ModelChoice> {
+    [
+        ModelChoice { provider: "retired", model: "gpt-5.4", thinking: .Some(.High) }
+        ModelChoice { provider: "openai-codex", model: "gpt-6.3-astra", thinking: .Some(.Low) }
+    ]
+}
+
+test "peer wake of an evicted first-prompt fork cannot use the startup provider" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        for choice in fork_choices() {
+            std.r#test.with_temp_dir_in("/tmp", "bd-fork-wake") { home =>
+                let project = fixture_project(home)?
+                let host = start_agent_host(home, lineage_id(10))?
+                defer close_agent_host(move host)
+                let key = evict_first_fork(mut host, project, choice)?
+                let ctx = host.contexts.view_linear()[0]
+                let root = host.registry.roots.pop()?
+                let call = direct(root.tree.agents[0].handle, "wake")
+                let sent = peer_tool(mut root, mut host.registry.ids, ctx, 0, call)?
+                let r = root.owners[1].runtime
+                assert r.key.session_id == key.session_id && r.key.runtime_id != key.runtime_id && r.journal.choice == .Some(choice.clone())
+                if choice.provider == "retired" {
+                    assert sent.status == .Error && root.messages == 0 && r.paused && r.model_required && r.binding.is_none()
+                    assert owner_idle(root.owners[1]) && !std.sys.Fs.exists("${ctx.dir}/sessions/${r.journal.name}")?
+                } else {
+                    assert sent.status == .Ok && peer_letter(ctx, root.owners[1])?.message == "wake"
+                    let batch = peer_dispatch(mut root, ctx, 1)?
+                    assert batch.jobs[0] is .Model { model, effort, binding, .. } && model.provider == .OpenAICodex &&
+                        model.id == choice.model && effort == choice.thinking && binding == .Some(identity(fake_account()))
+                }
+            }?
+        }
+    }
+}
+
+test "a cold blank fork requires an explicit replacement for a retired choice and journals only the first real submission" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for choice in fork_choices() {
+            std.r#test.with_temp_dir_in("/tmp", "bd-fork-cold") { home =>
+                let project = fixture_project(home)?
+                let host = start_agent_host(home, lineage_id(10))?
+                defer close_agent_host(move host)
+                let fork = evict_first_fork(mut host, project, choice)?
+                drain_host(mut host)?
+                project.confirmed = true
+                let key = open_root(mut host, project, .Open(fork.session_id.clone()), true)?
+                let root = host.registry.roots.pop()?
+                let ctx = host.contexts.view_linear()[0]
+                attach_owner(mut root, key, 10)?
+                assert claim_controller(mut root, 10)
+                let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+                let frames: Vec<DeliveryFrame> = []
+                let expected = choice.clone()
+                let counter = 1u64
+                if choice.provider == "retired" {
+                    let blocked = protocol.Method.RunStart(protocol.Submit { command: test_command(root, 1), text: "blocked" })
+                    let receipt = live_command(mut root, mut host.registry.ids, ctx, 10, blocked, mut frames)?
+                    assert receipt.outcome is .Rejected { error: .Forbidden }
+                    expected = saved_model_choice(ctx.settings)
+                    let _ = model_action(mut root, 0, ctx, expected.provider.clone(), expected.model.clone(), .None)?
+                    counter += 1
+                }
+                assert !std.sys.Fs.exists(path)? && root.owners[0].runtime.journal.saved == 0
+                let submit = protocol.Method.RunStart(protocol.Submit { command: test_command(root, counter), text: "edited" })
+                let receipt = live_command(mut root, mut host.registry.ids, ctx, 10, submit, mut frames)?
+                assert receipt.outcome is .Accepted { .. }
+                let entries = decode_journal(std.sys.Fs.read_text(path)?)?
+                assert entries.len() == 2 && entries[0] is .Message { choice: .Some(saved), .. } && saved == expected
+                assert entries[1] is .Message { content: "edited", .. }
+                let batch = peer_dispatch(mut root, ctx, 0)?
+                assert batch.jobs[0] is .Model { model, effort, .. } && model.provider.id() == expected.provider &&
+                    model.id == expected.model && effort == expected.thinking
+                answer(mut root.owners[0].runtime, ctx.project, move batch, ai.Completion { text: "done", usage: .None })
+                save_step(mut root, ctx.project, ctx.cwd)?
+                assert advance_owner(mut root.owners[0], ctx.project, 3) is .Wait
+                assert detach_owner(mut root, key, 10)
+                evict_idle(mut root, 0)?
+                let _ = load_current(mut root, mut host.registry.ids, ctx, key.session_id, true)?
+                assert runtime_choice(root.owners[0].runtime) == expected && !root.owners[0].runtime.model_required
+                assert tree_binding(root.tree, key.session_id)?.inherited_choice == .Some(choice.clone())
+            }?
+        }
+    }
+}
+
+test "a blank interactive fork written before inherited choices requires selection without changing its metadata" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let source = root.owners[0].runtime.key.clone()
+            saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+            evict_idle(mut root, 0)?
+            let tree = root.tree.clone()
+            let id = reserve_lineage_id(mut ids)?
+            tree_bind_new(mut tree, source.agent_id, id, true)?
+            publish_tree(mut root.store, .Some(root.tree.clone()), tree)?
+            root.tree = read_agent_tree(ctx.dir, ctx.config_path, source.agent_id)?
+            assert root.tree == tree && !std.json.encode(tree).contains("inherited_choice")
+            let _ = load_current(mut root, mut ids, ctx, id, true)?
+            let r = root.owners[0].runtime
+            assert r.paused && r.model_required && r.binding.is_none() && r.journal.file.is_none()
+        }?
+    }
+}
+
+test "a credential-like inherited identifier fails before publishing a fork binding or guard" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-fork-unsafe") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            let key = open_fork_source(mut host, project, ModelChoice { provider: "llama.cpp", model: "repo/sk-FAKE" })?
+            let root = host.registry.roots.pop()?
+            let ctx = host.contexts.view_linear()[0]
+            let before = root.tree.clone()
+            let frames: Vec<DeliveryFrame> = []
+            assert (try execute_switch(mut root, mut host.registry.ids, ctx, 10, 0, .Fork(1), mut frames)) is .Err(.StorageError)
+            assert !root.store.blocked && root.tree == before && read_agent_tree(ctx.dir, ctx.config_path, key.agent_id)? == before
+            assert scan_guards(ctx.dir, ctx.config_path)? == [tree_guard(root.store, before)]
+            assert std.sys.Fs.list("${ctx.dir}/sessions")?.len() == 1
+        }?
+    }
+}

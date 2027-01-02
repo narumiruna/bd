@@ -24,11 +24,11 @@ test "project review accepts finished work and interrupts but holds new tools an
             let receipt = live_command(mut root, mut ids, ctx, 10, request, mut frames)?
             let .Accepted { run_id: .Some(run_id) } = receipt.outcome else { assert false; return }
             let batch = peer_dispatch(mut root, ctx, 0)?
-            root.review_required = true
+            let review = std.sync.Atomic.new(true)
             let write = ai.Call { name: "write", call_id: "w", arguments: r#"{"path":"note","content":"blocked"}"# }
             answer(mut root.owners[0].runtime, ctx.project, move batch, ai.Completion { text: "", calls: [write], usage: .None })
-            assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
-            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
             assert root.owners[0].lane.is_none() && root.owners[0].runtime.session.pending_call(0).is_some()
             assert live_command(mut root, mut ids, ctx, 10, request, mut frames)? == receipt
             let input = protocol.Method.RunEnqueue(protocol.Input { command: test_command(root, 2), run_id, text: "later" })
@@ -36,11 +36,67 @@ test "project review accepts finished work and interrupts but holds new tools an
             assert rejected.outcome is .Rejected { error: .RecoveryRequired }
             let stop = protocol.Method.RunInterrupt(protocol.RunTarget { command: test_command(root, 3), run_id })
             assert live_command(mut root, mut ids, ctx, 10, stop, mut frames)?.outcome is .Accepted { .. }
-            assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
             assert owner_idle(root.owners[0])
-            root.review_required = false
-            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            review.store(false, .Release)
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
             assert root.owners[0].lane.is_none() && root.owners[0].runtime.session.pending_call(0).is_none()
+        }?
+    }
+}
+
+priv layer HoldJournalSync(path: str): std.sys.Fs needs { std.sys.Fs, ReactorSyncGate } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if (try std.sys.Fs.lstat(path)) is .Ok(journal) && journal.file_id() == std.sys.Fs.stat_fd(fd)?.file_id() &&
+            !ReactorSyncGate.hold() { fail std.sys.io(.TimedOut, "journal sync") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a project fence raised during one owner sync holds a second owner's committed write" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks, ReactorBarrier } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let peer = child_session(mut root, mut ids, parent, false, "peer")?
+            let _ = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+            assert runtime_submit(mut root.owners[1].runtime, "write a note", false)
+            let model = peer_dispatch(mut root, ctx, 1)?
+            let write = ai.Call { name: "write", call_id: "w", arguments: r#"{"path":"note","content":"held"}"# }
+            answer(mut root.owners[1].runtime, ctx.project, move model, ai.Completion { text: "", calls: [write], usage: .None })
+            let .Commit(key) = advance_owner(mut root.owners[1], ctx.project, 1) else { fail StorageError.StorageUnavailable }
+            let result = run_save(prepare_save(mut root, key, ctx.cwd)?)
+            assert result.status.is_ok() && finish_save(mut root, move result)
+            let revision = root.owners[0].runtime.revision
+            assert runtime_submit(mut root.owners[0].runtime, "first", false)
+            let pool = session_workers()
+            defer release_workers(move pool)
+            let frames: Vec<DeliveryFrame> = []
+            let review = std.sync.Atomic.new(false)
+            scope {
+                let fence = fork {
+                    let entered = ReactorSyncGate.entered()
+                    review.store(true, .Release)
+                    ReactorSyncGate.release()
+                    entered
+                }
+                errdefer { ReactorSyncGate.release(); fence.cancel() }
+                provide { HoldJournalSync("${ctx.dir}/sessions/${parent.session_id}.jsonl") } {
+                    assert drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
+                }
+                assert fence.join() is .Ok(true)
+            }
+            assert root.review_required && !root.store.blocked && root.owners[0].runtime.revision == revision + 1
+            assert root.owners[1].lane.is_none() && root.owners[1].runtime.flight.is_none()
+            assert root.owners[1].runtime.session.pending_call(0) is .Some(call) && call.name == "write"
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
+            let lanes = pool.lanes.view_linear()
+            for i in 0..lanes.len() { assert lanes[i].start.try_recv().is_err() }
+            review.store(false, .Release)
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
+            let slot = root.owners[1].lane ?? fail StorageError.StorageUnavailable
+            let .Ok(batch) = lanes[slot].start.try_recv() else { fail StorageError.StorageUnavailable }
+            assert batch.jobs.len() == 1 && batch.jobs[0] is .Tool { call, .. } && call.name == "write"
         }?
     }
 }

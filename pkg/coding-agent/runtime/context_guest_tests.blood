@@ -1,0 +1,68 @@
+namespace coding_agent
+
+test "compiled guest Bash receives each managed context's explicit environment" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dir = open_dir(home)?
+        save_login(dir, key_settings(), fake_key())?
+        let options = ProjectOptions { dialect: .Blood, no_mcp: true }
+        let request = codemode.host.Call {
+            id: 1, name: "bash", args_json: r#"{"command":"test -z \"$HOME\" && printf '%s:%s' \"$PROJECT\" \"$(<marker)\""}"#
+        }
+        for label in ["alpha", "beta"] {
+            let path = "$home/$label"
+            let id = context_project(path, label)?
+            let env = std.sys.EnvMap.from([("PROJECT", label.clone())])?
+            let ctx = open_context(home, path, id, env, options)?
+            defer close_context(move ctx)
+            let events = codemode_events()
+            defer std.sync.Channel.release(move events)
+            let run = GuestRun { approval: ctx.settings.approval, dialect: ctx.options.dialect, deadline: 0 }
+            let deadline = std.sys.Clock.now() + codemode.host.TIMEOUT_NS
+            let result = provide { CheckScriptAccess, ContextAccess(ctx) } {
+                dispatch_compiled(mut run, request, deadline, ctx.project, ctx.dir, events, ctx.config_path, McpSnapshot {}, ctx.links.view_linear())
+            }
+            assert result is .Ok(reply) && reply.status == .Ok && reply.output == "Exit status: 0\n$label:$label"
+        }
+    }
+}
+
+test "compiled guest rechecks trust, approval and project identity between callbacks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let path = "$home/project"
+        let id = context_project(path, "original")?
+        let dir = open_dir(home)?
+        save_login(dir, key_settings(), fake_key())?
+        save_project_decision(dir, path, true)?
+        let ctx = open_context(home, path, id, std.sys.EnvMap.empty(), ProjectOptions { dialect: .Blood, no_mcp: true })?
+        defer close_context(move ctx)
+        let events = codemode_events()
+        defer std.sync.Channel.release(move events)
+        let links = ctx.links.view_linear()
+        let run = GuestRun { approval: ctx.settings.approval, dialect: ctx.options.dialect, deadline: 0 }
+        let deadline = std.sys.Clock.now() + codemode.host.TIMEOUT_NS
+        let read = codemode.host.Call { id: 1, name: "read", args_json: r#"{"path":"marker","offset":null,"limit":null}"# }
+        let write = codemode.host.Call { id: 2, name: "write", args_json: r#"{"path":"marker","content":"unexpected"}"# }
+        provide { CheckScriptAccess, ContextAccess(ctx) } {
+            let first = dispatch_compiled(mut run, read, deadline, ctx.project, ctx.dir, events, ctx.config_path, McpSnapshot {}, links)
+            assert first is .Ok(reply) && reply.status == .Ok
+            save_project_decision(dir, path, false)?
+            assert dispatch_compiled(mut run, write, deadline, ctx.project, ctx.dir, events, ctx.config_path, McpSnapshot {}, links) is .Err("interrupted")
+            save_project_decision(dir, path, true)?
+            let _ = save_preference(dir, .Approval(.Auto))?
+            assert dispatch_compiled(mut run, write, deadline, ctx.project, ctx.dir, events, ctx.config_path, McpSnapshot {}, links) is .Err("interrupted")
+            let _ = save_preference(dir, .Approval(.Yolo))?
+            validate_context(ctx)?
+            std.sys.Fs.rename(path, "$home/moved")?
+            let _ = context_project(path, "replacement")?
+            assert dispatch_compiled(mut run, write, deadline, ctx.project, ctx.dir, events, ctx.config_path, McpSnapshot {}, links) is .Err("interrupted")
+        }
+        assert std.sys.Fs.read_text("$home/moved/marker")? == "original"
+        assert std.sys.Fs.read_text("$path/marker")? == "replacement"
+    }
+}

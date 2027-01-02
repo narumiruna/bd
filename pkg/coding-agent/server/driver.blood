@@ -58,7 +58,8 @@ priv fn dispatch_group(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: 
 }
 
 priv fn drive_tree(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, pool: SessionWorkers,
-    mut frames: Vec<DeliveryFrame>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc }
+    mut frames: Vec<DeliveryFrame>, review: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc }
     fails { StorageError } {
     consume_workers(mut root, pool)
     flush_root(mut root, mut frames)
@@ -67,19 +68,24 @@ priv fn drive_tree(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: Exec
     for key in keys {
         let i = owner_slot(root, key) ?? continue
         if root.store.blocked {
-            if root.owners[i].lane.is_none() { continue }
-            root.owners[i].runtime.storage_error = true
+            if drain_collateral(mut root.owners[i]) {
+                let lane = root.owners[i].lane ?? fail .StorageUnavailable
+                let slots = pool.lanes.view_linear()
+                if !finish_lane(slots[lane], true) { fail .StorageUnavailable }
+            }
+            flush_root(mut root, mut frames)
+            continue
         }
         if owner_idle(root.owners[i]) { continue }
         let r = root.owners[i].runtime
-        if !root.review_required && r.running && r.flight.is_none() && r.stopping.is_none() && !r.storage_error && r.commit.is_none() &&
+        if !review.load(.Acquire) && r.running && r.flight.is_none() && r.stopping.is_none() && !r.storage_error && r.commit.is_none() &&
             r.staged.is_empty() && root.owners[i].decision.is_none() &&
             (try refresh_offers(mut root.owners[i].runtime, ctx)).is_err() {
             root.owners[i].runtime.stopping = .Some(.Failed)
         }
-        let action = advance_owner(mut root.owners[i], ctx.project, std.sys.Clock.now(), root.review_required)
+        let action = advance_owner(mut root.owners[i], ctx.project, std.sys.Clock.now(), review)
         match move action {
-            .Wait => { if !root.review_required && open_image_decision(mut root.owners[i], ctx) { again = true } }
+            .Wait => { if !review.load(.Acquire) && open_image_decision(mut root.owners[i], ctx) { again = true } }
             .Commit(ticket) => {
                 if (try prepare_save(mut root, ticket, ctx.cwd)) is .Ok(job) {
                     if !finish_save(mut root, run_save(move job)) { fail .StorageUnavailable }
@@ -103,6 +109,7 @@ priv fn drive_tree(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: Exec
         }
         flush_root(mut root, mut frames)
     }
+    root.review_required = review.load(.Acquire)
     again
 }
 

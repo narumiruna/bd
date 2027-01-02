@@ -43,6 +43,31 @@ test "lineage persists a child first with empty ancestors, no fabricated prompts
     }
 }
 
+test "legacy bindings keep canonical bytes and a fork choice is immutable even on first save" {
+    let a = lineage_id(1)
+    let s = lineage_id(2)
+    let json = "{\"session_id\":\"$s\",\"agent_id\":\"$a\",\"forked_from_session_id\":null,\"legacy\":false,\"has_history\":false}"
+    let binding = std.json.decode<SessionBinding>(json)?
+    assert binding.inherited_choice.is_none() && std.json.encode(binding) == json
+    let tree = new_agent_tree(a, s, true)?
+    tree.sessions[0].has_history = true
+    tree_bind_new(mut tree, a, lineage_id(3), true)?
+    let original = tree.clone()
+    let choice = saved_model_choice(key_settings())
+    tree.sessions[1].inherited_choice = .Some(choice.clone())
+    tree_validate(tree)?
+    assert (try check_tree_update(original, tree)) is .Err(.ConfigChanged)
+    let next = tree.clone()
+    next.sessions[1].has_history = true
+    check_tree_update(tree, next)?
+    next.sessions[1].inherited_choice = .None
+    assert (try check_tree_update(tree, next)) is .Err(.ConfigChanged)
+    next.sessions[1].inherited_choice = .Some(saved_model_choice(account_settings()))
+    assert (try check_tree_update(tree, next)) is .Err(.ConfigChanged)
+    next.sessions[0].inherited_choice = .Some(move choice)
+    assert (try tree_validate(next)).is_err()
+}
+
 test "lineage rejects conflicting writers and immutable ownership changes under the metadata directory lock" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-lineage-conflict") { home =>
