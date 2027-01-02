@@ -1,0 +1,136 @@
+namespace coding_agent
+
+priv fn compact_reply(id: u64, command: protocol.Command, move outcome: protocol.Outcome) -> str fails { protocol.Error } {
+    let receipt = protocol.Receipt { command_id: command.command_id.clone(), outcome }
+    let reply = protocol.ActionResult { receipt, login: .None }
+    "${protocol.encode_response(id, .ActionResult(move reply))?}\n"
+}
+
+priv fn compact_request(id: u64, move command: protocol.Command, move action: protocol.CompactAction) -> str fails { protocol.Error } {
+    let request = protocol.SessionAction { command, action: .Compact(move action) }
+    "${protocol.encode_request(id, .SessionAction(move request))?}\n"
+}
+
+test "shared compact runs only through the controller action and keeps prompts, recall and drafts unchanged" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (app, state, target) = client_picker_fixture()?
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let project = protocol.Project { cwd: app.cwd.clone(), dev: 0, inode: 0, env: [] }
+        let rows: Vec<protocol.SerializedRow> = [protocol.SerializedRow { item_id: 1, data: "user: question" }, protocol.SerializedRow { item_id: 2, data: "assistant: answer" }]
+        state.sessions[0].history = rows.clone()
+        client_present(mut app, mut state.sessions[0], true)
+        client_key(mut app, .Text("/compact"))
+        client_key(mut app, .Enter)
+        let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+        assert app.chat.notice.contains("Unavailable") && client.next_id == 1
+        app.extended = true
+        state.extended = true
+        state.sessions[0].snapshot.control.controller = .Some(2)
+        let _ = app.chat.transcript.render(40, 1)
+        app.chat.transcript.page(true)
+        assert app.chat.transcript.scrolled()
+        client_compact(mut app, mut client, mut state, target)?
+        assert !app.chat.transcript.scrolled()
+        assert app.chat.transcript.contains("Only the controller") && client.next_id == 1
+        state.sessions[0].snapshot.control.controller = .Some(1)
+        state.sessions[0].snapshot.activity = .Running
+        client_compact(mut app, mut client, mut state, target)?
+        assert app.chat.transcript.contains("idle") && client.next_id == 1
+        state.sessions[0].snapshot.activity = .Idle
+        let command = next_command(state, target)?
+        std.sys.Net.send(peer, compact_reply(1, command, .Accepted { run_id: .Some(4) })?)?
+        client_key(mut app, .Text("/compact"))
+        client_key(mut app, .Enter)
+        let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+        assert expect_daemon_bytes(peer, compact_request(1, move command, .Start)?)
+        assert app.chat.editor.text.is_empty() && app.chat.sent == ["question"] && state.uncertain.is_none()
+        assert view_notify(mut state, .RunStarted(protocol.RunEvent { event: client_event(8, target.session_id), run_id: 4 })) == .Applied
+        client_present(mut app, mut state.sessions[0], true)
+        client_compact_refresh(mut app, state, target)
+        assert app.chat.working == "Compacting" && app.remote_interrupt && program_status(app) == .Working
+        client_key(mut app, .Text("unfinished"))
+        let finished = protocol.Completion { event: client_event(9, target.session_id), run_id: 4, outcome: .Success }
+        assert view_notify(mut state, .RunCompleted(move finished)) == .Applied
+        state.sessions[0].snapshot.revision += 1
+        state.sessions[0].history = move rows
+        client_present(mut app, mut state.sessions[0], true)
+        client_compact_refresh(mut app, state, target)
+        assert app.chat.transcript.contains("Context compacted") && app.chat.transcript.contains("answer")
+        assert app.chat.remote_rows == 2 && app.chat.sent == ["question"] && app.chat.compact.pending_run.is_none()
+        assert app.chat.editor.text == "unfinished" && program_status(app) == .Done && client.next_id == 2
+    }
+}
+
+test "a lost compact reply leaves a lookup, never an automatic second request" {
+    provide { std.sys.Host } {
+        let (app, state, target) = client_picker_fixture()?
+        state.extended = true
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let command = next_command(state, target)?
+        std.sys.Net.shutdown_write(peer)?
+        let result: Option<()> = try client_compact(mut app, mut client, mut state, target)
+        assert result.is_none() && client.failed && state.uncertain is .Some(p) && p.command_id == command.command_id
+        assert (try next_command(state, target)) is .Err(.OutcomeUnknown)
+        assert expect_daemon_bytes(peer, compact_request(1, move command, .Start)?) && std.sys.Net.readable(peer)? == 0
+    }
+}
+
+test "shared oversized recovery requires the visible current choice and sends only its typed confirmation" {
+    provide { std.sys.Host, std.os.Libc } {
+        for scenario in ["unseen", "resize", "cancel", "escape", "control", "model", "revision", "runtime", "confirmed"] {
+            let (app, state, target) = client_picker_fixture()?
+            app.extended = true
+            state.extended = true
+            state.sessions[0].snapshot.model = .Some(protocol.ActiveModel {
+                provider: "openai", model: "gpt-5.4", effort: .None, approval: .Auto, compaction_threshold: 0
+            })
+            let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            let client = DaemonClient { socket: move socket }
+            defer close_daemon_client(move client)
+            let project = protocol.Project { cwd: app.cwd.clone(), dev: 0, inode: 0, env: [] }
+            let command = next_command(state, target)?
+            let id = std.text.repeat("0a", 32)
+            std.sys.Net.send(peer, compact_reply(1, command, .Compact(.Review { review_id: id.clone(), results: 7 }))?)?
+            client_key(mut app, .Text("/compact"))
+            client_key(mut app, .Enter)
+            let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+            assert expect_daemon_bytes(peer, compact_request(1, move command, .Start)?)
+            assert app.chat.screen == .ConfirmRecovery && app.menu.index == 0 && app.menu.labels == ["Cancel"]
+            client_compact_refresh(mut app, state, target)
+            if scenario != "unseen" {
+                let screen = plain_screen(frame(mut app, 110, 24))
+                assert screen.contains("7 tool results") && screen.contains("→ Cancel") && screen.contains("No model request")
+            }
+            if scenario != "cancel" { client_key(mut app, .Down) }
+            match scenario {
+                "resize" => assert frame(mut app, 24, 4).contains("Resize to review")
+                "control" => state.sessions[0].snapshot.control.control_epoch += 1
+                "revision" => state.sessions[0].snapshot.revision += 1
+                "runtime" => state.sessions[0].snapshot.runtime_id = "new"
+                "model" => state.sessions[0].snapshot.model = .None
+                "escape" => client_key(mut app, .Escape)
+                _ => ()
+            }
+            client_compact_refresh(mut app, state, target)
+            if app.chat.screen == .ConfirmRecovery { client_key(mut app, .Enter) }
+            assert app.chat.screen == .Chat && app.chat.compact.review.is_none()
+            if scenario == "confirmed" {
+                assert app.chat.compact.confirm.is_some() && app.remote_command == "/compact"
+                let confirm = next_command(state, target)?
+                std.sys.Net.send(peer, compact_reply(2, confirm, .Compact(.Recovered))?)?
+                let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+                assert expect_daemon_bytes(peer, compact_request(2, move confirm, .Confirm { review_id: id })?)
+                assert app.chat.transcript.contains("Context reduced locally") && client.next_id == 3
+            } else { assert client.next_id == 2 && !app.chat.transcript.contains("Context reduced locally") }
+            assert app.chat.compact.confirm.is_none() && app.remote_command.is_empty() && app.chat.sent.is_empty()
+            assert app.chat.session.checkpoint.is_none() && app.chat.job.is_none() && app.chat.compact.queued.is_none()
+        }
+    }
+}

@@ -1,0 +1,104 @@
+namespace coding_agent
+
+priv fn saved_oversized(mut root: RootRegistry, ctx: ExecutionContext) needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let session = agent.Session.new("instructions")
+    let _ = session.submit("inspect", false)
+    for i in 0..8 {
+        session.reply(ai.Completion { text: "", calls: [recovery_read(i)], usage: .None })
+        session.result("payload-$i:${std.text.repeat("\"\\", 128 * 1024)}")
+    }
+    session.reply(ai.Completion { text: "done", usage: .None })
+    assert session.next() is .Idle
+    root.owners[0].runtime.session = move session
+    runtime_stage(mut root.owners[0].runtime, .History { end: 19 })
+    save_step(mut root, ctx.project, ctx.cwd)?
+}
+
+test "oversized manual recovery is an explicit local checkpoint and survives cold resume without replay" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            saved_oversized(mut root, ctx)?
+            let key = root.owners[0].runtime.key.clone()
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let pool = session_workers()
+            defer release_workers(move pool)
+            let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+            let original = std.sys.Fs.read_text(path)?
+            let start = compact_method(root, 1)
+            let receipt = live_command(mut root, mut ids, ctx, 10, start, mut frames)?
+            let .Compact(.Review { review_id, results }) = receipt.outcome else { fail protocol.Error.Internal }
+            assert valid_review_id(review_id) && results == 7 && owner_idle(root.owners[0])
+            assert !std.json.encode(receipt).contains("payload") && !std.json.encode(receipt).contains("inspect")
+            assert live_command(mut root, mut ids, ctx, 10, start, mut frames)? == receipt
+            assert root.owners[0].runtime.session.generation() == 0 && std.sys.Fs.read_text(path)? == original
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)? && pool.summaries.try_recv().is_err()
+            let confirm = compact_method(root, 2, .Confirm { review_id: review_id.clone() })
+            assert (try live_command(mut root, mut ids, ctx, 11, confirm, mut frames)) is .Err(.NotController)
+            let saved = live_command(mut root, mut ids, ctx, 10, confirm, mut frames)?
+            assert saved.outcome is .Compact(.Recovered)
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            assert live_command(mut root, mut ids, ctx, 10, confirm, mut frames)? == saved
+            assert root.owners[0].runtime.session.generation() == 1 && root.owners[0].runtime.session.history.len() == 19
+            assert root.owners[0].runtime.journal.usage.total.requests == 0 && owner_idle(root.owners[0])
+            assert pool.summaries.try_recv().is_err()
+            let lanes = pool.lanes.view_linear()
+            for i in 0..lanes.len() { assert lanes[i].start.try_recv().is_err() }
+            let written = std.sys.Fs.read_text(path)?
+            assert written.starts_with(original)
+            let entries = decode_journal(written)?
+            assert entries.len() == 20 && entries[19] is .Checkpoint { generation: 1, boundary: 16, summary, meter: .None, .. } &&
+                summary.contains("7 tool results omitted") && summary.contains("User: inspect") && !summary.contains("payload")
+            let stale = compact_method(root, 3, .Confirm { review_id: review_id.clone() })
+            assert live_command(mut root, mut ids, ctx, 10, stale, mut frames)?.outcome is .Rejected { error: .StaleReview }
+            assert std.sys.Fs.read_text(path)? == written
+            client_left(mut root, 10)
+            evict_idle(mut root, 0)?
+            let loaded = load_current(mut root, mut ids, ctx, key.session_id, true)?
+            let r = root.owners[0].runtime
+            let input = r.session.context()
+            assert loaded.session_id == key.session_id && r.session.history.len() == 19 && r.session.generation() == 1
+            assert input.len() == 5 && input[1] is .Message(m) && m.content.contains("Local recovery")
+            assert input[2] is .Call(call) && call.call_id == "read-7" && original_result(input[3], .EscapedText, 7)
+            for i in 0..8 { assert original_result(r.session.history[3 + i * 2], .EscapedText, i) }
+            assert owner_idle(root.owners[0]) && !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+        }?
+    }
+}
+
+test "a local recovery proposal cannot survive a new grant, model, revision or changed proposal" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut _ids, ctx =>
+            saved_oversized(mut root, ctx)?
+            let key = root.owners[0].runtime.key.clone()
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+            let original = std.sys.Fs.read_text(path)?
+            let bogus = protocol.CompactAction.Confirm { review_id: std.text.repeat("0", 64) }
+            assert (try manual_action(mut root, 0, ctx, bogus)) is .Err(.StaleReview)
+            for change in ["grant", "model", "revision", "new proposal", "busy", "login"] {
+                let .Compact(.Review { review_id, .. }) = manual_action(mut root, 0, ctx, .Start)? else { fail protocol.Error.Internal }
+                let confirm = protocol.CompactAction.Confirm { review_id }
+                let old = root.owners[0].runtime.model.clone()
+                match change {
+                    "grant" => assert release_controller(mut root, 10) && claim_controller(mut root, 10)
+                    "model" => root.owners[0].runtime.model = ai.Provider.OpenAI.model("gpt-5.4")?
+                    "revision" => root.owners[0].runtime.revision += 1
+                    "new proposal" => assert manual_action(mut root, 0, ctx, .Start)? is .Compact(.Review { .. })
+                    "busy" => root.owners[0].runtime.running = true
+                    _ => save_login(ctx.dir, ctx.settings, ai.Credential.ApiKey { key: "other" })?
+                }
+                let result = try manual_action(mut root, 0, ctx, confirm)
+                match change {
+                    "busy" => { assert result is .Err(.Busy); root.owners[0].runtime.running = false }
+                    "login" => assert result is .Err(.ProjectMismatch)
+                    _ => assert result is .Err(.StaleReview)
+                }
+                root.owners[0].runtime.model = move old
+                assert owner_idle(root.owners[0]) && root.owners[0].runtime.session.generation() == 0
+                assert std.sys.Fs.read_text(path)? == original && root.owners[0].runtime.compact.queued.is_none()
+            }
+        }?
+    }
+}

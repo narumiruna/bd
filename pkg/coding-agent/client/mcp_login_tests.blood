@@ -1,0 +1,88 @@
+namespace coding_agent
+
+test "shared MCP OAuth exchanges a hidden loopback callback locally and publishes only the saved status" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-private-mcp")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        let project = fixture_project(home)?
+        project.options.no_mcp = false
+        let cmd = std.sys.argv_command(["/usr/bin/perl", "-e", MCP_AUTH_FIXTURE])
+        cmd.env = .Some([])
+        cmd.cwd = "/"
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let base = link_line(mut child)?
+        let json = r#"{"mcpServers":{"docs":{"url":"BASE/docs","headers":{"X-Private":"FAKE-header"}}}}"#.replace("BASE", base)
+        let dir = "$home/.bd"
+        write_private("$dir/mcp.json", json)?
+        let host = mcp_test_host(home, project)?
+        defer close_agent_host(move host)
+        let app = bootstrap(dir, home, key_settings(), .None)
+        app.shared = true
+        app.cwd = project.cwd.clone()
+        let report = mcp_test_read(host)?
+        let row = report.servers[0]
+        assert row.transport == .OAuth && !row.signed_in && !row.binding.is_empty()
+        let auth = client_mcp_target(app, report, row.name, row.binding)?
+        let watching = mcp_test_read(host, 11)?
+        assert (try client_mcp_target(app, watching, row.name, row.binding)) is .Err(.Forbidden)
+        assert !std.json.encode(watching).contains("FAKE") && !std.json.encode(watching).contains(base)
+        let .Challenge(login) = client_mcp_exchange(auth, .None, "")? else { assert false; return }
+        let redirect = "${mcp_auth_callback(login, "docs:read")?}&iss=${login.client().issuer}"
+        for cancel in [true, false] {
+            app.mcp_menu = McpMenu { remote: .Some(report.clone()) }
+            app.chat.screen = .Mcp
+            mcp_show(mut app, .Actions)
+            assert app.menu.labels.contains("Sign in") && !app.menu.labels.contains("Sign out")
+            app.mcp_menu.login = .Some(login.clone())
+            mcp_show(mut app, .Callback)
+            mcp_callback_key(mut app, .Paste(redirect.clone()))
+            let rendered = frame(mut app, 110, 24)
+            assert rendered.contains("Open in your browser:") && rendered.contains("••••••")
+            assert !rendered.contains("?code=") && app.chat.editor.text.is_empty() && app.chat.sent.is_empty()
+            if cancel {
+                mcp_back(mut app)
+                assert app.chat.screen == .Chat && app.mcp_menu.callback.text.is_empty() && app.mcp_menu.login.is_none()
+                assert !std.sys.Fs.exists("$dir/mcp-auth.json")?
+            }
+        }
+        write_private("$dir/mcp.json", json.replace("/docs", "/changed"))?
+        assert (try client_mcp_exchange(auth, app.mcp_menu.login, redirect)) is .Err(.InvalidConfig)
+        assert (try client_mcp_target(app, report, row.name, row.binding)) is .Err(.ProjectMismatch)
+        write_private("$dir/mcp.json", json)?
+        mcp_callback_key(mut app, .Enter)
+        let result = client_mcp_exchange(auth, app.mcp_menu.login, app.mcp_menu.callback.text)?
+        mcp_close_menu(mut app)
+        let .Credential(credential) = result else { assert false; return }
+        assert !std.sys.Fs.exists("$dir/mcp-auth.json")?
+        let call = mcp_test_call(host, 1, row, .SignIn { credential: credential.clone() })
+        let wire = protocol.encode_request(1, call.request.method)?
+        assert !wire.contains("?code=") && !wire.contains("/authorize") && !wire.contains("FAKE-header")
+        call.client = 11
+        assert (try begin_refresh(mut host.registry.roots[0], call)) is .Err(.NotController)
+        assert !std.sys.Fs.exists("$dir/mcp-auth.json")?
+        call.client = 10
+        assert mcp_test_apply(mut host, call)? is .Accepted { run_id: .None }
+        let saved = mcp_auth_read(dir, auth.server)?
+        assert saved is .Some(token) && token.access == "FAKE-first"
+        let observer = mcp_test_read(host, 11)?
+        assert observer.servers[0].signed_in && observer.servers[0].binding.is_empty()
+        assert !std.json.encode(observer).contains("FAKE") && !std.json.encode(observer).contains(base)
+        assert app.chat.transcript.is_empty() && app.chat.sent.is_empty() && app.mcp_menu.callback.text.is_empty()
+        let before = mcp_test_read(host)?
+        assert mcp_choices(before.access, before.servers[0]).len() == 6
+        let stale = mcp_test_call(host, 2, before.servers[0], .SignOut)
+        let changed = mcp_auth_sample(auth.server)
+        mcp_auth_replace(dir, auth.server, saved, .Some(changed.clone()))?
+        assert (try mcp_auth_replace(dir, auth.server, saved, .None)) is .Err(.LoginChanged)
+        assert mcp_test_apply(mut host, stale)? is .Rejected { error: .ProjectMismatch }
+        assert mcp_auth_read(dir, auth.server)? == .Some(changed)
+        let current = mcp_test_read(host)?
+        let logout = mcp_test_call(host, 3, current.servers[0], .SignOut)
+        assert mcp_test_apply(mut host, logout)? is .Accepted { run_id: .None }
+        assert mcp_auth_read(dir, auth.server)?.is_none() && !mcp_test_read(host)?.servers[0].signed_in
+        assert !std.sys.Fs.exists("$dir/sessions")? && app.chat.editor.text.is_empty()
+        drain_host(mut host)?
+    }
+}

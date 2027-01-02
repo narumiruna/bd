@@ -167,14 +167,19 @@ priv fn terminal_submit(mut client: DaemonClient, mut state: ConversationView, p
     target.clone()
 }
 
+priv fn client_rejection(state: ConversationView, error: protocol.Error) -> str {
+    if state.uncertain.is_some() { "Command outcome unknown. Do not resend." }
+    else { "Request rejected: ${std.json.encode(error)}" }
+}
+
 @derive(Copy)
-priv enum LocalInput { Account, Editor }
+priv enum LocalInput { Account, Editor, Router }
 
 @inline
 priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
     project: protocol.Project, move target: protocol.Subscription,
     local: |mut App, mut tui.Terminal, mut DaemonClient, mut ConversationView, protocol.Subscription, LocalInput| -> () fails E)
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Process, std.tasks.Tasks }
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Process, std.sys.Env, std.tasks.Tasks }
     fails { std.sys.IoError, protocol.Error, StorageError, E } {
     let cwd = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move cwd)
@@ -182,6 +187,7 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
     defer scan.close()
     defer client_save_drafts(app, mut state)
     defer { app.lifecycle = .Quit; report_status(mut app) }
+    app.extended = state.extended
     let pending: Vec<tui.Key> = []
     while app.lifecycle is .Running {
         conversation_heartbeat(mut client, mut state)?
@@ -190,6 +196,7 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
         let i = view_slot(state, target.session_id)?
         let control = state.sessions[i].snapshot.control.controller == .Some(state.client_id)
         client_present(mut app, mut state.sessions[i], control)
+        client_compact_refresh(mut app, state, target)
         let _ = poll_paths(mut app, mut scan)
         report_status(mut app)
         let review = !state.sessions[i].snapshot.decisions.is_empty()
@@ -208,6 +215,22 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
         for index in 0..keys.len() {
             let key = bound_key(app, keys[index])
             if key is .Eof { return }
+            if !review && app.chat.screen is .Mcp | .Trust {
+                let mcp = app.chat.screen == .Mcp
+                try {
+                    if mcp { client_mcp_key(mut app, mut terminal, mut client, mut state, target, key)? }
+                    else { client_trust_key(mut app, mut client, mut state, target, key)? }
+                } catch {
+                    std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+                    error => {
+                        if client.failed { fail error }
+                        app.chat.notice = client_rejection(state, error)
+                        break
+                    }
+                }
+                if !(key is .Enter | .AltEnter) && app.chat.screen is .Mcp | .Trust { continue }
+                break
+            }
             if key is .CtrlD && app.chat.screen == .Chat && app.chat.editor.text.is_empty() {
                 if client_may_exit(app, state) { return }
                 app.chat.notice = client_exit_hint(state)
@@ -220,6 +243,7 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
                 break
             }
             let edit = !review && key is .External && app.chat.screen == .Chat
+            let cycle = !review && app.chat.screen == .Chat && key is .Shortcut("cycle_model") | .Shortcut("cycle_model_back")
             if review {
                 app.chat.notice = ""
                 if key is .Enter {
@@ -231,24 +255,40 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
             } else if edit {
                 if chat_busy(app.chat) || peers_busy(app) { app.chat.notice = BUSY_COMMAND.clone(); continue }
             } else if !client_chat_key(mut app, mut terminal, mut client, mut state, key)? { break }
-            if edit || (app.remote_submit.is_some() && !literal_input(app) && account_input(terminal_command(app.chat.editor).trim())) {
+            let action: Option<LocalInput> = if edit { .Some(.Editor) }
+                else if !review && app.remote_submit.is_some() && !literal_input(app) {
+                    let text = terminal_command(app.chat.editor).trim()
+                    if text == "/llama" { .Some(.Router) } else if account_input(text) { .Some(.Account) } else { .None }
+                } else { .None }
+            if action is .Some(input) {
                 app.remote_submit = .None
-                local(mut app, mut terminal, mut client, mut state, target, if edit { .Editor } else { .Account })?
+                local(mut app, mut terminal, mut client, mut state, target, input)?
                 break
             }
-            if app.remote_submit.is_none() && app.remote_command.is_empty() { continue }
+            if app.remote_submit.is_none() && app.remote_command.is_empty() {
+                if cycle {
+                    pending = client_shortcut_tail(app, keys.slice(index + 1, keys.len()))
+                    break
+                }
+                continue
+            }
             let shortcut = app.remote_submit.is_none() && (key is .Shortcut(_) | .AltDigit(_) | .Click { .. })
             target = client_send(mut app, mut client, mut state, project, target, review, visible && !resized) catch {
                 std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
                 error => {
                     if client.failed { fail error }
-                    if shortcut && key is .Shortcut(_) && state.uncertain.is_none() { pending = keys.slice(index + 1, keys.len()) }
-                    app.chat.notice = if state.uncertain.is_some() { "Command outcome unknown. Do not resend." }
-                        else { "Request rejected: ${std.json.encode(error)}" }
+                    if shortcut && key is .Shortcut(_) && state.uncertain.is_none() {
+                        pending = keys.slice(index + 1, keys.len())
+                        if cycle { pending = client_shortcut_tail(app, move pending) }
+                    }
+                    app.chat.notice = client_rejection(state, error)
                     break
                 }
             }
-            if shortcut { pending = keys.slice(index + 1, keys.len()) }
+            if shortcut {
+                pending = keys.slice(index + 1, keys.len())
+                if cycle { pending = client_shortcut_tail(app, move pending) }
+            }
             break
         }
     }

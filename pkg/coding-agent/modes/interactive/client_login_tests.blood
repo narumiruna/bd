@@ -1,5 +1,115 @@
 namespace coding_agent
 
+test "shared account selectors keep the selected reply and never borrow chat input" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        save_login(dir, key_settings(), fake_key())?
+        let ui = sample_app()
+        ui.chat.remote_id = "selected"
+        ui.chat.transcript.push_prompt("earlier question")
+        ui.chat.transcript.push_markdown(agent_label(ui.chat.name), "earlier reply")
+        ui.chat.editor.apply(.Text("unsent"))
+        ui.chat.draft.apply(.Text("parked"))
+        ui.chat.sent.push("earlier question")
+        let before = frame(mut ui, 110, 24)
+        for (command, title) in [("/login", "Select authentication method"), ("/login openai", "Enter your API key"),
+            ("/logout", "Sign out")] {
+            let app = client_login_app(dir, home.path(), command, ui.chat.transcript)?
+            let page = frame(mut app, 110, 24)
+            assert page.contains("earlier reply") && page.contains(title)
+            assert !page.contains("unsent") && !page.contains("parked")
+            assert app.chat.sent.is_empty() && app.chat.editor.text.is_empty()
+            if app.chat.screen is .ApiKey {
+                let keyboard = tui.Keyboard.new()
+                for chunk in ["\x1b[20", "0~sk-PRIVATE\x1b[2", "01~"] {
+                    assert !client_login_keys(mut app, keyboard.feed(std.bytes.of_str(chunk)))?
+                }
+                assert app.chat.editor.text == "sk-PRIVATE"
+                for (width, height) in [(42u64, 12u64), (80, 8), (110, 24)] {
+                    let smaller = frame(mut app, width, height)
+                    assert !smaller.contains("PRIVATE") && smaller.contains("••")
+                }
+            }
+            assert client_login_keys(mut app, [.Escape, .Paste("leftover"), .Enter])?
+            assert app.chat.screen == .Chat && app.chat.editor.text.is_empty()
+            assert frame(mut ui, 110, 24) == before && ui.chat.remote_id == "selected"
+            assert ui.chat.sent == ["earlier question"] && ui.chat.editor.text == "unsent" && ui.chat.draft.text == "parked"
+            assert !ui.chat.transcript.contains("PRIVATE") && !ui.chat.transcript.contains("leftover")
+        }
+        assert saved_identity(dir, "openai")? == .Some(identity(fake_key()))
+    }
+}
+
+test "shared login resize and completion leave a scrolled conversation unchanged" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        let ui = sample_app()
+        for i in 0..60 { ui.chat.transcript.push("", "reply $i") }
+        let _ = frame(mut ui, 110, 24)
+        ui.chat.transcript.page(true)
+        let before = frame(mut ui, 110, 24)
+        assert ui.chat.transcript.scrolled()
+        let app = client_login_app(dir, home.path(), "/login openai", ui.chat.transcript)?
+        let _ = frame(mut app, 42, 12)
+        assert client_login_keys(mut app, [.Paste("sk-FAKE"), .Enter, .Text("ignored")])?
+        assert app.chat.screen == .Chat && saved_identity(dir, "openai")? == .Some(identity(fake_key()))
+        assert ui.chat.transcript.scrolled() && frame(mut ui, 110, 24) == before
+        assert !ui.chat.transcript.contains("sk-FAKE") && !ui.chat.transcript.contains("Key saved")
+    }
+}
+
+test "shared login checks the original controller and selected idle session before saving" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let state = ConversationView { client_id: 1 }
+        assert account_access(state)?.is_none()
+        view_snapshot(mut state, view_fixture())?
+        view_snapshot(mut state, view_fixture("c", "child", "other"))?
+        view_select(mut state, "s")?
+        let access = account_access(state)?
+        assert access.is_some()
+        state.sessions[1].snapshot.activity = .Running
+        assert (try account_access(state)) is .Err(.StaleBinding)
+        state.sessions[1].snapshot.activity = .Idle
+        view_select(mut state, "c")?
+        assert account_access(state)? != access
+        view_select(mut state, "s")?
+        let lost = protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 4 }
+        let event = protocol.ControlChange { event: client_event(8), control: lost }
+        std.sys.Net.send(peer, "${protocol.encode_notification(.ControlChanged(move event))?}\n${protocol.encode_response(1, .Pong)?}\n")?
+        let denied = false
+        check_account_access(mut client, mut state, access, true) catch {
+            protocol.Error.StaleBinding => denied = true
+            e => fail e
+        }
+        assert denied
+        assert expect_daemon_bytes(peer, "${protocol.encode_request(1, .Ping)?}\n")
+        view_control(mut state, protocol.Control { root_agent_id: "root", controller: .Some(1), control_epoch: 5 })?
+        assert account_access(state)? != access
+        let renewed = account_access(state)?
+        state.sessions[0].snapshot.revision += 1
+        assert account_access(state)? != renewed
+        let current = account_access(state)?
+        let closed = state.sessions[0].snapshot.agent.clone()
+        closed.closed = true
+        let change = protocol.AgentChange { event: client_event(9), agent: closed, previous_session_id: "s" }
+        std.sys.Net.send(peer, "${protocol.encode_notification(.AgentChanged(move change))?}\n")?
+        denied = false
+        check_account_access(mut client, mut state, current) catch {
+            protocol.Error.StaleBinding => denied = true
+            e => fail e
+        }
+        assert denied && state.sessions[0].status == .Retired
+    }
+}
+
 test "client login isolates each picker and hidden field from later keys in the same read" {
     provide { std.sys.Host, std.os.Libc } {
         let home = std.r#test.TempDir.new()?
@@ -74,13 +184,18 @@ test "client login accepts only account commands and jobs, never chat or router 
             let app = client_login_app(dir, home.path(), command)?
             assert !account_screen(app.chat.screen) && app.chat.job.is_none() && app.chat.sent.is_empty()
         }
-        let app = client_login_app(dir, home.path(), "/login openai-codex")?
+        let ui = sample_app()
+        ui.chat.transcript.push("", "selected reply")
+        ui.chat.sent.push("ordinary prompt")
+        let app = client_login_app(dir, home.path(), "/login openai-codex", ui.chat.transcript)?
         let callback = "http://localhost:1455/auth/callback?code=test-private&${login_state(app)}"
         assert !client_login_keys(mut app, [.Paste(callback.clone())])?
         assert !frame(mut app, 110, 32).contains("test-private")
         assert client_login_keys(mut app, [.Enter, .Text("ignored"), .Enter])?
         assert app.chat.job is .Some(.Login { callback: url, .. }) && url == callback
         assert app.chat.editor.text.is_empty() && app.chat.sent.is_empty() && !app.chat.transcript.contains("test-private")
+        assert ui.chat.job.is_none() && ui.login.is_none() && ui.chat.editor.text.is_empty() && ui.chat.draft.text.is_empty()
+        assert ui.chat.sent == ["ordinary prompt"] && !ui.chat.transcript.contains("test-private")
         assert client_provider_work(.Router(.Search("ignored"))) is .Storage(.StorageUnavailable)
         let credential = ai.llama_credential("", "")?
         assert client_provider_work(.Router(.Local { credential, action: .Load("ignored") })) is .Storage(.StorageUnavailable)

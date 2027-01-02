@@ -1,8 +1,20 @@
 namespace coding_agent
 
+priv struct ManualStops {
+    cancelled: std.sync.Mutex<Set<str>>
+    wake: std.sync.Channel<bool>
+}
+
+priv fn wait_manual_stop(stops: ManualStops, ticket: Ticket) -> Summary {
+    while !(stops.cancelled.with { mut ids => ids.contains(ticket.key.runtime_id) }) {
+        if (try stops.wake.recv()).is_err() { break }
+    }
+    Summary { ticket: ticket.clone(), response: .None, failure: .StorageError }
+}
+
 priv fn serve_lanes(ctx: ExecutionContext, lanes: [Lane], gate: std.sync.Channel<bool>,
     summaries: std.sync.Channel<Snapshot>, results: std.sync.Channel<Summary>, wake: std.sync.Channel<bool>,
-    review: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
+    review: std.sync.Atomic<bool> = std.sync.Atomic.new(false), stops: Option<view ManualStops> = .None)
     needs { std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, codemode.host.ScriptEngine, ModelWork } {
     scope {
         let discovery = fork { watch_context_mcp(ctx, review) }
@@ -13,8 +25,13 @@ priv fn serve_lanes(ctx: ExecutionContext, lanes: [Lane], gate: std.sync.Channel
         defer workers.cancel()
         while (try summaries.recv()) is .Ok(snapshot) {
             if std.tasks.scope_cancelled() { return }
-            let result = if (try validate_context(ctx)).is_ok() { summarize(ctx.dir, move snapshot, gate) }
-                else { Summary { ticket: move snapshot.ticket, response: .None, failure: .StorageError } }
+            let result = if (try validate_context(ctx)).is_err() {
+                Summary { ticket: move snapshot.ticket, response: .None, failure: .StorageError }
+            } else if snapshot.ticket.manual && stops is .Some(signals) {
+                if (signals.cancelled.with { mut ids => ids.contains(snapshot.ticket.key.runtime_id) }) {
+                    Summary { ticket: move snapshot.ticket, response: .None, failure: .StorageError }
+                } else { race { summarize(ctx.dir, snapshot.clone(), gate), wait_manual_stop(signals, snapshot.ticket) } }
+            } else { summarize(ctx.dir, move snapshot, gate) }
             if results.send(move result).is_err() { return }
             let _ = wake.try_send(true)
         }

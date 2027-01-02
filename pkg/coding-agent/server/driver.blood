@@ -4,12 +4,14 @@ priv struct SessionWorkers {
     lanes: Vec<Lane>
     summaries: std.sync.Channel<Snapshot>
     results: std.sync.Channel<Summary>
+    stops: ManualStops
 }
 
 priv fn session_workers() -> SessionWorkers {
     SessionWorkers {
         lanes: new_lanes(), summaries: std.sync.Channel.new<Snapshot>(AGENT_LIMIT)
         results: std.sync.Channel.new<Summary>(AGENT_LIMIT)
+        stops: ManualStops { cancelled: std.sync.Mutex.new<Set<str>>(Set.new()), wake: std.sync.Channel.new<bool>(1) }
     }
 }
 
@@ -17,12 +19,19 @@ priv fn release_workers(move pool: SessionWorkers) {
     release_lanes(move pool.lanes)
     std.sync.Channel.release(move pool.summaries)
     std.sync.Channel.release(move pool.results)
+    let _ = std.sync.Mutex.into_inner(move pool.stops.cancelled)
+    std.sync.Channel.release(move pool.stops.wake)
 }
 
 priv fn consume_workers(mut root: RootRegistry, pool: SessionWorkers) {
     while pool.results.try_recv() is .Ok(result) {
         let i = owner_slot(root, result.ticket.key) ?? continue
         if root.owners[i].summaries == 0 { continue }
+        let r = root.owners[i].runtime
+        if r.manual_run {
+            if result.ticket.key != r.key || (r.stopping.is_none() && r.compact.active != .Some(result.ticket.clone())) { continue }
+            let _ = pool.stops.cancelled.with { mut ids => ids.remove(result.ticket.key.runtime_id) }
+        }
         root.owners[i].summaries -= 1
         let _ = runtime_summary(mut root.owners[i].runtime, move result, root.store.blocked)
     }
@@ -67,6 +76,13 @@ priv fn drive_tree(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: Exec
     let again = false
     for key in keys {
         let i = owner_slot(root, key) ?? continue
+        if root.owners[i].runtime.manual_run && root.owners[i].summaries > 0 {
+            if (root.store.blocked || root.owners[i].runtime.stopping.is_some()) &&
+                (pool.stops.cancelled.with { mut cancelled => cancelled.insert(key.runtime_id.clone()) }) {
+                let _ = pool.stops.wake.try_send(true)
+            }
+            continue
+        }
         if root.store.blocked {
             if drain_collateral(mut root.owners[i]) {
                 let lane = root.owners[i].lane ?? fail .StorageUnavailable
@@ -80,10 +96,13 @@ priv fn drive_tree(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: Exec
         let r = root.owners[i].runtime
         if !review.load(.Acquire) && r.running && r.flight.is_none() && r.stopping.is_none() && !r.storage_error && r.commit.is_none() &&
             r.staged.is_empty() && root.owners[i].decision.is_none() &&
-            (try refresh_offers(mut root.owners[i].runtime, ctx)).is_err() {
+            ((r.manual_run && (saved_identity(ctx.dir, r.model.provider.id()) ?? .None) != r.binding) ||
+                (try refresh_offers(mut root.owners[i].runtime, ctx)).is_err()) {
             root.owners[i].runtime.stopping = .Some(.Failed)
         }
+        let manual = root.owners[i].runtime.manual_run
         let action = advance_owner(mut root.owners[i], ctx.project, std.sys.Clock.now(), review)
+        if manual && !root.owners[i].runtime.manual_run && !root.owners[i].mailbox.is_empty() { again = true }
         match move action {
             .Wait => { if !review.load(.Acquire) && open_image_decision(mut root.owners[i], ctx) { again = true } }
             .Commit(ticket) => {

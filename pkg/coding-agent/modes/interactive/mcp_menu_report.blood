@@ -1,0 +1,62 @@
+namespace coding_agent
+
+priv fn mcp_mode(value: McpExposure) -> protocol.McpMode {
+    match value {
+        .Codemode => .Codemode
+        .Deferred => .Deferred
+        .Direct => .Direct
+        .Hidden => .Hidden
+    }
+}
+
+priv fn mcp_local_mode(value: protocol.McpMode) -> McpExposure {
+    match value {
+        .Codemode => .Codemode
+        .Deferred => .Deferred
+        .Direct => .Direct
+        .Hidden => .Hidden
+    }
+}
+
+priv fn mcp_status(server: McpServer, versions: Map<str, u64>, failures: Map<str, str>) -> protocol.McpStatus {
+    if !server.problem.is_empty() { return .Invalid }
+    if !server.enabled { return .Disabled }
+    if failures.get_view(server.name) is .Some(failure) {
+        if failure == mcp_problem(.Unauthorized) && mcp_oauth_server(server) { return .Unauthorized }
+        return .Failed
+    }
+    if versions.contains(server.name) { .Connected } else { .Connecting }
+}
+
+priv fn mcp_menu_data(settings: McpSettings, catalog: McpCatalog, versions: Map<str, u64>, failures: Map<str, str>,
+    unsupported: Map<str, McpSkipped>, extended: bool) -> protocol.McpReport {
+    let data = protocol.McpReport { warning: !settings.warning.is_empty(), extended }
+    let indexes = Map.new<str, u64>()
+    for server in settings.servers {
+        let row = protocol.McpServer {
+            name: server.name.clone(), project: server.project, exposure: mcp_mode(server.exposure)
+            overrides: !server.overrides.is_empty(), status: mcp_status(server, versions, failures)
+            transport: if server.config.url.is_empty() { .Stdio } else if mcp_oauth_server(server) { .OAuth } else { .Http }
+        }
+        if unsupported.get_view(server.name) is .Some(skipped) {
+            row.unsupported = skipped.count
+            row.reasons = skipped.reasons.clone()
+        }
+        indexes.insert(server.name.clone(), data.servers.len())
+        data.servers.push(move row)
+    }
+    for entry in catalog.tools {
+        if entry.exposure == .Hidden { continue }
+        let i = indexes.lookup(entry.server) ?? continue
+        data.servers[i].tools.push(protocol.McpTool { name: entry.name.clone(), exposure: mcp_mode(entry.exposure) })
+    }
+    move data
+}
+
+priv fn mcp_local_data(app: App) -> protocol.McpReport {
+    let state = app.mcp
+    let data = mcp_menu_data(state.settings, state.catalog, state.versions, state.failures, state.unsupported, state.extended)
+    data.access = if mcp_read_only(app) { .Busy } else { .Manage }
+    if app.mcp_menu.server < data.servers.len() { data.servers[app.mcp_menu.server].signed_in = app.mcp_menu.signed_in }
+    move data
+}

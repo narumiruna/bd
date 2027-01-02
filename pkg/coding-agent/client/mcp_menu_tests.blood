@@ -1,0 +1,143 @@
+namespace coding_agent
+
+priv fn shared_mcp_report(access: protocol.McpAccess) -> protocol.McpReport {
+    protocol.McpReport {
+        access, extended: true, servers: [protocol.McpServer {
+            name: "draft", project: true, status: .Connected, transport: .Stdio, exposure: .Codemode, overrides: true
+            binding: if access == .Manage { std.text.repeat("e", 64) } else { "" }
+            tools: [protocol.McpTool { name: "mcp__draft__lookup", exposure: .Direct }]
+            unsupported: 1, reasons: ["dialect: 1"]
+        }]
+    }
+}
+
+test "shared MCP menu wire edits are typed, strict, and optional" {
+    let state = ConversationView { client_id: 1, extended: true }
+    view_snapshot(mut state, view_fixture())?
+    view_select(mut state, "s")?
+    let target = protocol.Subscription { session_id: "s", runtime_id: "rt" }
+    let edit = protocol.McpEdit { name: "docs", binding: std.text.repeat("a", 64), change: .Exposure { value: .Direct } }
+    let action = project_action(state, target, .McpEdit(edit.clone()))?
+    let raw = protocol.encode_request(2, action)?
+    for available in [true, false] {
+        let capabilities = if available { protocol.capabilities() } else { protocol.required_capabilities() }
+        let c = protocol.Connection.new("test", "instance", capabilities)
+        let hello = protocol.Initialize { major: protocol.MAJOR, minor: protocol.MINOR, capabilities: protocol.capabilities() }
+        let _ = c.receive(protocol.encode_request(1, .Initialize(move hello))?)?
+        if available {
+            assert c.receive(raw)?.method == action
+            let unknown = raw.replace(r#""value":"direct""#, r#""value":"direct","extra":0"#)
+            assert (try c.receive(unknown)) is .Err(e) && e.error == .InvalidParams
+        } else { assert (try c.receive(raw)) is .Err(e) && e.error == .CapabilityRequired }
+    }
+}
+
+test "shared MCP inspections reuse the picker and navigate without starting servers or sending a turn" {
+    provide { std.sys.Host } {
+        for access in [protocol.McpAccess.Manage, .Busy, .ReadOnly] {
+            let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            let client = DaemonClient { socket: move socket }
+            defer close_daemon_client(move client)
+            let state = ConversationView { client_id: if access == .ReadOnly { 2 } else { 1 }, extended: true }
+            view_snapshot(mut state, if access == .Busy { streaming_fixture() } else { view_fixture() })?
+            view_select(mut state, "s")?
+            let target = protocol.Subscription { session_id: "s", runtime_id: "rt" }
+            let app = sample_app()
+            app.shared = true
+            let report = shared_mcp_report(access)
+            let reply: protocol.Reply = .Inspection(.Mcp(move report))
+            std.sys.Net.send(peer, "${protocol.encode_response(1, reply)?}\n")?
+            client_mcp(mut app, mut client, mut state, target)?
+            let view = frame(mut app, 110, 24)
+            assert view.contains("MCP servers") && view.contains("draft  ·  connected  ·  project  ·  1 tool · 1 unsupported")
+            assert view.contains("Read-only") == (access != .Manage) && app.mcp.settings.servers.is_empty()
+            assert mcp_navigate(mut app, .Enter).is_none()
+            if access != .Manage { assert app.menu.labels == ["Registered tools"] }
+            assert mcp_navigate(mut app, .Enter).is_none()
+            let tools = frame(mut app, 110, 24)
+            assert tools.contains("direct  ·  mcp__draft__lookup  ·  override") && tools.contains("dialect: 1")
+            assert mcp_navigate(mut app, .Escape).is_none()
+            if access == .Manage {
+                for key in [tui.Key.Down, .Enter, .Down, .Down] { assert mcp_navigate(mut app, key).is_none() }
+                assert app.mcp_menu.page == .Exposure && app.menu.index == 2
+                assert mcp_navigate(mut app, .Enter) is .Some(.Exposure)
+                assert mcp_navigate(mut app, .Escape).is_none()
+            }
+            for _ in 0..2 { assert mcp_navigate(mut app, .Escape).is_none() }
+            assert app.chat.screen == .Chat && app.chat.sent.is_empty() && app.chat.transcript.is_empty()
+            let request: protocol.Method = .SessionInspect(protocol.Inspect { subscription: target.clone(), revision: 4, kind: .Mcp })
+            assert expect_daemon_bytes(peer, "${protocol.encode_request(1, request)?}\n")
+            assert std.sys.Net.readable(peer)? == 0 && state.uncertain.is_none()
+        }
+    }
+}
+
+priv layer McpMenuTty: std.sys.Tty {
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { std.sys.TtyMode { words: [0; 9] } }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } {}
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } { fail std.sys.io(.Denied, "") }
+}
+
+test "shared MCP Enter submits only the chosen exposure and an uncertain save instructs the user to recheck" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let state = ConversationView { client_id: 1, extended: true }
+        view_snapshot(mut state, view_fixture())?
+        view_select(mut state, "s")?
+        let target = protocol.Subscription { session_id: "s", runtime_id: "rt" }
+        let command = next_command(state, target)?
+        let app = sample_app()
+        app.shared = true
+        app.chat.screen = .Mcp
+        app.mcp_menu = McpMenu { command: .Some(command.clone()), remote: .Some(shared_mcp_report(.Manage)) }
+        mcp_show(mut app, .Servers)
+        let receipt = protocol.Receipt { command_id: command.command_id.clone(), outcome: .RefreshRequired }
+        let reply: protocol.Reply = .ActionResult(protocol.ActionResult { receipt, login: .None })
+        std.sys.Net.send(peer, "${protocol.encode_response(1, reply)?}\n")?
+        provide { std.sys.Stdio.Capture, std.sys.Poll.Test, McpMenuTty } {
+            let fd = std.os.Fd.virtual(0) ?? { assert false; return }
+            let terminal = tui.Terminal.open(move fd)?
+            defer terminal.close()
+            for key in [tui.Key.Enter, .Down, .Enter, .Down, .Down, .Enter] {
+                client_mcp_key(mut app, mut terminal, mut client, mut state, target, key)?
+            }
+        }
+        assert app.chat.screen == .Chat && app.chat.notice.contains("not confirmed") && app.chat.notice.contains("/reload")
+        assert state.uncertain.is_none() && state.sessions[0].counter == 1
+        let edit = protocol.McpEdit { name: "draft", binding: std.text.repeat("e", 64), change: .Exposure { value: .Direct } }
+        let method: protocol.Method = .SessionAction(protocol.SessionAction { command, action: .McpEdit(move edit) })
+        assert expect_daemon_bytes(peer, "${protocol.encode_request(1, method)?}\n") && std.sys.Net.readable(peer)? == 0
+    }
+}
+
+test "shared MCP guards reject stale menus and never repeat a lost commit" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let state = ConversationView { client_id: 1, extended: true }
+        view_snapshot(mut state, view_fixture())?
+        view_select(mut state, "s")?
+        let target = protocol.Subscription { session_id: "s", runtime_id: "rt" }
+        let command = next_command(state, target)?
+        state.sessions[0].snapshot.control.controller = .Some(2)
+        assert (try client_mcp_guard(state, target, command)) is .Err(.NotController)
+        state.sessions[0].snapshot.control.controller = .Some(1)
+        state.sessions[0].snapshot.revision += 1
+        assert (try client_mcp_guard(state, target, command)) is .Err(.StaleRevision)
+        state.sessions[0].snapshot.revision -= 1
+        let edit = protocol.McpEdit { name: "draft", binding: std.text.repeat("e", 64), change: .Disable }
+        let method = project_action(state, target, .McpEdit(edit.clone()))?
+        std.sys.Net.shutdown_write(peer)?
+        let app = sample_app()
+        let result: Option<()> = try client_mcp_commit(mut app, mut client, mut state, target, move command, move edit)
+        assert result.is_none() && client.failed && state.uncertain.is_some()
+        assert (try next_command(state, target)) is .Err(.OutcomeUnknown)
+        assert expect_daemon_bytes(peer, "${protocol.encode_request(1, method)?}\n") && std.sys.Net.readable(peer)? == 0
+    }
+}

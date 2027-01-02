@@ -1,0 +1,31 @@
+namespace coding_agent
+
+priv fn client_inspect(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription, kind: protocol.InspectKind)
+    -> protocol.Inspection needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if !state.extended { fail .CapabilityRequired }
+    let before = view_target(state, target.session_id)?
+    if before.runtime_id != target.runtime_id { fail .RuntimeGone }
+    let revision = before.revision
+    let control = before.control.clone()
+    let slot = view_slot(state, target.session_id)?
+    let generation = state.sessions[slot].generation
+    let request = protocol.Inspect { subscription: target.clone(), revision, kind }
+    let .Inspection(report) = conversation_rpc(mut client, mut state, .SessionInspect(move request))? else { fail .InvalidResponse }
+    let current = view_target(state, target.session_id)?
+    if current.runtime_id != target.runtime_id || generation != state.sessions[slot].generation { fail .StaleBinding }
+    if current.revision != revision { fail .StaleRevision }
+    if current.control != control { fail .StaleEpoch }
+    move report
+}
+
+priv fn client_usage(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let result = client_inspect(mut client, mut state, target, .Usage) catch {
+        protocol.Error.Busy | protocol.Error.StaleRevision => return ["Usage changed or busy. Use /session again."]
+        protocol.Error.TooLarge => return ["Usage report too large."]
+        protocol.Error.StorageError => return ["Usage unavailable. Check /recover."]
+        e => fail e
+    }
+    let .Usage(report) = result else { fail .InvalidResponse }
+    usage_lines(report)
+}

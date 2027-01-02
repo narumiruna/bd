@@ -29,23 +29,24 @@ priv fn excerpt(text: str, limit: u64) -> str {
     "${text[..end]}$marker"
 }
 
-priv fn local_checkpoint(app: App, start: u64, boundary: u64) -> LocalCheckpoint {
+priv fn checkpoint_excerpt(session: agent.Session, commands: Map<u64, str>, attachments: Map<u64, u64>,
+    start: u64, boundary: u64) -> (agent.Checkpoint, u64) {
     let results: u64 = 0
     for i in start..boundary {
-        if app.chat.session.history[i] is .Output { .. } | .ImageOutput { .. } { results += 1 }
+        if session.history[i] is .Output { .. } | .ImageOutput { .. } { results += 1 }
     }
     let summary = "Local recovery: incomplete history. $results tool results omitted. Outcomes may be unknown. Do not repeat actions."
-    if app.chat.session.checkpoint is .Some(old) { summary.push("\nPrevious handoff:\n${excerpt(old.summary, 16384)}") }
+    if session.checkpoint is .Some(old) { summary.push("\nPrevious handoff:\n${excerpt(old.summary, 16384)}") }
     // Keep the newest requests that fit, then restore chronological order.
     let remaining = 32768 - summary.len()
     let requests: Vec<str> = []
     let i = boundary
     while i > start {
         i -= 1
-        if app.chat.session.history[i] is .Message(msg) && msg.role == .User {
+        if session.history[i] is .Message(msg) && msg.role == .User {
             let prefix = "\nUser: "
             if remaining < prefix.len() + 16 { break }
-            let text = display_prompt(msg.content, app.chat.skill_commands.lookup(i), app.chat.journal.attachments.lookup(i))
+            let text = display_prompt(msg.content, commands.lookup(i), attachments.lookup(i))
             let part = excerpt(text, remaining - prefix.len())
             remaining -= prefix.len() + part.len()
             requests.push("$prefix$part")
@@ -53,24 +54,39 @@ priv fn local_checkpoint(app: App, start: u64, boundary: u64) -> LocalCheckpoint
         }
     }
     while (try requests.pop()) is .Ok(request) { summary.push(request) }
-    let checkpoint = agent.Checkpoint { generation: app.chat.session.generation() + 1, boundary, summary: move summary }
-    LocalCheckpoint { scope: recovery_scope(app), checkpoint: move checkpoint, results }
+    (agent.Checkpoint { generation: session.generation() + 1, boundary, summary: move summary }, results)
 }
 
-priv fn offer_recovery(mut app: App, model: ai.Model, start: u64, credential: Option<ai.Credential>) {
-    let tools = available_tools(app)
-    let effort = effective_thinking(app.settings)
-    let trial = app.chat.session.clone()
-    for boundary in recovery_cuts(app.chat.session.history, start) {
-        let candidate = local_checkpoint(app, start, boundary)
-        trial.checkpoint = app.chat.session.checkpoint.clone()
-        if !trial.restore_checkpoint(candidate.checkpoint.clone()) { break }
-        let input = agent_context(app, trial)
+priv fn local_checkpoint(app: App, start: u64, boundary: u64) -> LocalCheckpoint {
+    let (checkpoint, results) = checkpoint_excerpt(app.chat.session, app.chat.skill_commands, app.chat.journal.attachments, start, boundary)
+    LocalCheckpoint { scope: recovery_scope(app), checkpoint, results }
+}
+
+priv fn recovery_candidate(session: agent.Session, commands: Map<u64, str>, attachments: Map<u64, u64>,
+    model: ai.Model, tools: [ai.Tool], effort: Option<ai.Effort>, credential: Option<ai.Credential>,
+    context: |agent.Session| -> Vec<ai.Item>) -> Option<(agent.Checkpoint, u64)> {
+    let trial = session.clone()
+    let start = compact_start(session)
+    for boundary in recovery_cuts(session.history, start) {
+        let (checkpoint, results) = checkpoint_excerpt(session, commands, attachments, start, boundary)
+        trial.checkpoint = session.checkpoint.clone()
+        if !trial.restore_checkpoint(checkpoint.clone()) { break }
+        let input = context(trial)
         input.push(.Message(ai.Message { role: .User, content: std.text.repeat("x", 1024) }))
         let tokens = ai.tool_tokens(tools) + agent.estimate(input)
         if tokens + reply_reserve(model) > model.context_window { continue }
         if (try ai.check_fit(model, input, tools, effort, .Parallel, credential)).is_err() { continue }
-        app.chat.compact.proposal = .Some(move candidate)
+        return .Some((move checkpoint, results))
+    }
+    .None
+}
+
+priv fn offer_recovery(mut app: App, model: ai.Model, credential: Option<ai.Credential>) {
+    let candidate = recovery_candidate(app.chat.session, app.chat.skill_commands, app.chat.journal.attachments,
+        model, available_tools(app), effective_thinking(app.settings), credential) { trial => agent_context(app, trial) }
+    if move candidate is .Some((checkpoint, results)) {
+        let scope = recovery_scope(app)
+        app.chat.compact.proposal = .Some(LocalCheckpoint { scope, checkpoint, results })
         choose(mut app, .ConfirmRecovery, "Recover locally?", ["Cancel"], 0)
         return
     }
@@ -78,9 +94,10 @@ priv fn offer_recovery(mut app: App, model: ai.Model, start: u64, credential: Op
 }
 
 priv fn recovery_page(mut app: App, cols: u64, rows: u64) -> str {
-    let .Some(proposal) = app.chat.compact.proposal else { return "" }
+    let results = if app.chat.compact.review is .Some(review) { review.results }
+        else if app.chat.compact.proposal is .Some(proposal) { proposal.results } else { return "" }
     let cells = cols - 1
-    let details = wrap_words("Future requests will omit older details including ${proposal.results} tool results. Only excerpts of older prompts and any prior summary remain. The transcript stays intact. No model request or tool run.", cells)
+    let details = wrap_words("Future requests will omit older details including $results tool results. Only excerpts of older prompts and any prior summary remain. The transcript stays intact. No model request or tool run.", cells)
     if app.cols == 0 || app.rows == 0 || cols < 26 || rows < details.len() + 3 {
         app.menu.labels = ["Cancel"]
         app.menu.index = 0
@@ -91,6 +108,13 @@ priv fn recovery_page(mut app: App, cols: u64, rows: u64) -> str {
 }
 
 priv fn select_recovery(mut app: App, index: u64) needs { std.sys.Fs } {
+    if app.chat.compact.review.take() is .Some(review) {
+        if index == 1 && app.menu.labels.len() == 2 {
+            app.chat.compact.confirm = .Some(move review)
+            app.remote_command = "/compact"
+        }
+        return
+    }
     let .Some(proposal) = app.chat.compact.proposal.take() else { return }
     if index != 1 || app.menu.labels.len() != 2 { return }
     if proposal.scope != recovery_scope(app) || app.chat.session.busy() || app.chat.compact.active.is_some() ||

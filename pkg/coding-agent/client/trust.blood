@@ -1,0 +1,36 @@
+namespace coding_agent
+
+priv fn client_trust(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let .Trust(report) = client_inspect(mut client, mut state, target, .Trust)? else { fail .InvalidResponse }
+    let snap = view_target(state, target.session_id)?
+    if report.cwd != snap.cwd || !valid_trust_path(report.cwd) { fail .ProjectMismatch }
+    let command: Option<protocol.Command> = if report.writable { .Some(next_command(state, target)?) } else { .None }
+    app.trust = SessionTrust { cwd: report.cwd.clone(), trusted: report.trusted }
+    let saved: Option<ProjectDecision> = if report.saved is .Some(d) { .Some(ProjectDecision { path: d.path.clone(), trusted: d.trusted }) } else { .None }
+    app.review = TrustReview { managing: true, saved, remote: .Some(move report), command }
+    choose(mut app, .Trust, "Project trust", ["Cancel"], 0)
+}
+
+priv fn client_trust_key(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription,
+    key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, protocol.Error } {
+    if key is .Shortcut(_) { return }
+    on_key(mut app, key)
+    let .Some(choice) = app.review.choice.take() else { return }
+    let review = std.mem.replace(mut app.review, TrustReview {})
+    if choice == .Cancel { return }
+    let .Some(expected) = move review.remote else { fail .StaleReview }
+    let .Some(command) = move review.command else { fail .Forbidden }
+    if command != next_command(state, target)? || expected.cwd != view_target(state, target.session_id)?.cwd { fail .StaleReview }
+    let action = protocol.Action.ProjectTrust { expected, trusted: choice != .Deny, parent: choice == .Parent }
+    let result = issue_command(mut client, mut state, .SessionAction(protocol.SessionAction { command, action }))?
+    app.chat.notice = match result.outcome {
+        .Accepted { run_id: .None } => "Trust decision saved. Project reloaded."
+        .RefreshRequired => "Trust update not confirmed. Check /trust and use /reload before continuing."
+        .Rejected { error: .ProjectMismatch } => "Project changed. Use /reload and review /trust again."
+        .Rejected { error } => fail error
+        .Pending => fail .OutcomeUnknown
+        _ => fail .InvalidResponse
+    }
+}

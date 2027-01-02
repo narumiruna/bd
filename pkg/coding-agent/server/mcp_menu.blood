@@ -1,0 +1,114 @@
+namespace coding_agent
+
+priv fn mcp_edit_binding(server: McpServer, saved: Option<mcp_client.OAuthToken>) -> str {
+    mcp_digest("${server.revision.digest}:${server.identity}:${mcp_digest(std.json.encode(saved))}")
+}
+
+priv fn mcp_saved_for(server: McpServer, saved: Option<mcp_client.OAuthToken>) -> bool {
+    saved is .Some(token) && token.client.matches(server.name, server.config.url, server.client_id) && token.valid()
+}
+
+priv fn inspect_mcp(root: RootRegistry, owner: u64, ctx: ExecutionContext, client: u64) -> protocol.McpReport
+    needs { std.sys.Fs, std.sys.Clock } fails { protocol.Error } {
+    let runtime = root.owners[owner].runtime
+    if runtime.key.agent_id != root.tree.root_agent_id { fail .Forbidden }
+    if ctx.options.no_mcp { return protocol.McpReport { disabled: true } }
+    validate_context(ctx) catch { error => fail live_error(error) }
+    let failures = Map.new<str, str>()
+    let unsupported = Map.new<str, McpSkipped>()
+    let reports = mcp_reports(ctx.links.view_linear(), false) { name, report =>
+        if !report.problem.is_empty() { failures.insert(name.clone(), report.problem.clone()) }
+        if !report.catalog.rejected.is_empty() {
+            unsupported.insert(name.clone(), mcp_rejection_summary(report.catalog.rejected))
+        }
+    }
+    let records = if (ctx.mcp.servers.any { server => mcp_oauth_server(server) }) {
+        mcp_auth_records(ctx.dir) catch { error => fail live_error(error) }
+    } else { Vec.new<mcp_client.OAuthToken>() }
+    for account in reports.accounts {
+        if !mcp_same_login(records, account) {
+            reports.catalog.tools.retain { tool => tool.server != account.name }
+            let _ = unsupported.remove(account.name)
+            failures.insert(account.name.clone(), mcp_problem(.Unauthorized))
+        }
+    }
+    let data = mcp_menu_data(ctx.mcp, reports.catalog, reports.versions, failures, unsupported, runtime.offers.extended)
+    if root.controller == .Some(client) && !root.review_required {
+        data.access = match try refresh_permitted(root, owner, .Reload) {
+            .Ok(_) => .Manage
+            .Err(.Busy) => .Busy
+            .Err(_) => .ReadOnly
+        }
+    }
+    data.trusted = ctx.trusted
+    data.trust_override = ctx.options.trust_override
+    for i in 0..data.servers.len() {
+        let server = ctx.mcp.servers[i]
+        if !server.problem.is_empty() { continue }
+        let saved: Option<mcp_client.OAuthToken> = if mcp_oauth_server(server) {
+            mcp_auth_find(records, server.name, server.config.url) catch { error => fail live_error(error) }
+        } else { .None }
+        data.servers[i].signed_in = mcp_saved_for(server, saved)
+        if data.access == .Manage { data.servers[i].binding = mcp_edit_binding(server, saved) }
+    }
+    move data
+}
+
+priv fn save_mcp_credential(ctx: ExecutionContext, server: McpServer, saved: Option<mcp_client.OAuthToken>, change: protocol.McpChange)
+    -> PreferenceWrite needs { std.sys.Fs } fails { StorageError } {
+    if !mcp_oauth_server(server) { fail .InvalidSettings }
+    let next: Option<mcp_client.OAuthToken> = match change {
+        .SignIn { credential } => {
+            if !server.enabled || credential.len() > 128 * 1024 { fail .InvalidAuth }
+            let token = std.json.decode<mcp_client.OAuthToken>(credential) ?? fail .InvalidAuth
+            if !token.valid() || token.login_id.len() != 64 || !std.enc.is_lower_hex(token.login_id) ||
+                !token.client.matches(server.name, server.config.url, server.client_id) { fail .InvalidAuth }
+            if !token.client.dynamic && saved is .Some(old) && !old.client.dynamic && old.client.client_id == server.client_id &&
+                old.client.issuer != token.client.issuer { fail .LoginChanged }
+            .Some(move token)
+        }
+        .SignOut => {
+            if !mcp_saved_for(server, saved) { fail .LoginChanged }
+            .None
+        }
+        _ => fail .InvalidSettings
+    }
+    let pin = mcp_pin(ctx.config_path, ctx.cwd, server.revision)
+    mcp_auth_replace(ctx.dir, server, saved, next, .Some(move pin)) catch {
+        StorageError.LoginUncertain => return .Unconfirmed
+        error => fail error
+    }
+    .Committed
+}
+
+priv fn save_mcp_edit(root: RootRegistry, ctx: ExecutionContext, env: std.sys.EnvMap, edit: protocol.McpEdit)
+    -> PreferenceWrite needs { std.sys.Fs } fails { StorageError } {
+    if ctx.options.no_mcp || root.store.project != ctx.id || !mcp_server_name(edit.name) { fail .McpChanged }
+    let i = ctx.mcp.servers.find_index { s => s.name == edit.name } ?? fail .McpChanged
+    let server = ctx.mcp.servers[i]
+    if !server.problem.is_empty() { fail .McpChanged }
+    let saved: Option<mcp_client.OAuthToken> = if mcp_oauth_server(server) { mcp_auth_read(ctx.dir, server)? } else { .None }
+    if mcp_edit_binding(server, saved) != edit.binding { fail .McpChanged }
+    let enabled = server.enabled
+    let exposure = server.exposure
+    match edit.change {
+        .Enable => enabled = true
+        .Disable => enabled = false
+        .Exposure { value } => exposure = mcp_local_mode(value)
+        .Reconnect if server.enabled => return .Unchanged
+        .Reconnect => fail .InvalidSettings
+        .SignIn { .. } | .SignOut => return save_mcp_credential(ctx, server, saved, edit.change)?
+    }
+    save_mcp_settings(ctx, env, server, enabled, exposure)?
+}
+
+priv fn save_mcp_settings(ctx: ExecutionContext, env: std.sys.EnvMap, server: McpServer, enabled: bool, exposure: McpExposure)
+    -> PreferenceWrite needs { std.sys.Fs } fails { StorageError } {
+    let result = provide { std.sys.Env.Fixed(env.clone()) } { try mcp_update(ctx.dir, ctx.cwd, server, enabled, exposure) }
+    if result is .Err(error) {
+        let pin = mcp_pin(ctx.config_path, ctx.cwd, server.revision)
+        if error is .ConfigChanged | .StorageUnavailable && !mcp_pin_current(pin, ctx.dir) { return .Unconfirmed }
+        fail error
+    }
+    if enabled == server.enabled && exposure == server.exposure { .Unchanged } else { .Committed }
+}

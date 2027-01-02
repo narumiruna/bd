@@ -1,9 +1,16 @@
 namespace coding_agent
 
+priv fn client_shortcut_tail(app: App, move keys: Vec<tui.Key>) -> Vec<tui.Key> {
+    if app.chat.screen != .Chat { return move keys }
+    if app.chat.editor.text.is_empty() && keys.get_view(0) is .Some(.Text(text)) && text.starts_with("/") { return move keys }
+    keys.retain { key => !(bound_key(app, key) is .Enter | .AltEnter) }
+    move keys
+}
+
 priv fn client_read_keys(mut app: App, mut terminal: tui.Terminal, busy: bool, review: bool = false) -> Vec<tui.Key>
     needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
     if review || app.chat.screen != app.catalog_target { app.catalog_keys.clear() }
-    else if app.catalog_keys.pop_front() is .Some(keys) { return move keys }
+    else if app.catalog_keys.pop_front() is .Some(keys) { return client_shortcut_tail(app, move keys) }
     terminal.read(busy)?
 }
 
@@ -32,6 +39,14 @@ priv fn client_load_catalog(mut app: App, mut terminal: tui.Terminal, mut client
 priv fn client_chat_key(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView, key: tui.Key)
     -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
         std.sys.Random, std.os.Libc } fails { std.sys.IoError, StorageError, protocol.Error } {
+    if app.chat.screen == .ScopedModels && key is .Shortcut("Ctrl+S") {
+        let target = protocol.Subscription { session_id: app.chat.remote_id.clone(), runtime_id: app.chat.remote_runtime.clone() }
+        let access = client_model_access(app, state, target)
+        if !client_model_guard(mut client, mut state, access, true)? {
+            app.menu.title = SCOPE_DENIED.clone()
+            return true
+        }
+    }
     let picker = (app.chat.screen == .Chat && key is .Shortcut("select_model") | .Shortcut("cycle_model") | .Shortcut("cycle_model_back")) ||
         (app.chat.screen == .Settings && key is .Enter && app.options.rows.get_cloned(app.menu.index) == .Some(0))
     if picker && !chat_busy(app.chat) {
@@ -45,9 +60,12 @@ priv fn client_chat_key(mut app: App, mut terminal: tui.Terminal, mut client: Da
     let text = terminal_command(app.chat.editor)
     if !text.starts_with("/") { return true }
     let end = command_end(text)
-    if std.text.lower(text[..end]) != "/model" { return true }
+    let name = std.text.lower(text[..end])
     let arg = text[end..].trim()
-    if command_end(arg) == arg.len() && !skill_credentials(arg) && !client_load_catalog(mut app, mut terminal, mut client, mut state)? {
+    let target = if name == "/scoped-models" && arg.is_empty() && state.selected.is_some() { Screen.ScopedModels }
+        else if name == "/model" && command_end(arg) == arg.len() && !skill_credentials(arg) { Screen.Models }
+        else { return true }
+    if !client_load_catalog(mut app, mut terminal, mut client, mut state, target)? {
         app.remote_submit = .None
         client_clear(mut app)
         return false
@@ -79,7 +97,7 @@ priv fn client_preferences(mut app: App, text: str) -> bool needs { std.sys.Fs }
     if !app.shared || !text.starts_with("/") { return false }
     let end = command_end(text)
     let name = std.text.lower(text[..end])
-    if !(name is "/model" | "/thinking" | "/settings") { return false }
+    if !(name is "/model" | "/thinking" | "/settings" | "/scoped-models") { return false }
     let arg = text[end..].trim()
     if skill_credentials(arg) { app.chat.notice = CREDENTIAL_WARNING.clone(); return true }
     if (name == "/settings" && !arg.is_empty()) || (name == "/model" && command_end(arg) < arg.len()) { return false }
@@ -87,7 +105,10 @@ priv fn client_preferences(mut app: App, text: str) -> bool needs { std.sys.Fs }
     app.chat.notice = ""
     if name == "/model" {
         select_model(mut app, arg)
-        if !app.remote_command.is_empty() { app.catalog_target = .Chat }
+        if app.chat.screen == .Chat { app.catalog_target = .Chat }
+    } else if name == "/scoped-models" {
+        if arg.is_empty() { scoped_models_menu(mut app) }
+        else { app.chat.notice = "Use /scoped-models, then type to filter." }
     } else if name == "/thinking" { thinking_command(mut app, arg) }
     else { client_settings_menu(mut app) }
     true
@@ -115,6 +136,7 @@ priv fn client_preference_key(mut app: App, key: tui.Key) -> bool needs { std.sy
     if !app.shared { return false }
     let screen = app.chat.screen
     if key is .Shortcut(action) {
+        if screen is .ScopedModels { model_shortcut(mut app, action); return true }
         if picker_screen(screen) && action == "Ctrl+S" { return true }
         if screen != .Chat || !(action is "select_model" | "cycle_model" | "cycle_model_back" | "cycle_thinking") { return false }
         if chat_busy(app.chat) { app.chat.notice = BUSY_COMMAND.clone(); return true }
@@ -122,7 +144,7 @@ priv fn client_preference_key(mut app: App, key: tui.Key) -> bool needs { std.sy
         return true
     }
     if !(key is .Enter) { return false }
-    if screen is .Models | .Thinking { picker_select(mut app, false) }
+    if screen is .Models | .ScopedModels | .Thinking { picker_select(mut app, false) }
     else if screen is .Settings | .Approval | .Threshold { client_setting_select(mut app) }
     else { return false }
     true

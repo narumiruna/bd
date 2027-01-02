@@ -1,0 +1,147 @@
+namespace coding_agent
+
+priv fn client_model_access(app: App, state: ConversationView, target: protocol.Subscription) -> Option<AccountAccess> {
+    if !app.remote_controller || chat_busy(app.chat) || peers_busy(app) || state.uncertain.is_some() { return .None }
+    let .Some(grant) = account_access(state) ?? return .None else { return .None }
+    if grant.target != target || target.session_id != app.chat.remote_id || target.runtime_id != app.chat.remote_runtime ||
+        grant.revision != app.chat.remote_revision || grant.generation != app.chat.remote_generation { return .None }
+    .Some(move grant)
+}
+
+priv fn client_model_guard(mut client: DaemonClient, mut state: ConversationView, access: Option<AccountAccess>, confirm: bool = false)
+    -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if access.is_none() { return false }
+    check_account_access(mut client, mut state, access, confirm) catch {
+        protocol.Error.StaleBinding | protocol.Error.RuntimeGone | protocol.Error.StaleRevision | protocol.Error.Busy => return false
+        e => fail e
+    }
+    true
+}
+
+priv fn client_llama_work(task: RouterJob) -> RouterReply needs { std.sys.Process } fails { ai.Error } {
+    match task {
+        .Local { credential, action } => llama_apply(credential, action)?
+        .Search(_) | .Details(_) => llama_work(task)?
+        .Validate { .. } => fail .InvalidCredential
+    }
+}
+
+priv fn client_llama_steps(router: Router, task: RouterJob, exchange: RouterJob -> Option<Result<RouterReply, ai.Error>> fails E)
+    -> Option<Result<RouterReply, ai.Error>> fails E {
+    if task is .Validate { .. } { return .Some(.Err(.InvalidCredential)) }
+    if task is .Local { credential, .. } && router.binding != .Some(identity(credential)) { return .Some(.Err(.InvalidCredential)) }
+    if task is .Local { credential, action } && !(action is .List | .Refresh) {
+        if !(router.page is .Confirm(expected) && expected == action) { return .Some(.Err(.InvalidResponse)) }
+        if action is .Download { id, size } {
+            let check = exchange(.Details(router.details.id.clone()))?
+            let .Some(.Ok(.Details(details))) = check else { return move check }
+            if details.id != router.details.id || details.gated != router.details.gated || !(details.quants.any { q =>
+                id == "${details.id}:${q.name}" && size == q.size
+            }) { return move check }
+        }
+        let check = exchange(.Local { credential: credential.clone(), action: .List })?
+        let .Some(.Ok(.Catalog(catalog))) = check else { return move check }
+        if action is .Download { id, .. } {
+            if (catalog.entries.any { entry => entry.id == id && !entry.failed }) { return move check }
+        } else if !llama_action_matches(catalog, action) { return move check }
+    }
+    exchange(task)?
+}
+
+priv fn client_llama_exchange(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    access: Option<AccountAccess>, task: RouterJob) -> Option<Result<RouterReply, ai.Error>>
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, StorageError, protocol.Error } {
+    if !client_model_guard(mut client, mut state, access, true)? { return .None }
+    check_config(app)?
+    llama_check(app) catch { e => { llama_storage(mut app, e); return .None } }
+    let replies = std.sync.Channel.new<Result<RouterReply, ai.Error>>(1)
+    defer std.sync.Channel.release(move replies)
+    scope {
+        let worker = fork { let _ = replies.try_send(try client_llama_work(task)) }
+        defer worker.cancel()
+        loop {
+            conversation_heartbeat(mut client, mut state)?
+            if !client_model_guard(mut client, mut state, access)? { return .None }
+            if replies.try_recv() is .Ok(reply) {
+                check_config(app)?
+                if !client_model_guard(mut client, mut state, access, true)? { return .None }
+                llama_check(app) catch { e => { llama_storage(mut app, e); return .None } }
+                return .Some(move reply)
+            }
+            let keys = terminal.read(true)?
+            if keys.contains(.Eof) { app.lifecycle = .Quit }
+            if keys.contains(.Eof) || keys.contains(.Escape) || keys.contains(.Interrupt) { return .None }
+            if terminal.size() != (app.cols, app.rows) { render(mut app, mut terminal)? }
+        }
+    }
+}
+
+priv fn client_llama_keys(mut app: App, keys: [tui.Key]) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    for key in keys {
+        if app.chat.screen != .Llama { return }
+        if key is .Eof { app.lifecycle = .Quit; return }
+        let action = bound_key(app, key)
+        on_key(mut app, action)
+        if action is .Enter | .Escape | .Interrupt { return }
+    }
+}
+
+priv fn client_llama(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    target: protocol.Subscription) needs {
+    std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, std.sys.Net
+} fails { std.sys.IoError, StorageError, protocol.Error } {
+    client_clear(mut app)
+    app.catalog_keys.clear()
+    let access = client_model_access(app, state, target)
+    if !client_model_guard(mut client, mut state, access, true)? {
+        app.chat.notice = "Manage llama.cpp from the controller when idle."
+        return
+    }
+    terminal.discard_partial_paste()
+    defer terminal.discard_partial_paste()
+    defer {
+        app.chat.job = .None
+        app.chat.screen = .Chat
+        app.llama = Router {}
+    }
+    check_config(app)?
+    llama_menu(mut app)
+    let redraw = true
+    while app.lifecycle is .Running {
+        conversation_heartbeat(mut client, mut state)?
+        if !client_model_guard(mut client, mut state, access)? {
+            app.chat.notice = "Session changed. Reopen /llama from the controller when idle."
+            return
+        }
+        if app.chat.job.take() is .Some(.Router(task)) {
+            app.chat.notice = match task {
+                .Search(_) => "Searching Hugging Face · Esc cancel"
+                .Details(_) => "Checking Hugging Face repository · Esc cancel"
+                .Local { action, .. } if !(action is .List | .Refresh) => "Checking llama.cpp action · Esc stop waiting"
+                _ => "Checking llama.cpp · Esc cancel"
+            }
+            render(mut app, mut terminal)?
+            let router = app.llama.clone()
+            let reply = client_llama_steps(router, task) { step =>
+                client_llama_exchange(mut app, mut terminal, mut client, mut state, access, step)?
+            }?
+            let .Some(result) = move reply else {
+                if app.llama.binding.is_some() { app.chat.notice = "Stopped waiting. Check /llama status before retrying." }
+                return
+            }
+            app.chat.notice = ""
+            let _ = llama_receive(mut app, move result)
+            terminal.discard_partial_paste()
+            redraw = true
+        }
+        if app.chat.screen != .Llama { return }
+        if redraw || terminal.size() != (app.cols, app.rows) { render(mut app, mut terminal)? }
+        let keys = terminal.read(false)?
+        redraw = !keys.is_empty()
+        if !redraw { continue }
+        if terminal.size() != (app.cols, app.rows) { keys = after_resize(app, move keys) ?? continue }
+        check_config(app)?
+        client_llama_keys(mut app, keys)
+    }
+}

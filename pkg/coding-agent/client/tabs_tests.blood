@@ -13,6 +13,7 @@ test "daemon tabs reuse live chats, preserve edits and update background runs wi
         let client = DaemonClient { socket: move socket }
         defer close_daemon_client(move client)
         let app = sample_app()
+        app.shared = true
         let state = ConversationView { client_id: 1 }
         let root = view_fixture()
         let child = view_fixture("c", "child", "rt2")
@@ -23,6 +24,8 @@ test "daemon tabs reuse live chats, preserve edits and update background runs wi
         view_select(mut state, "s")?
         let target = view_reconnect(state, "s")?
         let project = protocol.Project { cwd: "/fixture", dev: 1, inode: 1, env: [] }
+        app.chat.scope = ["openai/root"]
+        app.settings.enabled_models = ["openai/saved"]
         let agents: Vec<protocol.Agent> = [root.agent.clone(), closed, child.agent.clone()]
         tab_list_reply(peer, 1, agents.clone())?
         client_tabs(mut app, mut client, mut state, target)?
@@ -33,16 +36,23 @@ test "daemon tabs reuse live chats, preserve edits and update background runs wi
         app.chat.editor.apply(.Text("draft"))
         app.chat.editor.apply(.Left)
         app.chat.transcript.push("  bd  ", "root message")
+        show_agents(mut app)
+        show_agents(mut app)
+        assert app.chat.transcript.contains("/agent commands") && !app.chat.transcript.contains("@all")
         let other = terminal_route(mut client, mut state, project, target, "/agent use CHILD")?
         tab_list_reply(peer, 2, move agents)?
         client_tabs(mut app, mut client, mut state, other)?
         assert app.chat.remote_id == "c" && app.chat.id == id && !app.chat.writer && app.chat.editor.text.is_empty()
         app.chat.editor.apply(.Text("child draft"))
+        assert app.chat.scope == ["openai/saved"]
+        app.chat.scope = ["openai/child"]
         app.chat.transcript.push("  bd  ", "child message")
         assert terminal_route(mut client, mut state, project, other, "/agent use /root")? == target
         client_tabs(mut app, mut client, mut state, target)?
         assert app.chat.editor.text == "draft" && app.chat.editor.position() == 4
         assert app.chat.transcript.contains("root message") && !app.chat.transcript.contains("child message")
+        assert app.chat.scope == ["openai/root"]
+        assert plain_screen(app.chat.transcript.render(80, 24)).split("#1 root").len() == 2
         let start = protocol.RunEvent { event: client_event(8, "c", "child", "rt2"), run_id: 1 }
         assert view_notify(mut state, .RunStarted(start)) == .Applied
         client_tabs(mut app, mut client, mut state, target)?
@@ -59,6 +69,7 @@ test "daemon tabs reuse live chats, preserve edits and update background runs wi
         assert state.selected == .Some("c") && (try next_command(state, other)) is .Err(.NotController)
         client_tabs(mut app, mut client, mut state, other)?
         assert app.chat.editor.text == "child draft" && app.chat.transcript.contains("child message")
+        assert app.chat.scope == ["openai/child"] && !app.chat.transcript.contains("/agent commands")
         assert state.sessions[1].generation == 1 && client.next_id == 3
     }
 }

@@ -1,0 +1,144 @@
+namespace coding_agent
+
+test "shared model controls require a live idle controller on the selected conversation" {
+    let state = ConversationView { client_id: 1 }
+    view_snapshot(mut state, view_fixture())?
+    view_select(mut state, "s")?
+    let target = view_reconnect(state, "s")?
+    let app = sample_app()
+    app.shared = true
+    app.chat.remote_id = "s"
+    app.chat.remote_runtime = "rt"
+    app.chat.remote_revision = 4
+    app.chat.remote_generation = state.sessions[0].generation
+    assert client_model_access(app, state, target).is_none()
+    app.remote_controller = true
+    let grant = client_model_access(app, state, target)
+    assert grant.is_some()
+    state.sessions[0].snapshot.control.control_epoch += 1
+    assert client_model_access(app, state, target) != grant
+    state.sessions[0].snapshot.control.controller = .Some(2)
+    assert client_model_access(app, state, target).is_none()
+    state.sessions[0].snapshot.control.controller = .Some(1)
+    state.sessions[0].snapshot.activity = .Running
+    assert client_model_access(app, state, target).is_none()
+    state.sessions[0].snapshot.activity = .Idle
+    app.chat.remote_runtime = "another"
+    assert client_model_access(app, state, target).is_none()
+    app.chat.remote_runtime = "rt"
+    state.sessions[0].generation += 1
+    assert client_model_access(app, state, target).is_none()
+}
+
+test "shared router rechecks exact entries and never retries an uncertain mutation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = llama_app(home.path())?
+        app.shared = true
+        app.chat.editor.apply(.Text("draft"))
+        let active = app.settings.clone()
+        let catalog = llama_fixture()?
+        for (status, action) in [("sleeping", RouterAction.Unload("owner/one")), ("unloaded", .Load("owner/one")),
+            ("loading", .CancelLoad("owner/one")), ("downloading", .CancelDownload("owner/one"))] {
+            catalog.entries[0].status = status.clone()
+            assert llama_receive(mut app, .Ok(.Catalog(catalog.clone()))) is .Ok
+            client_llama_keys(mut app, [.Down, .Down, .Enter, .Down, .Enter])
+            assert llama_confirming(app) && app.menu.index == 0 && app.chat.job.is_none()
+            assert frame(mut app, 42, 12).contains("owner/one")
+            client_llama_keys(mut app, [.Down, .Enter])
+            let .Some(.Router(task)) = app.chat.job.take() else { assert false; return }
+            let calls: Vec<RouterAction> = []
+            let reply = client_llama_steps(app.llama, task) { step =>
+                let .Local { action: current, .. } = step else { assert false; return .None }
+                calls.push(current.clone())
+                if current == .List { .Some(.Ok(.Catalog(catalog.clone()))) } else { .Some(.Err(.Timeout)) }
+            }
+            assert calls == [RouterAction.List, action.clone()]
+            assert reply is .Some(.Err(.Timeout))
+            assert llama_receive(mut app, .Err(.Timeout)) is .Provider(.Timeout)
+            assert app.menu.labels[0].contains("refresh status only")
+            client_llama_keys(mut app, [.Enter])
+            assert app.chat.job.take() is .Some(.Router(.Local { action: .List, .. }))
+            let changed = catalog.clone()
+            changed.entries[0].id = "owner/other"
+            changed.entries[1].status = status.clone()
+            app.llama.page = .Confirm(action.clone())
+            let stale = client_llama_steps(app.llama, task) { step =>
+                assert step is .Local { action: .List, .. }
+                .Some(.Ok(.Catalog(changed.clone())))
+            }
+            assert stale is .Some(.Ok(.Catalog(latest))) && latest.entries[0].id == "owner/other"
+            assert client_llama_steps(app.llama, task) { _ => .None }.is_none()
+            app.llama.page = .Manage
+            let denied = client_llama_steps(app.llama, task) { _ => assert false; .None }
+            assert denied is .Some(.Err(.InvalidResponse))
+        }
+        assert llama_receive(mut app, .Ok(.Catalog(catalog.clone()))) is .Ok
+        client_llama_keys(mut app, [.Enter])
+        assert app.chat.job.take() is .Some(.Router(.Local { action: .Refresh, .. }))
+        assert llama_receive(mut app, .Ok(.Catalog(move catalog))) is .Ok
+        client_llama_keys(mut app, [.Escape, .Enter])
+        assert app.chat.screen == .Chat && app.chat.editor.text == "draft" && app.remote_submit.is_none()
+        assert app.settings == active && app.chat.sent.is_empty() && app.local_models.len() == 2
+    }
+}
+
+test "shared router download requires a visible current repository, quantization and size" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = llama_app(home.path())?
+        app.shared = true
+        client_llama_keys(mut app, [.Down, .Enter])
+        client_llama_keys(mut app, [.Text("test repo"), .Enter])
+        assert app.chat.job.take() is .Some(.Router(.Search("test repo")))
+        let id = "owner/specific-model-with-a-long-name"
+        assert llama_receive(mut app, .Ok(.Repos([ai.LlamaRepo { id: id.clone() }]))) is .Ok
+        client_llama_keys(mut app, [.Enter])
+        assert app.chat.job.take() is .Some(.Router(.Details(repo))) && repo == id
+        let details = ai.LlamaDetails { id: id.clone(), quants: [ai.LlamaQuant { name: "Q4_K_M", size: 5242880 }] }
+        assert llama_receive(mut app, .Ok(.Details(details.clone()))) is .Ok
+        client_llama_keys(mut app, [.Enter])
+        assert frame(mut app, 26, 4).contains("Resize to review") && app.menu.labels == ["Back"]
+        client_llama_keys(mut app, [.Down, .Enter])
+        assert app.llama.page is .Quants && app.chat.job.is_none()
+        client_llama_keys(mut app, [.Enter])
+        let page = frame(mut app, 42, 12).replace("\r\n", "")
+        assert page.contains("$id:Q4_K_M") && page.contains("5 MiB") && page.contains("Download")
+        client_llama_keys(mut app, [.Down, .Enter])
+        let .Some(.Router(task)) = app.chat.job.take() else { assert false; return }
+        let changed = details.clone()
+        changed.quants[0].size += 1
+        let blocked = client_llama_steps(app.llama, task) { step =>
+            assert step is .Details(repo) && repo == id
+            .Some(.Ok(.Details(changed.clone())))
+        }
+        assert blocked is .Some(.Ok(.Details(fresh))) && fresh.quants[0].size == 5242881
+        let calls: Vec<RouterAction> = []
+        let result = client_llama_steps(app.llama, task) { step =>
+            if step is .Local { action, .. } {
+                calls.push(action.clone())
+                return .Some(.Ok(.Catalog(ai.LlamaCatalog {})))
+            }
+            assert step is .Details(repo) && repo == id
+            .Some(.Ok(.Details(details.clone())))
+        }
+        assert result is .Some(.Ok(.Catalog(_)))
+        assert calls == [RouterAction.List, .Download { id: "$id:Q4_K_M", size: 5242880 }]
+        let progress = ai.LlamaEntry { id: "$id:Q4_K_M", status: "downloading", done: 4, total: 12 }
+        let duplicate = client_llama_steps(app.llama, task) { step =>
+            if step is .Details(_) { return .Some(.Ok(.Details(details.clone()))) }
+            assert step is .Local { action: .List, .. }
+            .Some(.Ok(.Catalog(ai.LlamaCatalog { entries: [progress.clone()] })))
+        }
+        let .Some(result) = move duplicate else { assert false; return }
+        assert llama_receive(mut app, move result) is .Ok
+        assert app.menu.labels[0].contains("progress") && app.menu.labels[2].contains("4/12 B")
+        let saved = app.settings.clone()
+        save_login(app.dir, Settings { provider: "llama.cpp" }, ai.llama_credential("", "fake-other")?, .None, false)?
+        assert llama_receive(mut app, .Ok(.Catalog(llama_fixture()?))) is .StorageError
+        assert app.chat.notice.contains("login changed") && app.local_models.is_empty()
+        assert app.settings == saved && app.remote_command.is_empty()
+    }
+}

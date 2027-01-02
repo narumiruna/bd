@@ -1,0 +1,122 @@
+namespace coding_agent
+
+priv struct McpLoginTarget {
+    dir: str
+    pin: McpPin
+    server: McpServer
+    saved: Option<mcp_client.OAuthToken>
+}
+
+priv enum McpLoginStep { Challenge(mcp_client.Login), Credential(str) }
+
+priv fn client_mcp_target(app: App, data: protocol.McpReport, name: str, binding: str) -> McpLoginTarget
+    needs { std.sys.Fs, std.sys.Env } fails { protocol.Error } {
+    if data.access != .Manage { fail .Forbidden }
+    let i = data.servers.find_index { row => row.name == name } ?? fail .ProjectMismatch
+    if data.servers[i].binding != binding || data.servers[i].transport != .OAuth { fail .ProjectMismatch }
+    check_config(app) ?? fail .ProjectMismatch
+    let (cwd, id) = client_project_pin(app.cwd)?
+    if cwd != app.cwd { fail .ProjectMismatch }
+    let project = McpProject { id, trust_override: data.trust_override }
+    let input = mcp_input(app.dir, cwd, .Some(data.trusted), .Some(project)) ?? fail .ProjectMismatch
+    let settings = mcp_settings(input) ?? fail .ProjectMismatch
+    let server = settings.servers.get_cloned(i) ?? fail .ProjectMismatch
+    if server.name != name || !server.enabled || !server.problem.is_empty() || !mcp_oauth_server(server) { fail .ProjectMismatch }
+    let saved = mcp_auth_read(app.dir, server) ?? fail .ProjectMismatch
+    if mcp_edit_binding(server, saved) != binding { fail .ProjectMismatch }
+    let pin = mcp_pin(app.config_path, cwd, settings.revision)
+    McpLoginTarget { dir: app.dir.clone(), pin, server, saved }
+}
+
+priv fn client_mcp_exchange(auth: McpLoginTarget, login: Option<mcp_client.Login>, callback: str) -> McpLoginStep
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { mcp_client.Error } {
+    let server = auth.server
+    let deadline = mcp_auth_deadline(server)
+    mcp_token_guard(auth.dir, auth.pin, server, auth.saved, deadline)?
+    let .Some(start) = login else {
+        let challenge = mcp_client.begin_login_checked(server.name, server.config.url, server.client_id, deadline) { end =>
+            try mcp_token_guard(auth.dir, auth.pin, server, auth.saved, end)
+        }?
+        return .Challenge(move challenge)
+    }
+    let client = start.client()
+    if !client.matches(server.name, server.config.url, server.client_id) { fail .InvalidConfig }
+    if !client.dynamic && auth.saved is .Some(old) && !old.client.dynamic && old.client.client_id == server.client_id &&
+        old.client.issuer != client.issuer { fail .Unauthorized }
+    let secret = callback.trim()
+    defer secret.zeroize()
+    let token = start.finish_checked(secret, deadline) { end => try mcp_token_guard(auth.dir, auth.pin, server, auth.saved, end) }?
+    mcp_token_guard(auth.dir, auth.pin, server, auth.saved, deadline)?
+    .Credential(std.json.encode(token))
+}
+
+priv fn client_mcp_work(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    target: protocol.Subscription, command: protocol.Command, auth: McpLoginTarget) -> Result<McpLoginStep, mcp_client.Error>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, protocol.Error } {
+    let login = app.mcp_menu.login.take()
+    let callback = app.mcp_menu.callback.take()
+    defer callback.zeroize()
+    report_status(mut app)
+    render(mut app, mut terminal)?
+    let replies = std.sync.Channel.new<Result<McpLoginStep, mcp_client.Error>>(1)
+    defer std.sync.Channel.release(move replies)
+    scope {
+        let worker = fork { let _ = replies.try_send(try client_mcp_exchange(auth, login, callback)) }
+        defer worker.cancel()
+        loop {
+            conversation_heartbeat(mut client, mut state)?
+            terminal_events(mut client, mut state, target)?
+            client_mcp_guard(state, target, command)?
+            let keys = terminal.read(true)?
+            if keys.contains(.Eof) { app.lifecycle = .Quit }
+            if keys.contains(.Escape) || keys.contains(.Interrupt) || keys.contains(.Eof) { return .Err(.Cancelled) }
+            if replies.try_recv() is .Ok(reply) { return move reply }
+            if terminal.size() != (app.cols, app.rows) { render(mut app, mut terminal)? }
+        }
+    }
+}
+
+priv fn client_mcp_login(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    target: protocol.Subscription, command: protocol.Command, name: str, binding: str) -> Option<str> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks
+} fails { std.sys.IoError, protocol.Error } {
+    terminal.discard_partial_paste()
+    defer terminal.discard_partial_paste()
+    errdefer mcp_close_menu(mut app)
+    defer { if app.lifecycle is .Running { discard_account_keys(mut terminal, mut client, mut state) ?? () } }
+    mcp_show(mut app, .SigningIn)
+    loop {
+        let .Mcp(data) = client_inspect(mut client, mut state, target, .Mcp)? else { fail .InvalidResponse }
+        client_mcp_guard(state, target, command)?
+        let auth = client_mcp_target(app, data, name, binding)?
+        let step = client_mcp_work(mut app, mut terminal, mut client, mut state, target, command, auth)?
+        terminal.discard_partial_paste()
+        match move step {
+            .Ok(.Credential(credential)) => return .Some(move credential)
+            .Ok(.Challenge(login)) => {
+                app.mcp_menu.login = .Some(move login)
+                mcp_show(mut app, .Callback)
+            }
+            .Err(error) => { mcp_sign_in_result(mut app, .Err(error)); return .None }
+        }
+        report_status(mut app)
+        let redraw = true
+        while app.mcp_menu.page == .Callback {
+            conversation_heartbeat(mut client, mut state)?
+            terminal_events(mut client, mut state, target)?
+            client_mcp_guard(state, target, command)?
+            if redraw || terminal.size() != (app.cols, app.rows) { render(mut app, mut terminal)? }
+            let keys = terminal.read(true)?
+            redraw = !keys.is_empty()
+            if keys.contains(.Eof) { app.lifecycle = .Quit; mcp_close_menu(mut app); return .None }
+            for key in keys {
+                if key is .Escape | .Interrupt { mcp_back(mut app); return .None }
+                mcp_callback_key(mut app, key)
+                if app.chat.screen != .Mcp { return .None }
+                if app.mcp_menu.page != .Callback { break }
+            }
+        }
+        terminal.discard_partial_paste()
+    }
+}

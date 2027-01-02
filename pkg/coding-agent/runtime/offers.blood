@@ -10,6 +10,7 @@ priv struct RuntimeOffers {
     summary: str = ""
     disclosure: Option<McpDisclosure> = .None
     snapshot: McpSnapshot = McpSnapshot {}
+    sources: Vec<protocol.ToolSource> = []
 }
 
 priv struct McpSearch {
@@ -42,29 +43,46 @@ priv fn initialize_offers(mut r: SessionRuntime, ctx: ExecutionContext) needs { 
     if mcp { r.mcp_wait_until = std.sys.Clock.now() + 10_000_000_000 }
 }
 
-priv fn refresh_offers(mut r: SessionRuntime, ctx: ExecutionContext) needs { std.sys.Fs } fails { StorageError } {
+priv fn validate_offers(r: SessionRuntime, ctx: ExecutionContext) needs { std.sys.Fs } fails { StorageError } {
     validate_context(ctx)?
     if r.approval != ctx.settings.approval { fail .ApprovalChanged }
-    if !r.writer {
-        r.offers = RuntimeOffers {}
-        return
-    }
+    if !r.writer { return }
     if r.offers.dialect is .Some(dialect) && dialect != ctx.options.dialect { fail .ConfigChanged }
     if r.files.id.is_some() && r.files.root.id != ctx.script.root.id { fail .ConfigChanged }
     let links = ctx.links.view_linear()
     if r.offers.revision is .Some(revision) && (ctx.options.no_mcp || links.is_empty() || ctx.mcp.revision != revision) {
         fail .McpChanged
     }
-    if r.flight.is_some() || r.retry.is_some() || r.prepared.is_some() { return }
+}
+
+priv fn next_image_offer(ctx: ExecutionContext) -> Option<ImageAccess> needs { std.sys.Fs } fails { StorageError } {
+    if !ctx.settings.codex_imagegen { return .None }
+    let binding = saved_identity(ctx.dir, "openai-codex")?
+    if binding.is_none() { return .None }
+    .Some(ImageAccess { binding, config: ctx.config_path.clone() })
+}
+
+priv fn offers_in_use(r: SessionRuntime) -> bool {
+    r.flight.is_some() || r.retry.is_some() || r.prepared.is_some()
+}
+
+priv fn refresh_offers(mut r: SessionRuntime, ctx: ExecutionContext) needs { std.sys.Fs } fails { StorageError } {
+    validate_offers(r, ctx)?
+    if offers_in_use(r) { return }
     if r.session.pending_call(0).is_some() {
         if r.image is .Some(pending) && pending.approved && !media_current(ctx.dir, ctx.config_path, pending.review.access.binding) {
             fail .LoginChanged
         }
         return
     }
-    let binding: Option<[u8; 32]> = if ctx.settings.codex_imagegen { saved_identity(ctx.dir, "openai-codex")? } else { .None }
-    if binding.is_some() != r.offers.image.is_some() { r.compact.measured = 0 }
-    r.offers.image = if binding.is_some() { .Some(ImageAccess { binding, config: ctx.config_path.clone() }) } else { .None }
+    if !r.writer {
+        r.offers = RuntimeOffers {}
+        return
+    }
+    let image = next_image_offer(ctx)?
+    if image.is_some() != r.offers.image.is_some() { r.compact.measured = 0 }
+    r.offers.image = move image
+    let links = ctx.links.view_linear()
     if ctx.options.no_mcp || links.is_empty() { return }
     if r.offers.revision.is_some() {
         for i in 0..links.len() {
@@ -86,15 +104,43 @@ priv fn refresh_offers(mut r: SessionRuntime, ctx: ExecutionContext) needs { std
     r.offers.snapshot = McpSnapshot { catalog: move reports.catalog }
 }
 
+priv fn runtime_declarations(r: SessionRuntime, image: bool, move catalog: Option<McpCatalog>) -> (Vec<ai.Tool>, McpSnapshot) {
+    let tools = agent_tools(r.approval, r.writer, r.offers.dialect, image)
+    let snapshot = if move catalog is .Some(entries) {
+        mcp_declare_owned(mut tools, move entries, r.model, r.journal.loaded, r.offers.extended, r.offers.dialect == .Some(.Script))
+    } else { McpSnapshot {} }
+    (move tools, move snapshot)
+}
+
 priv fn runtime_tools(mut r: SessionRuntime) -> Vec<ai.Tool> {
     if !r.writer { r.offers = RuntimeOffers {} }
-    let tools = agent_tools(r.approval, r.writer, r.offers.dialect, r.offers.image.is_some())
-    if r.offers.revision.is_some() {
+    let catalog: Option<McpCatalog> = if r.offers.revision.is_some() {
         let snapshot = std.mem.replace(mut r.offers.snapshot, McpSnapshot {})
-        r.offers.snapshot = mcp_declare_owned(mut tools, move snapshot.catalog, r.model, r.journal.loaded,
-            r.offers.extended, r.offers.dialect == .Some(.Script))
-    }
+        .Some(move snapshot.catalog)
+    } else { .None }
+    let (tools, snapshot) = runtime_declarations(r, r.offers.image.is_some(), move catalog)
+    r.offers.sources = session_tool_groups(tools, snapshot)
+    r.offers.snapshot = move snapshot
     move tools
+}
+
+priv fn runtime_tool_sources(r: SessionRuntime, ctx: ExecutionContext) -> Vec<protocol.ToolSource>
+    needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    if offers_in_use(r) || r.session.pending_call(0).is_some() ||
+        (r.compact.active is .Some(ticket) && (ticket.manual || r.compact.waiting)) {
+        return r.offers.sources.clone()
+    }
+    validate_offers(r, ctx)?
+    let image = r.writer && next_image_offer(ctx)?.is_some()
+    let links = ctx.links.view_linear()
+    let catalog: Option<McpCatalog> = if r.writer && !r.model_required && !ctx.options.no_mcp && !links.is_empty() {
+        let reports = mcp_reports(links, false) { _, _ => () }
+        let stale = mcp_stale_accounts(ctx.dir, reports.accounts)
+        if !stale.is_empty() { reports.catalog.tools.retain { entry => !stale.contains(entry.server) } }
+        .Some(move reports.catalog)
+    } else { .None }
+    let (tools, snapshot) = runtime_declarations(r, image, move catalog)
+    session_tool_groups(tools, snapshot)
 }
 
 priv fn prepare_runtime_tools(mut r: SessionRuntime, mut batch: Batch) {

@@ -1,0 +1,43 @@
+namespace protocol
+
+priv fn inspect_request(kind: InspectKind) -> Method {
+    .SessionInspect(Inspect { subscription: Subscription { session_id: "s", runtime_id: "r" }, revision: 7, kind })
+}
+
+test "new and old peers retain core methods without the optional interactive capability" {
+    let legacy = required_capabilities()
+    assert !legacy.contains(INTERACTIVE)
+    let query = encode_request(2, inspect_request(.Usage))?
+    let decision = TrustReport { cwd: "/project", trusted: false, trust_override: .None, writable: true, saved: .None, parent: .None }
+    let action = Action.ProjectTrust { expected: decision, trusted: true, parent: false }
+    let edit = encode_request(3, .SessionAction(SessionAction { command: sample_command(), action }))?
+    for old_client in [true, false] {
+        let server = Connection.new("1", "daemon", if old_client { capabilities() } else { required_capabilities() })
+        let init = if old_client { Method.Initialize(Initialize { major: MAJOR, minor: MINOR, capabilities: required_capabilities() }) } else { handshake() }
+        let _ = server.receive(encode_request(1, init)?)?
+        assert server.initialized().capabilities == legacy
+        let hello = encode_response(1, .Initialized(server.initialized()))?
+        assert decode_response(hello, 1, init)? is .Initialized(_)
+        assert rejected(mut server, query).error == .CapabilityRequired
+        assert rejected(mut server, edit).error == .CapabilityRequired
+        assert server.receive(encode_request(4, .SessionList)?)?.method == .SessionList
+    }
+    let ready = ready_connection()?
+    assert ready.receive(edit)?.method is .SessionAction(p) && p.action is .ProjectTrust { trusted: true, parent: false, .. }
+}
+
+test "inspection requests pin subscriptions and reject unknown fields, mismatched reports and oversized replies" {
+    let c = ready_connection()?
+    let method = inspect_request(.Tools)
+    let wire = encode_request(2, method)?
+    assert c.receive(wire)?.method == method
+    assert rejected(mut c, wire.replace(r#""runtime_id":"r""#, r#""runtime_id":"""#)).error == .InvalidParams
+    assert rejected(mut c, wire.replace(r#""revision":7"#, r#""revision":7,"extra":1"#)).error == .InvalidParams
+    let reply = Reply.Inspection(.Tools(ToolReport { calls: [ToolCount { name: "bash", count: 2 }], sources: [] }))
+    let response = encode_response(2, reply)?
+    assert decode_response(response, 2, method)? == reply
+    assert (try decode_response(response, 2, inspect_request(.Usage))) is .Err(.InvalidResponse)
+    assert (try decode_response(response.replace(r#""count":2"#, r#""count":2,"args":"private""#), 2, method)) is .Err(.InvalidResponse)
+    let large = ToolReport { calls: [], sources: [ToolSource { server: .None, names: [std.text.repeat("x", LIMIT)] }] }
+    assert (try encode_response(2, .Inspection(.Tools(move large)))) is .Err(.TooLarge)
+}

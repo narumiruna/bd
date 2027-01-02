@@ -1,0 +1,92 @@
+namespace coding_agent
+
+priv struct ClientRecovery {
+    command: protocol.Command
+    model: protocol.ActiveModel
+    review_id: str
+    results: u64
+}
+
+priv fn recovery_current(state: ConversationView, target: protocol.Subscription, review: ClientRecovery) -> bool {
+    let command = next_command(state, target) ?? return false
+    let snap = view_target(state, target.session_id) ?? return false
+    state.extended && command == review.command && snap.activity == .Idle && snap.storage == .Healthy &&
+        snap.run_id.is_none() && snap.decisions.is_empty() && snap.model is .Some(model) && model == review.model
+}
+
+priv fn client_compact_refresh(mut app: App, state: ConversationView, target: protocol.Subscription) {
+    if app.chat.compact.review is .Some(review) && (app.chat.screen != .ConfirmRecovery || !recovery_current(state, target, review)) {
+        app.chat.compact.review = .None
+        if app.chat.screen == .ConfirmRecovery {
+            app.chat.screen = .Chat
+            app.chat.notice = "Recovery cancelled. Review the session and try /compact again."
+        }
+    }
+    let .Some((sender, id)) = app.chat.compact.pending_run.take() else { return }
+    if sender != target { return }
+    let i = view_slot(state, target.session_id) ?? return
+    let s = state.sessions[i]
+    if s.status != .Live || s.snapshot.runtime_id != target.runtime_id { return }
+    if s.completion is .Some(result) && result.run_id == id {
+        match result.outcome {
+            .Success => line(mut app, "  ✓ ", "Context compacted")
+            .Interrupted => line(mut app, "  · ", "Compaction cancelled.")
+            .Failed => line(mut app, "  ! ", "Could not compact context. The conversation is unchanged.")
+        }
+        return
+    }
+    if s.snapshot.run_id is .Some(current) {
+        if current != id { return }
+        if s.snapshot.activity == .Running { app.chat.working = "Compacting" }
+    }
+    app.chat.compact.pending_run = .Some((move sender, id))
+}
+
+priv fn client_compact(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
+    needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError, protocol.Error } {
+    app.chat.transcript.follow()
+    let confirm = app.chat.compact.confirm.take()
+    if confirm.is_some() { app.remote_command = "" }
+    if !state.extended { return line(mut app, "  ! ", "This daemon does not support /compact.") }
+    let snap = view_target(state, target.session_id)?
+    if snap.control.controller != .Some(state.client_id) {
+        return line(mut app, "  ! ", "Only the controller can compact. Use /control for status.")
+    }
+    if snap.activity != .Idle || snap.run_id.is_some() || !snap.decisions.is_empty() {
+        return line(mut app, "  ! ", "Wait for the session to become idle before using /compact.")
+    }
+    let command = next_command(state, target)?
+    let model = snap.model.clone()
+    let action: protocol.CompactAction = if confirm is .Some(review) {
+        if !recovery_current(state, target, review) { fail .StaleReview }
+        .Confirm { review_id: review.review_id.clone() }
+    } else { .Start }
+    let method = protocol.Method.SessionAction(protocol.SessionAction { command: command.clone(), action: .Compact(move action) })
+    let receipt = issue_command(mut client, mut state, method)?
+    match move receipt.outcome {
+        .Pending => fail .OutcomeUnknown
+        .Rejected { error: .Forbidden } => line(mut app, "  ! ", "Use /login and /model before compacting.")
+        .Rejected { error: .Busy } => line(mut app, "  ! ", "Wait for the session to become idle before using /compact.")
+        .Rejected { error } => fail error
+        .Accepted { run_id: .Some(id) } if confirm.is_none() && id != 0 => {
+            app.chat.compact.pending_run = .Some((target.clone(), id))
+            app.chat.working = "Compacting"
+        }
+        .Compact(.Empty) => line(mut app, "  ! ", "Nothing new to compact.")
+        .Compact(.TooLarge) => line(mut app, "  ! ", "Cannot compact: the conversation exceeds the token limit.")
+        .Compact(.Unavailable) => line(mut app, "  ! ", "Cannot safely reduce this conversation. The original context is unchanged.")
+        .Compact(.Recovered) if confirm.is_some() => {
+            app.chat.foreground = .Done
+            line(mut app, "  ✓ ", "Context reduced locally. Older details omitted. Restate key constraints in your next message.")
+        }
+        .Compact(.Review { review_id, results }) if confirm.is_none() && valid_review_id(review_id) => {
+            let .Some(active) = move model else { fail .InvalidResponse }
+            command.command_id.counter += 1
+            let review = ClientRecovery { command, model: active, review_id, results }
+            if !recovery_current(state, target, review) { fail .StaleReview }
+            app.chat.compact.review = .Some(move review)
+            choose(mut app, .ConfirmRecovery, "Recover locally?", ["Cancel"], 0)
+        }
+        _ => fail .InvalidResponse
+    }
+}

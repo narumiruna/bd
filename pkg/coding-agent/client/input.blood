@@ -26,18 +26,30 @@ priv fn client_local(mut app: App, mut client: DaemonClient, mut state: Conversa
     if !text.starts_with("/") { return false }
     if text == "/help" || text == "/" { show_help(mut app); return true }
     let i = view_slot(state, target.session_id)?
-    let snap = state.sessions[i].snapshot
     if text == "/session" {
-        client_info(mut app, snap, snap.control.controller == .Some(state.client_id), project)
+        let usage: Vec<str> = ["Usage unavailable for this session."]
+        if state.extended && state.sessions[i].status == .Live {
+            usage = client_usage(mut client, mut state, target)?
+        }
+        let snap = state.sessions[i].snapshot
+        client_info(mut app, snap, snap.control.controller == .Some(state.client_id), project, usage)
         return true
     }
-    if text == "/agent" || text == "/agent list" {
-        let rows = agent_list(app).split("\n")
-        rows.push("/agent new [name] · /agent use NAME · /agent rename NAME")
-        rows.push("/agent stop NAME · /agent close · Alt+1–9 or click to switch")
-        choose(mut app, .Help, "Agents", move rows, 0)
+    if text == "/agent" || text == "/agent list" { show_agents(mut app); return true }
+    if !state.extended && text is "/tool" | "/compact" {
+        app.chat.notice = "Unavailable on this daemon. Check bd daemon status and restart when safe."
         return true
     }
+    if text == "/tool" {
+        let .Tools(report) = client_inspect(mut client, mut state, target, .Tools)? else { fail .InvalidResponse }
+        show_tool_report(mut app, report)
+        return true
+    }
+    if text == "/compact" {
+        client_compact(mut app, mut client, mut state, target)?
+        return true
+    }
+    let snap = state.sessions[i].snapshot
     if text == "/recover" {
         app.chat.notice = if snap.storage == .Healthy { "Storage is healthy." } else { "Use /recover recheck, /recover export or /recover abandon." }
         return true
@@ -47,6 +59,11 @@ priv fn client_local(mut app: App, mut client: DaemonClient, mut state: Conversa
         return true
     }
     if text == "/trust" || text == "/mcp" {
+        if state.extended {
+            if text == "/trust" { client_trust(mut app, mut client, mut state, target)? }
+            else { client_mcp(mut app, mut client, mut state, target)? }
+            return true
+        }
         app.chat.notice = if text == "/trust" { "Use /trust accept or /trust deny." } else { "Use /mcp enable, disable or reconnect followed by the server name." }
         return true
     }
@@ -87,6 +104,7 @@ priv fn client_account(mut app: App, mut terminal: tui.Terminal, mut client: Dae
     LoginCallbacks, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock,
     std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Net
 } fails { std.sys.IoError, StorageError, protocol.Error } {
+    defer terminal.discard_partial_paste()
     let text = terminal_command(app.chat.editor).trim()
     let snap = view_target(state, target.session_id) catch {
         protocol.Error.RuntimeGone | protocol.Error.StaleBinding | protocol.Error.StaleRevision => {
@@ -105,6 +123,11 @@ priv fn client_account(mut app: App, mut terminal: tui.Terminal, mut client: Dae
     if skill_credentials(text) { app.chat.notice = CREDENTIAL_WARNING.clone(); return }
     check_config(app)?
     client_login(mut terminal, mut client, mut state, mut app, text) catch {
+        protocol.Error.StaleBinding | protocol.Error.StaleRevision | protocol.Error.RuntimeGone | protocol.Error.Busy => {
+            if client.failed { fail protocol.Error.StaleBinding }
+            app.chat.notice = "Session changed. Account menu closed."
+            return
+        }
         StorageError.LoginRequired => { app.chat.notice = "No saved logins."; return }
         e => fail e
     }
@@ -129,6 +152,10 @@ priv fn client_reload(mut app: App) needs { std.sys.Fs } fails { StorageError } 
 priv fn client_send(mut app: App, mut client: DaemonClient, mut state: ConversationView,
     project: protocol.Project, target: protocol.Subscription, review: bool, visible: bool) -> protocol.Subscription
     needs { std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Net } fails { std.sys.IoError, protocol.Error } {
+    if app.chat.compact.confirm.is_some() {
+        client_compact(mut app, mut client, mut state, target)?
+        return target.clone()
+    }
     let typed = app.remote_submit.take()
     let follow = typed ?? false
     let literal = typed.is_some() && literal_input(app)
