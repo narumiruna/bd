@@ -592,6 +592,35 @@ def agent_catalog_failure(fixture):
         leave(owner, b'\x04')
 
 
+def undo_literal_recall(fixture):
+    with fixture.client(binary=BD) as tty:
+        root = header(tty, 'controller')
+        tty.send('/agent new Bob\r')
+        child = header(tty, 'controller', name='Bob')
+        tty.send(b'\x1b1')
+        header(tty, 'controller', root)
+        tty.send('@Bob /detach\r')
+        fixture.turns(b'turn 1\n')
+        tty.send(b'\x1b2')
+        header(tty, 'controller', child, 'running', name='Bob')
+        tty.send(b'\x1b')
+        header(tty, 'controller', child, name='Bob')
+        tty.send(b'\x1b[Ax')
+        tty.chat_frame('/detachx')
+        tty.send(b'\x1b1')
+        header(tty, 'controller', root)
+        tty.send('@Bob another task\r')
+        fixture.turns(b'turn 1\n')
+        tty.send(b'\x1b2')
+        tty.chat_frame('/detachx', 'Text only')
+        tty.send(b'\x1f')
+        tty.chat_frame('❯ /detach', 'Text only', 'Run failed.', cursor=(12, 22), timeout=TIMEOUT)
+        tty.send('\r')
+        fixture.turns(b'turn 1\n')
+        tty.chat_frame('Ask bd to work', timeout=TIMEOUT)
+        leave(tty, b'/detach\r')
+
+
 def edited_recall(fixture):
     with fixture.client(binary=BD) as tty:
         root = header(tty, 'controller')
@@ -866,6 +895,8 @@ if __name__ == '__main__':
         with fixture.serve():
             agent_catalog_failure(fixture)
             edited_recall(fixture)
+        with fixture.serve():
+            undo_literal_recall(fixture)
         with fixture.serve():
             closed_tab_draft(fixture)
             closed_selected_tab(fixture)

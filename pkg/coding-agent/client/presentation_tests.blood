@@ -88,6 +88,48 @@ test "daemon history replaces diverged branches and preserves parked drafts and 
     }
 }
 
+test "undo after a refresh or draft recovery never runs literal text as a command" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (cwd, id) = client_project_pin(".")?
+        let project = protocol.Project { cwd, dev: id.dev, inode: id.low, env: [] }
+        for recover in [false, true] {
+            let (app, state, target) = client_picker_fixture()?
+            let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            let client = DaemonClient { socket: move socket }
+            defer close_daemon_client(move client)
+            state.sessions[0].snapshot.cwd = project.cwd.clone()
+            if recover {
+                let draft = tui.Editor.new()
+                draft.apply(.Text("/detach"))
+                draft.apply(.Paste("x"))
+                state.sessions[0].recovered.push(move draft)
+                client_key(mut app, .Text("/draft"))
+                client_key(mut app, .Enter)
+                let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+            } else {
+                state.sessions[0].history = [protocol.SerializedRow { item_id: 1, data: "user: /detach" }]
+                client_present(mut app, mut state.sessions[0], true)
+                client_key(mut app, .Up)
+                client_key(mut app, .Text("x"))
+                state.sessions[0].generation += 1
+                client_present(mut app, mut state.sessions[0], true)
+            }
+            assert app.chat.editor.text == "/detachx" && literal_input(app)
+            client_key(mut app, .Undo)
+            assert app.chat.editor.text == "/detach" && literal_input(app) && !suggesting(app)
+            let command = next_command(state, target)?
+            let accepted = protocol.Receipt { command_id: command.command_id.clone(), outcome: .Accepted { run_id: .Some(1) } }
+            std.sys.Net.send(peer, "${protocol.encode_response(1, .Receipt(move accepted))?}\n")?
+            client_key(mut app, .Enter)
+            let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+            assert app.lifecycle is .Running && app.chat.editor.text.is_empty()
+            let start = protocol.Method.RunStart(protocol.Submit { command, text: "/detach" })
+            assert expect_daemon_bytes(peer, "${protocol.encode_request(1, start)?}\n")
+        }
+    }
+}
+
 test "refresh and retirement retain edited recall, its undo history and the earlier draft" {
     provide { std.sys.Host, std.os.Libc } {
         for retire in [false, true] {
