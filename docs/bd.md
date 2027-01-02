@@ -501,7 +501,7 @@ If the request ultimately fails or you cancel it, `bd` shows which queued prompt
 
 **Writer agents can read and change files outside the project without asking.** This applies to both `bd` and `bd --no-daemon`. The model provider and the plaintext session journal can receive file contents. Neither project trust nor the Bash approval mode limits file access.
 
-- Direct `read`, `write` and `edit` calls accept absolute paths such as `/tmp/plans/plan.md`, paths relative to the session directory such as `../notes.md`, and paths under the session user's home such as `~/notes.md`. No shell expansion is needed. On reconnect, the session directory still applies.
+- Direct `read`, `write` and `edit` calls accept absolute paths such as `/tmp/plans/plan.md`, paths relative to the session directory such as `../notes.md`, and paths under the session user's home such as `~/notes.md`. If `HOME` is a symbolic link, `~/` uses the actual home directory before `..` is applied. No shell expansion is needed. On reconnect, the session directory still applies.
 - bd resolves `.` and `..` in the supplied path before following symbolic links. Writing or editing through a link changes the target, not the link. File tools reject dangling links, cycles, files with multiple hard links, non-regular files and the private `~/.bd` directory. A different project's `.bd` directory is not your private directory.
 - Read-only agents can read project files and [indexed skill references](#agent-skills). External skill sources still require an indexed read. [CodeMode](#codemode) file calls and the public file-tool API keep their existing project limits. The wider paths do not apply to `@` completion or Imagegen.
 

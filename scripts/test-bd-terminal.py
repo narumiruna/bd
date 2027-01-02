@@ -893,6 +893,28 @@ def writer_paths(shared, approval):
         assert plan.read_bytes() == marker.encode()
 
 
+def writer_home_alias(shared):
+    with command_home(shared) as (home, router, flags, _):
+        alias = home / 'nested/alias'
+        alias.parent.mkdir()
+        alias.symlink_to(home)
+        target = home / 'report.md'
+        other = alias.parent / home.name / 'report.md'
+        other.parent.mkdir()
+        target.write_text('original')
+        other.write_text('untouched')
+        project = home / 'project'
+        project.mkdir()
+        with terminal(alias, *flags, '--no-mcp', '-na', '-p', 'Update the report.', cwd=project) as tty:
+            chat_reply(tty, router, calls=[('write', {'path': f'~/../{home.name}/report.md', 'content': 'changed'})])
+            result = chat_reply(tty, router, 'Updated.')['messages'][-1]
+            tty.chat_frame('Updated.', 'Ask bd to work', timeout=TIMEOUT)
+            leave(tty, b'\x04')
+        assert result == {'role': 'tool', 'tool_call_id': 'write', 'content': 'Wrote 7 bytes.'}
+        assert target.read_bytes() == b'changed'
+        assert other.read_bytes() == b'untouched'
+
+
 def production_run(home, router):
     def respond(path, payload):
         return router_reply(router, path, payload)
@@ -1542,6 +1564,7 @@ if __name__ == '__main__':
         upgrade_sessions(Path(tmp).resolve())
     for shared in (False, True):
         command_matrix(shared)
+        writer_home_alias(shared)
         for approval in ('auto', 'yolo'):
             writer_paths(shared, approval)
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-local-') as tmp:
