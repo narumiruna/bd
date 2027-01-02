@@ -334,18 +334,23 @@ test "recovery catches replacement of a journal or guard even during the last di
     }
 }
 
-test "recovery syncs retained data only under exclusive locks and never clears the guard on file or directory sync failure" {
+test "recovery locks retained files exclusively, respects directory writers and retains the guard on sync failure" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-recovery-sync") { home =>
             let (dir, guard, path) = recovery_fixture(home)?
             let original = std.sys.Fs.read_text(path)?
             let valid = confirm_review(inspect_recovery(dir, dir, guard)?)
-            for target in [path.clone(), "$dir/agents/${guard.root_agent_id}.json", "$dir/recovery/${guard.root_agent_id}.json",
-                "$dir/agents", "$dir/sessions", "$dir/recovery"] {
+            for target in [path.clone(), "$dir/agents/${guard.root_agent_id}.json", "$dir/recovery/${guard.root_agent_id}.json"] {
                 let fd = std.sys.Fs.open(target, .ReadNonBlockNoFollow)?
                 defer std.sys.Fs.close_quiet(move fd)
                 std.sys.Fs.lock(fd, .SharedNonBlocking)?
                 assert inspect_recovery(dir, dir, guard)?.review_id == valid.review_id
+                assert (try resolve_recovery(dir, dir, guard, valid)) is .Err(.StorageBusy)
+            }
+            for target in [dir.clone(), "$dir/agents", "$dir/sessions", "$dir/recovery"] {
+                let locked = lock_dir(target, .ExclusiveNonBlocking)?
+                defer std.sys.Fs.close_quiet(move locked)
+                assert (try inspect_recovery(dir, dir, guard)) is .Err(.StorageBusy)
                 assert (try resolve_recovery(dir, dir, guard, valid)) is .Err(.StorageBusy)
             }
             for target in [path.clone(), "$dir/agents/${guard.root_agent_id}.json"] {

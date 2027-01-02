@@ -22,11 +22,12 @@ priv fn release_recovery(move locks: RecoveryLocks) needs { std.sys.Fs } {
 }
 
 priv fn recovery_folder(mut locks: RecoveryLocks, path: str) -> u64 needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
-    let fd = lock_dir(path, locks.mode)?
+    let fd = lock_dir(path, .SharedNonBlocking)?
     errdefer std.sys.Fs.close_quiet(move fd)
     journal_owner(fd)?
     let stat = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
     if stat.file_id().is_none() || (std.sys.Fs.lstat(path) ?? fail .ConfigChanged) != stat { fail .ConfigChanged }
+    std.sys.Fs.lock(fd, .Unlock) ?? fail .StorageUnavailable
     let index = locks.pins.len()
     locks.pins.push_linear(RecoveryPin { fd, path: path.clone(), stat })
     index
@@ -60,11 +61,8 @@ priv fn recovery_token(locks: RecoveryLocks) -> str needs { std.sys.Fs, std.os.L
     let hash = std.hash.Blake3.new()
     hash.update("bd-recovery-v1:")
     for pin in locks.pins {
-        journal_owner(pin.fd)?
         let st = pin.stat
-        if (std.sys.Fs.stat_fd(pin.fd) ?? fail .ConfigChanged) != st || (std.sys.Fs.lstat(pin.path) ?? fail .ConfigChanged) != st {
-            fail .ConfigChanged
-        }
+        if pin.digest.is_some() { verify_recovery_pin(pin)? }
         hash.update("${st.dev}:${st.inode}:${st.inode_hi}:")
         if pin.digest is .Some(digest) {
             hash.update("file:${st.len}:${st.changed.ns}:${st.modified.ns}:")
@@ -72,7 +70,19 @@ priv fn recovery_token(locks: RecoveryLocks) -> str needs { std.sys.Fs, std.os.L
         } else { hash.update("directory:") }
     }
     for path in locks.absent { if !recovery_absent(path)? { fail .ConfigChanged } }
+    for pin in locks.pins {
+        if pin.digest.is_some() { continue }
+        std.sys.Fs.lock(pin.fd, .SharedNonBlocking) ?? fail .StorageBusy
+        verify_recovery_pin(pin)?
+        std.sys.Fs.lock(pin.fd, .Unlock) ?? fail .StorageUnavailable
+    }
     std.enc.hex_32(hash.finish())
+}
+
+priv fn verify_recovery_pin(pin: RecoveryPin) needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    journal_owner(pin.fd)?
+    if (std.sys.Fs.stat_fd(pin.fd) ?? fail .ConfigChanged) != pin.stat ||
+        (std.sys.Fs.lstat(pin.path) ?? fail .ConfigChanged) != pin.stat { fail .ConfigChanged }
 }
 
 priv fn recovery_tree(locks: RecoveryLocks, agents: u64, recovery: u64, guard: RecoveryGuard) -> AgentTree

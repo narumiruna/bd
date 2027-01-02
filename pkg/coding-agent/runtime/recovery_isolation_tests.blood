@@ -1,0 +1,84 @@
+namespace coding_agent
+
+priv layer HoldRecoveredDirectory(target: std.sys.FileId): std.sys.Fs needs { std.sys.Fs, ReactorSyncGate } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.file_id() == .Some(target) && !ReactorSyncGate.hold() {
+            fail std.sys.io(.TimedOut, "recovery sync")
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "slow confirmation leaves unrelated model completions, context reads and metadata writes independent" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks } {
+        for phase in ["journal", "metadata", "locked", "unlink"] {
+            provide { ReactorBarrier } {
+                std.r#test.with_temp_dir_in("/tmp", "bd-unrelated-confirm") { home =>
+                    let (dir, guard, path) = recovery_fixture(home)?
+                    let project = std.r#test.TempDir.new_in("/tmp", "bd-other")?
+                    defer std.r#test.TempDir.close_quiet(move project)
+                    let request = fixture_project(project.path())?
+                    write_private("$dir/settings.json", std.json.encode(key_settings()))?
+                    save_login(dir, key_settings(), fake_key())?
+                    let host = start_agent_host(home, lineage_id(20))?
+                    defer close_agent_host(move host)
+                    let key = open_root(mut host, request, .Start, true)?
+                    let root = host.registry.roots.pop()?
+                    let ctx = host.contexts.view_linear()[0]
+                    assert !review_only(host.registry.recovery, ctx.id, key.agent_id, key.session_id)
+                    assert runtime_submit(mut root.owners[0].runtime, "unrelated", false)
+                    let model = peer_dispatch(mut root, ctx, 0)?
+                    let resolve = confirm_review(inspect_recovery(dir, dir, guard)?)
+                    let folder = std.sys.Fs.lstat("$dir/recovery")?.file_id() ?? fail StorageError.StorageUnavailable
+                    let result = scope {
+                        let confirmation = fork {
+                            if phase == "unlink" {
+                                provide { HoldRecoveredDirectory(folder) } { try resolve_recovery(dir, dir, guard, resolve) }
+                            } else {
+                                provide { HoldJournalSync(path) } { try resolve_recovery(dir, dir, guard, resolve) }
+                            }
+                        }
+                        errdefer { ReactorSyncGate.release(); confirmation.cancel() }
+                        assert ReactorSyncGate.entered()
+                        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+                        defer std.sys.Fs.close_quiet(move fd)
+                        assert (try std.sys.Fs.lock(fd, .SharedNonBlocking)).is_err()
+                        let active = try validate_context(ctx)
+                        answer(mut root.owners[0].runtime, ctx.project, move model, ai.Completion { text: "saved", usage: .None })
+                        let saved = try save_step(mut root, ctx.project, ctx.cwd)
+                        assert !root.store.blocked
+                        assert active.is_ok() && saved.is_ok() && !root.owners[0].runtime.storage_error
+                        assert advance_owner(mut root.owners[0], ctx.project, 3) is .Wait && owner_idle(root.owners[0])
+                        let entries = decode_journal(std.sys.Fs.read_text("$dir/sessions/${key.session_id}.jsonl")?)?
+                        assert entries.len() == 3 && entries[2] is .Message { content: "saved", .. }
+                        if phase == "metadata" {
+                            let sender = root.owners[0].runtime.key.clone()
+                            let _ = child_session(mut root, mut host.registry.ids, sender, false, "other")?
+                        }
+                        if phase == "locked" {
+                            let writer = lock_dir("$dir/agents", .ExclusiveNonBlocking)?
+                            defer std.sys.Fs.close_quiet(move writer)
+                            ReactorSyncGate.release()
+                            confirmation.join_ok()
+                        } else {
+                            ReactorSyncGate.release()
+                            confirmation.join_ok()
+                        }
+                    }
+                    if phase == "metadata" || phase == "locked" {
+                        if phase == "locked" { assert result is .Err(.StorageBusy) }
+                        else { assert result is .Err(.ConfigChanged) }
+                        assert scan_guards(dir, dir)?.contains(guard)
+                        let fresh = inspect_recovery(dir, dir, guard)?
+                        resolve_recovery(dir, dir, guard, confirm_review(fresh))?
+                    } else { assert result.is_ok() }
+                    assert scan_guards(dir, dir)? == [tree_guard(root.store, root.tree)]
+                    host.registry.roots.push(move root)
+                    drain_host(mut host)?
+                    assert scan_guards(dir, dir)?.is_empty()
+                }?
+            }
+        }
+    }
+}

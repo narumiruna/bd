@@ -53,6 +53,62 @@ priv fn fork_choices() -> Vec<ModelChoice> {
     ]
 }
 
+test "warm and evicted peer wake use startup defaults after resuming, branching or forking history without a choice" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        let actions: Vec<SwitchAction> = [.Resume(CATALOG_LEGACY.clone()), .Branch(2), .Fork(3)]
+        for action in actions {
+            for unload in [false, true] {
+                std.r#test.with_temp_dir_in("/tmp", "bd-switch-legacy") { home =>
+                    let project = fixture_project(home)?
+                    let host = start_agent_host(home, lineage_id(10))?
+                    defer close_agent_host(move host)
+                    save_login(host.dir, key_settings(), fake_key())?
+                    save_login(host.dir, account_settings(), fake_account(), .None, false)?
+                    let startup = save_preference(host.dir, .Thinking(.Some(.High)))?
+                    let other = ModelChoice { provider: "openai-codex", model: "gpt-6.3-astra", thinking: .Some(.Low) }
+                    let text = journal_record(.Message { role: .Developer, content: "old", images: [], cwd: .Some(project.cwd.clone()) })
+                    text.push(journal_record(.Message { role: .User, content: "first", images: [] }))
+                    text.push(journal_record(.Message { role: .Assistant, content: "reply", images: [] }))
+                    if !(action is .Resume(_)) {
+                        text.push(journal_record(.Message { role: .User, content: "second", images: [] }))
+                        text.push(journal_record(.Message { role: .Assistant, content: "reply", images: [] }))
+                        text.push(journal_record(.Selection { choice: other.clone() }))
+                    }
+                    let staged = stage_journal_tail(Journal { name: "$CATALOG_LEGACY.jsonl" }, move text)?
+                    commit_journal(host.dir, host.dir, mut staged)?
+                    let source = open_root(mut host, project, .Open(CATALOG_LEGACY.clone()), true)?
+                    let ctx = host.contexts.view_linear()[0]
+                    let root = host.registry.roots.pop()?
+                    attach_owner(mut root, source, 10)?
+                    assert claim_controller(mut root, 10)
+                    let child = child_session(mut root, mut host.registry.ids, source, false, "review")?
+                    let _ = load_current(mut root, mut host.registry.ids, ctx, child.current_session_id, true)?
+                    let frames: Vec<DeliveryFrame> = []
+                    if action is .Resume(_) {
+                        let fork = execute_switch(mut root, mut host.registry.ids, ctx, 10, 0, .Fork(1), mut frames)?
+                        assert fork is .Switched { draft: .Some("first"), .. } && root.owners[0].runtime.journal.file.is_none()
+                        let _ = model_action(mut root, 0, ctx, other.provider.clone(), other.model.clone(), .Some(.Low))?
+                    }
+                    assert runtime_choice(root.owners[0].runtime) == other && !root.owners[0].runtime.paused
+                    let _ = execute_switch(mut root, mut host.registry.ids, ctx, 10, 0, action.clone(), mut frames)?
+                    let current = root.owners[0].runtime.key.clone()
+                    assert root.owners[0].runtime.journal.file.is_some() && root.owners[0].runtime.journal.choice.is_none()
+                    assert detach_owner(mut root, current, 10)
+                    if unload { evict_idle(mut root, 0)? }
+                    let (sender, recipient) = if unload { (0u64, 1u64) } else { (1u64, 0u64) }
+                    let call = direct(root.tree.agents[0].handle, "wake")
+                    assert peer_tool(mut root, mut host.registry.ids, ctx, sender, call)?.status == .Ok
+                    let r = root.owners[recipient].runtime
+                    assert r.key.session_id == current.session_id && (r.key.runtime_id != current.runtime_id) == unload
+                    let batch = peer_dispatch(mut root, ctx, recipient)?
+                    assert batch.jobs[0] is .Model { model, effort, binding, .. } && model.provider.id() == startup.provider &&
+                        model.id == startup.model && effort == startup.thinking && binding == .Some(identity(fake_key()))
+                }?
+            }
+        }
+    }
+}
+
 test "peer wake of an evicted first-prompt fork cannot use the startup provider" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
         for choice in fork_choices() {
