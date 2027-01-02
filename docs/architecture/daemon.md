@@ -259,10 +259,14 @@ For stop or restart, close admission first. Refuse with blocking IDs and reopen 
 | --- | --- |
 | Connection and daemon | `initialize`, `ping`, `daemon/status`, `daemon/shutdown` |
 | Agent | `agent/list`, `agent/spawn`, `agent/rename`, `agent/close` |
-| Session | `session/start`, `session/new`, `session/list`, `session/loaded/list`, `session/read`, `session/resume`, `session/reconnect`, `session/unsubscribe`, `session/branch`, `session/fork` |
+| Session | `session/start`, `session/new`, `session/list`, `session/loaded/list`, `session/read`, `session/inspect`, `session/action`, `session/resume`, `session/reconnect`, `session/unsubscribe`, `session/branch`, `session/fork` |
 | Control | `control/claim`, `control/release`, `decision/respond`, `command/status` |
 | Execution | `run/start`, `run/steer`, `run/enqueue`, `run/withdraw`, `run/interrupt` |
 | Storage recovery | `storage/recheck`, `storage/export`, `storage/abandon`, `recovery/review`, `recovery/resolve` |
+
+The optional `interactive` capability enables `session/inspect` and the reviewed trust, MCP edit and manual compaction variants of `session/action`. A subscribed client can request usage, tool, trust or MCP display data for a specific Session, runtime and revision. The server rejects oversized replies. The client discards a report if the selection, control grant or revision changes. The existing history and direct action methods do not require this capability.
+
+Changes use the existing command ID, receipt and control checks. Project edits also require the idle root writer. The initiating terminal handles private account input and HTTP redirects. Only the resulting MCP credential goes to the daemon in a targeted edit, never in the menu, events or receipts. Manual compaction runs on the Session owner without adding a user message. Local recovery requires a separate confirmation tied to the proposal and control grant.
 
 Notifications include `agent/changed`, `session/changed`, `control/changed`, `run/started`, `turn/started`, `message/delta`, `tool/started`, `tool/completed`, `decision/requested`, `decision/resolved`, `turn/completed`, `run/completed` and `storage/changed`. Only `run/completed` signals the execution's final outcome: success, interruption or failure. Use typed actions for model changes and login, not a generic terminal-command RPC. Lifecycle and ownerless recovery requests are for verified local clients, not model tools.
 

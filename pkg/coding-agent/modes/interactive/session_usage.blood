@@ -5,15 +5,33 @@ priv fn record_usage(mut app: App, response: ai.Completion, summary: bool) {
     record_meter(mut app.chat.journal, app.chat.session.history.len(), choice, response.usage, response.response_model, summary)
 }
 
-priv fn estimate_label(cost: Option<f64>) -> str {
-    let .Some(usd) = cost else { return "cost unknown" }
-    if usd < 0.0 || usd > 1_000_000_000_000.0 { return "cost unknown" }
-    let micros = (usd * 1_000_000.0 + 0.5).to_u64()
+priv fn usage_totals(row: UsageTotals) -> protocol.UsageTotals {
+    let cost_micros: Option<u64> = if row.cost is .Some(usd) && usd >= 0.0 && usd <= 1_000_000_000_000.0 {
+        .Some((usd * 1_000_000.0 + 0.5).to_u64())
+    } else { .None }
+    protocol.UsageTotals {
+        requests: row.requests, summaries: row.summaries, missing: row.missing
+        input: row.input, output: row.output, tokens: row.tokens, cached: row.cached, writes: row.writes
+        cache_reports: row.cache_reports, write_reports: row.write_reports, cost_micros
+    }
+}
+
+priv fn session_usage_report(ledger: SessionUsage) -> protocol.UsageReport {
+    let models: Vec<protocol.ModelUsage> = []
+    for key in ledger.by_model.keys_view() {
+        let row = ledger.by_model.get_view(key) ?? continue
+        models.push(protocol.ModelUsage { name: key.clone(), totals: usage_totals(row) })
+    }
+    protocol.UsageReport { models, total: usage_totals(ledger.total) }
+}
+
+priv fn estimate_label(cost: Option<u64>) -> str {
+    let .Some(micros) = cost else { return "cost unknown" }
     let decimals = "${1_000_000 + micros % 1_000_000}"
     "estimated USD ${micros / 1_000_000}.${decimals[1..]}"
 }
 
-priv fn usage_label(name: str, row: UsageTotals) -> str {
+priv fn usage_label(name: str, row: protocol.UsageTotals) -> str {
     let requests = if row.requests == 1 { "1 request" } else { "${row.requests} requests" }
     let text = "$name · $requests"
     if row.summaries == 1 { text.push(" (1 summary)") }
@@ -33,18 +51,23 @@ priv fn usage_label(name: str, row: UsageTotals) -> str {
         text.push(" · ${row.tokens} tokens")
         if row.missing > 0 { text.push(" (${row.missing} unknown)") }
     }
-    text.push(" · ${estimate_label(row.cost)}")
+    text.push(" · ${estimate_label(row.cost_micros)}")
     move text
 }
 
-priv fn session_tools(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
+priv fn session_call_counts(history: [ai.Item]) -> Map<str, u64> {
     let calls: Map<str, u64> = Map.new()
-    for item in app.chat.session.history {
+    for item in history {
         if item is .Call(call) {
             let count = calls.get(call.name) ?? 0
             calls.insert(call.name.clone(), count + 1)
         }
     }
+    move calls
+}
+
+priv fn session_tools(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
+    let calls = session_call_counts(app.chat.session.history)
     let groups = if app.chat.job is .Some(.Model { .. }) || app.chat.flight.is_some() || app.chat.session.pending_call(0).is_some() {
         session_tool_groups(base_tools(app, app.chat.image_offer.is_some()), app.chat.offered)
     } else {
@@ -55,12 +78,21 @@ priv fn session_tools(mut app: App) needs { std.sys.Fs, std.sys.Clock } {
         let (tools, offered) = available_declarations(app)
         session_tool_groups(tools, offered)
     }
+    show_session_tools(mut app, calls, groups)
+}
+
+priv fn show_session_tools(mut app: App, calls: Map<str, u64>, sources: [protocol.ToolSource]) {
+    let groups: Vec<tui.ToolSource> = []
+    for source in sources {
+        let label = if source.server is .Some(name) { "MCP · $name" } else { "Built-in" }
+        groups.push(tui.ToolSource { label, names: source.names.clone() })
+    }
     app.chat.transcript.push_session_tools(calls, groups)
     restore_preview(mut app)
 }
 
-priv fn session_tool_groups(tools: [ai.Tool], offered: McpSnapshot) -> Vec<tui.ToolSource> {
-    let groups: Vec<tui.ToolSource> = [tui.ToolSource { label: "Built-in" }]
+priv fn session_tool_groups(tools: [ai.Tool], offered: McpSnapshot) -> Vec<protocol.ToolSource> {
+    let groups: Vec<protocol.ToolSource> = [protocol.ToolSource { server: .None, names: [] }]
     for tool in tools {
         if !mcp_action(tool.name) { groups[0].names.push(tool.name.clone()) }
     }
@@ -70,7 +102,7 @@ priv fn session_tool_groups(tools: [ai.Tool], offered: McpSnapshot) -> Vec<tui.T
         if !offered.direct.contains(entry.name) { continue }
         if !servers.contains(entry.server) {
             servers.insert(entry.server.clone(), groups.len())
-            groups.push(tui.ToolSource { label: "MCP · ${entry.server}" })
+            groups.push(protocol.ToolSource { server: .Some(entry.server.clone()), names: [] })
         }
         let index = servers.get(entry.server) ?? continue
         groups[index].names.push(entry.tool.name.clone())
@@ -79,16 +111,7 @@ priv fn session_tool_groups(tools: [ai.Tool], offered: McpSnapshot) -> Vec<tui.T
 }
 
 priv fn session_info(mut app: App) {
-    let ledger: view SessionUsage = app.chat.journal.usage
     let id = app.chat.journal.name.strip_suffix(".jsonl") ?? "in memory"
-    let text = "Session Info · $id\n"
-    if ledger.total.requests == 0 { text.push("No recorded requests · tokens unknown · cost unknown") }
-    else {
-        for key in ledger.by_model.keys_view() {
-            let row = ledger.by_model.get_view(key) ?? continue
-            text.push("${usage_label(key, row)}\n")
-        }
-        text.push(usage_label("Total", ledger.total))
-    }
-    line(mut app, "  bd  ", text)
+    let lines = usage_lines(session_usage_report(app.chat.journal.usage))
+    line(mut app, "  bd  ", "Session Info · $id\n${std.text.join(lines, "\n")}")
 }

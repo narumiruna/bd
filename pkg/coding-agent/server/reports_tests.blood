@@ -1,0 +1,82 @@
+namespace coding_agent
+
+test "reports follow the selected branch and fork through cold replay without exposing tool payloads" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = offer_context(tmp.path(), true)?
+        defer close_context(move ctx)
+        let r = offline_session()?
+        prepare_runtime_files(mut r, ctx)?
+        let meter = Meter { provider: "openai", model: "gpt-4o", usage: metered_response("", "gpt-4o", 10).usage }
+        let (source, text) = history_fixture(history_journal(4), [
+            .Message { role: .User, content: "private prompt", images: [] }
+            .Call { call_id: "a", name: "read", arguments: "private arguments", meter: .Some(meter.clone()) }
+            .Call { call_id: "b", name: "read", arguments: "private arguments" }
+            .Call { call_id: "c", name: "codemode", arguments: "private script using read and bash" }
+            .Output { call_id: "a", output: "private output" }
+            .Output { call_id: "b", output: "private output" }
+            .Output { call_id: "c", output: "private output" }
+            .Message { role: .Assistant, content: "private answer", images: [], meter: .Some(meter.clone()) }
+            .Message { role: .User, content: "edit", images: [] }
+            .Call { call_id: "d", name: "edit", arguments: "private arguments", meter: .Some(meter) }
+            .Output { call_id: "d", output: "private output" }
+        ])?
+        install_history(mut r, replay_chat("now", session_path(decode_journal(text)?))?, source.clone())
+        assert inspect_usage(r).total.tokens == 36 && inspect_tools(r, ctx)?.calls.len() == 3
+        let fork = history_journal(5)
+        for action in [HistoryAction.Branch(9), .Fork(9)] {
+            let target: view Journal = if action is .Branch(_) { source } else { fork }
+            let change = prepare_history(source, text, target, action, "now", ctx.cwd)?
+            install_history(mut r, move change.playback, change.staged.candidate.clone())
+            let usage = inspect_usage(r)
+            let tools = inspect_tools(r, ctx)?
+            assert usage.total.requests == 2 && usage.total.tokens == 24 && usage.total.cached == 8
+            assert tools.calls == [protocol.ToolCount { name: "read", count: 2 }, protocol.ToolCount { name: "codemode", count: 1 }]
+            assert !std.json.encode(usage).contains("private") && !std.json.encode(tools).contains("private")
+            let saved = if action is .Branch(_) { "$text${change.staged.tail}" } else { change.staged.tail.clone() }
+            let cold = replay_chat("now", session_path(decode_journal(saved)?))?
+            install_history(mut r, move cold, move change.staged.candidate)
+            assert inspect_usage(r) == usage && inspect_tools(r, ctx)? == tools
+        }
+    }
+}
+
+test "idle inspection uses fresh image access without changing an offer or bypassing a settings lock" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        image_decision_fixture { mut root, mut _ids, ctx =>
+            let r = root.owners[0].runtime
+            assert r.offers.image.is_some() && inspect_tools(r, ctx)?.sources[0].names.contains("codex_imagegen")
+            remove_login(ctx.dir, .OpenAICodex, identity(rotated_account()))?
+            assert !inspect_tools(r, ctx)?.sources[0].names.contains("codex_imagegen")
+            assert r.offers.image.is_some() && !r.running && r.events.is_empty()
+            let lock = lock_dir(ctx.dir, .ExclusiveNonBlocking)?
+            defer std.sys.Fs.close_quiet(move lock)
+            assert (try inspect_tools(r, ctx)) is .Err(.Busy)
+            assert inspect_usage(r).total.requests == 0 && r.offers.image.is_some()
+        }?
+    }
+}
+
+test "report data redacts credentials in old labels and omits failed requests" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = offer_context(tmp.path(), true)?
+        defer close_context(move ctx)
+        let r = offline_session()?
+        prepare_runtime_files(mut r, ctx)?
+        assert runtime_submit(mut r, "private prompt", false)
+        let batch = next_batch(mut r, ctx.project)?
+        return_item(mut r, batch, request_error(.InvalidResponse))
+        join_group(mut r, ctx.project, move batch)
+        confirm_next(mut r, ctx.project)
+        assert inspect_usage(r).total.requests == 0 && inspect_tools(r, ctx)?.calls.is_empty()
+        add_usage(mut r.journal.usage, Meter { provider: "openai", model: "sk-FAKE-model" }, false)
+        r.session.history.push(.Call(ai.Call { call_id: "private", name: "sk-FAKE-tool", arguments: "private" }))
+        assert inspect_usage(r).models[0].name == "[redacted]"
+        let tools = inspect_tools(r, ctx)?
+        assert tools.calls == [protocol.ToolCount { name: "[redacted]", count: 1 }]
+        assert !std.json.encode(tools).contains("private") && !std.json.encode(tools).contains("sk-FAKE")
+    }
+}

@@ -14,11 +14,16 @@ priv fn runtime_choice(r: SessionRuntime) -> ModelChoice {
     saved_model_choice(Settings { provider: r.model.provider.id(), model: r.model.id.clone(), thinking: r.effort })
 }
 
+priv fn runtime_context(session: agent.Session, summary: str) -> Vec<ai.Item> {
+    let input = session.context()
+    add_mcp_summary(mut input, summary)
+    move input
+}
+
 priv fn runtime_plan_model(mut r: SessionRuntime, now: u64, steer: bool) -> Option<Job> {
     r.compact.now = now
     let tools = runtime_tools(mut r)
-    let input = r.session.context()
-    add_mcp_summary(mut input, r.offers.summary)
+    let input = runtime_context(r.session, r.offers.summary)
     let committed = compact_tokens(r.compact, r.session, ai.tool_tokens(tools) + r.offers.summary.len() / 3)
     let boundary = input.len()
     if r.session.peek_steer() is .Some(msg) { input.push(.Message(msg.to_owned())) }
@@ -64,7 +69,11 @@ priv fn runtime_summary(mut r: SessionRuntime, move result: Summary, blocked: bo
 
 priv fn runtime_finish_summary(mut r: SessionRuntime, move result: Summary, now: u64) {
     let .Some(active) = r.compact.active.clone() else { return }
-    let .Some(applied) = apply_summary(mut r.compact, mut r.session, active.key, r.binding, move result, now) else { return }
+    if r.manual_run && (active.key != r.key || active.boundary != r.session.history.len()) { return runtime_end_manual(mut r, .Failed) }
+    let .Some(applied) = apply_summary(mut r.compact, mut r.session, active.key, r.binding, move result, now) else {
+        if r.manual_run { runtime_end_manual(mut r, .Failed) }
+        return
+    }
     if applied.response_model is .Some(model) {
         let choice = runtime_choice(r)
         record_meter(mut r.journal, r.session.history.len(), choice, applied.usage, model, true)
@@ -72,6 +81,7 @@ priv fn runtime_finish_summary(mut r: SessionRuntime, move result: Summary, now:
     if applied.committed || applied.response_model.is_some() {
         runtime_stage(mut r, .History { end: r.session.history.len() })
     }
+    if r.manual_run { runtime_end_manual(mut r, if applied.committed { .Success } else { .Failed }) }
 }
 
 priv fn runtime_finish_model(mut r: SessionRuntime, move batch: Batch, move reply: Reply, now: u64) {

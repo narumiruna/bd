@@ -47,18 +47,27 @@ A daemon is a background process. All terminals with the same user and verified 
 | Task | Command |
 | --- | --- |
 | Find commands | Type `/` to browse suggestions. Press **Tab** to complete or **Enter** to run the selection. Enter `/help` to see shortcuts. |
-| Inspect the shared chat | Enter `/session` for the Session ID, project, model, activity, controller or observer role and the reconnect command with your startup options. |
-| Sign in locally | Enter `/login` or `/login PROVIDER`. Use only the hidden field for credentials. If you change the active account, use `/new` before sending. |
+| Inspect the shared chat | Enter `/session` for the Session ID, project, model, activity, role, reconnect command and [usage and estimated cost](#session-usage). Enter `/tool` for call counts and available tools by source. |
+| Manage accounts | In the idle controller, use `/login`, `/login PROVIDER` or `/logout`. The selectors keep chat visible. Enter credentials only in the hidden field. A change of controller or Session cancels the menu. After changing the active account, use `/new` before sending. |
 | Select a model | Enter `/model` or press **Ctrl+L**. Type to filter and press **Enter** to select. In chat, you can also use `/model PROVIDER MODEL [EFFORT]`. If there is no startup model, use the picker or `/model PROVIDER MODEL` without an effort to save the first default. Then use `/thinking` in chat. After `/login llama.cpp`, the picker includes models from the saved router. A new or reconnected client reads the model list when you first open the picker or cycle models. Press **Esc** to cancel the lookup. If a new model is missing from the list, use `/model llama.cpp MODEL` to select it by ID. |
 | Change settings | Use `/thinking` or **Shift+Tab** for reasoning effort. Use `/settings` to select a model, effort, Bash approval mode or auto-compaction threshold. |
-| Manage project resources | Use `/trust accept` or `/trust deny`, `/mcp enable NAME`, `/mcp disable NAME` or `/reload`. |
-| Work with another Agent | Use `/agent new Bob` and `@Bob MESSAGE`. Click a tab, press **Alt+1–9** or enter `/agent use root` to switch. Each tab keeps its draft. If another terminal closes the selected tab, switch to an open tab before you sign in or send a message. Enter `/agent` to list agents. |
+| Limit the model list | Use `/scoped-models` to filter and order models in this tab. **Enter** toggles a model. **Alt+↑/↓** changes the order. **Esc** keeps the list in this tab. **Ctrl+S** saves the list for new tabs from the idle controller. An empty list allows all models. |
+| Manage local models | Use `/llama` from the idle controller to check the [saved llama.cpp router](#local-models-with-llamacpp). Review the full model ID before you confirm a load, unload or download. **Esc** stops waiting, not necessarily the operation. Check status before you retry. |
+| Manage project resources | Use `/trust` to review folder trust or `/mcp` in `root` to inspect servers, tools and exposure. You can also use `/trust accept`, `/trust deny`, `/mcp enable NAME`, `/mcp disable NAME`, `/mcp reconnect NAME` and `/reload`. |
+| Compact the current branch | As controller, use `/compact` when the tab is idle, even if Auto compact is off. A summary request can incur charges. If the request is too large, review the [local recovery](#recover-an-oversized-conversation) before confirming. Recovery does not call the model. Neither action deletes history. |
+| Work with another Agent | Use `/agent new Bob` and `@Bob MESSAGE`. Click a tab, press **Alt+1–9** or enter `/agent use root` to switch. Each tab keeps its draft. If another terminal closes the selected tab, switch to an open tab before you sign in or send a message. Enter `/agent` or `/agent list` for the roster. With teammates, click `▸ /agent commands` or press **Ctrl+O** for instructions. |
 | Recover a draft | Use `/draft` to retrieve text from a tab another terminal closed. If a refresh happens while you edit a recalled prompt, your edits stay in the editor and `/draft` retrieves the earlier draft. Review the text before sending it to the current agent, or press **Ctrl+C** to clear it. Repeat for other drafts. **Undo** keeps recovered text and recalled messages such as `/detach` as text, not commands. |
 | Edit and send | Use **Shift+Enter** for a new line, **Ctrl+G** for an external editor when idle and **Ctrl+C** to clear the input. While working, **Enter** steers and **Alt+Enter** queues a follow-up. |
 | Read replies | Use **PgUp/PgDn** to scroll, **End** to follow new output and **Ctrl+O** to toggle details. The daemon sends tool summaries, not raw tool output. |
 | Interrupt or detach | Press **Esc** to close a menu or suggestions first, then **Esc** to interrupt. Use `/exit` or press **Ctrl+D** at an empty prompt to quit. If work or drafts remain, the terminal stays open. Use `/detach` to leave work running. **Closing the terminal does not cancel work.** Tools can still change files and requests can incur charges. Unsent drafts are local and are not saved. |
 | Resume or observe | Enter `/resume` to filter by Session ID, Agent ID, path or activity. Press **Tab** for all projects. You can also run `bd -r ID` in the original project with the same startup options, or enter `/resume ID`. A second client observes. Only the controller can use **Esc** to stop work. Use `/control release` on the controller and `/control claim` on the observer to transfer control. |
 | Branch or copy | Use `/tree` to select an item on the current branch, or `/fork` to select a prompt. If you recalled a prompt over a draft, `/tree` restores the draft first. Send or clear it before you change branches. The pickers show item numbers for `/tree ITEM` and `/fork ITEM`. Run `bd --fork ID` to copy all saved branches into a separate conversation. |
+
+The `/agent`, `/session` and `/tool` reports stay in this tab. You can type immediately, even during a reply. Other terminals and the model do not receive the reports. Reconnecting or switching branches can clear them. **Esc** is not needed to dismiss a report. It can interrupt a running task. `/help`, device codes and confirmation pages still use a separate screen.
+
+Only the idle `root` controller can save project changes. Wait for all agents to finish. Check the folder and warnings before saving trust. Trusting a parent also covers sibling projects. With `--approve` or `--no-approve`, trust is read-only. In `/mcp`, you can also change the default exposure or sign in to or out of a supported HTTP server. Only the initiating terminal handles the browser redirect. A successful change reloads project resources. If the update is not confirmed, check the saved setting and use `/reload` before continuing.
+
+With an older daemon, `/session` can show metadata without usage. `/trust` and `/mcp` show the direct commands instead of the menus. `/tool` and `/compact` are unavailable. Check `bd daemon status` and restart only when safe.
 
 If `bd` cannot load the agent list, the current chat stays open and `bd` retries. Check `~/.bd/agents/` for unrelated files such as backups. Keep backups outside that directory.
 
@@ -106,7 +115,7 @@ Run `bd --no-daemon` to use the same terminal interface without starting, contac
 - An existing `~/.bd/sessions/` can still be used directly if there is no running daemon, Agent metadata, recovery guard or standalone directory. Close these legacy terminals before starting the daemon.
 - Otherwise, standalone mode uses its separate directory, including after the daemon stops. It cannot resume daemon-managed Sessions. Use `bd -r ID` for those.
 
-The instructions below describe **standalone mode**. Both modes have tabs, pickers and chat shortcuts. Local shell commands, queue retrieval, dictation, detailed usage and saving model defaults with **Ctrl+S** require standalone mode. For shared chat commands, see the [daemon table](#manage-the-local-daemon).
+The instructions below describe **standalone mode**. Both modes have tabs, pickers and chat shortcuts. Local shell commands, queue retrieval, dictation and saving model defaults with **Ctrl+S** require standalone mode. For shared chat commands, see the [daemon table](#manage-the-local-daemon).
 
 ## Work with multiple agents
 
@@ -182,7 +191,7 @@ Each agent has its own journal. `/new`, `/resume`, `/tree` and `/fork` affect on
 
 ## Project trust
 
-The daemon uses the saved folder decision or the configured default. With no decision and the default set to ask, it skips project resources until you use `/trust accept`. Use `--approve` or `--no-approve` to override trust for the run.
+The daemon uses the saved folder decision or the configured default. With no decision and the default set to ask, it skips project resources until you grant trust with `/trust` or `/trust accept`. Use `--approve` or `--no-approve` to override trust for the run.
 
 By default, `bd --no-daemon` asks **Trust project folder?** once for the directory where you start it. This one choice controls both [project skills](#agent-skills) and [project MCP settings](#configuration-and-trust). Skills can influence edits and commands. MCP can start programs, use environment variables and contact the network before you send a message.
 
@@ -203,7 +212,7 @@ When project resources exist, the first applicable rule wins:
 2. **Saved decision.** `bd` starts at the actual working directory and checks each parent up to the filesystem root. The closest decision wins, even across Git boundaries. For example, if you trust `/work` and deny `/work/demo`, `/work/demo/src` is denied and `/work/app` is trusted.
 3. **User default.** Choose **/settings → Default project trust** or set `defaultProjectTrust` in `~/.bd/settings.json`. Use `"ask"` (default), `"never"` (skip) or `"always"` (load). **Always trust can start programs from unfamiliar projects without asking.** The settings menu waits for a new keypress after it displays the warning. If the warning and choices do not fit, resize the terminal or press Esc. With `"ask"`, `-p` and `--prompt` skip undecided resources.
 
-Use `/trust` while idle to see the saved decision, where it came from and the current session's status. You can save a different decision even when you used a command-line override. **Restart bd for the change to take effect.** Neither `/reload` nor starting a new conversation changes an existing folder decision. To stop using an active server immediately, exit `bd`.
+In standalone mode, use `/trust` while idle to see the saved decision, where it came from and the current session's status. You can save a different decision even when you used a command-line override. **Restart bd for the change to take effect.** Neither `/reload` nor starting a new conversation changes an existing folder decision. To stop using an active server immediately, exit `bd`.
 
 **Empty-folder exception:** When no protected resources, saved decision or CLI override exist at startup, the session starts trusted. If you later add resources, a successful interactive `/reload` can load them and save trust, even with the default set to `"never"`. It does not overwrite a saved decision. Automatic reloads after `/mcp` actions do not activate or save this exception. Use `bd --no-approve` to skip project resources even on an explicit reload.
 

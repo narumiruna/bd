@@ -107,3 +107,118 @@ test "shared preferences leave explicit CLI actions, unrelated keys and empty fi
         assert app.remote_command.is_empty() && app.menu.labels.is_empty()
     }
 }
+
+test "shared scope edits survive Esc, order exact choices and cycle locally without selecting a model" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = llama_app(home.path())?
+        app.shared = true
+        app.chat.screen = .Chat
+        app.chat.editor.apply(.Text("draft"))
+        let settings = app.settings.clone()
+        assert client_preferences(mut app, "/scoped-models")
+        assert app.chat.screen == .ScopedModels && plain_screen(frame(mut app, 110, 24)).contains("Ctrl+S save")
+        client_key(mut app, bound_key(app, .Shortcut("Ctrl+X")))
+        client_key(mut app, .Text("owner/one"))
+        client_key(mut app, bound_key(app, .Shortcut("Ctrl+P")))
+        assert app.chat.scope == ["llama.cpp/owner/one", "llama.cpp/owner/two"]
+        client_key(mut app, bound_key(app, .Shortcut("Alt+Down")))
+        assert app.chat.scope == ["llama.cpp/owner/two", "llama.cpp/owner/one"]
+        client_key(mut app, bound_key(app, .Shortcut("Alt+Up")))
+        assert app.chat.scope == ["llama.cpp/owner/one", "llama.cpp/owner/two"]
+        client_key(mut app, .Enter)
+        assert app.chat.scope == ["llama.cpp/owner/two"]
+        client_key(mut app, bound_key(app, .Shortcut("Ctrl+A")))
+        client_key(mut app, .Escape)
+        assert app.chat.scope == ["llama.cpp/owner/two", "llama.cpp/owner/one"]
+        assert app.chat.screen == .Chat && app.remote_command.is_empty() && app.chat.editor.text == "draft"
+        assert app.settings == settings && load_settings(app.dir)? == settings
+        assert client_preferences(mut app, "/model openai/gpt-5.4-mini")
+        assert app.chat.screen == .Models && app.picker.visible.is_empty()
+        client_key(mut app, .Escape)
+        client_key(mut app, bound_key(app, .Shortcut("Ctrl+P")))
+        assert std.mem.take(mut app.remote_command) == "/model llama.cpp owner/two"
+        client_key(mut app, bound_key(app, .Shortcut("Alt+P")))
+        assert std.mem.take(mut app.remote_command) == "/model llama.cpp owner/one"
+        assert client_preferences(mut app, "/model owner/two")
+        assert std.mem.take(mut app.remote_command) == "/model llama.cpp owner/two"
+        app.local_models.clear()
+        assert client_preferences(mut app, "/model") && app.picker.visible.contains("openai/gpt-5.4-mini")
+        assert app.chat.scope.len() == 2 && app.settings == settings
+        client_key(mut app, .Escape)
+        let original = app.chat.id
+        let .Ok(peer) = create_agent(mut app, "helper", false) else { assert false; return }
+        focus_agent(mut app, peer)
+        assert client_preferences(mut app, "/scoped-models")
+        client_key(mut app, .Shortcut("Alt+Down"))
+        client_key(mut app, .Escape)
+        assert app.chat.scope == ["llama.cpp/owner/one", "llama.cpp/owner/two"]
+        focus_agent(mut app, original)
+        assert app.chat.scope == ["llama.cpp/owner/two", "llama.cpp/owner/one"]
+    }
+}
+
+test "shared scope saves only enabled models, rejects conflicting writers and stays local on failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = picker_app(home.path())?
+        app.shared = true
+        assert client_preferences(mut app, "/scoped-models")
+        client_key(mut app, .Shortcut("Ctrl+X"))
+        client_key(mut app, .Text("gpt-5.4-nano"))
+        client_key(mut app, .Enter)
+        let scope = app.chat.scope.clone()
+        assert scope == ["openai/gpt-5.4-nano"]
+        client_key(mut app, .Shortcut("Ctrl+S"))
+        assert app.menu.title == SCOPE_DENIED && load_settings(app.dir)? == key_settings()
+        app.remote_controller = true
+        app.chat.remote_active = true
+        client_key(mut app, .Shortcut("Ctrl+S"))
+        assert app.menu.title == SCOPE_DENIED && load_settings(app.dir)? == key_settings()
+        app.chat.remote_active = false
+        app.settings.model = "gpt-5.4"
+        let unrelated = save_preference(app.dir, .Debug(true))?
+        client_key(mut app, .Shortcut("Ctrl+S"))
+        let saved = Settings { enabled_models: scope.clone(), ..unrelated }
+        assert app.menu.title.contains("saved") && load_settings(app.dir)? == saved
+        assert !app.settings.debug && app.settings.model == "gpt-5.4" && app.settings.enabled_models == scope && app.remote_command.is_empty()
+        let fresh = bootstrap(app.dir, home.path(), load_settings(app.dir)?, app.binding)
+        assert fresh.chat.scope == scope && fresh.settings.model == key_settings().model
+        let external = save_preference(app.dir, .Scope(["openai/gpt-5.4"]))?
+        client_key(mut app, .Enter)
+        client_key(mut app, .Shortcut("Ctrl+S"))
+        assert app.menu.title.contains("changed elsewhere") && load_settings(app.dir)? == external
+        assert app.chat.scope.is_empty() && app.settings.enabled_models == scope
+        write_private("${app.dir}/settings.json", "broken")?
+        client_key(mut app, .Shortcut("Ctrl+S"))
+        assert app.menu.title.contains("Cannot save") && read_private("${app.dir}/settings.json")? == .Some("broken")
+        assert app.chat.scope.is_empty() && app.settings.enabled_models == scope
+        write_private("${app.dir}/settings.json", std.json.encode(saved))?
+        app.chat.scope = ["openai/invalid"]
+        client_key(mut app, .Shortcut("Ctrl+S"))
+        assert app.menu.title.contains("Cannot save") && load_settings(app.dir)? == saved
+    }
+}
+
+test "shared Settings keeps catalog progress without a footer and queued Enter cannot send a draft" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = sample_app()
+        app.shared = true
+        app.chat.editor.apply(.Text("draft"))
+        assert client_preferences(mut app, "/settings")
+        app.chat.notice = "Loading llama.cpp models · Esc cancel"
+        for size in [(80u64, 8u64), (42, 12), (110, 24)] {
+            let screen = plain_screen(frame(mut app, size.0, size.1))
+            assert screen.contains("Loading llama.cpp models · Esc cancel")
+        }
+        client_key(mut app, .Escape)
+        let tail = client_shortcut_tail(app, [.Enter, .Text(" more"), .AltEnter])
+        for key in tail { client_key(mut app, key) }
+        assert app.chat.editor.text == "draft more" && app.remote_submit.is_none()
+        app.chat.editor = tui.Editor.new()
+        assert client_shortcut_tail(app, [.Text("/control"), .Enter]).len() == 2
+        assert client_shortcut_tail(app, [.Text("next draft"), .Enter]) == [tui.Key.Text("next draft")]
+    }
+}

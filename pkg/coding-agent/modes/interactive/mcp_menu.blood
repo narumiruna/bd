@@ -14,6 +14,8 @@ priv struct McpMenu {
     page: McpPage = .Servers
     changed: bool = false
     server: u64 = 0
+    remote: Option<protocol.McpReport> = .None
+    command: Option<protocol.Command> = .None
     edit: Option<(bool, McpExposure)> = .None
     signed_in: bool = false
     login: Option<mcp_client.Login> = .None
@@ -25,14 +27,13 @@ priv fn mcp_read_only(app: App) -> bool {
         app.peers.any { peer => choice_blocked(peer) || peer.compact.active.is_some() }
 }
 
-priv fn mcp_choices(app: App) -> Vec<McpChoice> {
-    if mcp_read_only(app) { return [.Tools] }
-    let server = app.mcp.settings.servers[app.mcp_menu.server]
+priv fn mcp_choices(access: protocol.McpAccess, server: protocol.McpServer) -> Vec<McpChoice> {
+    if access != .Manage { return [.Tools] }
     let choices: Vec<McpChoice> = [.Tools, .Exposure, .Toggle]
-    if server.enabled { choices.push(.Reconnect) }
-    if mcp_oauth_server(server) {
-        if server.enabled { choices.push(.SignIn) }
-        if app.mcp_menu.signed_in { choices.push(.SignOut) }
+    if server.status != .Disabled { choices.push(.Reconnect) }
+    if server.transport == .OAuth {
+        if server.status != .Disabled { choices.push(.SignIn) }
+        if server.signed_in { choices.push(.SignOut) }
     }
     choices
 }
@@ -102,53 +103,51 @@ priv fn mcp_apply_edit(mut app: App) -> bool needs { std.sys.Fs, std.sys.Env } {
     true
 }
 
-priv fn mcp_select(mut app: App) needs { std.sys.Fs } {
+priv fn mcp_selection(mut app: App) -> Option<McpChoice> needs { std.sys.Fs } {
     let index = app.menu.index
+    if app.mcp_menu.page is .Tools { mcp_back(mut app); return .None }
+    let selected = if app.mcp_menu.page is .Servers { index } else { app.mcp_menu.server }
+    let (access, server) = if app.mcp_menu.remote is .Some(data) {
+        (data.access, data.servers.get_cloned(selected) ?? return .None)
+    } else {
+        let data = mcp_local_data(app)
+        (data.access, data.servers.get_cloned(selected) ?? return .None)
+    }
     if app.mcp_menu.page is .Servers {
-        let server = app.mcp.settings.servers.get_view(index) ?? return
-        if !server.problem.is_empty() { return mcp_close_menu(mut app, "Invalid MCP server. Check mcp.json and use /reload.") }
+        if server.status == .Invalid {
+            mcp_close_menu(mut app, "Invalid MCP server. Check mcp.json and use /reload.")
+            return .None
+        }
         app.mcp_menu.server = index
-        app.mcp_menu.signed_in = mcp_oauth_server(server) && mcp_current(app) && mcp_logged_in(app.dir, server)
-        return mcp_show(mut app, .Actions)
+        if app.mcp_menu.remote.is_none() {
+            app.mcp_menu.signed_in = server.transport == .OAuth && mcp_current(app) && mcp_logged_in(app.dir, app.mcp.settings.servers[index])
+        }
+        mcp_show(mut app, .Actions)
+        return .None
     }
-    if app.mcp_menu.page is .Tools { return mcp_back(mut app) }
-    let selected = app.mcp_menu.server
     if app.mcp_menu.page is .Exposure {
-        if index >= MCP_EXPOSURES.len() { return }
-        let exposure = MCP_EXPOSURES[index]
-        if app.mcp.settings.servers[selected].exposure == exposure { return mcp_back(mut app) }
-        if !mcp_can_change(mut app) { return }
-        app.mcp_menu.edit = .Some((app.mcp.settings.servers[selected].enabled, exposure))
-        return
+        if index >= MCP_EXPOSURES.len() { return .None }
+        if server.exposure == mcp_mode(MCP_EXPOSURES[index]) { mcp_back(mut app); return .None }
+        return .Some(.Exposure)
     }
-    let choices = mcp_choices(app)
-    let choice = choices.get_cloned(index) ?? return
-    if choice is .Tools { return mcp_show(mut app, .Tools) }
+    let choice = mcp_choices(access, server).get_cloned(index) ?? return .None
+    if choice is .Tools { mcp_show(mut app, .Tools); return .None }
     if choice is .Exposure {
         for i in 0..MCP_EXPOSURES.len() {
-            if MCP_EXPOSURES[i] == app.mcp.settings.servers[selected].exposure { return mcp_show(mut app, .Exposure, i) }
+            if mcp_mode(MCP_EXPOSURES[i]) == server.exposure { mcp_show(mut app, .Exposure, i); break }
         }
+        return .None
     }
-    if !mcp_can_change(mut app) { return }
-    let server = app.mcp.settings.servers[selected]
-    match choice {
-        .Toggle => { app.mcp_menu.edit = .Some((!server.enabled, server.exposure)); return }
-        .Reconnect => ()
-        .SignIn => return mcp_show(mut app, .SigningIn)
-        .SignOut => mcp_logout(app.dir, server, .Some(mcp_app_pin(app))) ?? return mcp_close_menu(mut app, "Cannot sign out. Check MCP credential storage.")
-        _ => return
-    }
-    mcp_reload(mut app)
+    .Some(choice)
 }
 
-priv fn mcp_menu_key(mut app: App, key: tui.Key) needs { std.sys.Fs } {
-    if app.chat.id != ROOT_ID || app.mcp.disabled { return mcp_close_menu(mut app) }
-    if key is .Escape || key is .Interrupt { return mcp_back(mut app) }
-    if app.mcp_menu.page is .SigningIn { return }
-    if app.mcp_menu.page is .Callback { return mcp_callback_key(mut app, key) }
-    if mcp_too_small(app.cols, app.rows) { return }
+priv fn mcp_navigate(mut app: App, key: tui.Key) -> Option<McpChoice> needs { std.sys.Fs } {
+    if key is .Escape || key is .Interrupt { mcp_back(mut app); return .None }
+    if app.mcp_menu.page is .SigningIn { return .None }
+    if app.mcp_menu.page is .Callback { mcp_callback_key(mut app, key); return .None }
+    if mcp_too_small(app.cols, app.rows) { return .None }
     match key {
-        .Enter => mcp_select(mut app)
+        .Enter => return mcp_selection(mut app)
         .WheelUp | .WheelDown => app.menu.scroll(key is .WheelUp, 1)
         .PageUp | .PageDown => {
             let step = picker_layout(app, mcp_menu_details(app).len()).page
@@ -156,4 +155,21 @@ priv fn mcp_menu_key(mut app: App, key: tui.Key) needs { std.sys.Fs } {
         }
         _ => app.menu.apply(key)
     }
+    .None
+}
+
+priv fn mcp_menu_key(mut app: App, key: tui.Key) needs { std.sys.Fs } {
+    if app.chat.id != ROOT_ID || app.mcp.disabled || app.mcp_menu.remote.is_some() { return mcp_close_menu(mut app) }
+    let .Some(choice) = mcp_navigate(mut app, key) else { return }
+    if !mcp_can_change(mut app) { return }
+    let server = app.mcp.settings.servers[app.mcp_menu.server]
+    match choice {
+        .Toggle => { app.mcp_menu.edit = .Some((!server.enabled, server.exposure)); return }
+        .Exposure => { app.mcp_menu.edit = .Some((server.enabled, MCP_EXPOSURES[app.menu.index])); return }
+        .Reconnect => ()
+        .SignIn => return mcp_show(mut app, .SigningIn)
+        .SignOut => mcp_logout(app.dir, server, .Some(mcp_app_pin(app))) ?? return mcp_close_menu(mut app, "Cannot sign out. Check MCP credential storage.")
+        .Tools => return
+    }
+    mcp_reload(mut app)
 }

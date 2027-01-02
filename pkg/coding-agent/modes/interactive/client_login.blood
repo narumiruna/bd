@@ -1,6 +1,36 @@
 namespace coding_agent
 
-priv fn client_login_app(dir: str, home: str, command: str) -> App
+@derive(Eq)
+priv struct AccountAccess {
+    target: protocol.Subscription
+    revision: u64
+    generation: u64
+    control: protocol.Control
+}
+
+priv fn account_access(state: ConversationView) -> Option<AccountAccess> fails { protocol.Error } {
+    if state.sessions.is_empty() && state.selected.is_none() { return .None }
+    let id = state.selected ?? fail .StaleBinding
+    let snap = view_target(state, id) ?? fail .StaleBinding
+    if snap.control.controller != .Some(state.client_id) || (state.sessions.any { s =>
+        s.status == .Live && (s.snapshot.activity != .Idle || s.snapshot.run_id.is_some())
+    }) { fail .StaleBinding }
+    .Some(AccountAccess {
+        target: protocol.Subscription { session_id: id.clone(), runtime_id: snap.runtime_id.clone() }
+        revision: snap.revision, generation: state.sessions[view_slot(state, id)?].generation, control: snap.control.clone()
+    })
+}
+
+priv fn check_account_access(mut client: DaemonClient, mut state: ConversationView, access: Option<AccountAccess>, confirm: bool = false)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if access is .Some(grant) {
+        if confirm { let _ = conversation_rpc(mut client, mut state, .Ping)? }
+        else { terminal_events(mut client, mut state, grant.target)? }
+    }
+    if account_access(state)? != access { fail .StaleBinding }
+}
+
+priv fn client_login_app(dir: str, home: str, command: str, history: tui.Transcript = tui.Transcript.new()) -> App
     needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { StorageError } {
     let settings = load_settings(dir)?
     let binding = saved_identity(dir, settings.provider)?
@@ -8,7 +38,8 @@ priv fn client_login_app(dir: str, home: str, command: str) -> App
     let app = bootstrap(dir, home, move settings, binding)
     check_config(app)?
     app.chat.writer = false
-    line(mut app, "  account  ", "Logins are saved locally in ~/.bd/auth.json.")
+    if history.is_empty() { line(mut app, "  account  ", "Logins are saved locally in ~/.bd/auth.json.") }
+    else { app.chat.transcript = history.clone() }
     let text = command.trim()
     let end = command_end(text)
     let name = std.text.lower(text[..end])
@@ -64,6 +95,7 @@ priv fn client_provider_exchange(mut terminal: tui.Terminal, mut client: DaemonC
     check_config(app)?
     render(mut app, mut terminal)?
     let catalog = job is .Router(.Local { action: .List, .. })
+    let access: Option<AccountAccess> = if catalog { .None } else { account_access(state)? }
     let replies = std.sync.Channel.new<Reply>(1)
     defer std.sync.Channel.release(move replies)
     scope {
@@ -71,7 +103,9 @@ priv fn client_provider_exchange(mut terminal: tui.Terminal, mut client: DaemonC
         defer worker.cancel()
         loop {
             conversation_heartbeat(mut client, mut state)?
+            if !catalog { check_account_access(mut client, mut state, access)? }
             if replies.try_recv() is .Ok(reply) {
+                if !catalog { check_account_access(mut client, mut state, access, true)? }
                 check_config(app)?
                 return .Some(move reply)
             }
@@ -91,21 +125,35 @@ priv fn client_provider_exchange(mut terminal: tui.Terminal, mut client: DaemonC
     }
 }
 
+priv fn discard_account_keys(mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView)
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Net } fails { std.sys.IoError, protocol.Error } {
+    loop {
+        conversation_heartbeat(mut client, mut state)?
+        let trailing = terminal.read(true)?
+        if trailing.is_empty() || trailing.contains(.Eof) { return }
+    }
+}
+
 priv fn client_login(mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView, mut ui: App, command: str) needs {
     LoginCallbacks, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock,
     std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Net
 } fails { std.sys.IoError, StorageError, protocol.Error } {
     terminal.discard_partial_paste()
     defer terminal.discard_partial_paste()
+    errdefer { if !client.failed { discard_account_keys(mut terminal, mut client, mut state) ?? () } }
+    let access = account_access(state)?
+    if access is .Some(grant) && (grant.target.session_id != ui.chat.remote_id || grant.target.runtime_id != ui.chat.remote_runtime ||
+        grant.revision != ui.chat.remote_revision || grant.generation != ui.chat.remote_generation) { fail .StaleBinding }
     let config = std.sys.Fs.open(open_dir(ui.home)?, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move config)
-    let app = client_login_app("${directory_path(config)?}/.", ui.home, command)?
+    let app = client_login_app("${directory_path(config)?}/.", ui.home, command, ui.chat.transcript)?
     let actions = LoginActions {}
     defer actions.close()
     defer { if !(app.browser.phase is .Idle) { LoginCallbacks.stop() } }
     let redraw = true
     while app.lifecycle is .Running {
         conversation_heartbeat(mut client, mut state)?
+        check_account_access(mut client, mut state, access)?
         if drive_browser(mut app, mut actions) {
             if !(app.chat.screen is .Callback) { terminal.discard_partial_paste() }
             redraw = true
@@ -115,6 +163,7 @@ priv fn client_login(mut terminal: tui.Terminal, mut client: DaemonClient, mut s
             if client_provider_exchange(mut terminal, mut client, mut state, mut app, job)? is .Some(reply) {
                 if !(receive(mut app, move reply) is .Ok) { app.chat.foreground = .Error }
             } else { cancel_provider_job(mut app) }
+            terminal.discard_partial_paste()
             redraw = true
         }
         if app.chat.foreground is .Error { login_menu(mut app) }
@@ -123,14 +172,11 @@ priv fn client_login(mut terminal: tui.Terminal, mut client: DaemonClient, mut s
         let keys = terminal.read(app.chat.screen is .Callback)?
         redraw = !keys.is_empty()
         if !redraw { continue }
+        check_account_access(mut client, mut state, access, keys.contains(.Enter) || keys.contains(.AltEnter))?
         check_config(app)?
         if client_login_keys(mut app, keys)? { terminal.discard_partial_paste() }
     }
-    while app.lifecycle is .Running {
-        conversation_heartbeat(mut client, mut state)?
-        let trailing = terminal.read(true)?
-        if trailing.is_empty() || trailing.contains(.Eof) { break }
-    }
+    if app.lifecycle is .Running { discard_account_keys(mut terminal, mut client, mut state)? }
     if app.local_binding.is_some() {
         ui.local_models = move app.local_models
         ui.local_binding = app.local_binding

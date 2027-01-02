@@ -1,0 +1,101 @@
+namespace coding_agent
+
+test "inspection discards a reply that crosses a control change without consuming a command or draft" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let state = ConversationView { client_id: 1, extended: true }
+        view_snapshot(mut state, view_fixture())?
+        view_select(mut state, "s")?
+        view_draft(mut state, "s", "private")?
+        let target = view_reconnect(state, "s")?
+        let event = protocol.ControlChange {
+            event: client_event(8), control: protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 4 }
+        }
+        let reply = protocol.Reply.Inspection(.Tools(protocol.ToolReport { calls: [], sources: [] }))
+        std.sys.Net.send(peer, "${protocol.encode_notification(.ControlChanged(move event))?}\n${protocol.encode_response(1, reply)?}\n")?
+        let stale = false
+        try {
+            let _ = client_inspect(mut client, mut state, target, .Tools)?
+        } catch {
+            protocol.Error.StaleEpoch => stale = true
+            e => fail e
+        }
+        assert stale && state.sessions[0].draft == "private" && !client.failed && state.uncertain.is_none()
+        assert state.sessions[0].counter == 0 && state.sessions[0].snapshot.control.controller == .Some(2)
+        std.sys.Net.shutdown_write(peer)?
+        let missing: Option<protocol.Inspection> = try client_inspect(mut client, mut state, target, .Usage)
+        assert missing.is_none() && client.failed && state.sessions[0].draft == "private"
+    }
+}
+
+test "older peers still show inline metadata and supported direct commands without an inspection request" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let (app, state, target) = client_picker_fixture()?
+        let project = protocol.Project { cwd: "/fixture", dev: 1, inode: 1, env: [] }
+        for text in ["/compact", "/tool", "/mcp", "/trust", "/session"] {
+            assert client_local(mut app, mut client, mut state, target, project, text)?
+            if text is "/compact" | "/tool" { assert app.chat.notice.contains("Unavailable") }
+            if text == "/mcp" { assert app.chat.notice.contains("/mcp enable") }
+            if text == "/trust" { assert app.chat.notice.contains("/trust accept") }
+            assert app.chat.screen == .Chat && client.next_id == 1
+        }
+        assert app.chat.transcript.contains("Usage unavailable") && app.chat.transcript.contains("Session: ${target.session_id}")
+        state.extended = true
+        std.sys.Net.send(peer, "${protocol.encode_error(.Some(1), .Busy)?}\n")?
+        assert client_local(mut app, mut client, mut state, target, project, "/session")?
+        assert app.chat.transcript.contains("Use /session again.") && !client.failed && state.uncertain.is_none()
+    }
+}
+
+test "shared trust review pages warnings, respects overrides and refuses changed grants" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let (app, state, target) = client_picker_fixture()?
+        state.extended = true
+        for writable in [false, true] {
+            let report = protocol.TrustReport {
+                cwd: "/fixture", trusted: false, trust_override: if writable { .None } else { .Some(false) }, writable
+                saved: .Some(protocol.TrustDecision { path: "/", trusted: false }), parent: .None
+            }
+            let reply = protocol.Reply.Inspection(.Trust(move report))
+            std.sys.Net.send(peer, "${protocol.encode_response(client.next_id, reply)?}\n")?
+            client_trust(mut app, mut client, mut state, target)?
+            let summary = plain_screen(frame(mut app, 110, 24))
+            assert summary.contains("inherited from /") && summary.contains("Current session: untrusted")
+            assert !summary.contains("after restart")
+            if !writable {
+                assert summary.contains("--no-approve") && app.menu.labels == ["Cancel"]
+                client_trust_key(mut app, mut client, mut state, target, .Escape)?
+                assert app.chat.screen == .Chat && app.review.remote.is_none()
+                continue
+            }
+            let _ = frame(mut app, 18, 5)
+            client_trust_key(mut app, mut client, mut state, target, .Enter)?
+            assert app.review.next.is_none() && app.chat.screen == .Trust
+            let warning = ""
+            for _ in 0..24 {
+                warning.push(plain_screen(frame(mut app, 42, 12)))
+                if app.review.next == .Some(0) { break }
+                assert app.menu.labels == ["Cancel", "Next page"]
+                client_trust_key(mut app, mut client, mut state, target, .Down)?
+                client_trust_key(mut app, mut client, mut state, target, .Enter)?
+            }
+            assert warning.contains("sibling") && warning.contains("permissions") && app.menu.labels.contains("Trust")
+            client_trust_key(mut app, mut client, mut state, target, .Down)?
+            state.sessions[0].snapshot.control.control_epoch += 1
+            let refused: Option<()> = try client_trust_key(mut app, mut client, mut state, target, .Enter)
+            assert refused.is_none() && app.chat.screen == .Chat && app.review.remote.is_none()
+        }
+        assert client.next_id == 3 && state.uncertain.is_none() && app.chat.sent.is_empty()
+    }
+}

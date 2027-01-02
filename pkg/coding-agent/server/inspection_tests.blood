@@ -1,0 +1,91 @@
+namespace coding_agent
+
+test "session inspection requires a live subscription, and only an idle root controller can change reviewed trust" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-inspect")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        let project = live_project(fixture_project(home)?)
+        let dir = open_dir(home)?
+        let ready = std.sync.WaitFlag.new()
+        provide { std.tasks.PoolTasks, codemode.host.ScriptEngine, BlockedModel, DurableInput } {
+            scope {
+                let server = fork { live_server(home, dir, ready) }
+                errdefer server.cancel()
+                assert ready.wait_timeout(DAEMON_RPC_NS)
+                let (client, view) = live_client(dir)?
+                defer close_daemon_client(move client)
+                let target = open_conversation(mut client, mut view, Options {}, project)?
+                let (watcher, observer) = live_client(dir)?
+                defer close_daemon_client(move watcher)
+                let read = protocol.Inspect { subscription: target.clone(), revision: view.sessions[0].snapshot.revision, kind: .Usage }
+                assert switch_rejection(mut watcher, mut observer, .SessionInspect(read.clone()))? == .Forbidden
+                assert open_conversation(mut watcher, mut observer, Options { resume: .Some(target.session_id.clone()) }, project)? == target
+                let .Trust(report) = client_inspect(mut client, mut view, target, .Trust)? else { fail protocol.Error.InvalidResponse }
+                assert report.writable && report.saved.is_none() && report.cwd == home && !report.trusted
+                let .Trust(other) = client_inspect(mut watcher, mut observer, target, .Trust)? else { fail protocol.Error.InvalidResponse }
+                assert !other.writable && other.saved.is_none() && load_project_decision(dir, home)?.is_none()
+                let method = project_action(view, target, .ProjectTrust { expected: report, trusted: false, parent: false })?
+                assert switch_rejection(mut watcher, mut observer, method)? == .NotController
+                assert load_project_decision(dir, home)?.is_none()
+                assert issue_command(mut client, mut view, method)?.outcome is .Accepted { .. }
+                assert load_project_decision(dir, home)? == .Some(ProjectDecision { path: home.clone(), trusted: false })
+                assert switch_rejection(mut client, mut view, .SessionInspect(read.clone()))? == .StaleRevision
+                read.subscription.runtime_id = "old"
+                assert switch_rejection(mut client, mut view, .SessionInspect(move read))? == .RuntimeGone
+                let submit = view_start(view, target, true, next_command(view, target)?.command_id.counter, "wait")?
+                assert issue_command(mut client, mut view, submit)?.outcome is .Accepted { .. }
+                let _ = conversation_rpc(mut watcher, mut observer, .SessionReconnect(target.clone()))?
+                let _ = conversation_rpc(mut client, mut view, .SessionReconnect(target.clone()))?
+                let .Trust(busy) = client_inspect(mut client, mut view, target, .Trust)? else { fail protocol.Error.InvalidResponse }
+                assert !busy.writable
+                let rejected = project_action(view, target, .ProjectTrust { expected: busy, trusted: true, parent: false })?
+                assert issue_command(mut client, mut view, rejected)?.outcome is .Rejected { error: .Busy }
+                assert client_inspect(mut watcher, mut observer, target, .Usage)? is .Usage(usage) && usage.total.requests == 0
+                assert client_inspect(mut watcher, mut observer, target, .Tools)? is .Tools(tools) && tools.calls.is_empty()
+                assert interrupt_selected(mut client, mut view, target, 1)?.outcome is .Accepted { .. }
+                let (monitor, _) = live_client(dir)?
+                defer close_daemon_client(move monitor)
+                wait_loaded(mut monitor, target.session_id, 2, .Idle)?
+                assert daemon_rpc(mut monitor, .DaemonShutdown)? is .DaemonShutdown(stop) && stop.stopping
+                assert server.join_ok()
+            }
+        }
+    }
+}
+
+test "reviewed parent trust checks both decisions under lock, project identity and startup override" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-trust")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        let project = fixture_project(home)?
+        let cwd = "$home/project"
+        project.cwd = cwd.clone()
+        project.id = context_project(cwd, "current")?
+        let dir = open_dir(home)?
+        save_project_decision(dir, cwd, false)?
+        let host = start_agent_host(home, lineage_id(15))?
+        defer close_agent_host(move host)
+        let _ = open_root(mut host, project, .Start, true)?
+        let ctx = host.contexts.pop_linear()?
+        defer close_context(move ctx)
+        let root = host.registry.roots.pop()?
+        let expected = inspect_trust(ctx, true)?
+        let edit = protocol.Action.ProjectTrust { expected, trusted: true, parent: true }
+        save_project_decision(dir, home, false)?
+        assert (try replace_context(mut root, home, mut ctx, edit)) is .Err(.ConfigChanged)
+        assert load_project_decision(dir, home)? == .Some(ProjectDecision { path: home.clone(), trusted: false })
+        let current = protocol.Action.ProjectTrust { expected: inspect_trust(ctx, true)?, trusted: true, parent: true }
+        ctx.options.trust_override = .Some(false)
+        assert (try replace_context(mut root, home, mut ctx, current)) is .Err(.ConfigChanged)
+        ctx.options.trust_override = .None
+        std.sys.Fs.rename(cwd, "$home/moved")?
+        assert (try replace_context(mut root, home, mut ctx, current)) is .Err(.ConfigChanged)
+        std.sys.Fs.rename("$home/moved", cwd)?
+        assert !ctx.trusted && load_project_decision(dir, cwd)? == .Some(ProjectDecision { path: cwd.clone(), trusted: false })
+        assert replace_context(mut root, home, mut ctx, current)? is .Accepted { .. }
+        assert ctx.trusted && load_project_decision(dir, cwd)? == .Some(ProjectDecision { path: home.clone(), trusted: true })
+        script_clear(mut root.owners[0].runtime.files)
+    }
+}

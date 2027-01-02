@@ -1,0 +1,51 @@
+namespace coding_agent
+
+test "interrupting a manual summary cancels a blocked worker and waits for acknowledgement" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine, ProviderWork, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            saved_exchange(mut root, ctx.project, ctx.cwd, std.text.repeat("question ", 100))?
+            let key = root.owners[0].runtime.key.clone()
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let pool = session_workers()
+            defer release_workers(move pool)
+            let gate = login_gate()
+            defer std.sync.Channel.release(move gate)
+            let wake = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move wake)
+            assert gate.try_recv() is .Ok(true)
+            scope {
+                let workers = fork {
+                    serve_lanes(ctx, pool.lanes.view_linear(), gate, pool.summaries, pool.results, wake, std.sync.Atomic.new(false), .Some(pool.stops))
+                }
+                defer workers.cancel()
+                let start = compact_method(root, 1)
+                assert live_command(mut root, mut ids, ctx, 10, start, mut frames)?.outcome is .Accepted { run_id: .Some(2) }
+                assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                let end = std.sys.Clock.now() + 5_000_000_000
+                let stop_token = std.tasks.scope_token()
+                while pool.summaries.len() > 0 {
+                    assert std.sys.Clock.now() < end && !stop_token.wait_timeout(1_000_000)
+                }
+                assert wake.recv_timeout(10_000_000).is_err() && root.owners[0].summaries == 1
+                let stop = protocol.Method.RunInterrupt(protocol.RunTarget { command: test_command(root, 2), run_id: 2 })
+                assert live_command(mut root, mut ids, ctx, 10, stop, mut frames)?.outcome is .Accepted { .. }
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert !owner_idle(root.owners[0]) && root.owners[0].view.activity == .Cancelling
+                assert wake.recv_timeout(5_000_000_000) is .Ok(true)
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert frame_event(frames.pop()?)? is .RunCompleted(c) && c.run_id == 2 && c.outcome == .Interrupted
+                assert owner_idle(root.owners[0]) && root.owners[0].runtime.session.generation() == 0
+                assert root.owners[0].runtime.journal.usage.total.summaries == 0 && gate.try_send(true).is_ok()
+                let next = compact_method(root, 3)
+                assert live_command(mut root, mut ids, ctx, 10, next, mut frames)?.outcome is .Accepted { run_id: .Some(3) }
+                assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert wake.recv_timeout(5_000_000_000) is .Ok(true)
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert frame_event(frames.pop()?)? is .RunCompleted(c) && c.run_id == 3 && c.outcome == .Failed
+                assert owner_idle(root.owners[0]) && (pool.stops.cancelled.with { mut pending => pending.is_empty() })
+            }
+        }?
+    }
+}

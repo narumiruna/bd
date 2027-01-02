@@ -1,0 +1,37 @@
+namespace coding_agent
+
+priv fn inspect_session(root: RootRegistry, ctx: ExecutionContext, client: u64, p: protocol.Inspect)
+    -> protocol.Inspection needs { std.sys.Fs, std.sys.Clock } fails { protocol.Error } {
+    let target = p.subscription
+    let i = root.owners.find_index { owner => owner.runtime.key.session_id == target.session_id } ?? fail .RuntimeGone
+    let owner = root.owners[i]
+    if owner.closing || owner.runtime.key.runtime_id != target.runtime_id { fail .RuntimeGone }
+    if !owner.subscribers.contains(client) { fail .Forbidden }
+    if owner.view.revision != p.revision || owner.runtime.revision != p.revision { fail .StaleRevision }
+    if p.kind is .Usage | .Tools {
+        if owner.runtime.storage_error { fail .StorageError }
+        if owner.runtime.commit.is_some() || !owner.runtime.staged.is_empty() { fail .Busy }
+    }
+    match p.kind {
+        .Usage => .Usage(inspect_usage(owner.runtime))
+        .Tools => .Tools(inspect_tools(owner.runtime, ctx)?)
+        .Mcp => .Mcp(inspect_mcp(root, i, ctx, client)?)
+        .Trust => {
+            let writable = root.controller == .Some(client) && !root.review_required && ctx.options.trust_override.is_none() &&
+                (try refresh_permitted(root, i, .Reload)).is_ok()
+            .Trust(inspect_trust(ctx, writable) catch { error => fail live_error(error) })
+        }
+    }
+}
+
+priv fn inspect_trust(ctx: ExecutionContext, writable: bool) -> protocol.TrustReport needs { std.sys.Fs } fails { StorageError } {
+    check_project(ctx.project, ctx.cwd, ctx.id)?
+    check_config_path(ctx.dir, ctx.config_path)?
+    let lock = lock_dir(ctx.dir, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let saved = project_decisions(directory_path(lock)?, ctx.cwd)?
+    protocol.TrustReport {
+        cwd: ctx.cwd.clone(), trusted: ctx.trusted, trust_override: ctx.options.trust_override, writable
+        saved: trust_decision(saved, ctx.cwd), parent: parent_decision(saved, ctx.cwd)
+    }
+}

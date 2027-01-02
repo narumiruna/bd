@@ -45,6 +45,7 @@ priv fn client_setup(mut terminal: tui.Terminal, mut client: DaemonClient, mut s
             }
             if app.remote_command.is_empty() { continue }
             let command = std.mem.take(mut app.remote_command)
+            if account_input(command) { terminal.discard_partial_paste() }
             if account_input(command) && !skill_credentials(command) {
                 client_login(mut terminal, mut client, mut state, mut app, command) catch {
                     StorageError.LoginRequired => { app.chat.notice = "No saved logins."; break }
@@ -86,6 +87,7 @@ priv fn client_chat(mut client: DaemonClient, mut state: ConversationView, home:
     let binding = saved_identity(dir, settings.provider)?
     let app = bootstrap(dir, home, move settings, binding)
     app.shared = true
+    app.chat.scope = app.settings.enabled_models.clone()
     app.keys = load_keys(dir) catch {
         StorageError.InvalidSettings => fail StorageError.InvalidKeybindings
         e => fail e
@@ -108,6 +110,7 @@ priv fn client_chat(mut client: DaemonClient, mut state: ConversationView, home:
     run_terminal_client(mut app, mut terminal, mut client, mut state, project, move target) { mut ui, mut tty, mut connection, mut view_state, current, action =>
         match action {
             .Account => client_account(mut ui, mut tty, mut connection, mut view_state, current)?
+            .Router => client_llama(mut ui, mut tty, mut connection, mut view_state, current)?
             .Editor => client_edit(mut ui, mut tty, mut connection, mut view_state)?
         }
     }?
@@ -126,8 +129,8 @@ priv fn daemon_chat(home: str, opts: Options) -> u8 needs {
         let resolved = std.sys.Fs.resolve(home)?
         let .Some(client) = daemon_client(resolved, true)? else { fail protocol.Error.Closing }
         defer close_daemon_client(move client)
-        let hello = initialize_daemon_client(mut client, protocol.capabilities())?
-        let state = ConversationView { client_id: hello.client_id }
+        let hello = initialize_daemon_client(mut client, protocol.required_capabilities(), [protocol.INTERACTIVE])?
+        let state = ConversationView { client_id: hello.client_id, extended: hello.capabilities.contains(protocol.INTERACTIVE) }
         {
             errdefer { std.sys.Stdio.write_out(detach_text(state, opts)) ?? () }
             client_chat(mut client, mut state, resolved, opts)?

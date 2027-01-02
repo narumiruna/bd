@@ -1,0 +1,151 @@
+namespace coding_agent
+
+priv fn mcp_test_host(home: str, project: ProjectRequest) -> AgentHost
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } fails { StorageError, protocol.Error } {
+    let host = start_agent_host(home, lineage_id(15))?
+    errdefer close_agent_host(move host)
+    let key = open_root(mut host, project, .Start, true)?
+    let frames: Vec<DeliveryFrame> = []
+    for client in [10u64, 11] {
+        let caller = Subscriber { client, eligible: true }
+        let _ = subscribe(mut host.registry.roots[0], subscription_key(key), caller, project.cwd, 1, mut frames)?
+    }
+    move host
+}
+
+priv fn mcp_test_read(host: AgentHost, client: u64 = 10) -> protocol.McpReport
+    needs { std.sys.Fs, std.sys.Clock } fails { protocol.Error } {
+    let root = host.registry.roots[0]
+    let runtime = root.owners[0].runtime
+    let inspect = protocol.Inspect { subscription: subscription_key(runtime.key), revision: runtime.revision, kind: .Mcp }
+    let .Mcp(data) = inspect_session(root, host.contexts.view_linear()[0], client, inspect)? else { fail .InvalidResponse }
+    move data
+}
+
+priv fn mcp_test_call(host: AgentHost, counter: u64, row: protocol.McpServer, move change: protocol.McpChange) -> TreeCall {
+    let command = test_command(host.registry.roots[0], counter)
+    let edit = protocol.McpEdit { name: row.name.clone(), binding: row.binding.clone(), change }
+    let method = protocol.Method.SessionAction(protocol.SessionAction { command, action: .McpEdit(move edit) })
+    assert refresh_action(method)
+    TreeCall { client: 10, request: protocol.Request { id: counter, method } }
+}
+
+priv fn mcp_test_apply(mut host: AgentHost, call: TreeCall) -> protocol.Outcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } fails { StorageError, protocol.Error } {
+    if begin_refresh(mut host.registry.roots[0], call)? is .Some(receipt) { return receipt.outcome.clone() }
+    let report = finish_refresh(mut host, call, 0)?
+    for frame in report.frames {
+        let .Ok(data) = frame.data else { fail protocol.Error.InvalidResponse }
+        assert !data.contains("FAKE") && !data.contains("/authorize") && !data.contains("/callback")
+    }
+    let .Some(receipt) = begin_refresh(mut host.registry.roots[0], call)? else { fail protocol.Error.OutcomeUnknown }
+    receipt.outcome.clone()
+}
+
+test "shared MCP reports use existing registrations and enforce root writer, controller, busy and project checks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-shared-mcp")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        let user = fixture_project(home)?
+        let raw = r#"{"mcpServers":{"local":{"command":"FAKE-command","env":{"X":"FAKE-env"}}}}"#
+        write_private("$home/.bd/mcp.json", raw)?
+        let cwd = "$home/project"
+        let id = context_project(cwd, "fixture")?
+        let overlay = r#"{"mcpServers":{"local":{"toolExposure":{"private":"hidden","search":"deferred"}}}}"#
+        let path = "$cwd/.bd/mcp.json"
+        std.sys.write_text(path, overlay)?
+        let project = ProjectRequest { cwd, id, env: user.env.clone(), options: ProjectOptions { trust_override: .Some(true) } }
+        let host = mcp_test_host(home, project)?
+        defer close_agent_host(move host)
+        let first = mcp_test_read(host)?
+        assert first.servers[0].project && first.servers[0].status == .Connecting && first.access == .Manage
+        let links = host.contexts.view_linear()[0].links.view_linear()
+        let catalog = mcp_catalog(links[0].server, [registry_tool("search", "FAKE-description"), registry_tool("private")], ["FAKE-reason"])
+        mcp_publish(links[0], move catalog)
+        let data = mcp_test_read(host)?
+        assert data.servers[0].status == .Connected && data.servers[0].unsupported == 1
+        assert data.servers[0].tools == [protocol.McpTool { name: "mcp__local__search", exposure: .Deferred }]
+        assert !std.json.encode(data).contains("FAKE") && !std.json.encode(data).contains("private")
+        assert links[0].report.with { mut report => report.refreshed && report.serial == 1 }
+        let watch = mcp_test_read(host, 11)?
+        assert watch.access == .ReadOnly && watch.servers[0].binding.is_empty() && watch.servers[0].tools == data.servers[0].tools
+        assert (try mcp_test_read(host, 12)) is .Err(.Forbidden)
+        let call = mcp_test_call(host, 1, data.servers[0], .Exposure { value: .Direct })
+        call.client = 11
+        assert (try begin_refresh(mut host.registry.roots[0], call)) is .Err(.NotController)
+        call.client = 10
+        let key = host.registry.roots[0].owners[0].runtime.key.clone()
+        let child = child_session(mut host.registry.roots[0], mut host.registry.ids, key, true, "Bob")?
+        let _ = attach_current(mut host, 0, child.current_session_id, project, true)?
+        assert (try inspect_mcp(host.registry.roots[0], 1, host.contexts.view_linear()[0], 10)) is .Err(.Forbidden)
+        host.registry.roots[0].owners[1].runtime.running = true
+        assert mcp_test_read(host)?.access == .Busy
+        assert mcp_test_apply(mut host, call)? is .Rejected { error: .Busy }
+        host.registry.roots[0].owners[1].runtime.running = false
+        assert std.sys.Fs.read_text(path)? == overlay && read_private("$home/.bd/mcp.json")? == .Some(raw.clone())
+        let apply = mcp_test_call(host, 2, data.servers[0], .Exposure { value: .Direct })
+        assert mcp_test_apply(mut host, apply)? is .Accepted { run_id: .None }
+        assert mcp_test_apply(mut host, apply)? is .Accepted { run_id: .None }
+        let current = mcp_test_read(host)?
+        assert current.servers[0].exposure == .Direct && current.servers[0].overrides && current.servers[0].project
+        assert read_private("$home/.bd/mcp.json")? == .Some(raw) && std.sys.Fs.read_text(path)?.contains("private")
+        let stale = mcp_test_call(host, 3, data.servers[0], .Disable)
+        assert mcp_test_apply(mut host, stale)? is .Rejected { error: .ProjectMismatch }
+        let changed = mcp_test_call(host, 4, current.servers[0], .Disable)
+        std.sys.write_text(path, overlay)?
+        assert mcp_test_apply(mut host, changed)? is .Rejected { error: .ProjectMismatch }
+        assert std.sys.Fs.read_text(path)? == overlay
+        drain_host(mut host)?
+    }
+}
+
+test "shared MCP edits reject old control grants and read-only roots without affecting later valid edits" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-shared-uncertain")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        let project = fixture_project(home)?
+        project.options.no_mcp = false
+        let path = "$home/.bd/mcp.json"
+        let raw = r#"{"mcpServers":{"docs":{"command":"FAKE-command"}}}"#
+        write_private(path, raw)?
+        let host = mcp_test_host(home, project)?
+        defer close_agent_host(move host)
+        let first = mcp_test_read(host)?
+        let old = mcp_test_call(host, 1, first.servers[0], .Disable)
+        assert release_controller(mut host.registry.roots[0], 10) && claim_controller(mut host.registry.roots[0], 10)
+        assert (try begin_refresh(mut host.registry.roots[0], old)) is .Err(.StaleEpoch)
+        host.registry.roots[0].owners[0].runtime.writer = false
+        assert mcp_test_read(host)?.access == .ReadOnly
+        let denied = mcp_test_call(host, 1, first.servers[0], .Disable)
+        assert mcp_test_apply(mut host, denied)? is .Rejected { error: .Forbidden }
+        host.registry.roots[0].owners[0].runtime.writer = true
+        assert read_private(path)? == .Some(raw)
+        let disable = mcp_test_call(host, 2, first.servers[0], .Disable)
+        assert mcp_test_apply(mut host, disable)? is .Accepted { run_id: .None }
+        assert mcp_test_read(host)?.servers[0].status == .Disabled
+        assert !mcp_load(host.dir, project.cwd)?.servers[0].enabled
+        drain_host(mut host)?
+    }
+}
+
+test "shared MCP disabled and empty contexts cannot be edited" {
+    provide { std.sys.Host, std.os.Libc } {
+        for disabled in [false, true] {
+            let temp = std.r#test.TempDir.new_in("/tmp", "bd-shared-none")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let home = std.sys.Fs.resolve(temp.path())?
+            let project = fixture_project(home)?
+            project.options.no_mcp = disabled
+            let host = mcp_test_host(home, project)?
+            defer close_agent_host(move host)
+            let data = mcp_test_read(host)?
+            assert data.disabled == disabled && data.servers.is_empty()
+            let call = mcp_test_call(host, 1, shared_mcp_report(.Manage).servers[0], .Enable)
+            assert mcp_test_apply(mut host, call)? is .Rejected { error: .ProjectMismatch }
+            assert !std.sys.Fs.exists("$home/.bd/mcp.json")?
+            drain_host(mut host)?
+        }
+    }
+}

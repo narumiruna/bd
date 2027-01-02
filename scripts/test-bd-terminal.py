@@ -2,9 +2,11 @@ import json
 import os
 import runpy
 import select
+import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -130,21 +132,26 @@ def header(tty, role, session=None, activity='idle', size='110x24', name='root',
         return session
     prompt = 'Ask bd to work' if activity == 'idle' else 'Steer the current task'
     frame = tty.chat_frame('◆ bd', prompt, '╭─', '╰─', timeout=TIMEOUT)
-    assert 'Session: ' not in frame and 'Size: ' not in frame, frame
+    assert 'Size: ' not in frame, frame
     rows, cols = tty.screen.size
     assert f'{cols}x{rows}' == size
-    tty.send('/session\r')
-    tty.chat_frame('bd session', 'Session: ', status, *details, timeout=TIMEOUT)
-    rows = tty.screen.display
+    cursor = tty.screen.cursor
+    assert cursor and prompt in tty.screen.display[cursor[1] - 1], frame
+    tty.send('/session')
+    tty.chat_frame('❯ /session', timeout=TIMEOUT)
+    tty.send('\r')
+    frame = tty.chat_frame('◆ bd', 'bd session', 'Session: ', prompt, status, *details,
+                           cursor=cursor, timeout=TIMEOUT)
+    report = frame.rpartition('bd session')[2].partition('╭─')[0]
+    assert 'Session: ' in report and status in report and all(item in report for item in details), frame
+    current = report.split('Session: ', 1)[1].split()[0]
     if session is None:
-        session = rows[1].removeprefix('Session: ')
-        parsed = UUID(session)
-        assert str(parsed) == session and parsed.version == 7, rows
-    assert rows[1:3] == [f'Session: {session}', status], rows
+        parsed = UUID(current)
+        assert str(parsed) == current and parsed.version == 7, frame
+    else:
+        assert current == session, frame
     assert not termios.tcgetattr(tty.slave)[3] & termios.ICANON
-    tty.send(b'\x1b')
-    tty.chat_frame('◆ bd', prompt, timeout=TIMEOUT)
-    return session
+    return current
 
 
 def leave(tty, keys):
@@ -338,29 +345,488 @@ def upgrade_sessions(home):
             with terminal(home, flag, target) as client:
                 client.chat_frame('No saved project.', str(home), timeout=TIMEOUT)
                 client.send('yes\r')
-                opened = header(client, 'controller', target if flag == '-r' else None)
-                assert (opened == target) == (flag == '-r')
                 if target == session:
                     client.chat_frame('legacy question', timeout=TIMEOUT)
+                opened = header(client, 'controller', target if flag == '-r' else None)
+                assert (opened == target) == (flag == '-r')
                 leave(client, b'\x04')
         assert journal.read_bytes() == original
     finally:
         daemon['command'](home, 'stop')
 
 
+PROMPT = 'visible-original-prompt'
+REPLY = 'visible-original-reply'
+COMMANDS = ('/agent', '/session', '/login', '/logout', '/trust', '/mcp', '/tool', '/scoped-models', '/llama', '/compact')
+
+
+def wait_request(router, tty):
+    deadline = time.monotonic() + TIMEOUT
+    while not select.select([router], [], [], 0)[0]:
+        assert tty.proc.poll() is None and time.monotonic() < deadline, tty.screen.text
+        tty.read(0.04)
+
+
+def router_reply(router, path, payload, tty=None):
+    if tty:
+        wait_request(router, tty)
+    router.mime = 'application/json' if isinstance(payload, dict) else 'text/event-stream'
+    router.reply = (json.dumps(payload) if isinstance(payload, dict) else payload).encode()
+    assert select.select([router], [], [], TIMEOUT)[0], path
+    router.handle_request()
+    url, headers, body = router.received
+    assert url == path and 'Authorization' not in headers, url
+    return body
+
+
+def chat_reply(tty, router, content):
+    event = {'choices': [{'delta': {'content': content}, 'finish_reason': 'stop'}],
+             'usage': {'prompt_tokens': 72, 'completion_tokens': 9, 'total_tokens': 81}}
+    body = router_reply(router, '/v1/chat/completions', 'data: ' + json.dumps(event) + '\n\ndata: [DONE]\n\n', tty)
+    return json.loads(body)
+
+
+def ready(tty, *expected):
+    return tty.chat_frame(PROMPT, REPLY, 'Ask bd to work', 'Ctrl+D exit', *expected, cursor=(5, 22), timeout=TIMEOUT)
+
+
+def next_input(tty):
+    tty.send('x')
+    tty.chat_frame('❯ x', cursor=(6, 22))
+    tty.send(b'\x03\x1b[A')
+    tty.chat_frame('❯ ' + PROMPT, cursor=(5 + len(PROMPT), 22))
+    tty.send(b'\x03')
+    ready(tty)
+
+
+@contextmanager
+def command_home(shared, *, mcp=False, scope=False):
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-cmd-') as tmp, \
+            HTTPServer(('127.0.0.1', 0), smoke['LocalRouter']) as router:
+        home = Path(tmp).resolve()
+        root = home / '.bd'
+        root.mkdir(mode=0o700)
+        auth = {'llama.cpp': {'type': 'api_key', 'key': f'llama.cpp:http://127.0.0.1:{router.server_port}|'}}
+        if scope:
+            auth['openai'] = {'type': 'api_key', 'key': 'sk-FAKE'}
+        files = {'auth': auth, 'settings': {'provider': 'llama.cpp', 'model': 'test-chat', 'compaction_threshold': 0}}
+        if mcp:
+            fixture = Path(__file__).resolve().with_name('bd-mcp-fixture.py')
+            args = ['run', '--no-project', '--offline', '--no-python-downloads', '--python', sys.executable,
+                    str(fixture), 'docs', str(home / 'calls.log')]
+            files['mcp'] = {'mcpServers': {'docs': {'command': shutil.which('uv'), 'args': args, 'exposure': 'direct'}}}
+        for name, data in files.items():
+            path = root / (name + '.json')
+            path.touch(mode=0o600)
+            path.write_text(json.dumps(data))
+        sessions = root / ('sessions' if shared else 'standalone/sessions')
+        flags = [] if shared else ['--no-daemon']
+        try:
+            yield home, router, flags, sessions
+        finally:
+            if (root / 'daemon.sock').is_socket():
+                daemon['command'](home, 'stop')
+        assert not select.select([router], [], [], 0)[0], 'unexpected router request'
+
+
+@contextmanager
+def command_chat(shared, *, mcp=False, scope=False, writes=False):
+    with command_home(shared, mcp=mcp, scope=scope) as (home, router, flags, sessions):
+        with terminal(home, *flags, '-p', PROMPT) as tty:
+            request = chat_reply(tty, router, REPLY)
+            assert request['messages'][-1] == {'role': 'user', 'content': PROMPT}
+            ready(tty, 'llama.cpp · test-chat')
+            journal, = sessions.glob('*.jsonl')
+            original = journal.read_bytes()
+            assert json.loads(original.splitlines()[-1])['content'] == REPLY
+            yield tty, router, journal
+            leave(tty, b'/exit\r')
+        if not writes:
+            assert {p: p.read_bytes() for p in sessions.glob('*.jsonl')} == {journal: original}
+
+
+def command_help(tty, shared):
+    names = list(COMMANDS) + ['/model', '/settings', '/thinking', '/reload', '/resume', '/new',
+                              '/help', '/tree', '/fork', '/exit']
+    if shared:
+        names.extend(['/control', '/recover', '/detach', '/draft'])
+    termios.tcsetwinsize(tty.slave, (80, 110))
+    tty.send('/help\r')
+    frame = tty.chat_frame('bd help', 'Esc back', *names, cursor=None)
+    assert PROMPT not in frame and REPLY not in frame
+    tty.send(b'\x1b')
+    tty.chat_frame(PROMPT, REPLY, 'Ask bd to work')
+    termios.tcsetwinsize(tty.slave, (24, 110))
+    ready(tty)
+    for name in names:
+        tty.send(name)
+        tty.chat_frame('→ ' + name, 'Tab complete', 'Enter runs')
+        tty.send(b'\x03')
+    ready(tty)
+    if shared:
+        tty.send('/recover\r')
+        ready(tty, 'Storage is healthy.')
+
+
+def agent_commands(tty):
+    solo = '#1 root · writer · idle · you'
+    for command in ('/agent', '/agent list'):
+        tty.send(command)
+        tty.chat_frame('❯ ' + command)
+        tty.send('\r')
+        assert ready(tty, solo, '/agent new [name]').count(solo) == 1
+        next_input(tty)
+    tty.send('/agent new Bob\r')
+    tty.chat_frame('○ Bob', 'Ask bd to work')
+    tty.send('/agent\r')
+    collapsed = '▸ /agent commands · Ctrl+O'
+    expanded = '▾ /agent commands'
+    frame = tty.chat_frame('#1 root · writer · idle', '#2 Bob · writer · idle · you', collapsed, cursor=(5, 22))
+    assert REPLY not in frame and '/agent stop' not in frame
+    tty.send(b'\x0f')
+    tty.chat_frame(expanded, '/agent stop <name>', '/agent use <name>')
+    tty.send(b'\x0f')
+    tty.chat_frame(collapsed)
+    row = next(i for i, line in enumerate(tty.screen.display, 1) if collapsed in line)
+    tty.send(f'\x1b[<0;8;{row}M')
+    tty.chat_frame(expanded, '/agent stop <name>')
+    tty.send('/agent switch root\r')
+    assert '#2 Bob' not in ready(tty, solo)
+    tty.send('/agent list\r')
+    frame = ready(tty, collapsed, '#2 Bob · writer · idle')
+    assert frame.count(solo) == 2 and '#2 Bob · writer · idle · you' not in frame
+
+
+def account_selectors(tty):
+    auth = tty.root / '.bd/auth.json'
+    original = auth.read_bytes()
+    for command, title, option in (('/login', 'Select authentication method:', 'Sign in with an API key'),
+                                   ('/logout', 'Sign out · remove local login', 'llama.cpp · llama.cpp')):
+        tty.send(command + '\r')
+        for rows, cols in ((24, 110), (8, 80), (12, 42), (24, 110)):
+            termios.tcsetwinsize(tty.slave, (rows, cols))
+            frame = tty.chat_frame(title, option, 'Esc cancel')
+            if command == '/login':
+                assert tty.screen.cursor is None
+            else:
+                line = next(i for i, text in enumerate(tty.screen.display, 1) if '❯ Type to filter' in text)
+                assert tty.screen.cursor == (3, line)
+            if cols == 110:
+                assert frame.index(PROMPT) < frame.index(REPLY) < frame.index(title)
+        tty.send(b'\x1b')
+        ready(tty)
+        next_input(tty)
+        assert auth.read_bytes() == original
+
+
+def private_login(tty, observer=None):
+    auth = tty.root / '.bd/auth.json'
+    original = auth.read_bytes()
+    tty.send('/login openai\r')
+    tty.chat_frame(PROMPT, REPLY, 'Enter your API key', 'API key (hidden)', 'Esc back')
+    tty.send(b'\x1b[20')
+    tty.read(0.06)
+    tty.send(b'0~sk-private-field\x1b[201~')
+    tty.chat_frame('••••••', 'API key (hidden)')
+    if observer:
+        tty.send(b'\x1b\x1b[20')
+        ready(tty)
+        tty.send(b'0~sk-private-tail\x1b[201~\r')
+    else:
+        tty.send(b'\x1b')
+    ready(tty)
+    next_input(tty)
+    assert auth.read_bytes() == original and b'sk-private' not in tty.transcript
+    if observer:
+        tty.send('/login openai\r')
+        tty.chat_frame(REPLY, 'API key (hidden)')
+        tty.send(b'sk-private-saved\r\x1b[20')
+        ready(tty)
+        tty.send(b'0~sk-private-tail\x1b[201~\r')
+        next_input(tty)
+        assert json.loads(auth.read_text())['openai']['key'] == 'sk-private-saved'
+        tty.send('/logout\r')
+        tty.chat_frame(REPLY, 'Sign out', '→ OpenAI · openai')
+        tty.send('\r')
+        ready(tty)
+        assert json.loads(auth.read_text()) == json.loads(original)
+        tty.send('/draft\r')
+        ready(tty, 'No drafts to retrieve.')
+        observer.send('/control\r')
+        observer.chat_frame('Another client controls this tree.')
+        assert b'sk-private' not in tty.transcript and b'sk-private' not in observer.transcript
+
+
+def project_review(tty):
+    tty.send('/trust\r')
+    for size in ((24, 110), (8, 80), (12, 42), (24, 110)):
+        termios.tcsetwinsize(tty.slave, size)
+        extra = ('Trust parent folder', 'Do not trust') if size == (24, 110) else ('Next page',)
+        tty.chat_frame('Project trust', str(tty.root), 'Saved decision: none', '→ Cancel', 'Esc cancel',
+                       *extra, cursor=None)
+    tty.send(b'\x1b')
+    ready(tty)
+    next_input(tty)
+    assert not (tty.root / '.bd/project-trust.json').exists()
+
+
+def mcp_read_only(tty, title):
+    tty.send('/mcp\r')
+    tty.chat_frame('MCP servers · ' + title, 'docs  ·  connected')
+    tty.send('\r')
+    frame = tty.chat_frame('Registered tools', title)
+    assert all(action not in frame for action in ('Change default exposure', 'Disable server', 'Reconnect'))
+    tty.send(b'\x1b')
+    tty.chat_frame('MCP servers')
+    tty.send(b'\x1b')
+
+
+def mcp_commands(tty, observer_session=None):
+    path = tty.root / '.bd/mcp.json'
+    saved = path.read_bytes()
+    calls = tty.root / 'calls.log'
+    original = calls.read_bytes()
+    assert sum(json.loads(line)['event'] == 'start' for line in original.splitlines()) == 1
+    if observer_session:
+        with terminal(tty.root, '-r', observer_session) as observer:
+            observer.chat_frame(REPLY, 'Read only')
+            mcp_read_only(observer, 'Read-only')
+            observer.chat_frame(REPLY, 'Read only')
+            observer.send('/tool\r')
+            observer.chat_frame('Read only', 'Session Tools', 'MCP · docs (4)')
+            leave(observer, b'\x04')
+        assert 'Session Tools' not in ready(tty)
+    tty.send('/mcp\r')
+    tty.chat_frame(PROMPT, REPLY, 'MCP servers', 'docs  ·  connected  ·  user  ·  4 tools  ·  direct',
+                   'Esc cancel', cursor=None)
+    tty.send('\r')
+    tty.chat_frame('→ Registered tools', 'Change default exposure', 'Disable server', 'Reconnect all enabled servers')
+    tty.send('\r')
+    tty.chat_frame('Effective exposure', 'mcp__docs__get_index', 'mcp__docs__search', 'Esc back')
+    tty.send(b'\x1b')
+    tty.chat_frame('→ Registered tools')
+    tty.send(b'\x1b[B\r')
+    tty.chat_frame('Default exposure', '→ direct', 'Esc cancel')
+    for title in ('Registered tools', 'MCP servers', 'Ask bd to work'):
+        tty.send(b'\x1b')
+        tty.chat_frame(title)
+    ready(tty)
+    next_input(tty)
+    tty.send('/too\t')
+    tty.chat_frame('❯ /tool', 'Enter runs')
+    tty.send('\r')
+    report = ('Session Tools', 'Active branch · 0 calls · 0 tools used', 'None yet', 'Available now',
+              'Built-in', 'read', 'edit', 'bash', 'MCP · docs (4)', 'get_index', 'search')
+    ready(tty, *report)
+    for size in ((8, 80), (12, 42)):
+        termios.tcsetwinsize(tty.slave, size)
+        tty.chat_frame('MCP · docs (4)', 'get_index', 'Ask bd to work', cursor=(3, size[0] - 1))
+    termios.tcsetwinsize(tty.slave, (24, 110))
+    assert ready(tty, *report).count('Session Tools') == 1
+    next_input(tty)
+    assert path.read_bytes() == saved and calls.read_bytes() == original
+
+
+def model_commands(tty, router):
+    def catalog(status, path='/models'):
+        models = [{'id': 'alternate', 'status': {'value': status}}, {'id': 'test-chat', 'status': {'value': 'loaded'}}]
+        router_reply(router, path, {'data': models}, tty)
+        router_reply(router, '/props', {}, tty)
+
+    tty.send('/llam\t')
+    tty.chat_frame('❯ /llama', 'Enter runs')
+    tty.send('\r')
+    catalog('loaded')
+    tty.chat_frame(PROMPT, REPLY, '→ Refresh status', 'loaded · test-chat', 'Esc cancel', cursor=None)
+    tty.send('\r')
+    catalog('loaded', '/models?reload=1')
+    tty.chat_frame('→ Refresh status', 'loaded · alternate')
+    tty.send(b'\x1b[B\x1b[B\r')
+    tty.chat_frame('Confirm llama.cpp action', '"alternate"', '→ Back', 'Unload', cursor=None)
+    assert not select.select([router], [], [], 0)[0]
+    tty.send(b'\x1b[B\r')
+    catalog('loaded')
+    assert json.loads(router_reply(router, '/models/unload', {'success': True}, tty)) == {'model': 'alternate'}
+    catalog('unloaded')
+    tty.chat_frame('Refresh status', 'unloaded · alternate', 'loaded · test-chat')
+    tty.send(b'\x1b')
+    ready(tty, 'llama.cpp · test-chat')
+    next_input(tty)
+    settings = tty.root / '.bd/settings.json'
+    before = settings.read_bytes()
+    mini, nano = 'openai/gpt-5.4-mini', 'openai/gpt-5.4-nano'
+    tty.send('/scop\t')
+    tty.chat_frame('❯ /scoped-models', 'Enter runs')
+    tty.send('\r')
+    tty.chat_frame(PROMPT, REPLY, 'Scoped models', 'Type to filter', 'Ctrl+S save', 'Esc cancel')
+    tty.send(b'\x18openai/gpt-5.4-\x1b[H')
+    tty.chat_frame('→ [ ] ' + mini, '[ ] ' + nano)
+    tty.send(b'\r\x1b[B\r')
+    tty.chat_frame('[x] ' + mini, '→ [x] ' + nano)
+    tty.send(b'\x1b[1;3A')
+    tty.chat_frame('→ [x] ' + nano, '1/')
+    tty.send(b'\x1b')
+    ready(tty, 'llama.cpp · test-chat')
+    assert settings.read_bytes() == before
+    tty.send('/scoped-models\r')
+    frame = tty.chat_frame('Scoped models', '[x] ' + nano, '[x] ' + mini)
+    assert frame.index(nano) < frame.index(mini)
+    tty.send(b'\x13')
+    tty.chat_frame('Scoped models saved')
+    tty.send(b'\x1b')
+    ready(tty, 'llama.cpp · test-chat')
+    next_input(tty)
+    saved = json.loads(settings.read_text())
+    assert saved['enabled_models'] == [nano, mini] and json.loads(before).items() <= saved.items()
+
+
+def manual_compaction(tty, router, journal):
+    original = journal.read_bytes()
+    tty.send('/comp\t')
+    tty.chat_frame('❯ /compact', 'Enter runs')
+    tty.send('\r')
+    summary = chat_reply(tty, router, 'hidden-checkpoint')
+    messages = summary['messages']
+    assert summary['tool_choice'] == 'none' and 'handoff' in messages[-1]['content']
+    assert [m['content'] for m in messages if m['role'] == 'user'] == [PROMPT]
+    assert messages[-2]['content'] == REPLY
+    ready(tty, 'Context compacted')
+    next_input(tty)
+    assert b'hidden-checkpoint' not in tty.transcript
+    data = journal.read_bytes()
+    assert data.startswith(original)
+    checkpoint, = data[len(original):].splitlines()
+    record = json.loads(checkpoint)
+    assert record['type'] == 'checkpoint' and record['summary'] == 'hidden-checkpoint'
+
+
+def local_recovery(shared):
+    with command_home(shared) as (home, router, flags, sessions):
+        with terminal(home, *flags, '-p', PROMPT) as tty:
+            chat_reply(tty, router, REPLY)
+            ready(tty)
+            leave(tty, b'\x04')
+        if shared:
+            daemon['command'](home, 'stop')
+        journal, = sessions.glob('*.jsonl')
+        smoke['oversized_reads'](journal, False)
+        original = journal.read_bytes()
+        with terminal(home, *flags, '-r', journal.stem) as tty:
+            tty.chat_frame('Ask bd to work', timeout=TIMEOUT)
+            for choice in (b'\r', b'\x1b', b'\x1b[B\r'):
+                tty.send(b'/compact\r\x1b[B\r')
+                tty.chat_frame('Recover locally?', '43 tool results', 'No model request or tool run.', '→ Cancel',
+                               cursor=None, timeout=TIMEOUT)
+                assert journal.read_bytes() == original and not select.select([router], [], [], 0)[0]
+                tty.send(choice)
+                tty.chat_frame('Ask bd to work', timeout=TIMEOUT)
+            tty.chat_frame('Context reduced locally')
+            leave(tty, b'\x04')
+        data = journal.read_bytes()
+        assert data.startswith(original)
+        record = json.loads(data[len(original):])
+        assert record['type'] == 'checkpoint' and record['usage'] is None
+        assert PROMPT in record['summary'] and 'recovery-output' not in record['summary']
+
+
+def streaming_reports(tty, router, journal):
+    with terminal(tty.root, '-r', journal.stem) as observer:
+        observer.chat_frame(PROMPT, REPLY, 'Read only')
+        termios.tcsetwinsize(tty.slave, (48, 110))
+        tty.send('stream followup\r')
+        wait_request(router, tty)
+        request, address = router.get_request()
+        with request:
+            router.mime = 'text/event-stream'
+            router.reply = b'data: {"choices":[{"delta":{"content":"stream-start"}}]}\n\n'
+            smoke['LocalRouter'](request, address, router)
+            url, headers, body = router.received
+            assert url == '/v1/chat/completions' and 'Authorization' not in headers
+            assert json.loads(body)['messages'][-1]['content'] == 'stream followup'
+            tty.chat_frame('stream-start', 'Esc stop')
+            mcp_read_only(tty, 'Read-only while busy')
+            tty.chat_frame('stream-start', 'Esc stop')
+            tty.send('/agent\r')
+            tty.chat_frame('root · writer · working · you', 'Esc stop')
+            tty.send('/tool\r')
+            tty.chat_frame('Session Tools', 'MCP · docs (4)', 'Esc stop')
+            header(tty, 'controller', journal.stem, 'running', '110x48')
+            tty.send('x')
+            tty.chat_frame('❯ x', 'stream-start', 'Esc stop', cursor=(6, 46))
+            request.sendall(b'data: {"choices":[{"delta":{"content":"-end"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        frame = tty.chat_frame('stream-start-end', 'bd session', '❯ x', cursor=(6, 46))
+        for text in ('stream-start', 'bd session', 'root · writer · working · you', 'Session Tools'):
+            assert frame.count(text) == 1, frame
+        frame = observer.chat_frame('stream-start-end', 'Read only', 'Ask bd to work', timeout=TIMEOUT)
+        assert all(text not in frame for text in ('bd session', 'root · writer', 'Session Tools', '❯ x'))
+        tty.send(b'\x03\x1b[A')
+        tty.chat_frame('❯ stream followup')
+        tty.send(b'\x03')
+        leave(observer, b'\x04')
+    records = list(map(json.loads, journal.read_bytes().splitlines()))
+    assert [r['content'] for r in records if r.get('role') == 'user'] == [PROMPT, 'stream followup']
+    assert records[-1]['content'] == 'stream-start-end'
+    tty.send('/tree\r')
+    tty.chat_frame('Session tree', '#2 assistant: ' + REPLY, '#4 assistant: stream-start-end')
+    tty.send(b'\x1b[H\x1b[B\r')
+    frame = tty.chat_frame(REPLY, 'Ask bd to work', cursor=(5, 46))
+    assert all(text not in frame for text in ('stream followup', 'stream-start', 'bd session', 'Session Tools', 'root · writer'))
+    header(tty, 'controller', journal.stem, size='110x48', details=('Total · 1 request · 72 input · 9 output',))
+
+
+def command_matrix(shared):
+    with command_chat(shared) as (tty, router, journal):
+        command_help(tty, shared)
+        account_selectors(tty)
+        if shared:
+            with terminal(tty.root, '-r', journal.stem) as observer:
+                observer.chat_frame(REPLY, 'Read only')
+                private_login(tty, observer)
+                leave(observer, b'\x04')
+        else:
+            private_login(tty)
+        project_review(tty)
+        tty.send('/mcp\r')
+        ready(tty, 'No MCP servers. Use bd mcp add, then /reload.')
+        next_input(tty)
+    with command_chat(shared) as (tty, router, journal):
+        agent_commands(tty)
+    with command_chat(shared) as (tty, router, journal):
+        if shared:
+            header(tty, 'controller', journal.stem, details=(f'Live: {tty.root}', 'llama.cpp · test-chat',
+                                                           f'Resume with bd -r {journal.stem}'))
+        else:
+            tty.send('/session\r')
+        counts = ' · 1 request · 72 input · 9 output · cache unknown · 81 tokens · cost unknown'
+        report = (journal.stem, 'llama.cpp/test-chat' + counts, 'Total' + counts)
+        ready(tty, *report)
+        for size in ((8, 80), (12, 42)):
+            termios.tcsetwinsize(tty.slave, size)
+            tty.chat_frame('llama.cpp/test-chat', 'Total · 1 request', 'Ask bd to work', cursor=(3, size[0] - 1))
+        termios.tcsetwinsize(tty.slave, (24, 110))
+        assert ready(tty, *report).count('Total · 1 request') == 1
+        next_input(tty)
+    with command_chat(shared, mcp=True) as (tty, router, journal):
+        mcp_commands(tty, journal.stem if shared else None)
+    with command_chat(shared, scope=True) as (tty, router, journal):
+        model_commands(tty, router)
+    with command_chat(shared, writes=True) as (tty, router, journal):
+        manual_compaction(tty, router, journal)
+    local_recovery(shared)
+    if shared:
+        with command_chat(shared, mcp=True, writes=True) as (tty, router, journal):
+            streaming_reports(tty, router, journal)
+
+
 def production_run(home, router):
     def respond(path, payload):
-        router.mime = 'application/json' if isinstance(payload, dict) else 'text/event-stream'
-        router.reply = (json.dumps(payload) if isinstance(payload, dict) else payload).encode()
-        assert select.select([router], [], [], TIMEOUT)[0], path
-        router.handle_request()
-        url, headers, body = router.received
-        assert url == path and 'Authorization' not in headers
-        return body
+        return router_reply(router, path, payload)
 
     try:
         with terminal(home) as setup:
             setup.chat_frame('What should we work on?', '/login to sign in', timeout=TIMEOUT)
+            setup.send('/logout\r')
+            setup.chat_frame('No saved logins.', 'Ask bd to work')
             setup.send('/login llama.cpp\r')
             setup.chat_frame(smoke['LOOPBACK_FIELD'], timeout=TIMEOUT)
             setup.send(f'http://127.0.0.1:{router.server_port}\r')
@@ -444,13 +910,22 @@ def production_run(home, router):
             resumed.chat_frame('last line', 'Ask bd to work', timeout=TIMEOUT)
             resumed.send(b'\x1b[5~')
             resumed.chat_frame('◆ Agent root', 'first line', timeout=TIMEOUT)
+            for command, title in (('/login', 'Select authentication method:'), ('/logout', 'Sign out')):
+                resumed.send(command + '\r')
+                resumed.chat_frame(title, 'Esc cancel')
+                resumed.send(b'\x1b')
+                frame = resumed.chat_frame('◆ Agent root', 'first line', 'Ask bd to work')
+                assert 'last line' not in frame
             resumed.send(b'\x0c')
             respond('/models', {'data': []})
             respond('/props', {})
             resumed.chat_frame('Check the router and retry /model.', timeout=TIMEOUT)
+            termios.tcsetwinsize(resumed.slave, (8, 80))
             resumed.send('/settings\r')
             resumed.chat_frame('Auto compact', 'Approval', timeout=TIMEOUT)
             resumed.send('\r')
+            resumed.chat_frame('Loading llama.cpp models · Esc cancel', timeout=TIMEOUT)
+            termios.tcsetwinsize(resumed.slave, (24, 110))
             resumed.chat_frame('Loading llama.cpp models', 'Esc cancel', timeout=TIMEOUT)
             respond('/models', {'data': [{'id': 'third', 'status': {'value': 'loaded'}}]})
             respond('/props', {})
@@ -459,8 +934,8 @@ def production_run(home, router):
             resumed.chat_frame('Ask bd to work', timeout=TIMEOUT)
             leave(resumed, b'\x04')
         with terminal(home, '--fork', session) as forked:
-            assert header(forked, 'controller') != session
             forked.chat_frame('last line', timeout=TIMEOUT)
+            assert header(forked, 'controller') != session
             leave(forked, b'\x04')
         assert not select.select([router], [], [], 0)[0]
         with terminal(home, '--no-daemon', '-p', 'separate chat') as local:
@@ -537,8 +1012,8 @@ def check_ownership(fixture):
                               capture_output=True, timeout=TIMEOUT, check=True)
         assert b'assistant: legacy answer' in read.stdout
         with fixture.client(session) as owner:
-            header(owner, 'controller', session)
             owner.chat_frame('◆ Agent root', 'legacy answer', timeout=TIMEOUT)
+            header(owner, 'controller', session)
             with terminal(fixture.home, '--no-daemon') as standalone:
                 embedded(standalone)
                 standalone.send('/resume\r')
@@ -561,6 +1036,8 @@ def detached_run(fixture):
             header(second, 'observer', session)
             header(first, 'controller', session, details=(f'Live: {fixture.home}', 'openai · gpt-5.4-mini',
                                                           f'Resume with bd --no-approve --no-mcp -r {session}'))
+            first.send('/mcp\r')
+            first.chat_frame('MCP disabled by --no-mcp.', 'Ask bd to work')
             first.send('/control release\r')
             header(first, 'observer', session)
             first.send('/control claim\r')
@@ -643,6 +1120,7 @@ def fork_and_restore(fixture, session):
                     watch.kill()
         assert 'update note' in first.screen.display[-3]
         first.send(b'\x15')
+        assert 'bd session' not in first.chat_frame('Ask bd to work')
         new = header(first, 'controller')
         assert new != session
         assert not (fixture.root / 'sessions' / f'{new}.jsonl').exists()
@@ -955,8 +1433,8 @@ def managed_crash(fixture):
             assert 'guard cleared' in recover('--confirm', token)
             assert not guard.exists() and before == journal.read_bytes()
             with fixture.client(session) as resumed:
-                header(resumed, 'controller', session)
                 resumed.chat_frame('bash', 'Interrupted', timeout=TIMEOUT)
+                header(resumed, 'controller', session)
                 leave(resumed, b'\x04')
             assert before == journal.read_bytes()
     finally:
@@ -965,10 +1443,13 @@ def managed_crash(fixture):
         os.close(read)
 
 
-def resume(fixture, session):
+def resume(fixture, session, source):
     with fixture.client(session, binary=BD) as tty:
-        header(tty, 'controller', session)
-        tty.chat_frame('◆ Agent root', 'Updated.', timeout=TIMEOUT)
+        frame = tty.chat_frame('◆ Agent root', 'Updated.', timeout=TIMEOUT)
+        assert 'bd session' not in frame and 'Session Tools' not in frame
+        tty.send('/tool\r')
+        tty.chat_frame('Session Tools', 'Active branch · 2 calls · 2 tools used', 'edit:  1', 'read:  1', 'Available now')
+        header(tty, 'controller', session, details=(f'{source}: {fixture.home}',))
         leave(tty, b'\x04')
     fixture.loaded(f'{session} idle 0')
 
@@ -984,6 +1465,8 @@ if __name__ == '__main__':
         shared_ui(Path(tmp).resolve())
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-upgrade-') as tmp:
         upgrade_sessions(Path(tmp).resolve())
+    for shared in (False, True):
+        command_matrix(shared)
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-local-') as tmp:
         with HTTPServer(('127.0.0.1', 0), smoke['LocalRouter']) as router:
             production_run(Path(tmp).resolve(), router)
@@ -993,10 +1476,10 @@ if __name__ == '__main__':
         fixture = Fixture(Path(tmp).resolve())
         with fixture.serve():
             session, path, journal = detached_run(fixture)
-            resume(fixture, session)
+            resume(fixture, session, 'Live')
         assert path.read_bytes() == journal
         with fixture.serve():
-            resume(fixture, session)
+            resume(fixture, session, 'Restored')
             fork_and_restore(fixture, session)
         assert path.read_bytes() == journal
         assert fixture.note.read_bytes() == b'new'
@@ -1016,4 +1499,4 @@ if __name__ == '__main__':
         managed_crash(Fixture(Path(tmp).resolve()))
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:
         approval_handoff(Fixture(Path(tmp).resolve()))
-    print('PASS: original shared TUI, model, thinking, settings, history pickers, agent tabs, automatic shared daemon, loopback login and detached model response, independent standalone terminals, exclusive journal ownership, approval handoff, managed child across SIGKILL, recovery, isolated PTYs, drafts, resize, detach, three offline turns, warm and cold resume, watch, fork, control, root routing, Esc, TTY and daemon cleanup')
+    print('PASS: standalone and shared slash command matrix, original shared TUI, model, thinking, settings, history pickers, agent tabs, automatic shared daemon, loopback login and detached model response, independent standalone terminals, exclusive journal ownership, approval handoff, managed child across SIGKILL, recovery, isolated PTYs, drafts, resize, detach, three offline turns, warm and cold resume, watch, fork, control, root routing, Esc, TTY and daemon cleanup')

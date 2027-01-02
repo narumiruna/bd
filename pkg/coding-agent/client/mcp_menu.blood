@@ -1,0 +1,72 @@
+namespace coding_agent
+
+priv fn client_mcp(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
+    needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError, protocol.Error } {
+    let snap = view_target(state, target.session_id)?
+    if snap.agent.agent_id != snap.agent.root_agent_id { app.chat.notice = "Manage MCP servers in $ROOT_NAME only."; return }
+    let inspection = client_inspect(mut client, mut state, target, .Mcp) catch {
+        protocol.Error.ProjectMismatch => { app.chat.notice = MCP_STALE.clone(); return }
+        error => fail error
+    }
+    let .Mcp(data) = move inspection else { fail .InvalidResponse }
+    if data.disabled { app.chat.notice = "MCP disabled by --no-mcp."; return }
+    if data.servers.is_empty() {
+        app.chat.notice = if data.warning { "No MCP servers loaded. Check mcp.json and /trust, then use /reload." }
+            else { "No MCP servers. Use bd mcp add, then /reload." }
+        return
+    }
+    let command: Option<protocol.Command> = if data.access == .Manage { .Some(next_command(state, target)?) } else { .None }
+    app.mcp_menu = McpMenu { remote: .Some(move data), command }
+    app.chat.screen = .Mcp
+    mcp_show(mut app, .Servers)
+}
+
+priv fn client_mcp_guard(state: ConversationView, target: protocol.Subscription, command: protocol.Command) fails { protocol.Error } {
+    if next_command(state, target)? != command { fail .StaleRevision }
+    let snap = view_target(state, target.session_id)?
+    if snap.agent.agent_id != snap.agent.root_agent_id { fail .Forbidden }
+    if snap.activity != .Idle || snap.run_id.is_some() || !snap.decisions.is_empty() { fail .Busy }
+}
+
+priv fn client_mcp_commit(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription,
+    move command: protocol.Command, move edit: protocol.McpEdit) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError, protocol.Error } {
+    client_mcp_guard(state, target, command)?
+    let method = protocol.Method.SessionAction(protocol.SessionAction { command, action: .McpEdit(move edit) })
+    let receipt = issue_command(mut client, mut state, method)?
+    app.chat.notice = match receipt.outcome {
+        .Accepted { run_id: .None } => "MCP settings reloaded."
+        .RefreshRequired => "MCP update not confirmed. Check saved settings and use /reload before continuing."
+        .Rejected { error: .ProjectMismatch } => MCP_STALE.clone()
+        .Rejected { error } => fail error
+        .Pending => fail .OutcomeUnknown
+        _ => fail .InvalidResponse
+    }
+}
+
+priv fn client_mcp_key(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    target: protocol.Subscription, key: tui.Key) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks
+} fails { std.sys.IoError, protocol.Error } {
+    if app.mcp_menu.remote.is_none() { return mcp_close_menu(mut app) }
+    if view_target(state, target.session_id)?.runtime_id != target.runtime_id { fail .StaleBinding }
+    if app.mcp_menu.command is .Some(expected) { client_mcp_guard(state, target, expected)? }
+    let .Some(choice) = mcp_navigate(mut app, key) else { return }
+    let .Some(command) = app.mcp_menu.command.clone() else { fail .NotController }
+    let .Some(data) = app.mcp_menu.remote else { fail .StaleBinding }
+    let row = data.servers[app.mcp_menu.server]
+    let name = row.name.clone()
+    let binding = row.binding.clone()
+    let change: protocol.McpChange = match choice {
+        .Exposure => .Exposure { value: mcp_mode(MCP_EXPOSURES[app.menu.index]) }
+        .Toggle => if row.status == .Disabled { .Enable } else { .Disable }
+        .Reconnect => .Reconnect
+        .SignOut => .SignOut
+        .SignIn => {
+            let .Some(credential) = client_mcp_login(mut app, mut terminal, mut client, mut state, target, command, name, binding)? else { return }
+            .SignIn { credential }
+        }
+        .Tools => return
+    }
+    mcp_close_menu(mut app)
+    client_mcp_commit(mut app, mut client, mut state, target, move command, protocol.McpEdit { name, binding, change })?
+}

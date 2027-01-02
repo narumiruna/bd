@@ -1,0 +1,63 @@
+namespace coding_agent
+
+test "shared usage lines preserve summary metering, mixed cache reports and exact aggregate price" {
+    let r = offline_session()?
+    assert usage_lines(inspect_usage(r)) == ["No recorded requests · tokens unknown · cost unknown"]
+    let chat = ai.Usage { input_tokens: 1000, output_tokens: 1000, total_tokens: .Some(2000) }
+    let summary = ai.Usage {
+        input_tokens: 1000, output_tokens: 100, total_tokens: .None
+        input_tokens_details: .Some(ai.InputDetails { cached_tokens: .Some(250), cache_write_tokens: .Some(150) })
+    }
+    add_usage(mut r.journal.usage, Meter { provider: "openai", model: "gpt-4o", usage: .Some(chat) }, false)
+    add_usage(mut r.journal.usage, Meter { provider: "anthropic", model: "claude-opus-5-5", usage: .Some(summary) }, true)
+    let report = inspect_usage(r)
+    let wire = std.json.encode(report)
+    assert std.json.decode<protocol.UsageReport>(wire)? == report
+    assert (try std.json.decode<protocol.UsageReport>(wire.replace("\"input\":", "\"debug\":0,\"input\":"))).is_err()
+    assert usage_lines(report) == [
+        "openai/gpt-4o · 1 request · 1000 input · 1000 output · cache unknown · 2000 tokens · estimated USD 0.012500"
+        "anthropic/claude-opus-5-5 · 1 request (1 summary) · 1000 input · 100 output · 250 cached · 150 cache writes · 1100 tokens · estimated USD 0.005200"
+        "Total · 2 requests (1 summary) · 2000 input · 1100 output · 250 cached (partial) · 150 cache writes (partial) · 3100 tokens · estimated USD 0.017700"
+    ]
+}
+
+test "shared usage distinguishes zero tokens and cost from missing values and unpriced models" {
+    let r = offline_session()?
+    let zero = ai.Usage {
+        input_tokens: 0, output_tokens: 0, total_tokens: .Some(0)
+        input_tokens_details: .Some(ai.InputDetails { cached_tokens: .Some(0), cache_write_tokens: .Some(0) })
+    }
+    add_usage(mut r.journal.usage, Meter { provider: "openai", model: "gpt-4o", usage: .Some(zero) }, false)
+    add_usage(mut r.journal.usage, Meter { provider: "llama.cpp", model: "local", usage: .Some(zero) }, false)
+    add_usage(mut r.journal.usage, Meter {}, false)
+    let report = inspect_usage(r)
+    assert report.total.missing == 1 && report.total.cost_micros.is_none()
+    assert usage_lines(report) == [
+        "openai/gpt-4o · 1 request · 0 input · 0 output · 0 cached · 0 cache writes · 0 tokens · estimated USD 0.000000"
+        "llama.cpp/local · 1 request · 0 input · 0 output · 0 cached · 0 cache writes · 0 tokens · cost unknown"
+        "unknown/unknown · 1 request · tokens unknown · cost unknown"
+        "Total · 3 requests · 0 input · 0 output · 0 cached (partial) · 0 cache writes (partial) · 0 tokens (1 unknown) · cost unknown"
+    ]
+}
+
+test "shared tool chart fits narrow terminals and keeps a streaming preview without adding chat history" {
+    let app = sample_app()
+    app.chat.streaming = "partial assistant reply"
+    restore_preview(mut app)
+    let report = protocol.ToolReport {
+        calls: [protocol.ToolCount { name: "read", count: 2 }, protocol.ToolCount { name: "codemode", count: 1 }]
+        sources: [
+            protocol.ToolSource { server: .None, names: ["read", "codemode", "tool_search"] }
+            protocol.ToolSource { server: .Some("docs"), names: ["get_index"] }
+        ]
+    }
+    let wire = std.json.encode(report)
+    assert std.json.decode<protocol.ToolReport>(wire)? == report
+    assert (try std.json.decode<protocol.ToolReport>(wire.replace("\"count\":", "\"arguments\":{},\"count\":"))).is_err()
+    show_tool_report(mut app, report)
+    let narrow = app.chat.transcript.render(42, 30)
+    assert narrow.contains("3 calls · 2 tools used") && narrow.contains("2  ") && narrow.contains("━")
+    assert narrow.contains("Built-in (3)") && narrow.contains("MCP · docs (1)") && narrow.contains("get_index")
+    assert narrow.split("partial assistant reply").len() == 2 && app.chat.streaming == "partial assistant reply"
+    assert app.chat.sent.is_empty() && app.chat.remote_rows == 0 && app.chat.remote_tip == 0 && app.chat.screen is .Chat
+}

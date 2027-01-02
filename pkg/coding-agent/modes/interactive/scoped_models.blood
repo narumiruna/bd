@@ -120,7 +120,47 @@ priv fn scope_action(mut app: App, action: ScopeAction) {
     if !reorder && !app.menu.labels.is_empty() { app.menu.index = std.num.min(index, app.menu.labels.len() - 1) }
 }
 
+priv const SCOPE_DENIED: str = "Save scope from the controller when idle."
+
+priv fn write_client_scope(app: App) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(app.dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    check_config(app)?
+    let root = directory_path(lock)?
+    let path = "$root/settings.json"
+    let previous = read_private(path)?
+    let settings = decode_settings(previous)?
+    if settings.enabled_models != app.settings.enabled_models { return false }
+    let auth = read_auth(root)?
+    let seen = Set.new<str>()
+    for id in app.chat.scope {
+        let slash = id.find("/") ?? fail .InvalidSettings
+        let provider = id[..slash]
+        let model = id[slash + 1..]
+        if provider.is_empty() || model.is_empty() || !safe_choice_id(model) || !seen.insert(id.clone()) { fail .InvalidSettings }
+        if !app.picker.rows.contains(id) {
+            if !settings.enabled_models.contains(id) { fail .InvalidSettings }
+            continue
+        }
+        let login = auth.get_view(provider) ?? fail .LoginRequired
+        if app.picker.bindings.lookup(provider) != .Some(identity(login)) { fail .LoginChanged }
+    }
+    settings.enabled_models = app.chat.scope.clone()
+    write_preference_file(path, previous, std.json.encode(settings))?
+    true
+}
+
 priv fn save_scope(mut app: App) needs { std.sys.Fs } {
+    if app.shared {
+        if !app.remote_controller || chat_busy(app.chat) || peers_busy(app) { app.menu.title = SCOPE_DENIED.clone(); return }
+        let saved = write_client_scope(app) catch {
+            e => { app.menu.title = "Cannot save scope. ${storage_message(e)}"; return }
+        }
+        if !saved { app.menu.title = "Scope changed elsewhere. Use /reload."; return }
+        app.settings.enabled_models = app.chat.scope.clone()
+        app.menu.title = "Scoped models saved · Esc close"
+        return
+    }
     let saved = save_preference(app.dir, .Scope(app.chat.scope.clone())) catch {
         e => { app.menu.title = "Cannot save scope. ${storage_message(e)}"; return }
     }

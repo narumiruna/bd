@@ -1,0 +1,178 @@
+namespace coding_agent
+
+priv fn compact_method(root: RootRegistry, counter: u64, move action: protocol.CompactAction = .Start) -> protocol.Method {
+    .SessionAction(protocol.SessionAction { command: test_command(root, counter), action: .Compact(move action) })
+}
+
+test "idle manual compaction schedules one summary and persists it and its usage without a chat turn" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let key = root.owners[0].runtime.key.clone()
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let pool = session_workers()
+            defer release_workers(move pool)
+            root.owners[0].runtime.threshold = 0
+            let initial = compact_method(root, 1)
+            assert live_command(mut root, mut ids, ctx, 10, initial, mut frames)?.outcome is .Compact(.Empty)
+            assert owner_idle(root.owners[0]) && pool.summaries.try_recv().is_err()
+            let text = std.text.repeat("question ", 50)
+            saved_exchange(mut root, ctx.project, ctx.cwd, text)?
+            flush_root(mut root, mut frames)
+            frames.clear()
+            let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+            let original = std.sys.Fs.read_text(path)?
+            let method = compact_method(root, 2)
+            assert (try live_command(mut root, mut ids, ctx, 11, method, mut frames)) is .Err(.NotController)
+            let receipt = live_command(mut root, mut ids, ctx, 10, method, mut frames)?
+            assert receipt.outcome is .Accepted { run_id: .Some(2) }
+            assert receipt_status(root, receipt.command_id)? == receipt
+            assert live_command(mut root, mut ids, ctx, 10, method, mut frames)? == receipt
+            assert !owner_idle(root.owners[0]) && !tree_drained(root)
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            let .Ok(snapshot) = pool.summaries.try_recv() else { fail protocol.Error.Internal }
+            assert snapshot.ticket.manual && snapshot.ticket.key.run_id == 2 && snapshot.ticket.key.turn_id == 0
+            assert snapshot.ticket.boundary == 3 && snapshot.input.len() == 4 && snapshot.input[3] is .Message(m) && m.content == handoff_prompt()
+            assert root.owners[0].view.run_id == .Some(2) && root.owners[0].view.turn_id.is_none() && root.owners[0].lane.is_none()
+            let busy = compact_method(root, 3)
+            assert live_command(mut root, mut ids, ctx, 10, busy, mut frames)?.outcome is .Rejected { error: .Busy }
+            assert !runtime_submit(mut root.owners[0].runtime, "cannot steer", false)
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)? && pool.summaries.try_recv().is_err()
+            let stale = snapshot.ticket.clone()
+            stale.key.operation_id += 1
+            assert pool.results.try_send(compact_answer(stale)).is_ok()
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)? && root.owners[0].summaries == 1
+            assert pool.results.try_send(compact_answer(snapshot.ticket)).is_ok()
+            assert pool.results.try_send(compact_answer(snapshot.ticket)).is_ok()
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            let owner = root.owners[0]
+            assert owner_idle(owner) && owner.runtime.session.history.len() == 3 && owner.runtime.key.session_id == key.session_id
+            assert owner.runtime.session.checkpoint is .Some(cp) && cp.boundary == 3 && cp.summary == "handoff"
+            assert owner.runtime.journal.usage.total.summaries == 1 && owner.runtime.journal.usage.total.tokens == 127
+            assert owner.view.run_id.is_none() && owner.view.rows.len() == 2 && owner.view.rows[0].data == "user: $text"
+            assert owner.view.rows[1].data == "assistant: reply $text"
+            assert frame_event(frames.pop()?)? is .RunCompleted(c) && c.run_id == 2 && c.outcome == .Success
+            for frame in frames { assert !(frame_event(frame)? is .TurnStarted(_) | .TurnCompleted(_) | .ToolStarted(_) | .ToolCompleted(_)) }
+            let written = std.sys.Fs.read_text(path)?
+            assert written.starts_with(original) && !written.contains("/compact") && !written.contains(handoff_prompt())
+            let records = decode_journal(written)?
+            assert records.len() == 4 && records[3] is .Checkpoint { meter: .Some(_), .. }
+            assert live_command(mut root, mut ids, ctx, 10, method, mut frames)? == receipt
+            let empty = compact_method(root, 4)
+            assert live_command(mut root, mut ids, ctx, 10, empty, mut frames)?.outcome is .Compact(.Empty)
+            assert pool.summaries.try_recv().is_err() && std.sys.Fs.read_text(path)? == written
+            client_left(mut root, 10)
+            evict_idle(mut root, 0)?
+            let loaded = load_current(mut root, mut ids, ctx, key.session_id, true)?
+            let r = root.owners[0].runtime
+            assert loaded.runtime_id != key.runtime_id && r.session.generation() == 1 && r.session.history.len() == 3
+            assert r.session.context().len() == 2 && r.journal.usage.total.summaries == 1 && r.journal.usage.total.tokens == 127
+            assert !runtime_summary(mut root.owners[0].runtime, compact_answer(snapshot.ticket), false)
+        }?
+    }
+}
+
+test "rechecking a failed manual summary commit never resends or double meters and a later branch rejects the old worker" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+            saved_exchange(mut root, ctx.project, ctx.cwd, std.text.repeat("second ", 60))?
+            let key = root.owners[0].runtime.key.clone()
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let pool = session_workers()
+            defer release_workers(move pool)
+            let start = compact_method(root, 1)
+            let receipt = live_command(mut root, mut ids, ctx, 10, start, mut frames)?
+            assert receipt.outcome is .Accepted { run_id: .Some(3) }
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            let .Ok(snapshot) = pool.summaries.try_recv() else { fail protocol.Error.Internal }
+            let position = protocol.Position { command: test_command(root, 2), item_id: 2 }
+            let busy = protocol.Method.SessionBranch(move position)
+            assert live_command(mut root, mut ids, ctx, 10, busy, mut frames)?.outcome is .Rejected { error: .Busy }
+            frames.clear()
+            assert pool.results.try_send(compact_answer(snapshot.ticket)).is_ok()
+            consume_workers(mut root, pool)
+            let save = recheck_save(mut root, ctx.project, ctx.cwd)?
+            let failed = provide { JournalSyncFailure } { run_save(move save) }
+            assert failed.status.is_err() && finish_save(mut root, move failed)
+            flush_root(mut root, mut frames)
+            assert root.owners[0].runtime.storage_error && root.owners[0].unsaved.is_some() && !owner_idle(root.owners[0])
+            for frame in frames { assert !(frame_event(frame)? is .RunCompleted(_)) }
+            let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+            let written = std.sys.Fs.read_text(path)?
+            assert live_command(mut root, mut ids, ctx, 10, start, mut frames)? == receipt
+            let job = prepare_recheck(mut root, 0)?
+            finish_recheck(mut root, run_recheck(move job))?
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            assert root.owners[0].runtime.journal.usage.total.summaries == 1 && std.sys.Fs.read_text(path)? == written
+            assert owner_idle(root.owners[0]) && pool.summaries.try_recv().is_err()
+            let branch = protocol.Method.SessionBranch(protocol.Position { command: test_command(root, 3), item_id: 2 })
+            assert live_command(mut root, mut ids, ctx, 10, branch, mut frames)?.outcome is .Switched { .. }
+            assert same_activation(root.owners[0].runtime.key, key) && root.owners[0].runtime.session.history.len() == 3
+            assert !runtime_summary(mut root.owners[0].runtime, compact_answer(snapshot.ticket), false)
+            assert root.owners[0].runtime.journal.usage.total.summaries == 0 && root.owners[0].runtime.session.generation() == 0
+        }?
+    }
+}
+
+test "manual runs detach safely, preserve failures, and never commit cancelled or stale responses" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for mode in ["cancel", "detached", "timeout", "bad summary", "invalidated", "blocked", "peer"] {
+            communication_fixture { mut root, mut ids, ctx =>
+                saved_exchange(mut root, ctx.project, ctx.cwd, std.text.repeat("context ", 80))?
+                let key = root.owners[0].runtime.key.clone()
+                let frames: Vec<DeliveryFrame> = []
+                let _ = subscribe(mut root, subscription_key(key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+                let pool = session_workers()
+                defer release_workers(move pool)
+                let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+                let original = std.sys.Fs.read_text(path)?
+                let method = compact_method(root, 1)
+                assert live_command(mut root, mut ids, ctx, 10, method, mut frames)?.outcome is .Accepted { run_id: .Some(2) }
+                assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                let .Ok(snapshot) = pool.summaries.try_recv() else { fail protocol.Error.Internal }
+                let response = compact_answer(snapshot.ticket)
+                match mode {
+                    "cancel" => {
+                        let stop = protocol.Method.RunInterrupt(protocol.RunTarget { command: test_command(root, 2), run_id: 2 })
+                        assert live_command(mut root, mut ids, ctx, 10, stop, mut frames)?.outcome is .Accepted { .. }
+                        assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)? && pool.stops.wake.try_recv().is_ok()
+                    }
+                    "detached" => {
+                        client_left(mut root, 10)
+                        assert plan_unload(mut root, 0, 0).is_none() && !tree_drained(root)
+                    }
+                    "timeout" => { response.response = .None; response.failure = .Provider(.Timeout) }
+                    "bad summary" => response = compact_answer(snapshot.ticket, std.text.repeat("large", 8192))
+                    "blocked" => { root.store.blocked = true; response.response = .None }
+                    "peer" => {
+                        assert enqueue_input(mut root.owners[0], key, .Peer(Letter { id: 1, sender: "peer", message: "hello" }))
+                        assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)? && root.owners[0].mailbox.len() == 1
+                    }
+                    _ => root.owners[0].runtime.compact.epoch += 1
+                }
+                assert pool.results.try_send(move response).is_ok()
+                let _ = drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                let owner = root.owners[0]
+                assert !owner.runtime.running && !owner.runtime.manual_run && owner.summaries == 0
+                assert owner.runtime.session.history.len() == 3 && pool.summaries.try_recv().is_err()
+                let ok = mode == "detached" || mode == "peer"
+                assert owner.runtime.session.checkpoint.is_some() == ok
+                if ok || mode == "bad summary" {
+                    assert owner.runtime.journal.usage.total.summaries == 1 && owner.runtime.journal.usage.total.tokens == 127
+                } else { assert owner.runtime.journal.usage.total.summaries == 0 && std.sys.Fs.read_text(path)? == original }
+                if mode == "peer" {
+                    assert root.owners[0].mailbox.len() == 1
+                    assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                    assert root.owners[0].runtime.session.history.len() == 4 && root.owners[0].runtime.key.run_id == 3
+                } else { assert owner_idle(root.owners[0]) }
+                if mode != "detached" && mode != "peer" {
+                    let expected: protocol.RunOutcome = if mode == "cancel" || mode == "blocked" { .Interrupted } else { .Failed }
+                    assert frame_event(frames.pop()?)? is .RunCompleted(c) && c.run_id == 2 && c.outcome == expected
+                }
+            }?
+        }
+    }
+}

@@ -30,6 +30,24 @@ priv enum RouterReply {
     Details(ai.LlamaDetails)
 }
 
+priv fn llama_action_matches(catalog: ai.LlamaCatalog, action: RouterAction) -> bool {
+    for entry in catalog.entries {
+        if llama_entry_action(entry) is .Some(now) && now == action { return true }
+    }
+    false
+}
+
+priv fn llama_apply(credential: ai.Credential, action: RouterAction) -> RouterReply needs { std.sys.Process } fails { ai.Error } {
+    match action {
+        .Load(id) => ai.llama_load(credential, id)?
+        .Unload(id) => ai.llama_unload(credential, id)?
+        .Download { id, .. } => ai.llama_download(credential, id)?
+        .CancelLoad(id) | .CancelDownload(id) => ai.llama_cancel(credential, id)?
+        .List | .Refresh => {}
+    }
+    .Catalog(ai.llama_list(credential, action is .Refresh)?)
+}
+
 priv fn llama_work(job: RouterJob) -> RouterReply needs { std.sys.Process } fails { ai.Error } {
     match job {
         .Validate { credential, target } => {
@@ -39,19 +57,9 @@ priv fn llama_work(job: RouterJob) -> RouterReply needs { std.sys.Process } fail
         .Local { credential, action } => {
             if !(action is .List | .Refresh | .Download { .. }) {
                 let current = ai.llama_list(credential)?
-                let matches = for entry in current.entries {
-                    if llama_entry_action(entry) is .Some(now) && now == action { break true }
-                } else { false }
-                if !matches { return .Catalog(move current) }
+                if !llama_action_matches(current, action) { return .Catalog(move current) }
             }
-            match action {
-                .Load(id) => ai.llama_load(credential, id)?
-                .Unload(id) => ai.llama_unload(credential, id)?
-                .Download { id, .. } => ai.llama_download(credential, id)?
-                .CancelLoad(id) | .CancelDownload(id) => ai.llama_cancel(credential, id)?
-                .List | .Refresh => {}
-            }
-            .Catalog(ai.llama_list(credential, action is .Refresh)?)
+            llama_apply(credential, action)?
         }
         .Search(query) => .Repos(ai.llama_search(query)?)
         .Details(id) => .Details(ai.llama_details(id)?)

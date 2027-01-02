@@ -87,11 +87,24 @@ priv fn write_project_decisions(root: str, saved: Map<str, bool>) needs { std.sy
     write_private("$root/project-trust.json", "$json\n", .TrustNotSynced)?
 }
 
-priv fn save_project_decision(dir: str, cwd: str, trusted: bool, parent: bool = false) needs { std.sys.Fs } fails { StorageError } {
+priv fn trust_decision(saved: Map<str, bool>, cwd: str) -> Option<protocol.TrustDecision> {
+    let d = nearest_decision(saved, cwd)?
+    .Some(protocol.TrustDecision { path: d.path, trusted: d.trusted })
+}
+
+priv fn parent_decision(saved: Map<str, bool>, cwd: str) -> Option<protocol.TrustDecision> {
+    let path = std.path.parent(cwd) ?? return .None
+    trust_decision(saved, path)
+}
+
+priv fn save_project_decision(dir: str, cwd: str, trusted: bool, parent: bool = false, expected: Option<protocol.TrustReport> = .None)
+    needs { std.sys.Fs } fails { StorageError } {
     let lock = lock_dir(dir, .ExclusiveNonBlocking)?
     defer std.sys.Fs.close_quiet(move lock)
     let root = directory_path(lock)?
     let saved = project_decisions(root, cwd)?
+    if expected is .Some(report) && (report.cwd != cwd || report.saved != trust_decision(saved, cwd) ||
+        report.parent != parent_decision(saved, cwd)) { fail .ConfigChanged }
     if parent {
         if !trusted { fail .InvalidTrust }
         saved.insert(std.path.parent(cwd) ?? fail .InvalidTrust, true)

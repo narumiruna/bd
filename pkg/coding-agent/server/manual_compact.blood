@@ -1,0 +1,112 @@
+namespace coding_agent
+
+@derive(Eq)
+priv struct ManualReview {
+    id: str
+    key: WorkKey
+    grant: u64
+    revision: u64
+    prefix: Option<[u8; 32]>
+    model: ai.Model
+    effort: Option<ai.Effort>
+    binding: Option<[u8; 32]>
+    approval: Approval
+    threshold: u64
+    generation: u64
+    boundary: u64
+    results: u64
+    summary: str
+}
+
+priv fn manual_review(r: SessionRuntime, grant: u64, move id: str, checkpoint: agent.Checkpoint, results: u64) -> ManualReview {
+    ManualReview {
+        id, key: r.key.clone(), grant, revision: r.revision, prefix: r.journal.prefix, model: r.model.clone()
+        effort: r.effort, binding: r.binding, approval: r.approval, threshold: r.threshold
+        generation: checkpoint.generation, boundary: checkpoint.boundary, results, summary: checkpoint.summary.clone()
+    }
+}
+
+priv fn manual_summary(mut r: SessionRuntime, tools: [ai.Tool], credential: Option<ai.Credential>)
+    -> bool fails { ai.Error } {
+    let input = runtime_context(r.session, r.offers.summary)
+    ai.check_fit(r.model, input, tools, r.effort, .Parallel, credential)?
+    let tokens = compact_tokens(r.compact, r.session, ai.tool_tokens(tools) + r.offers.summary.len() / 3)
+    let key = r.key.clone()
+    key.run_id += 1
+    key.turn_id = 0
+    key.operation_id += 1
+    if !prepare_summary(mut r.compact, r.session, key, r.binding, r.model, move input, tokens, true,
+        r.effort, tools.to_vec(), 0, r.offers.disclosure, credential)? { return false }
+    r.key = move key
+    r.running = true
+    r.manual_run = true
+    runtime_emit(mut r, .RunStarted)
+    true
+}
+
+priv fn manual_action(mut root: RootRegistry, owner: u64, ctx: ExecutionContext, action: protocol.CompactAction)
+    -> protocol.Outcome needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { protocol.Error } {
+    let current = root.owners.get_view(owner) ?? fail .RuntimeGone
+    let r = current.runtime
+    if root.store.blocked || r.storage_error || r.journal.failed { fail .StorageError }
+    if root.saving.is_some() || !owner_idle(current) || r.stopping.is_some() || r.image.is_some() ||
+        r.session.pending_call(0).is_some() || r.compact.waiting || !r.journal.unsaved.is_empty() ||
+        (root.loads.any { load => load.agent_id == r.key.agent_id }) { fail .Busy }
+    if ctx.dir != root.store.dir || ctx.config_path != root.store.config_path || ctx.id != root.store.project { fail .ProjectMismatch }
+    let record = tree_record(root.tree, r.key.agent_id) ?? fail .StaleBinding
+    if record.closed || record.current_session_id != r.key.session_id { fail .StaleBinding }
+    tree_check_owner(root.tree, r.key.session_id, r.journal.root_agent_id, r.journal.agent_id) ?? fail .StorageError
+    if r.journal.name != "${r.key.session_id}.jsonl" { fail .StorageError }
+    if r.session.history.len() <= compact_start(r.session) {
+        if action is .Confirm { .. } { fail .StaleReview }
+        return .Compact(.Empty)
+    }
+    if action is .Confirm { review_id } && !(r.recovery is .Some(review) && review.id == review_id &&
+        review.grant == root.control_epoch && review.revision == r.revision) { fail .StaleReview }
+    if r.model_required || r.binding.is_none() { fail .Forbidden }
+    if r.journal.saved != r.session.history.len() || r.journal.generation != r.session.generation() { fail .Busy }
+    let lock = lock_dir(ctx.dir, .SharedNonBlocking) catch { e => fail live_error(e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    let login = bound_login(ctx.dir, r.model.provider, r.binding) catch {
+        StorageError.LoginRequired => fail .Forbidden
+        e => fail live_error(e)
+    }
+    let credential = Option.Some(move login)
+    refresh_offers(mut root.owners[owner].runtime, ctx) catch { e => fail live_error(e) }
+    let tools = runtime_tools(mut root.owners[owner].runtime)
+    root.owners[owner].idle_since = .None
+    let prior = root.owners[owner].runtime.recovery.take()
+    if action is .Start {
+        match try manual_summary(mut root.owners[owner].runtime, tools, credential) {
+            .Ok(true) => return .Accepted { run_id: .Some(root.owners[owner].runtime.key.run_id) }
+            .Ok(false) => return .Compact(.TooLarge)
+            .Err(.RequestTooLarge) => ()
+            .Err(_) => fail .InvalidParams
+        }
+    }
+    let active = root.owners[owner].runtime
+    let candidate = recovery_candidate(active.session, active.commands, active.journal.attachments,
+        active.model, tools, active.effort, credential) { trial => runtime_context(trial, active.offers.summary) }
+    let .Some((checkpoint, results)) = move candidate else {
+        if action is .Confirm { .. } { fail .StaleReview }
+        return .Compact(.Unavailable)
+    }
+    if action is .Confirm { review_id } {
+        if !(prior is .Some(review) && review == manual_review(active, root.control_epoch, review_id.clone(), checkpoint, results)) {
+            fail .StaleReview
+        }
+        if !root.owners[owner].runtime.session.restore_checkpoint(move checkpoint) { fail .StaleReview }
+        reset_compaction(mut root.owners[owner].runtime.compact)
+        let key = runtime_operation(mut root.owners[owner].runtime)
+        root.owners[owner].runtime.commit = .Some(key.clone())
+        let end = root.owners[owner].runtime.session.history.len()
+        runtime_stage(mut root.owners[owner].runtime, .History { end })
+        let job = prepare_save(mut root, key, ctx.cwd) ?? fail .StorageError
+        if !finish_save(mut root, run_save(move job)) || root.owners[owner].runtime.storage_error { fail .StorageError }
+        return .Compact(.Recovered)
+    }
+    let review_id = std.enc.hex_str(std.sys.Random.bytes(32) ?? fail .Internal)
+    let review = manual_review(active, root.control_epoch, review_id.clone(), checkpoint, results)
+    root.owners[owner].runtime.recovery = .Some(move review)
+    .Compact(.Review { review_id, results })
+}

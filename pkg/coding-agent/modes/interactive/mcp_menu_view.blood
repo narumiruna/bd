@@ -5,76 +5,88 @@ priv fn mcp_too_small(cols: u64, rows: u64) -> bool {
 }
 
 priv fn mcp_connection(state: McpState, server: McpServer) -> str {
-    if !server.problem.is_empty() { return "invalid" }
-    if !server.enabled { return "disabled" }
-    if state.failures.get_view(server.name) is .Some(failure) {
-        if failure == mcp_problem(.Unauthorized) && mcp_oauth_server(server) { return "sign-in required" }
-        return "failed"
-    }
-    if state.versions.contains(server.name) { "connected" } else { "connecting" }
+    mcp_status_label(mcp_status(server, state.versions, state.failures))
 }
 
-priv fn mcp_origin(server: McpServer) -> str { if server.project { "project" } else { "user" } }
+priv fn mcp_status_label(status: protocol.McpStatus) -> str {
+    match status {
+        .Invalid => "invalid"
+        .Disabled => "disabled"
+        .Unauthorized => "sign-in required"
+        .Failed => "failed"
+        .Connected => "connected"
+        .Connecting => "connecting"
+    }
+}
 
-priv fn mcp_default(server: McpServer) -> str {
-    let value = mcp_exposure_name(server.exposure)
-    if server.overrides.is_empty() { value } else { "$value + overrides" }
+priv fn mcp_origin(server: protocol.McpServer) -> str { if server.project { "project" } else { "user" } }
+
+priv fn mcp_default(server: protocol.McpServer) -> str {
+    let value = mcp_exposure_name(mcp_local_mode(server.exposure))
+    if server.overrides { "$value + overrides" } else { value }
 }
 
 priv fn mcp_tool_count(n: u64) -> str { if n == 1 { "1 tool" } else { "$n tools" } }
 
 priv fn mcp_server_label(app: App, index: u64) -> str {
-    let name = app.mcp.settings.servers[index].name
+    let name = if app.mcp_menu.remote is .Some(data) { data.servers[index].name.clone() }
+        else { app.mcp.settings.servers[index].name.clone() }
     let cols = if app.cols == 0 { 80 } else { app.cols }
     if name.len() + 7 <= cols { return name.clone() }
     let tail = cols.saturating_sub(12)
-    "#${index + 1} …${name[name.len() - tail..name.len()]}"
+    "#${index + 1} …${name[name.floor_char_boundary(name.len() - tail)..name.len()]}"
 }
 
-priv fn mcp_count_label(app: App, server: McpServer, count: u64) -> str {
-    let label = mcp_tool_count(count)
-    if app.mcp.unsupported.get_view(server.name) is .Some(skipped) { label.push(" · ${skipped.count} unsupported") }
+priv fn mcp_count_label(server: protocol.McpServer) -> str {
+    let label = mcp_tool_count(server.tools.len())
+    if server.unsupported > 0 { label.push(" · ${server.unsupported} unsupported") }
     label
 }
 
 priv fn mcp_picker(app: App, index: u64) -> tui.Menu {
+    if app.mcp_menu.remote is .Some(data) { return mcp_report_picker(app, index, data) }
+    mcp_report_picker(app, index, mcp_local_data(app))
+}
+
+priv fn mcp_report_picker(app: App, index: u64, data: protocol.McpReport) -> tui.Menu {
     let menu = tui.Menu { title: "MCP servers", labels: [], index }
+    let suffix = match data.access {
+        .Busy => " · Read-only while busy"
+        .ReadOnly => " · Read-only"
+        .Manage => ""
+    }
     if app.mcp_menu.page is .Servers {
-        if mcp_read_only(app) { menu.title.push(" · Read-only while busy") }
-        let counts = Map.new<str, u64>()
-        for entry in app.mcp.catalog.tools {
-            if entry.exposure != .Hidden { counts.insert(entry.server.clone(), (counts.lookup(entry.server) ?? 0) + 1) }
-        }
-        for i in 0..app.mcp.settings.servers.len() {
-            let server = app.mcp.settings.servers[i]
-            let count = mcp_count_label(app, server, counts.lookup(server.name) ?? 0)
-            let status = mcp_connection(app.mcp, server)
+        menu.title.push(suffix)
+        for i in 0..data.servers.len() {
+            let server = data.servers[i]
+            let count = mcp_count_label(server)
+            let status = mcp_status_label(server.status)
             menu.labels.push("${mcp_server_label(app, i)}  ·  $status  ·  ${mcp_origin(server)}  ·  $count  ·  ${mcp_default(server)}")
         }
         return move menu
     }
-    let server = app.mcp.settings.servers[app.mcp_menu.server]
+    let server = data.servers[app.mcp_menu.server]
     menu.title = "MCP · ${mcp_server_label(app, app.mcp_menu.server)}"
     match app.mcp_menu.page {
         .Actions => {
-            if mcp_read_only(app) { menu.title.push(" · Read-only while busy"); menu.index = 0 }
-            for choice in mcp_choices(app) {
+            menu.title.push(suffix)
+            if data.access != .Manage { menu.index = 0 }
+            for choice in mcp_choices(data.access, server) {
                 menu.labels.push(match choice {
                     .Tools => "Registered tools"
                     .Exposure => "Change default exposure"
-                    .Toggle => if server.enabled { "Disable server" } else { "Enable server" }
+                    .Toggle => if server.status != .Disabled { "Disable server" } else { "Enable server" }
                     .Reconnect => "Reconnect all enabled servers (/reload)"
-                    .SignIn => if app.mcp_menu.signed_in { "Sign in again" } else { "Sign in" }
+                    .SignIn => if server.signed_in { "Sign in again" } else { "Sign in" }
                     .SignOut => "Sign out"
                 })
             }
         }
         .Tools => {
             menu.title.push(" · Effective exposure")
-            for entry in app.mcp.catalog.tools {
-                if entry.server != server.name || entry.exposure == .Hidden { continue }
+            for entry in server.tools {
                 let rule = if entry.exposure != server.exposure { "  ·  override" } else { "" }
-                menu.labels.push("${mcp_exposure_name(entry.exposure)}  ·  ${entry.name}$rule")
+                menu.labels.push("${mcp_exposure_name(mcp_local_mode(entry.exposure))}  ·  ${entry.name}$rule")
             }
             if menu.labels.is_empty() { menu.labels.push("No registered tools") }
             menu.index = std.num.min(index, menu.labels.len() - 1)
@@ -109,32 +121,27 @@ priv fn mcp_rejection_summary(items: [McpRejection]) -> McpSkipped {
 }
 
 priv fn mcp_menu_details(app: App) -> Vec<str> {
+    if app.mcp_menu.remote is .Some(data) { return mcp_report_details(app, data) }
+    mcp_report_details(app, mcp_local_data(app))
+}
+
+priv fn mcp_report_details(app: App, data: protocol.McpReport) -> Vec<str> {
     if app.mcp_menu.page is .Servers {
-        if app.mcp.settings.warning.is_empty() { return [] }
+        if !data.warning { return [] }
         return ["Some settings skipped. Check mcp.json and project trust."]
     }
-    let server = app.mcp.settings.servers[app.mcp_menu.server]
-    let transport = if server.config.url.is_empty() { "stdio" } else { "HTTP" }
-    let details: Vec<str> = ["${mcp_origin(server)} · $transport · ${mcp_connection(app.mcp, server)}"]
+    let server = data.servers[app.mcp_menu.server]
+    let transport = if server.transport == .Stdio { "stdio" } else { "HTTP" }
+    let details: Vec<str> = ["${mcp_origin(server)} · $transport · ${mcp_status_label(server.status)}"]
     if app.mcp_menu.page is .Exposure {
         details.push("Current: ${mcp_default(server)}. Tool overrides stay in effect.")
         return move details
     }
-    let count: u64 = 0
-    let codemode = false
-    let search = false
-    for entry in app.mcp.catalog.tools {
-        if entry.exposure == .Deferred { search = true }
-        if entry.server == server.name && entry.exposure != .Hidden {
-            count += 1
-            if entry.exposure == .Codemode { codemode = true }
-        }
-    }
-    details.push("${mcp_count_label(app, server, count)} · Default: ${mcp_default(server)}")
-    if app.mcp.unsupported.get_view(server.name) is .Some(skipped) {
+    details.push("${mcp_count_label(server)} · Default: ${mcp_default(server)}")
+    if server.unsupported > 0 {
         let cols = if app.cols == 0 { 80 } else { app.cols }
         let line = "Skipped"
-        for reason in skipped.reasons {
+        for reason in server.reasons {
             if std.text.str_width(line) + 3 + reason.len() >= cols {
                 details.push(std.mem.take(mut line))
             } else { line.push(" · ") }
@@ -142,10 +149,12 @@ priv fn mcp_menu_details(app: App) -> Vec<str> {
         }
         details.push(move line)
     }
-    if mcp_oauth_server(server) {
-        details.push(if app.mcp_menu.signed_in { "OAuth · saved sign-in" } else { "OAuth · no saved sign-in" })
+    if server.transport == .OAuth {
+        details.push(if server.signed_in { "OAuth · saved sign-in" } else { "OAuth · no saved sign-in" })
     }
-    if codemode && !app.mcp.extended && !search { details.push("codemode tools unavailable: no compatible CodeMode runner or tool_search.") }
+    let codemode = server.tools.any { tool => tool.exposure == .Codemode }
+    let search = data.servers.any { row => row.tools.any { tool => tool.exposure == .Deferred } }
+    if codemode && !data.extended && !search { details.push("codemode tools unavailable: no compatible CodeMode runner or tool_search.") }
     move details
 }
 

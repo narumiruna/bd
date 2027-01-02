@@ -68,6 +68,8 @@ priv struct SessionRuntime {
     compact: Compaction = Compaction {}
     summary: Option<Summary> = .None
     running: bool = false
+    manual_run: bool = false
+    recovery: Option<ManualReview> = .None
     paused: bool = false
     turn_open: bool = false
     action_failed: bool = false
@@ -99,6 +101,7 @@ priv fn runtime_stage(mut r: SessionRuntime, move kind: SessionChange) {
 }
 
 priv fn SessionRuntime.begin_run(mut r: SessionRuntime) {
+    r.recovery = .None
     if r.compact.active.is_some() { reset_compaction(mut r.compact); r.summary = .None }
     r.key.run_id += 1
     r.key.turn_id = 0
@@ -108,7 +111,7 @@ priv fn SessionRuntime.begin_run(mut r: SessionRuntime) {
 }
 
 priv fn SessionRuntime.can_submit(r: SessionRuntime) -> bool {
-    !r.model_required && !r.storage_error && r.stopping.is_none() && r.commit.is_none() && r.staged.is_empty() &&
+    !r.manual_run && !r.model_required && !r.storage_error && r.stopping.is_none() && r.commit.is_none() && r.staged.is_empty() &&
         r.session.queued() < 64
 }
 
@@ -141,7 +144,7 @@ priv fn runtime_peer(mut r: SessionRuntime, letter: Letter) -> bool {
 
 priv fn runtime_interrupt(mut r: SessionRuntime, runtime_id: str, run_id: u64, by_agent: bool = false) -> bool {
     if !r.running || r.key.runtime_id != runtime_id || r.key.run_id != run_id || r.stopping.is_some() { return false }
-    r.paused = !by_agent
+    if !r.manual_run { r.paused = !by_agent }
     r.stopping = .Some(.Interrupted)
     r.streaming = ""
     r.retry = .None
@@ -217,7 +220,18 @@ priv fn runtime_end_turn(mut r: SessionRuntime) {
     runtime_stage(mut r, .TurnCompleted)
 }
 
+priv fn runtime_end_manual(mut r: SessionRuntime, outcome: RunOutcome) {
+    r.summary = .None
+    r.compact.queued = .None
+    r.compact.active = .None
+    r.manual_run = false
+    r.running = false
+    if r.staged.is_empty() { runtime_emit(mut r, .RunCompleted(outcome)) }
+    else { runtime_stage(mut r, .RunCompleted(outcome)) }
+}
+
 priv fn SessionRuntime.stop_run(mut r: SessionRuntime, outcome: RunOutcome) {
+    if r.manual_run { return runtime_end_manual(mut r, outcome) }
     if outcome is .Failed { r.paused = true }
     if r.image.take() is .Some(pending) {
         runtime_stage(mut r, .ToolCompleted { id: move pending.call.call_id, status: .Interrupted })
@@ -277,7 +291,7 @@ priv fn runtime_advance(mut r: SessionRuntime, project: std.os.Fd, now: u64, rev
             continue
         }
         if r.compact.queued.take() is .Some(snapshot) { return .Summarize(move snapshot) }
-        if r.flight.is_some() || !r.running || (r.compact.waiting && r.compact.active.is_some()) { return .Wait }
+        if r.flight.is_some() || !r.running || r.manual_run || (r.compact.waiting && r.compact.active.is_some()) { return .Wait }
         if r.retry.is_some() && now < r.retry_at { return .Wait }
         if r.retry.take() is .Some(batch) { return r.start_group(move batch) }
         if r.prepared.take() is .Some(job) {

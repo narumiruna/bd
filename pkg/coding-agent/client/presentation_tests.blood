@@ -41,11 +41,22 @@ test "daemon history, queued inputs and streaming use chat widgets without start
         assert page.contains("Steer the current task") && page.contains("next task") && !page.contains("retrieve")
         assert view_notify(mut state, client_delta(8, "stream")) == .Applied
         client_present(mut app, mut state.sessions[0], true)
+        let project = protocol.Project { cwd: "/fixture", dev: 1, inode: 1, env: [], trust: .Some(false), no_mcp: true }
+        client_info(mut app, state.sessions[0].snapshot, true, project, ["Total: unknown"])
+        assert app.chat.screen == .Chat && app.chat.transcript.contains("--no-approve --no-mcp")
         client_key(mut app, .Text("draft"))
         assert view_notify(mut state, client_delta(9, "ing")) == .Applied
         client_present(mut app, mut state.sessions[0], true)
         assert app.chat.transcript.contains("streaming") && app.chat.sent == ["question", "/exit"]
         assert app.chat.editor.text == "draft" && app.chat.remote_rows == 3
+        assert app.chat.transcript.contains("Total: unknown")
+        state.sessions[0].history.push(protocol.SerializedRow { item_id: 4, data: "assistant: streaming" })
+        state.sessions[0].snapshot.partial = ""
+        state.sessions[0].snapshot.revision += 1
+        client_present(mut app, mut state.sessions[0], true)
+        let after = plain_screen(app.chat.transcript.render(110, 40))
+        assert after.split("bd session").len() == 2 && after.split("streaming").len() == 2
+        assert app.chat.remote_tip == 4 && app.chat.remote_rows == 4 && app.chat.sent == ["question", "/exit"]
         client_key(mut app, .Up)
         assert app.chat.editor.text == "/exit" && literal_input(app) && !suggesting(app)
         client_key(mut app, .Down)
@@ -54,6 +65,7 @@ test "daemon history, queued inputs and streaming use chat widgets without start
         assert app.remote_submit.take() == .Some(true) && app.chat.session.queued() == 0
         let reset = view_fixture()
         reset.event_seq = 10
+        reset.revision = 5
         reset.control.controller = .Some(2)
         reset.control.control_epoch += 1
         view_snapshot(mut state, move reset)?
@@ -175,7 +187,7 @@ test "refresh and retirement retain edited recall, its undo history and the earl
 
 test "daemon commands after history recall keep the parked editor and never close over a draft" {
     provide { std.sys.Host, std.os.Libc } {
-        for command in ["/exit", "/help", "/session", "/agent close", "/agent use root", "/draft", "/tree", "/tree 1"] {
+        for command in ["/exit", "/help", "/session", "/agent", "/agent list", "/agent close", "/agent use root", "/draft", "/tree", "/tree 1"] {
             let (app, state, target) = client_picker_fixture()?
             let (socket, peer) = std.sys.Unix.pair_nonblocking()?
             defer std.sys.Net.close_quiet(move peer)
@@ -193,7 +205,14 @@ test "daemon commands after history recall keep the parked editor and never clos
             assert app.remote_submit.is_some()
             let selected = client_send(mut app, mut client, mut state, project, target, false, false)?
             assert selected == target && client.next_id == 1 && app.lifecycle is .Running
-            if command == "/help" || command == "/session" {
+            if command == "/session" {
+                assert app.chat.screen == .Chat && app.chat.transcript.contains("Session: ${target.session_id}")
+                assert app.chat.transcript.contains("Usage unavailable") && app.chat.transcript.contains("Resume with bd -r")
+            }
+            if command == "/agent" || command == "/agent list" {
+                assert app.chat.screen == .Chat && app.chat.transcript.contains("/agent new [name]")
+            }
+            if command == "/help" {
                 assert app.chat.screen is .Help
                 client_key(mut app, .Escape)
             }
@@ -215,7 +234,11 @@ test "daemon command completion sends an intent, not a local operation or a part
         let _ = frame(mut app, 91, 48)
         client_key(mut app, .Text("/"))
         assert suggesting(app) && app.chat.suggestions.labels.contains("/detach")
-        assert !app.chat.suggestions.labels.contains("/compact")
+        assert !app.chat.suggestions.labels.contains("/compact") && !app.chat.suggestions.labels.contains("/tool")
+        app.extended = true
+        complete(mut app)
+        for name in builtin_commands() { assert app.chat.suggestions.labels.contains(name) }
+        for name in ["/control", "/detach", "/recover", "/draft"] { assert app.chat.suggestions.labels.contains(name) }
         client_key(mut app, .Text("det"))
         client_key(mut app, .Enter)
         assert app.chat.editor.text == "/detach" && app.remote_submit.is_none()

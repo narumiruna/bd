@@ -1,0 +1,22 @@
+namespace protocol
+
+test "manual compact requests and receipts are typed and gated by the optional capability" {
+    let c = ready_connection()?
+    let legacy = Connection.new("old", "legacy", required_capabilities())
+    let _ = legacy.receive(encode_request(1, handshake())?)?
+    let id = std.text.repeat("ac", 32)
+    let actions: Vec<CompactAction> = [.Start, .Confirm { review_id: id.clone() }]
+    for action in actions {
+        let method = Method.SessionAction(SessionAction { command: sample_command(), action: .Compact(action.clone()) })
+        let wire = encode_request(2, method)?
+        assert c.receive(wire)?.method == method
+        assert rejected(mut legacy, wire).error == .CapabilityRequired
+        assert rejected(mut c, wire.replace(r#""type":"compact""#, r#""type":"compact","summary":"injected""#)).error == .InvalidParams
+        let results: Vec<CompactResult> = [.Empty, .TooLarge, .Unavailable, .Review { review_id: id.clone(), results: 2 }, .Recovered]
+        for result in results {
+            let receipt = Receipt { command_id: sample_command().command_id, outcome: .Compact(result.clone()) }
+            let reply = Reply.ActionResult(ActionResult { receipt, login: .None })
+            assert decode_response(encode_response(2, reply)?, 2, method)? == reply
+        }
+    }
+}
