@@ -1,0 +1,217 @@
+namespace coding_agent
+
+priv fn project_environment(items: [str]) -> std.sys.EnvMap fails { protocol.Error } {
+    let env = std.sys.EnvMap.empty()
+    for item in items {
+        let pair = item.split_once("=") ?? fail .InvalidParams
+        if env.get(pair.before).is_some() { fail .InvalidParams }
+        env = std.sys.EnvMap.set(move env, pair.before, pair.after) ?? fail .InvalidParams
+    }
+    move env
+}
+
+priv fn context_request(project: protocol.Project) -> ProjectRequest fails { protocol.Error } {
+    let env = project_environment(project.env)?
+    ProjectRequest {
+        cwd: project.cwd.clone(), id: std.sys.FileId { dev: project.dev, low: project.inode }
+        options: ProjectOptions {
+            trust_override: project.trust, no_mcp: project.no_mcp
+            dialect: if project.dialect == .Script { .Script } else { .Blood }
+        }
+        env, confirmed: project.confirmed_project
+    }
+}
+
+priv fn live_error(error: StorageError) -> protocol.Error {
+    match error {
+        .StorageBusy => .Busy
+        .ConfigChanged | .ApprovalChanged | .McpChanged | .LoginChanged => .ProjectMismatch
+        _ => .StorageError
+    }
+}
+
+priv fn subscription_key(key: WorkKey) -> protocol.Subscription {
+    protocol.Subscription { session_id: key.session_id.clone(), runtime_id: key.runtime_id.clone() }
+}
+
+priv fn resume_live(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext,
+    client: u64, request: protocol.Resume, now: u64, mut frames: Vec<DeliveryFrame>)
+    -> protocol.Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } fails { protocol.Error } {
+    let binding = tree_binding(root.tree, request.session_id) ?? fail .NotFound
+    let agent = tree_record(root.tree, binding.agent_id) ?? fail .StaleBinding
+    if agent.closed || agent.current_session_id != request.session_id { fail .StaleBinding }
+    let loaded = root.owners.find_index { owner => owner.runtime.key.session_id == request.session_id }
+    let eligible = false
+    if !request.observe {
+        let .Some(project) = request.project else { fail .ProjectMismatch }
+        let caller = context_request(project)?
+        if ctx.options != caller.options || ((ctx.id != caller.id || ctx.cwd != caller.cwd) && !caller.confirmed) { fail .ProjectMismatch }
+        validate_context(ctx) catch { e => fail live_error(e) }
+        eligible = true
+    }
+    let key = if loaded is .Some(i) {
+        if request.revision is .Some(version) && version != root.owners[i].runtime.revision { fail .StaleRevision }
+        root.owners[i].runtime.key.clone()
+    } else {
+        if !eligible { fail .RuntimeGone }
+        if request.revision.is_some() { fail .StaleRevision }
+        load_current(mut root, mut ids, ctx, request.session_id, true) catch { e => fail live_error(e) }
+    }
+    subscribe(mut root, subscription_key(key), Subscriber { client, eligible, restored: loaded.is_none() }, ctx.cwd, now, mut frames)?
+}
+
+priv fn execute_switch(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext,
+    client: u64, owner: u64, move action: SwitchAction, mut frames: Vec<DeliveryFrame>) -> protocol.Outcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } fails { protocol.Error } {
+    let target = SwitchTarget {
+        key: root.owners[owner].runtime.key.clone(), revision: root.owners[owner].runtime.revision
+        client, control_epoch: root.control_epoch
+    }
+    flush_root(mut root, mut frames)
+    let job = begin_switch(mut root, mut ids, target, move action) catch { e => fail live_error(e) }
+    let result = try run_context_switch(mut job, ctx)
+    let change = finish_switch(mut root, move job, move result) catch { e => fail live_error(e) }
+    if !same_activation(change.previous, change.current) {
+        let record = tree_record(root.tree, change.current.agent_id) ?? fail .Internal
+        let agent = published_agent(root.tree, record)
+        let notification = retired_agent_change(change.previous, root.owners[owner].view, agent)
+        notify_clients(change.subscribers, notification, mut frames)
+        for i in 0..root.owners.len() {
+            if i != owner { queue_agent_change(mut root.owners[i], agent, change.previous.session_id) }
+        }
+        root.owners[owner].view = PublishedView {}
+        attach_owner(mut root, change.current, client) ?? fail .Internal
+    } else {
+        runtime_emit(mut root.owners[owner].runtime, .History { end: root.owners[owner].runtime.session.history.len() })
+    }
+    .Switched {
+        session_id: change.current.session_id, runtime_id: change.current.runtime_id
+        draft: if move change.draft is .Some(draft) { .Some(move draft.text) } else { .None }
+    }
+}
+
+priv fn save_input(mut root: RootRegistry, owner: u64, ctx: ExecutionContext, method: protocol.Method)
+    -> protocol.Outcome needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
+    if root.saving.is_some() || root.owners[owner].waiting_for.is_some() || root.owners[owner].decision.is_some() { fail .Busy }
+    let r = root.owners[owner].runtime
+    if r.commit.is_some() || !r.staged.is_empty() || r.stopping.is_some() { fail .Busy }
+    let run_id = r.key.run_id
+    match method {
+        .RunSteer(input) | .RunEnqueue(input) => {
+            if !runtime_submit(mut root.owners[owner].runtime, input.text.clone(), method is .RunEnqueue(_)) { fail .Busy }
+        }
+        .RunWithdraw(_) => {
+            if root.owners[owner].runtime.session.take_queued().is_empty() { fail .NotFound }
+            let at = root.owners[owner].runtime.session.history.len()
+            root.owners[owner].runtime.journal.unsaved.push(QueueEvent { at, entry: .Discard {} })
+            runtime_stage(mut root.owners[owner].runtime, .History { end: at })
+        }
+        _ => fail .InvalidParams
+    }
+    let key = runtime_operation(mut root.owners[owner].runtime)
+    root.owners[owner].runtime.commit = .Some(key.clone())
+    let job = prepare_save(mut root, key, ctx.cwd) ?? fail .StorageError
+    if !finish_save(mut root, run_save(move job)) || root.owners[owner].runtime.storage_error { fail .StorageError }
+    if !(method is .RunWithdraw(_)) { root.messages = 0 }
+    .Accepted { run_id: .Some(run_id) }
+}
+
+priv fn live_mutation(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, client: u64, owner: u64,
+    method: protocol.Method, mut frames: Vec<DeliveryFrame>) -> protocol.Outcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } fails { protocol.Error } {
+    if method is .RunInterrupt(p) {
+        if !runtime_interrupt(mut root.owners[owner].runtime, p.command.command_id.runtime_id, p.run_id) { fail .StaleRun }
+        end_decision(mut root.owners[owner], .Cancel)
+        return .Accepted { run_id: .Some(p.run_id) }
+    }
+    if method is .StorageAbandon(p) {
+        if !p.confirmed { fail .InvalidParams }
+        return abandon_storage(mut root, owner, mut frames)?
+    }
+    if method is .StorageExport(_) {
+        let job = prepare_export(mut root, owner) ?? fail .StorageError
+        let path = finish_export(mut root, run_export(move job)) ?? fail .StorageError
+        return .Exported { path }
+    }
+    if method is .StorageRecheck(_) {
+        let job = prepare_recheck(mut root, owner) ?? fail .StorageError
+        finish_recheck(mut root, run_recheck(move job)) ?? fail .StorageError
+        return .Accepted { run_id: .None }
+    }
+    validate_context(ctx) catch { e => fail live_error(e) }
+    let action: SwitchAction = match method {
+        .RunEnqueue(_) | .RunSteer(_) | .RunWithdraw(_) => return save_input(mut root, owner, ctx, method)?
+        .SessionAction(p) => {
+            let .Model { provider, model, effort } = p.action else { fail .CapabilityRequired }
+            return model_action(mut root, owner, ctx, provider.clone(), model.clone(), effort)?
+        }
+        .SessionNew(_) => .New
+        .SessionFork(p) => .Fork(p.item_id)
+        .SessionBranch(p) => .Branch(p.item_id)
+        .SessionResume(p) => .Resume(p.session_id.clone())
+        .AgentRename(p) => return manage_agent(mut root, owner, .Some(p.name.clone()), mut frames)?
+        .AgentClose(_) => return manage_agent(mut root, owner, .None, mut frames)?
+        .AgentSpawn(p) => {
+            let parent = root.owners[owner].runtime.key.clone()
+            let record = child_session(mut root, mut ids, parent, false, p.name) catch { e => fail live_error(e) }
+            let agent = published_agent(root.tree, record)
+            for item in mut root.owners { queue_agent_change(mut item, agent, "") }
+            return .Spawned { agent_id: record.agent_id, session_id: record.current_session_id }
+        }
+        _ => fail .CapabilityRequired
+    }
+    execute_switch(mut root, mut ids, ctx, client, owner, move action, mut frames)?
+}
+
+priv fn live_command(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext,
+    client: u64, method: protocol.Method, mut frames: Vec<DeliveryFrame>) -> protocol.Receipt
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, SubmissionStore } fails { protocol.Error } {
+    if method is .DecisionRespond(answer) { return respond_image_decision(mut root, client, answer, ctx)? }
+    let admission = admit_command(mut root, client, method)?
+    let .Execute { owner, id } = move admission else {
+        let cmd = method.command() ?? fail .InvalidParams
+        return receipt_status(root, cmd.command_id)?
+    }
+    if method is .RunStart(submit) {
+        let job = try {
+            validate_context(ctx) catch { e => fail live_error(e) }
+            stage_submission(mut root, owner, submit, ctx.cwd)?
+        }
+        match move job {
+            .Err(error) => return settle_command(mut root, id, .Rejected { error })?
+            .Ok(job) => {
+                let status = try SubmissionStore.save(mut job)
+                return finish_submission(mut root, move job, status)?
+            }
+        }
+    }
+    let outcome = live_mutation(mut root, mut ids, ctx, client, owner, method, mut frames) catch { error => protocol.Outcome.Rejected { error } }
+    settle_command(mut root, id, move outcome)?
+}
+
+priv fn live_request(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext,
+    client: u64, request: protocol.Request, now: u64, mut frames: Vec<DeliveryFrame>) -> protocol.Reply
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, SubmissionStore } fails { protocol.Error } {
+    heartbeat(mut root, client, now)
+    match request.method {
+        .SessionResume(p) if p.switch.is_none() => .Snapshot(resume_live(mut root, mut ids, ctx, client, p, now, mut frames)?)
+        .SessionReconnect(target) => .Snapshot(subscribe(mut root, target, Subscriber { client }, ctx.cwd, now, mut frames)?)
+        .SessionUnsubscribe(target) => { unsubscribe(mut root, client, target)?; .Done }
+        .ControlClaim(p) => .Control(claim_tree(mut root, client, p, now)?)
+        .ControlRelease(p) => .Control(release_tree(mut root, client, p)?)
+        .SessionRead(p) => {
+            let i = root.owners.find_index { owner => owner.runtime.key.session_id == p.session_id } ?? fail .RuntimeGone
+            if p.preview && !root.owners[i].subscribers.contains(client) { fail .Forbidden }
+            .Page(published_page(root.owners[i], p, request.id)?)
+        }
+        .CommandStatus(p) => {
+            if root.tree.root_agent_id != p.root_agent_id || root.controller != .Some(client) { fail .NotController }
+            .Receipt(receipt_status(root, p.command_id)?)
+        }
+        .SessionAction(_) => {
+            let receipt = live_command(mut root, mut ids, ctx, client, request.method, mut frames)?
+            .ActionResult(protocol.ActionResult { receipt, login: .None })
+        }
+        _ => .Receipt(live_command(mut root, mut ids, ctx, client, request.method, mut frames)?)
+    }
+}

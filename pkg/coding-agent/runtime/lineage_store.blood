@@ -1,0 +1,119 @@
+namespace coding_agent
+
+priv fn check_metadata_dir(dir: str, config_path: str, name: str, folder: std.os.Fd)
+    needs { std.sys.Fs } fails { StorageError } {
+    if !(name is "agents" | "recovery") { fail .StorageUnavailable }
+    check_config_path(dir, config_path)?
+    check_config_path("${directory_path(folder)?}/.", "$dir/$name")?
+}
+
+priv fn lock_metadata(path: str, write: bool) -> std.os.Fd needs { std.sys.Fs } fails { StorageError } {
+    let mode: std.os.FlockMode = if write { .ExclusiveNonBlocking } else { .SharedNonBlocking }
+    let delay = 1_000_000u64
+    loop {
+        let fd = lock_dir(path, mode) catch {
+            StorageError.StorageBusy if delay <= 64_000_000 => {
+                if std.tasks.scope_cancelled() { fail .StorageBusy }
+                let _ = std.sync.WaitFlag.new().wait_cancel(.Some(delay))
+                delay *= 2
+                continue
+            }
+            error => fail error
+        }
+        return move fd
+    }
+}
+
+priv fn private_metadata_dir(dir: str, config_path: str, name: str, write: bool) -> std.os.Fd
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if !(name is "agents" | "recovery") { fail .StorageUnavailable }
+    check_config_path(dir, config_path)?
+    let config = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move config)
+    journal_owner(config)?
+    let anchor = "${directory_path(config)?}/."
+    check_config_path(anchor, config_path)?
+    let path = "$anchor/$name"
+    if write && (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(e) && e.kind != .Exists { fail .StorageUnavailable }
+    let folder = lock_metadata(path, write)?
+    errdefer std.sys.Fs.close_quiet(move folder)
+    journal_owner(folder)?
+    if write { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(anchor)) ?? fail .StorageUnavailable }
+    check_metadata_dir(dir, config_path, name, folder)?
+    move folder
+}
+
+priv fn read_tree_file(folder: std.os.Fd, root_agent_id: str) -> Option<AgentTree>
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if !valid_lineage_id(root_agent_id) { fail .StorageUnavailable }
+    let path = "${directory_path(folder)?}/$root_agent_id.json"
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => fail .StorageUnavailable
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    journal_owner(fd)?
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    check_private(stat)?
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, STORAGE_LIMIT) ?? fail .StorageUnavailable
+    if bytes.len() != stat.len || stat.file_id().is_none() || (std.sys.Fs.lstat(path) ?? fail .ConfigChanged) != stat {
+        fail .ConfigChanged
+    }
+    let tree = std.json.decode_bytes<AgentTree>(bytes) ?? fail .StorageUnavailable
+    tree_validate(tree)?
+    if tree.root_agent_id != root_agent_id || !std.bytes.eq(bytes, std.json.encode(tree)) { fail .StorageUnavailable }
+    .Some(move tree)
+}
+
+priv fn read_agent_tree(config_dir: str, config_path: str, root_agent_id: str) -> AgentTree
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let folder = private_metadata_dir(config_dir, config_path, "agents", false)?
+    defer std.sys.Fs.close_quiet(move folder)
+    let tree = read_tree_file(folder, root_agent_id)? ?? fail .StorageUnavailable
+    check_metadata_dir(config_dir, config_path, "agents", folder)?
+    move tree
+}
+
+priv fn list_agent_trees(config_dir: str, config_path: str) -> Vec<AgentTree>
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    check_config_path(config_dir, config_path)?
+    if !(std.sys.Fs.exists("$config_dir/agents") ?? fail .StorageUnavailable) { return [] }
+    let folder = private_metadata_dir(config_dir, config_path, "agents", false)?
+    defer std.sys.Fs.close_quiet(move folder)
+    let trees: Vec<AgentTree> = []
+    let entries = std.sys.Fs.list("${directory_path(folder)?}/.") ?? fail .StorageUnavailable
+    for entry in entries {
+        let root = entry.name.strip_suffix(".json") ?? fail .StorageUnavailable
+        trees.push(read_tree_file(folder, root)? ?? fail .StorageUnavailable)
+    }
+    check_metadata_dir(config_dir, config_path, "agents", folder)?
+    move trees
+}
+
+priv fn check_tree_update(previous: AgentTree, tree: AgentTree) fails { StorageError } {
+    if previous.root_agent_id != tree.root_agent_id || previous.agents.len() > tree.agents.len() ||
+        previous.sessions.len() > tree.sessions.len() { fail .ConfigChanged }
+    for i in 0..previous.agents.len() {
+        let before = previous.agents[i]
+        let after = tree.agents[i]
+        if before.agent_id != after.agent_id || before.parent_agent_id != after.parent_agent_id || before.handle != after.handle ||
+            before.writer != after.writer || before.by_tool != after.by_tool || (before.closed && before != after) { fail .ConfigChanged }
+    }
+    for i in 0..previous.sessions.len() {
+        let binding = previous.sessions[i].clone()
+        if tree.sessions[i].has_history { binding.has_history = true }
+        if binding != tree.sessions[i] { fail .ConfigChanged }
+    }
+}
+
+priv fn write_agent_tree(config_dir: str, config_path: str, expected: Option<AgentTree>, tree: AgentTree)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    tree_validate(tree)?
+    if expected is .Some(previous) { check_tree_update(previous, tree)? }
+    let folder = private_metadata_dir(config_dir, config_path, "agents", true)?
+    defer std.sys.Fs.close_quiet(move folder)
+    if read_tree_file(folder, tree.root_agent_id)? != expected { fail .ConfigChanged }
+    write_private("${directory_path(folder)?}/${tree.root_agent_id}.json", std.json.encode(tree))?
+    if read_tree_file(folder, tree.root_agent_id)? != .Some(tree.clone()) { fail .ConfigChanged }
+    check_metadata_dir(config_dir, config_path, "agents", folder)?
+}

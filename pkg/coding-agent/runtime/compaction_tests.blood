@@ -1,0 +1,153 @@
+namespace coding_agent
+
+priv fn compact_fixture() -> (agent.Session, ai.Model, WorkKey) fails { ai.Error } {
+    let session = agent.Session.new("instructions")
+    let _ = session.submit(std.text.repeat("goal ", 100), false)
+    let key = WorkKey { agent_id: "agent", session_id: "session", runtime_id: "active", run_id: 2, turn_id: 3, operation_id: 4 }
+    (move session, ai.Provider.OpenAI.model("gpt-5.4")?, move key)
+}
+
+priv fn compact_answer(ticket: Ticket, text: str = "handoff") -> Summary {
+    let usage = ai.Usage { input_tokens: 120, output_tokens: 7, total_tokens: .Some(127) }
+    let response = ai.Completion { text: text.clone(), usage: .Some(usage), response_model: .Reported("gpt-5.4") }
+    Summary { ticket: ticket.clone(), response: .Some(move response) }
+}
+
+test "runtime compaction ignores a retained ticket if the live key, epoch, binding or generation changed" {
+    for changed in ["agent", "session", "activation", "run", "turn", "operation", "epoch", "binding", "generation"] {
+        let (session, model, key) = compact_fixture()?
+        let c = Compaction { now: 7, measured: 500, failures: 1, retry_at: 6 }
+        assert prepare_summary(mut c, session, key, .None, model, session.context(), 500, false, .None, [])?
+        let .Some(ticket) = c.active.clone() else { assert false; return }
+        assert compact_gate(mut c, session, false, 60) is .Wait
+        let binding: Option<[u8; 32]> = .None
+        match changed {
+            "agent" => key.agent_id = "other"
+            "session" => key.session_id = "other"
+            "activation" => key.runtime_id = "other"
+            "run" => key.run_id += 1
+            "turn" => key.turn_id += 1
+            "operation" => key.operation_id += 1
+            "epoch" => c.epoch += 1
+            "binding" => binding = .Some([1; 32])
+            _ => assert session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 2, summary: "new" })
+        }
+        let generation = session.generation()
+        assert apply_summary(mut c, mut session, key, binding, compact_answer(ticket), 99).is_none()
+        let failed = Summary { ticket: ticket.clone(), response: .None, failure: .Provider(.Timeout) }
+        assert apply_summary(mut c, mut session, key, binding, move failed, 100).is_none()
+        assert c.active is .Some(active) && active == ticket && c.queued is .Some(snapshot) && snapshot.ticket == ticket
+        assert c.now == 7 && c.measured == 500 && c.failures == 1 && c.retry_at == 6 && c.waiting
+        assert session.generation() == generation && session.history.len() == 2
+    }
+}
+
+test "a late summary worker cannot finish another activation or a reused serial after reset" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let (session, model, key) = compact_fixture()?
+        let old = Compaction {}
+        assert prepare_summary(mut old, session, key, .None, model, session.context(), 500, false, .None, [])?
+        let .Some(snapshot) = old.queued.take() else { assert false; return }
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        let failed = summarize("/missing", move snapshot, gate)
+        assert failed.failure is .StorageError && failed.ticket.key == key
+        let c = Compaction {}
+        key.runtime_id = "reactivated"
+        assert prepare_summary(mut c, session, key, .None, model, session.context(), 500, false, .None, [])?
+        let .Some(ticket) = c.active.clone() else { assert false; return }
+        assert ticket.epoch == failed.ticket.epoch && ticket.id == failed.ticket.id
+        assert apply_summary(mut c, mut session, key, .None, move failed, 11).is_none()
+        assert c.active is .Some(active) && active == ticket && c.failures == 0 && c.now == 0
+        reset_compaction(mut c)
+        assert c.active.is_none() && c.queued.is_none() && c.epoch == ticket.epoch + 1
+        assert prepare_summary(mut c, session, key, .None, model, session.context(), 500, false, .None, [])?
+        assert apply_summary(mut c, mut session, key, .None, compact_answer(ticket), 12).is_none()
+        let .Some(current) = c.queued.take() else { assert false; return }
+        assert current.ticket.id == ticket.id && current.ticket.epoch != ticket.epoch
+        assert apply_summary(mut c, mut session, key, .None, compact_answer(current.ticket), 13) is .Some(done) && done.committed
+        assert apply_summary(mut c, mut session, key, .None, compact_answer(current.ticket), 14).is_none()
+        assert session.generation() == 1 && c.now == 13
+    }
+}
+
+test "runtime capacity waits preserve steering and ignore model usage from before the handoff" {
+    let (session, model, key) = compact_fixture()?
+    let c = Compaction {}
+    let count = model.context_window - reply_reserve(model)
+    let usage = ai.Usage { input_tokens: count, output_tokens: 1, total_tokens: .None }
+    measure_context(mut c, session, .Some(usage))
+    let committed = compact_tokens(c, session, 12)
+    assert committed == count
+    let below = compact_capacity(mut c, session, model, count, count, 100, true)
+    assert below.safe && !below.summarize
+    let _ = session.submit("steer", false)
+    let .Some(steer) = session.peek_steer() else { assert false; return }
+    let tokens = count + agent.estimate([ai.Item.Message(steer.to_owned())])
+    assert !compact_capacity(mut c, session, model, count, tokens, 0, true).summarize
+    assert !compact_capacity(mut c, session, model, count, tokens, 100, false).summarize
+    let plan = compact_capacity(mut c, session, model, count, tokens, 100, true)
+    assert !plan.safe && plan.summarize && c.percent == count * 100 / model.context_window
+    assert !prepare_summary(mut c, session, key, .None, model, session.context(), model.context_window, false, .None, [])?
+    assert c.serial == 0 && c.active.is_none() && c.queued.is_none()
+    assert prepare_summary(mut c, session, key, .None, model, session.context(), committed, false, .None, [])?
+    assert compact_gate(mut c, session, plan.safe, 100) is .Wait
+    let .Some(snapshot) = c.queued.take() else { assert false; return }
+    assert snapshot.ticket.boundary == 2 && snapshot.input.len() == 3
+    assert snapshot.input[2] is .Message(msg) && msg.content == handoff_prompt()
+    assert apply_summary(mut c, mut session, key, .None, compact_answer(snapshot.ticket), 1) is .Some(done) && done.committed
+    assert c.waiting && c.active.is_none() && session.queued() == 1 && session.history.len() == 2
+    measure_context(mut c, session, .Some(usage))
+    assert c.measured == 0 && compact_tokens(c, session, 12) == session.estimate_context() + 12
+    assert !compact_capacity(mut c, session, model, count, tokens, 100, true).summarize
+    assert compact_gate(mut c, session, false, 100) is .Blocked(reason) && reason.contains("after compaction")
+    assert compact_gate(mut c, session, true, 100) is .Send && !c.waiting && c.sent_generation == 1
+    assert session.next() is .Model && session.history[2] is .Message(user) && user.content == "steer"
+    measure_context(mut c, session, .Some(usage))
+    session.reply(ai.Completion { text: "ok", usage: .None })
+    assert compact_tokens(c, session) == count + agent.estimate(session.history[3..4])
+}
+
+test "runtime compaction retries at exact clock deadlines and manual attempts preserve costs and reset backoff on success" {
+    provide { std.sys.Clock.Test } {
+        let (session, model, key) = compact_fixture()?
+        let count = model.context_window / 2
+        let c = Compaction { measured: count }
+        for attempt in 1..=3 {
+            let plan = compact_capacity(mut c, session, model, count, count, 50, true)
+            assert plan.safe && plan.summarize
+            assert prepare_summary(mut c, session, key, .None, model, session.context(), count, false, .None, [])?
+            assert compact_gate(mut c, session, plan.safe, 50) is .Send
+            let .Some(snapshot) = c.queued.take() else { assert false; return }
+            let failed = Summary { ticket: snapshot.ticket, response: .None, failure: .Provider(.Timeout) }
+            let now = std.sys.Clock.now()
+            let .Some(result) = apply_summary(mut c, mut session, key, .None, move failed, now) else { assert false; return }
+            assert result.outcome is .Provider(.Timeout) && !result.manual && result.response_model.is_none()
+            let delay = attempt * 30_000_000_000
+            assert c.failures == attempt && c.retry_at == now + delay && c.measured == count
+            std.sys.Clock.Test.advance(std.time.nanos(delay - 1))
+            c.now = std.sys.Clock.now()
+            assert !compact_capacity(mut c, session, model, count, count, 50, true).summarize
+            assert compact_gate(mut c, session, false, 50) is .Blocked(_)
+            std.sys.Clock.Test.advance(std.time.nanos(1))
+            c.now = std.sys.Clock.now()
+            key.operation_id += 1
+        }
+        assert !compact_capacity(mut c, session, model, count, count, 50, true).summarize
+        assert compact_gate(mut c, session, false, 50) is .Blocked(reason) && reason.contains("exhausted")
+        let deadline = c.retry_at
+        assert prepare_summary(mut c, session, key, .None, model, session.context(), count, true, .None, [])?
+        let .Some(first) = c.queued.take() else { assert false; return }
+        let oversized = compact_answer(first.ticket, std.text.repeat("long", 8193))
+        let .Some(rejected) = apply_summary(mut c, mut session, key, .None, move oversized, std.sys.Clock.now()) else { assert false; return }
+        assert rejected.manual && !rejected.committed && rejected.usage is .Some(u) && u.input_tokens == 120
+        assert rejected.response_model is .Some(.Reported("gpt-5.4")) && session.generation() == 0
+        assert c.failures == 3 && c.retry_at == deadline && c.measured == count
+        key.operation_id += 1
+        assert prepare_summary(mut c, session, key, .None, model, session.context(), count, true, .None, [])?
+        let .Some(next) = c.queued.take() else { assert false; return }
+        let .Some(done) = apply_summary(mut c, mut session, key, .None, compact_answer(next.ticket), std.sys.Clock.now()) else { assert false; return }
+        assert done.committed && done.manual && done.outcome is .Ok && session.checkpoint is .Some(cp) && cp.usage == done.usage
+        assert c.failures == 0 && c.retry_at == 0 && c.measured == 0
+    }
+}

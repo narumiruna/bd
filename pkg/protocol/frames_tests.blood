@@ -1,0 +1,100 @@
+namespace protocol
+
+priv const FRAME_REQUEST: str = r#"{"jsonrpc":"2.0","id":7,"method":"run/start","params":{"text":"你好 🌏\n\"}"}}"#
+
+test "split JSON-RPC frames wait for LF even across UTF-8 and escape boundaries" {
+    let bytes: [u8] = FRAME_REQUEST
+    for split in 0..=bytes.len() {
+        let reader = FrameReader {}
+        assert reader.feed(bytes[..split])?.is_empty()
+        assert reader.feed(bytes[split..])?.is_empty()
+        assert reader.feed("\n")? == [FRAME_REQUEST]
+        reader.finish()?
+    }
+    let reader = FrameReader.new()
+    for i in 0..bytes.len() { assert reader.feed(bytes[i..i + 1])?.is_empty() }
+    assert reader.feed("\n")? == [FRAME_REQUEST]
+    reader.finish()?
+}
+
+test "merged frames preserve official requests notifications and responses in order" {
+    let reader = FrameReader {}
+    let note = jsonrpc.encode_notification(jsonrpc.Notification.new("run/started"))?
+    let reply = jsonrpc.encode_response(jsonrpc.Response.ok(jsonrpc.Id.int(7), true))?
+    let first = reader.feed(" \t$FRAME_REQUEST \r\n$note\n$reply")?
+    assert first == [FRAME_REQUEST, note]
+    assert jsonrpc.parse_message(first[0])? is .Request { .. }
+    assert jsonrpc.parse_message(first[1])? is .Notification { .. }
+    let last = reader.feed("\t\n")?
+    assert last == [reply]
+    assert jsonrpc.parse_message(last[0])? is .Response { .. }
+    reader.finish()?
+}
+
+test "invalid JSON-RPC envelopes are not frames even when JSON syntax is valid" {
+    for bad in [
+        "{}", r#"{"jsonrpc":"1.0","method":"ping"}"#, r#"{"jsonrpc":"2.0","method":false}"#,
+        r#"{"jsonrpc":"2.0","method":"ping","params":42}"#, r#"{"jsonrpc":"2.0","id":1,"id":2,"result":true}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":null,"method":"ping"}"#
+    ] {
+        assert (try jsonrpc.parse_message(bad)).is_err()
+        let reader = FrameReader {}
+        assert (try reader.feed("$bad\n")) is .Err(.Malformed)
+    }
+}
+
+test "a frame must contain exactly one object and no batch or embedded LF" {
+    for bad in ["\n", " \r\n", "true\n", "{\n}\n", "{,}\n", "$FRAME_REQUEST{}\n", "$FRAME_REQUEST!\n"] {
+        let reader = FrameReader {}
+        assert (try reader.feed(bad)) is .Err(.Malformed)
+        assert (try reader.feed("$FRAME_REQUEST\n")).is_err()
+    }
+    let batch = FrameReader {}
+    assert (try batch.feed(" \t[$FRAME_REQUEST]\n")) is .Err(.Batch)
+    let trailing = FrameReader {}
+    assert trailing.feed(FRAME_REQUEST)?.is_empty()
+    assert (try trailing.feed(" $FRAME_REQUEST\n")) is .Err(.Malformed)
+    let invalid = FrameReader {}
+    assert invalid.feed(r#"{"jsonrpc":"2.0","method":""#)?.is_empty()
+    let bad_bytes: Vec<u8> = [255, '"', '}', '\n']
+    assert (try invalid.feed(bad_bytes)) is .Err(.Malformed)
+}
+
+test "EOF after a partial or unterminated frame closes the stream" {
+    let empty = FrameReader {}
+    empty.finish()?
+    for part in ["{", "  ", FRAME_REQUEST, "$FRAME_REQUEST\n{"] {
+        let reader = FrameReader {}
+        let _ = reader.feed(part)?
+        assert (try reader.finish()) is .Err(.Truncated)
+        assert (try reader.feed("\n")).is_err()
+    }
+}
+
+test "16 MiB applies per encoded object before LF including a split terminator" {
+    let reader = FrameReader {}
+    let prefix = r#"{"jsonrpc":"2.0","method":"ping","params":[""#
+    let suffix = r#""]}"#
+    let data = std.text.repeat("a", LIMIT - prefix.len() - suffix.len())
+    assert reader.feed(prefix)?.is_empty()
+    assert reader.feed(data)?.is_empty()
+    assert reader.feed(suffix)?.is_empty()
+    let result = reader.feed("\n$FRAME_REQUEST\n")?
+    assert result.len() == 2 && result[0].len() == LIMIT && result[1] == FRAME_REQUEST
+    reader.finish()?
+}
+
+test "oversized lines fail before LF including incomplete strings and padding" {
+    let huge = std.text.repeat(" ", LIMIT)
+    let whole = FrameReader {}
+    assert (try whole.feed("{\"jsonrpc\":\"2.0\",\"method\":\"$huge\"}\n")) is .Err(.TooLarge)
+    let partial = FrameReader {}
+    assert partial.feed(r#"{"x":""#)?.is_empty()
+    assert (try partial.feed(huge)) is .Err(.TooLarge)
+    let padding = FrameReader {}
+    assert padding.feed(huge)?.is_empty()
+    assert (try padding.feed(" ")) is .Err(.TooLarge)
+    let complete = FrameReader {}
+    assert complete.feed(FRAME_REQUEST)?.is_empty()
+    assert (try complete.feed(huge)) is .Err(.TooLarge)
+}

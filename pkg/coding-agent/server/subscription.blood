@@ -1,0 +1,289 @@
+namespace coding_agent
+
+priv struct PublishedView {
+    runtime_id: str = ""
+    model: Option<protocol.ActiveModel> = .None
+    event_seq: u64 = 0
+    revision: u64 = 0
+    rows: Vec<protocol.SerializedRow> = []
+    preview: Vec<protocol.SerializedRow> = []
+    queue: Vec<protocol.QueueItem> = []
+    activity: protocol.Activity = .Idle
+    run_id: Option<u64> = .None
+    turn_id: Option<u64> = .None
+    paused: bool = false
+    storage: protocol.Storage = .Healthy
+    tool_operation: u64 = 0
+    redacted: bool = false
+    history_error: bool = false
+    pending: Vec<protocol.Notification> = []
+}
+
+priv fn published_agent(tree: AgentTree, record: AgentRecord) -> protocol.Agent {
+    protocol.Agent {
+        root_agent_id: tree.root_agent_id.clone(), agent_id: record.agent_id.clone()
+        parent_agent_id: record.parent_agent_id.clone(), current_session_id: record.current_session_id.clone()
+        name: published_text(record.name), writer: record.writer, by_tool: record.by_tool, closed: record.closed, paused: record.paused
+    }
+}
+
+priv fn published_text(text: str) -> str {
+    if catalog_visible(text) { text.clone() } else { "[redacted]" }
+}
+
+priv fn published_decision(decision: protocol.Decision) -> protocol.Decision {
+    protocol.Decision {
+        decision_id: decision.decision_id, run_id: decision.run_id, operation_id: decision.operation_id
+        reason: published_text(decision.reason), allowed: decision.allowed.clone()
+    }
+}
+
+priv fn preview_cursor(v: PublishedView) -> protocol.PageCursor {
+    protocol.PageCursor { revision: v.event_seq, item_id: 0 }
+}
+
+priv fn capture_snapshot(owner: SessionOwner, agent: protocol.Agent, control: protocol.Control, cwd: str, restored: bool) -> protocol.Snapshot {
+    let v = owner.view
+    let key = owner.runtime.key
+    let snapshot = protocol.Snapshot {
+        agent: agent.clone(), session_id: key.session_id.clone(), runtime_id: key.runtime_id.clone()
+        event_seq: v.event_seq, revision: v.revision, cwd: published_text(cwd), restored
+        cursor: if v.rows.is_empty() { .None } else { .Some(protocol.PageCursor { revision: v.revision, item_id: v.rows[0].item_id }) }
+        activity: v.activity, run_id: v.run_id, turn_id: v.turn_id, queue: v.queue.clone(), partial: ""
+        decisions: [], storage: v.storage, control: control.clone(), model: v.model.clone()
+    }
+    snapshot.agent.paused = v.paused
+    if owner.question is .Some(d) { snapshot.decisions.push(published_decision(d)) }
+    if !v.preview.is_empty() {
+        if v.preview[0].data.len() > protocol.LIMIT / 8 { snapshot.preview_cursor = .Some(preview_cursor(v)) }
+        else { snapshot.partial = v.preview[0].data.clone() }
+    }
+    move snapshot
+}
+
+priv fn published_page(owner: SessionOwner, read: protocol.Read, id: u64) -> protocol.Page fails { protocol.Error } {
+    let v = owner.view
+    if read.session_id != owner.runtime.key.session_id || v.runtime_id != owner.runtime.key.runtime_id ||
+        (read.preview && v.preview.is_empty()) { fail .StaleCursor }
+    if !read.preview && v.history_error { fail .StorageError }
+    let rows = if read.preview { v.preview.view_of() } else { v.rows.view_of() }
+    let revision = if read.preview { v.event_seq } else { v.revision }
+    protocol.page(rows, revision, read.cursor, id) catch {
+        protocol.PageError.StaleCursor => fail .StaleCursor
+        protocol.PageError.TooLarge => fail .TooLarge
+    }
+}
+
+priv fn subscription_event(key: WorkKey, event_seq: u64) -> protocol.Event {
+    protocol.Event {
+        agent_id: key.agent_id.clone(), session_id: key.session_id.clone(), runtime_id: key.runtime_id.clone(), event_seq
+    }
+}
+
+priv fn next_event(mut v: PublishedView, key: WorkKey) -> protocol.Event {
+    v.event_seq += 1
+    subscription_event(key, v.event_seq)
+}
+
+priv fn retired_agent_change(previous: WorkKey, v: PublishedView, agent: protocol.Agent) -> protocol.Notification {
+    .AgentChanged(protocol.AgentChange {
+        event: subscription_event(previous, v.event_seq + 1), agent: agent.clone(), previous_session_id: previous.session_id.clone()
+    })
+}
+
+priv fn queue_control_change(mut owner: SessionOwner, control: protocol.Control) {
+    project_runtime(mut owner)
+    let event = next_event(mut owner.view, owner.runtime.key)
+    owner.view.pending.push(.ControlChanged(protocol.ControlChange { event, control: control.clone() }))
+}
+
+priv fn queue_agent_change(mut owner: SessionOwner, agent: protocol.Agent, previous_session_id: str) {
+    project_runtime(mut owner)
+    let event = next_event(mut owner.view, owner.runtime.key)
+    owner.view.pending.push(.AgentChanged(protocol.AgentChange { event, agent: agent.clone(), previous_session_id: previous_session_id.clone() }))
+}
+
+priv fn queue_decision_request(mut owner: SessionOwner, decision: protocol.Decision) {
+    project_runtime(mut owner, true)
+    let event = next_event(mut owner.view, owner.runtime.key)
+    owner.view.pending.push(.DecisionRequested(protocol.DecisionRequest { event, decision: published_decision(decision) }))
+}
+
+priv fn queue_decision_resolution(mut owner: SessionOwner, decision: protocol.Decision, answer: protocol.Answer) {
+    project_runtime(mut owner, true)
+    let event = next_event(mut owner.view, owner.runtime.key)
+    owner.view.pending.push(.DecisionResolved(protocol.Resolution {
+        event, run_id: decision.run_id, operation_id: decision.operation_id, decision_id: decision.decision_id, answer
+    }))
+}
+
+priv fn publish_events(mut owner: SessionOwner) -> Vec<protocol.Notification> {
+    project_runtime(mut owner)
+    std.mem.take(mut owner.view.pending)
+}
+
+priv fn published_queue(session: agent.Session) -> Vec<protocol.QueueItem> {
+    let queue: Vec<protocol.QueueItem> = []
+    for i in 0..session.queued() {
+        let .Some(input) = session.queued_input(i) else { continue }
+        let text = if !input.peer { move input.text }
+            else if (try decode_letter(input.text)) is .Ok(letter) { "peer ${letter.sender}: ${letter.message}" }
+            else { "[redacted]" }
+        if !catalog_visible(text) { text = "[redacted]" }
+        queue.push(protocol.QueueItem { text, follow_up: input.follow, sender_agent_id: .None })
+    }
+    move queue
+}
+
+priv fn published_activity(r: SessionRuntime, question: bool) -> protocol.Activity {
+    if r.stopping.is_some() { .Cancelling }
+    else if question || r.retry.is_some() || r.compact.waiting { .Waiting }
+    else if r.running { .Running } else { .Idle }
+}
+
+priv fn publish_history(mut v: PublishedView, r: SessionRuntime, end: u64) {
+    v.revision = r.revision
+    v.model = .Some(published_model(r))
+    let history = r.session.history.view_of()[..end]
+    let rows = try catalog_history_rows(history, r.journal.received, r.journal.attachments, r.commands, std.VecDeque.new(), r.journal.positions)
+    v.history_error = rows.is_err()
+    v.rows = rows.ok() ?? []
+}
+
+priv fn publish_session(mut v: PublishedView, key: WorkKey, preview: bool = false) {
+    let event = next_event(mut v, key)
+    v.pending.push(.SessionChanged(protocol.SessionChange {
+        event, revision: v.revision, activity: v.activity, queue: v.queue.clone(), model: v.model.clone()
+        preview_cursor: if preview { .Some(preview_cursor(v)) } else { .None }
+    }))
+}
+
+priv fn clear_preview(mut v: PublishedView) {
+    v.preview.clear()
+    v.redacted = false
+}
+
+priv fn append_preview(mut v: PublishedView, text: str) {
+    if v.preview.is_empty() { v.preview.push(protocol.SerializedRow { item_id: 0, data: "" }) }
+    let before = v.preview[0].data.len()
+    let start = if before > 64 { v.preview[0].data.floor_char_boundary(before - 64) } else { 0 }
+    v.preview[0].data.push(text)
+    let tail: view str = v.preview[0].data[start..]
+    if !catalog_visible(tail) || tail.contains(MCP_REDIRECT) {
+        v.redacted = true
+        v.preview[0].data = "[redacted]"
+    }
+}
+
+priv fn publish_delta(mut v: PublishedView, key: WorkKey, move text: str) {
+    if v.redacted { return }
+    append_preview(mut v, text)
+    if v.redacted || std.json.str_encoded_len(text) > protocol.LIMIT - 1024 {
+        publish_session(mut v, key, true)
+    } else {
+        let event = next_event(mut v, key)
+        v.pending.push(.MessageDelta(protocol.Delta { event, run_id: key.run_id, turn_id: key.turn_id, text }))
+    }
+}
+
+priv fn published_tool_name(session: agent.Session, id: str) -> str {
+    let i = session.history.len()
+    while i > 0 {
+        i -= 1
+        if session.history[i] is .Call(call) && call.call_id == id {
+            if valid_agent_name(call.name) && catalog_visible(call.name) { return call.name.clone() }
+            break
+        }
+    }
+    "tool"
+}
+
+priv fn publish_runtime_event(mut v: PublishedView, r: SessionRuntime, move change: RuntimeEvent) {
+    let key = change.key
+    match move change.kind {
+        .Delta(text) => publish_delta(mut v, key, move text)
+        .Accepted | .History { .. } => publish_session(mut v, key)
+        .Retrying { .. } => { clear_preview(mut v); publish_session(mut v, key) }
+        .RunStarted => {
+            let event = next_event(mut v, key)
+            v.pending.push(.RunStarted(protocol.RunEvent { event, run_id: key.run_id }))
+        }
+        .TurnStarted => {
+            clear_preview(mut v)
+            let event = next_event(mut v, key)
+            v.pending.push(.TurnStarted(protocol.TurnEvent { event, run_id: key.run_id, turn_id: key.turn_id }))
+        }
+        .ToolStarted(id) => {
+            clear_preview(mut v)
+            v.tool_operation = key.operation_id
+            let event = next_event(mut v, key)
+            v.pending.push(.ToolStarted(protocol.ToolStart {
+                event, run_id: key.run_id, turn_id: key.turn_id, operation_id: key.operation_id
+                call_id: published_text(id), name: published_tool_name(r.session, id)
+            }))
+        }
+        .ToolCompleted { id, status } => {
+            let event = next_event(mut v, key)
+            v.pending.push(.ToolCompleted(protocol.ToolEnd {
+                event, run_id: key.run_id, turn_id: key.turn_id, call_id: published_text(id), failed: status != .Ok
+                operation_id: if v.tool_operation > 0 { v.tool_operation } else { key.operation_id }
+            }))
+        }
+        .TurnCompleted => {
+            clear_preview(mut v)
+            let event = next_event(mut v, key)
+            v.pending.push(.TurnCompleted(protocol.TurnEvent { event, run_id: key.run_id, turn_id: key.turn_id }))
+        }
+        .RunCompleted(result) => {
+            clear_preview(mut v)
+            let event = next_event(mut v, key)
+            let outcome: protocol.RunOutcome = match result {
+                .Success => .Success, .Interrupted => .Interrupted, .Failed => .Failed
+            }
+            v.pending.push(.RunCompleted(protocol.Completion { event, run_id: key.run_id, outcome }))
+        }
+        .StorageFailed => publish_storage(mut v, key, .StorageError)
+    }
+}
+
+priv fn publish_storage(mut v: PublishedView, key: WorkKey, storage: protocol.Storage) {
+    if v.storage == storage { return }
+    v.storage = storage
+    let event = next_event(mut v, key)
+    v.pending.push(.StorageChanged(protocol.StorageChange { event, storage }))
+}
+
+priv fn project_runtime(mut owner: SessionOwner, decision_change: bool = false) {
+    let events = std.mem.take(mut owner.runtime.events)
+    let r = owner.runtime
+    let initial = owner.view.runtime_id != r.key.runtime_id
+    let failed = r.storage_error || r.journal.failed || owner.unsaved.is_some()
+    let committed = !failed && r.commit.is_none() && r.staged.is_empty() && owner.waiting_for.is_none()
+    if initial {
+        owner.view = PublishedView { runtime_id: r.key.runtime_id.clone() }
+        if !committed { publish_history(mut owner.view, r, std.num.min(r.journal.saved, r.session.history.len())) }
+    }
+    let changed = false
+    if committed {
+        let revision = initial || r.revision != owner.view.revision
+        if revision { publish_history(mut owner.view, r, r.session.history.len()) }
+        let activity = published_activity(r, owner.question.is_some())
+        let queue = revision || r.session.queued() != owner.view.queue.len()
+        let activity_event = activity != owner.view.activity && (!decision_change || activity == .Cancelling)
+        changed = !initial && (queue || activity_event)
+        if queue { owner.view.queue = published_queue(r.session) }
+        owner.view.paused = r.paused
+        owner.view.run_id = if r.running { .Some(r.key.run_id) } else { .None }
+        owner.view.turn_id = if r.turn_open { .Some(r.key.turn_id) } else { .None }
+        owner.view.activity = activity
+    }
+    for change in move events {
+        if !same_activation(r.key, change.key) { continue }
+        if change.kind is .Accepted | .History { .. } | .Retrying { .. } | .RunCompleted(_) { changed = false }
+        publish_runtime_event(mut owner.view, r, move change)
+    }
+    if committed && r.streaming.is_empty() { clear_preview(mut owner.view) }
+    else if initial && committed && owner.view.preview.is_empty() { append_preview(mut owner.view, r.streaming) }
+    if changed { publish_session(mut owner.view, r.key) }
+    publish_storage(mut owner.view, r.key, if failed || owner.view.history_error { .StorageError } else { .Healthy })
+}

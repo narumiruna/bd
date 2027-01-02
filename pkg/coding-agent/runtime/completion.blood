@@ -1,0 +1,191 @@
+namespace coding_agent
+
+priv fn saved_model_choice(settings: Settings) -> ModelChoice {
+    let provider = ai.provider(settings.provider) ?? return ModelChoice {}
+    let model = provider.model(settings.model) ?? return ModelChoice {}
+    if provider is .LlamaCpp && (model.id.contains("://") || model.id.contains("?") || skill_credentials(model.id)) {
+        return ModelChoice {}
+    }
+    let thinking: Option<ai.Effort> = if settings.thinking is .Some(level) && model.efforts.contains(level) { .Some(level) } else { .None }
+    ModelChoice { provider: provider.id(), model: move model.id, thinking }
+}
+
+priv fn runtime_choice(r: SessionRuntime) -> ModelChoice {
+    saved_model_choice(Settings { provider: r.model.provider.id(), model: r.model.id.clone(), thinking: r.effort })
+}
+
+priv fn runtime_plan_model(mut r: SessionRuntime, now: u64, steer: bool) -> Option<Job> {
+    r.compact.now = now
+    let tools = runtime_tools(mut r)
+    let input = r.session.context()
+    add_mcp_summary(mut input, r.offers.summary)
+    let committed = compact_tokens(r.compact, r.session, ai.tool_tokens(tools) + r.offers.summary.len() / 3)
+    let boundary = input.len()
+    if r.session.peek_steer() is .Some(msg) { input.push(.Message(msg.to_owned())) }
+    let tokens = committed + agent.estimate(input[boundary..input.len()])
+    let fit = try ai.check_fit(r.model, input, tools, r.effort, .Parallel)
+    let capacity = compact_capacity(mut r.compact, r.session, r.model, committed, tokens, r.threshold, fit.is_ok())
+    if capacity.summarize {
+        let key = runtime_operation(mut r)
+        key.turn_id += 1
+        let _ = prepare_summary(mut r.compact, r.session, key, r.binding, r.model, input.slice(0, boundary),
+            committed, false, r.effort, tools.clone(), 0, r.offers.disclosure) ?? false
+    }
+    match compact_gate(mut r.compact, r.session, capacity.safe, r.threshold) {
+        .Wait => return .None
+        .Blocked(_) => { r.stopping = .Some(.Failed); return .None }
+        .Send => {}
+    }
+    let job = Job.Model {
+        model: r.model.clone(), effort: r.effort, input, tools, binding: r.binding,
+        approval: r.approval, disclosure: r.offers.disclosure.clone()
+    }
+    if steer {
+        let next = schedule_step(mut r.session, mut r.commands)
+        if next.dispatched is .Some(at) && r.session.history[at] is .Message(msg) && msg.role == .Assistant {
+            let _ = r.journal.received.insert(at)
+        }
+        runtime_stage(mut r, .History { end: r.session.history.len() })
+        r.prepared = .Some(move job)
+        return .None
+    }
+    .Some(move job)
+}
+
+priv fn runtime_summary(mut r: SessionRuntime, move result: Summary) -> bool {
+    let key = result.ticket.key
+    if key.agent_id != r.key.agent_id || key.session_id != r.key.session_id || key.runtime_id != r.key.runtime_id ||
+        key.run_id != r.key.run_id || r.summary.is_some() || r.stopping.is_some() || r.compact.queued.is_some() ||
+        !(r.compact.active is .Some(ticket) && ticket == result.ticket) { return false }
+    r.summary = .Some(move result)
+    true
+}
+
+priv fn runtime_finish_summary(mut r: SessionRuntime, move result: Summary, now: u64) {
+    let .Some(active) = r.compact.active.clone() else { return }
+    let .Some(applied) = apply_summary(mut r.compact, mut r.session, active.key, r.binding, move result, now) else { return }
+    if applied.response_model is .Some(model) {
+        let choice = runtime_choice(r)
+        record_meter(mut r.journal, r.session.history.len(), choice, applied.usage, model, true)
+    }
+    if applied.committed || applied.response_model.is_some() {
+        runtime_stage(mut r, .History { end: r.session.history.len() })
+    }
+}
+
+priv fn runtime_finish_model(mut r: SessionRuntime, move batch: Batch, move reply: Reply, now: u64) {
+    r.streaming = ""
+    if r.stopping.is_some() { return }
+    if reply is .Error(failure) {
+        let delay = retry_delay(failure, r.retries)
+        if delay > 0 {
+            r.retries += 1
+            r.retry_at = now + delay * 1_000_000_000
+            r.retry = .Some(move batch)
+            runtime_emit(mut r, .Retrying { at: r.retry_at })
+            return
+        }
+    }
+    r.retries = 0
+    let .Model(response) = move reply else { r.stopping = .Some(.Failed); return }
+    let choice = runtime_choice(r)
+    accept_model(mut r.session, mut r.compact, mut r.journal, choice, move response, true)
+    runtime_stage(mut r, .History { end: r.session.history.len() })
+    if r.session.pending_call(0).is_none() { runtime_end_turn(mut r) }
+}
+
+priv fn runtime_record_tool(mut r: SessionRuntime, move result: ToolResult, loaded: Vec<str>, move state: Option<ScriptDelta>,
+    last: bool) -> bool {
+    let .Some(call) = r.session.pending_call(0) else { return false }
+    if !prepare_result(r.session, mut result, loaded, state, r.model.images) { return false }
+    if result.status == .Error && call.name != "read" { r.action_failed = true }
+    runtime_stage(mut r, .ToolCompleted { id: call.call_id.clone(), status: result.status })
+    if !loaded.is_empty() { r.compact.measured = 0 }
+    accept_tool(mut r.session, mut r.journal, move result, loaded, move state)
+    if last {
+        runtime_stage(mut r, .History { end: r.session.history.len() })
+        if r.session.pending_call(0).is_none() { runtime_end_turn(mut r) }
+    }
+    true
+}
+
+priv fn runtime_image_current(r: SessionRuntime, pending: PendingImage) -> bool {
+    let access = pending.review.access
+    r.running && r.turn_open && !r.paused && r.writer && r.key == pending.key && pending.call.name == "codex_imagegen" &&
+        r.session.pending_call(0) == .Some(pending.call) && access.binding.is_some() &&
+        r.offers.image is .Some(offer) && offer.binding == access.binding && offer.config == access.config
+}
+
+priv fn runtime_image_result(mut r: SessionRuntime, move result: ToolResult) {
+    r.image = .None
+    if !(r.session.pending_call(0) is .Some(call) && call.name == "codex_imagegen") ||
+        !runtime_record_tool(mut r, move result, [], .None, true) { r.stopping = .Some(.Failed) }
+}
+
+priv fn runtime_finish_image(mut r: SessionRuntime, move batch: Batch, move done: Map<u64, Finished>) {
+    if r.stopping.is_some() {
+        return runtime_image_result(mut r, ToolResult { status: .Interrupted, output: agent.INTERRUPTED.clone() })
+    }
+    let .Some(item) = done.remove(0) else { r.stopping = .Some(.Failed); return }
+    match move item.reply {
+        .ReviewImage(review) => {
+            let .CheckImage { call, access } = batch.jobs[0] else { r.stopping = .Some(.Failed); return }
+            let pending = PendingImage { key: move batch.key, call: call.clone(), review }
+            if batch.read_only || !runtime_image_current(r, pending) || access.binding != pending.review.access.binding ||
+                access.config != pending.review.access.config {
+                return runtime_image_result(mut r, message_error(IMAGE_DISABLED))
+            }
+            r.image = .Some(move pending)
+        }
+        .Tool(result) => {
+            if batch.jobs[0] is .CheckImage { .. } && result.status == .Ok { r.stopping = .Some(.Failed); return }
+            runtime_image_result(mut r, move result)
+        }
+        _ => r.stopping = .Some(.Failed)
+    }
+}
+
+priv fn runtime_finish_group(mut r: SessionRuntime, move batch: Batch, move done: Map<u64, Finished>, now: u64) {
+    if batch.jobs[0] is .CheckImage { .. } | .GenerateImage(_) {
+        return runtime_finish_image(mut r, move batch, move done)
+    }
+    if batch.jobs[0] is .Model { .. } {
+        if done.remove(0) is .Some(item) { runtime_finish_model(mut r, move batch, move item.reply, now) }
+        else if r.stopping.is_none() { r.stopping = .Some(.Failed) }
+        return
+    }
+    if r.writer && !batch.read_only && batch.jobs[0] is .Tool { call, .. } && (call.name == "codemode" || mcp_action(call.name)) {
+        r.offers.snapshot = move batch.offered
+    }
+    for i in 0..batch.jobs.len() {
+        let .Tool { call, .. } = batch.jobs[i] else { r.stopping = .Some(.Failed); return }
+        let result = ToolResult { status: .Interrupted, output: agent.INTERRUPTED.clone() }
+        let state: Option<ScriptDelta> = .None
+        let loaded: Vec<str> = []
+        if done.remove(i) is .Some(item) {
+            let check = validate_script_reply(r.session, r.journal, item, batch.script, r.stopping.is_some(), 0,
+                batch.key.operation_id, r.key.runtime_id)
+            let .Tool(tool) = move item.reply else { r.stopping = .Some(.Failed); return }
+            if (batch.script.is_some() || !tool.blocks.is_empty()) && (!r.writer || batch.read_only ||
+                batch.codemode != .Some(.Script) || r.offers.dialect != .Some(.Script) || batch.script.is_none()) {
+                r.stopping = .Some(.Failed)
+                return
+            }
+            match move check {
+                .Ok(delta) => { state = move delta; result = move tool }
+                .Err(reason) => result = if r.stopping.is_some() { interrupted() } else { codemode_failure(reason) }
+            }
+            if !item.loaded.is_empty() {
+                if r.stopping.is_some() { result = interrupted() }
+                else if batch.search.is_some() && call.name == "tool_search" && r.writer && !batch.read_only &&
+                    result.status == .Ok && result.image.is_none() && valid_search_ids(r.offers.snapshot, item.loaded) {
+                    loaded = move item.loaded
+                } else { r.stopping = .Some(.Failed); return }
+            }
+        }
+        if !runtime_record_tool(mut r, move result, loaded, move state, i + 1 == batch.jobs.len()) {
+            r.stopping = .Some(.Failed)
+            return
+        }
+    }
+}

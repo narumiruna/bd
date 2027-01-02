@@ -1,0 +1,240 @@
+namespace coding_agent
+
+test "session action requires the current grant and replays a committed model choice without another write" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            saved_exchange(mut root, ctx.project, ctx.cwd, "hello")?
+            let key = root.owners[0].runtime.key.clone()
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let command = test_command(root, 1)
+            let request = protocol.Request { id: 3, method: .SessionAction(protocol.SessionAction {
+                command: command.clone(), action: .Model { provider: "openai", model: "gpt-5.4", effort: .Some(.High) }
+            }) }
+            assert (try live_request(mut root, mut ids, ctx, 11, request, 2, mut frames)) is .Err(.NotController)
+            let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+            let before = std.sys.Fs.read_text(path)?
+            let reply = live_request(mut root, mut ids, ctx, 10, request, 3, mut frames)?
+            assert reply is .ActionResult(p) && p.login.is_none() && p.receipt.command_id == command.command_id &&
+                p.receipt.outcome is .Accepted { run_id: .None }
+            let choice = ModelChoice { provider: "openai", model: "gpt-5.4", thinking: .Some(.High) }
+            let written = std.sys.Fs.read_text(path)?
+            assert written == "$before${journal_record(.Selection { choice: choice.clone() })}"
+            assert runtime_choice(root.owners[0].runtime) == choice && !root.owners[0].runtime.paused
+            let changes = publish_events(mut root.owners[0])
+            assert changes.len() == 1 && changes[0] is .SessionChanged(p) && p.revision == command.revision + 1 &&
+                p.model is .Some(m) && m.model == "gpt-5.4" && m.provider == "openai" && m.effort == .Some(.High)
+            assert live_request(mut root, mut ids, ctx, 10, request, 4, mut frames)? == reply
+            assert std.sys.Fs.read_text(path)? == written && publish_events(mut root.owners[0]).is_empty()
+            assert release_controller(mut root, 10) && claim_controller(mut root, 10)
+            assert (try live_request(mut root, mut ids, ctx, 10, request, 5, mut frames)) is .Err(.StaleEpoch)
+            assert load_settings(ctx.dir)? == key_settings()
+        }?
+    }
+}
+
+test "a blank read-only child keeps its own model and records it only with the first real input" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+            let top = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, top, true, "review")?
+            let key = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            let timer = plan_unload(mut root, 1, 0) ?? fail StorageError.StorageBusy
+            let revision = root.owners[1].runtime.revision
+            let result = model_action(mut root, 1, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Max))?
+            assert result is .Accepted { run_id: .None } && owner_idle(root.owners[1])
+            assert !begin_unload(mut root, timer, SESSION_TIMEOUT)
+            let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+            assert !std.sys.Fs.exists(path)? && !tree_binding(root.tree, key.session_id)?.has_history
+            let r = root.owners[1].runtime
+            assert !r.writer && !r.paused && r.revision == revision + 1 && r.journal.choice.is_none() && r.journal.saved == 0
+            assert r.key == key && r.session.history.len() == 1 && r.binding == .Some(identity(fake_account()))
+            assert runtime_choice(root.owners[0].runtime) == saved_model_choice(ctx.settings) && load_settings(ctx.dir)? == ctx.settings
+            assert runtime_submit(mut root.owners[1].runtime, "check", false)
+            let batch = peer_dispatch(mut root, ctx, 1)?
+            assert batch.read_only && batch.jobs[0] is .Model { model, effort: .Some(.Max), binding, tools, .. } &&
+                model.provider == .OpenAICodex && model.id == "gpt-6.3-astra" && binding == .Some(identity(fake_account())) &&
+                !(tools.any { tool => tool.name == "codemode" || tool.name == "write" })
+            let entries = decode_journal(std.sys.Fs.read_text(path)?)?
+            assert entries.len() == 2 && entries[0] is .Message { choice: .Some(choice), .. } &&
+                choice == runtime_choice(root.owners[1].runtime)
+        }?
+    }
+}
+
+test "switching providers with history pauses peer wake and restores the committed model and login on reload" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "private")?
+            let before = root.owners[0].runtime.key.clone()
+            let _ = model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
+            assert root.owners[0].runtime.paused && tree_record(root.tree, before.agent_id)?.paused
+            assert !runtime_peer(mut root.owners[0].runtime, Letter { id: 1, sender: "peer", message: "wake" })
+            evict_idle(mut root, 0)?
+            let after = load_current(mut root, mut ids, ctx, before.session_id, true)?
+            let r = root.owners[0].runtime
+            assert after.runtime_id != before.runtime_id && r.model.provider == .OpenAICodex && r.model.id == "gpt-6.3-astra"
+            assert r.effort == .Some(.Low) && r.binding == .Some(identity(fake_account())) && r.paused && r.session.history.len() == 3
+            let _ = model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .None)?
+            assert root.owners[0].runtime.effort.is_none() && root.owners[0].runtime.paused
+            assert runtime_submit(mut root.owners[0].runtime, "continue", false)
+            let next = peer_dispatch(mut root, ctx, 0)?
+            assert !root.owners[0].runtime.paused && next.jobs[0] is .Model { effort: .None, binding, .. } &&
+                binding == .Some(identity(fake_account()))
+        }?
+    }
+}
+
+test "model selection rejects unavailable models, unsupported efforts, missing or changed logins and incompatible images" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut _ids, ctx =>
+            let revision = root.owners[0].runtime.revision
+            assert (try model_action(mut root, 0, ctx, "unknown", "gpt-5.4", .None)) is .Err(.InvalidParams)
+            assert (try model_action(mut root, 0, ctx, "openai", "gpt-image-1", .None)) is .Err(.InvalidParams)
+            assert (try model_action(mut root, 0, ctx, "openai", "gpt-5.4", .Some(.Minimal))) is .Err(.InvalidParams)
+            assert (try model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .None)) is .Err(.Forbidden)
+            let local = Settings { provider: "llama.cpp", model: "text-only" }
+            save_login(ctx.dir, local, ai.llama_credential("", "")?, .None, false)?
+            assert (try model_action(mut root, 0, ctx, "llama.cpp", "repo/sk-private", .None)) is .Err(.InvalidParams)
+            assert root.owners[0].runtime.revision == revision && root.owners[0].runtime.events.is_empty()
+            assert runtime_submit(mut root.owners[0].runtime, "look", false)
+            root.owners[0].runtime.session.history[1] = .Message(ai.Message {
+                role: .User, content: "look", images: [decode_image(JOURNAL_PNG)?]
+            })
+            let request = peer_dispatch(mut root, ctx, 0)?
+            answer(mut root.owners[0].runtime, ctx.project, move request, ai.Completion { text: "ok", usage: .None })
+            save_step(mut root, ctx.project, ctx.cwd)?
+            assert advance_owner(mut root.owners[0], ctx.project, 0) is .Wait
+            assert (try model_action(mut root, 0, ctx, "llama.cpp", "text-only", .None)) is .Err(.InvalidParams)
+            assert runtime_choice(root.owners[0].runtime) == saved_model_choice(ctx.settings)
+            save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+            let _ = model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .None)?
+            let path = "${ctx.dir}/sessions/${root.owners[0].runtime.journal.name}"
+            let saved = std.sys.Fs.read_text(path)?
+            let other = ai.Credential.OAuth { access: "OTHER", refresh: "DUMMY", expires: 1, account_id: "B" }
+            save_login(ctx.dir, account_settings(), other, .None, false)?
+            validate_context(ctx)?
+            assert (try model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .Some(.High))) is .Err(.ProjectMismatch)
+            assert root.owners[0].runtime.binding == .Some(identity(fake_account())) && root.owners[0].runtime.effort.is_none()
+            assert std.sys.Fs.read_text(path)? == saved && load_settings(ctx.dir)? == ctx.settings
+        }?
+    }
+}
+
+test "a model action cannot pass a reservation, queued work, active run or commit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let key = root.owners[0].runtime.key.clone()
+            let peer = child_session(mut root, mut ids, key, false, "peer")?
+            let delivery = reserve_delivery(mut root, peer.agent_id, root.tree.agents[0].handle)?
+            assert (try model_action(mut root, 0, ctx, "openai", "gpt-5.4", .None)) is .Err(.Busy)
+            settle_delivery(mut root, delivery, .None)?
+            root.saving = .Some(key.clone())
+            assert (try model_action(mut root, 0, ctx, "openai", "gpt-5.4", .None)) is .Err(.Busy)
+            root.saving = .None
+            assert enqueue_input(mut root.owners[0], key, .Prompt { text: "queued", follow: false })
+            assert (try model_action(mut root, 0, ctx, "openai", "gpt-5.4", .None)) is .Err(.Busy)
+            let batch = peer_dispatch(mut root, ctx, 0)?
+            assert (try model_action(mut root, 0, ctx, "openai", "gpt-5.4", .None)) is .Err(.Busy)
+            assert batch.jobs[0] is .Model { model, .. } && model.id == ctx.settings.model
+            assert root.owners[0].pending_model.is_none() && runtime_choice(root.owners[0].runtime) == saved_model_choice(ctx.settings)
+        }?
+    }
+}
+
+test "a new model rebuilds tool grants against its schema and forgets old context measurements" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-model-offers") { home =>
+            let ctx = offer_context(home)?
+            defer close_context(move ctx)
+            let links = ctx.links.view_linear()
+            mcp_publish(links[0], model_docs(links[0].server))
+            mcp_publish(links[1], McpCatalog {})
+            let google = Settings { provider: "google", model: "gemini-2.5-flash" }
+            save_login(ctx.dir, google, .ApiKey { key: "fixture-only" }, .None, false)?
+            let root = registered_root(home)?
+            root.store.dir = ctx.dir.clone()
+            let ids = std.uuid.Sequence {}
+            let _ = load_current(mut root, mut ids, ctx, lineage_id(2), true)?
+            let id = root.owners[0].runtime.offers.snapshot.catalog.tools[1].identity.clone()
+            root.owners[0].runtime.journal.loaded.push(id.clone())
+            let tools = runtime_tools(mut root.owners[0].runtime)
+            assert declared_mcp(tools).contains(page_call().name)
+            root.owners[0].runtime.compact = Compaction { measured: 90000, percent: 90, failures: 2, epoch: 4 }
+            let _ = model_action(mut root, 0, ctx, google.provider.clone(), google.model.clone(), .None)?
+            let r = root.owners[0].runtime
+            assert r.compact.epoch == 5 && r.compact.failures == 0 && r.compact.measured == 0 && r.compact.percent < 90
+            assert r.journal.loaded == [id] && !r.offers.snapshot.direct.contains(page_call().name)
+            assert r.offers.dialect == .Some(.Script) && r.offers.snapshot.search && r.offers.disclosure.is_some()
+            assert runtime_submit(mut root.owners[0].runtime, "look up", false)
+            let batch = peer_dispatch(mut root, ctx, 0)?
+            assert batch.jobs[0] is .Model { model, tools: offered, disclosure: .Some(_), .. } &&
+                model.id == google.model && declared_mcp(offered) == ["mcp__docs__get_index", "tool_search"]
+        }?
+    }
+}
+
+test "quota failure holds and exports the proposed selection without publishing it" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut _ids, ctx =>
+            saved_exchange(mut root, ctx.project, ctx.cwd, "full")?
+            root.owners[0].runtime.journal.bytes = SESSION_LIMIT
+            assert (try model_action(mut root, 0, ctx, "openai", "gpt-5.4", .None)) is .Err(.StorageError)
+            let o = root.owners[0]
+            assert !owner_idle(o) && o.runtime.storage_error && o.unsaved.is_none() && o.pending_model.is_some()
+            assert runtime_choice(o.runtime) == saved_model_choice(ctx.settings)
+            assert export_tail(o)? == journal_record(.Selection { choice: ModelChoice { provider: "openai", model: "gpt-5.4" } })
+            assert (try prepare_recheck(mut root, 0)).is_err() && plan_unload(mut root, 0, 0).is_none()
+        }?
+    }
+}
+
+test "failed selection sync holds the old model until recheck confirms the exact bytes and account" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut _ids, ctx =>
+            save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+            assert runtime_submit(mut root.owners[0].runtime, "hello", false)
+            save_step(mut root, ctx.project, ctx.cwd)?
+            let key = root.owners[0].runtime.key.clone()
+            assert runtime_interrupt(mut root.owners[0].runtime, key.runtime_id, key.run_id)
+            save_step(mut root, ctx.project, ctx.cwd)?
+            let _ = publish_events(mut root.owners[0])
+            let old = runtime_choice(root.owners[0].runtime)
+            let revision = root.owners[0].runtime.revision
+            root.owners[0].runtime.compact.measured = 8000
+            let path = "${ctx.dir}/sessions/${root.owners[0].runtime.journal.name}"
+            let before = std.sys.Fs.read_text(path)?
+            let failed = provide { JournalSyncFailure } { try model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Xhigh)) }
+            assert failed is .Err(.StorageError) && root.saving.is_none() && !root.store.blocked
+            let expected = ModelChoice { provider: "openai-codex", model: "gpt-6.3-astra", thinking: .Some(.Xhigh) }
+            let written = std.sys.Fs.read_text(path)?
+            assert written == "$before${journal_record(.Selection { choice: expected.clone() })}"
+            let o = root.owners[0]
+            assert o.runtime.storage_error && o.unsaved.is_some() && o.pending_model.is_some() && !owner_idle(o)
+            assert runtime_choice(o.runtime) == old && o.runtime.journal.choice == .Some(old.clone()) && o.runtime.revision == revision
+            assert o.runtime.compact.measured == 8000 && scan_guards(ctx.dir, ctx.config_path)?.len() == 1
+            let changes = publish_events(mut root.owners[0])
+            assert changes.len() == 1 && changes[0] is .StorageChanged(_)
+            assert advance_owner(mut root.owners[0], ctx.project, 0) is .Wait && plan_unload(mut root, 0, 0).is_none()
+            let job = prepare_recheck(mut root, 0)?
+            let result = run_recheck(move job)
+            let other = ai.Credential.OAuth { access: "OTHER", refresh: "DUMMY", expires: 1, account_id: "B" }
+            save_login(ctx.dir, account_settings(), other, .None, false)?
+            assert (try finish_recheck(mut root, move result)) is .Err(.LoginChanged)
+            assert (try prepare_recheck(mut root, 0)) is .Err(.LoginChanged)
+            assert root.owners[0].runtime.storage_error && runtime_choice(root.owners[0].runtime) == old
+            assert root.owners[0].runtime.binding == ctx.binding
+            save_login(ctx.dir, account_settings(), rotated_account(), .None, false)?
+            let retry = prepare_recheck(mut root, 0)?
+            let confirmed = provide { JournalWriteFailure } { run_recheck(move retry) }
+            finish_recheck(mut root, move confirmed)?
+            let ready = root.owners[0]
+            assert owner_idle(ready) && ready.pending_model.is_none() && ready.runtime.revision == revision + 1
+            assert runtime_choice(ready.runtime) == expected && ready.runtime.journal.choice == .Some(expected.clone())
+            assert ready.runtime.paused && ready.runtime.binding == .Some(identity(rotated_account()))
+            assert ready.runtime.compact.measured == 0 && std.sys.Fs.read_text(path)? == written
+        }?
+    }
+}

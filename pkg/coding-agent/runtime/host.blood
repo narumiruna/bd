@@ -1,0 +1,109 @@
+namespace coding_agent
+
+priv struct AgentHost {
+    registry: AgentRegistry
+    contexts: Vec<ExecutionContext>
+    home: str
+    dir: str
+    instance_id: str
+}
+
+priv struct ProjectRequest {
+    cwd: str
+    id: std.sys.FileId
+    env: std.sys.EnvMap
+    options: ProjectOptions = ProjectOptions {}
+    confirmed: bool = false
+}
+
+priv fn start_agent_host(home: str, instance_id: str) -> AgentHost needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if !valid_lineage_id(instance_id) { fail .StorageUnavailable }
+    let dir = open_dir(home)?
+    let recovery = scan_guards(dir, dir)?
+    AgentHost {
+        registry: AgentRegistry { recovery }, contexts: Vec.new_linear<ExecutionContext>()
+        home: home.clone(), dir, instance_id: instance_id.clone()
+    }
+}
+
+priv fn close_agent_host(move host: AgentHost) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let contexts = move host.contexts
+    contexts.drain_with { move ctx => close_context(move ctx) }
+}
+
+priv fn remove_drained(mut host: AgentHost, i: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { StorageError } {
+    if i >= host.registry.roots.len() || !tree_drained(host.registry.roots[i]) { fail .StorageBusy }
+    let root = host.registry.roots.swap_remove(i) ?? fail .StorageUnavailable
+    host.contexts.swap(i, host.contexts.len_linear() - 1)
+    let ctx = host.contexts.pop_linear() ?? fail .StorageUnavailable
+    let checked = try validate_context(ctx)
+    let pin = close_project(move ctx)
+    defer std.sys.Fs.close_quiet(move pin)
+    if root.store.guard is .Some(guard) { host.registry.recovery.push(guard.clone()) }
+    checked?
+    clear_drained_guard(mut root.store)?
+    host.registry.recovery.retain { guard => guard.root_agent_id != root.tree.root_agent_id }
+}
+
+priv fn open_root(mut host: AgentHost, project: ProjectRequest, intent: RootIntent, writer: bool) -> WorkKey
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Random } fails { StorageError } {
+    let plan = reserve_root(mut host, project, intent, writer)?
+    activate_root(mut host, project, move plan, writer)?
+}
+
+priv fn reserve_root(mut host: AgentHost, project: ProjectRequest, intent: RootIntent, writer: bool) -> RootPlan
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Random } fails { StorageError } {
+    let store = TreeStore { dir: host.dir.clone(), config_path: host.dir.clone(), instance_id: host.instance_id.clone(), project: project.id }
+    plan_root(mut host.registry, move store, intent, project.cwd, project.confirmed, writer)?
+}
+
+priv fn activate_root(mut host: AgentHost, project: ProjectRequest, move plan: RootPlan, writer: bool) -> WorkKey
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Random } fails { StorageError } {
+    let ctx = open_context(host.home, project.cwd, project.id, project.env, project.options)?
+    errdefer close_context(move ctx)
+    if ctx.cwd != project.cwd { fail .ConfigChanged }
+    let _ = settings_provider(ctx.settings)?.model(ctx.settings.model) ?? fail .InvalidSettings
+    let guard = tree_guard(plan.store, plan.tree)
+    errdefer { host.registry.recovery.push(move guard) }
+    prepare_root(mut plan, ctx)?
+    let root = RootRegistry { tree: move plan.tree, store: move plan.store }
+    let key = load_current(mut root, mut host.registry.ids, ctx, plan.session_id, writer)?
+    register_tree(mut host.registry, move root)?
+    host.contexts.push_linear(move ctx)
+    move key
+}
+
+priv fn attach_current(mut host: AgentHost, i: u64, session_id: str, project: ProjectRequest, writer: bool)
+    -> WorkKey needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError } {
+    if i >= host.registry.roots.len() { fail .StorageUnavailable }
+    let contexts = host.contexts.view_linear()
+    if contexts[i].id != project.id || contexts[i].options != project.options || contexts[i].cwd != project.cwd { fail .ConfigChanged }
+    load_current(mut host.registry.roots[i], mut host.registry.ids, contexts[i], session_id, writer)?
+}
+
+priv fn child_session(mut root: RootRegistry, mut ids: std.uuid.Sequence, parent: WorkKey, by_tool: bool, name: str) -> AgentRecord
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let i = owner_slot(root, parent)?
+    if root.store.blocked || root.saving.is_some() || root.owners[i].closing || root.owners[i].runtime.storage_error ||
+        parent != root.owners[i].runtime.key { fail .StorageBusy }
+    let tree = root.tree.clone()
+    let child = reserve_lineage_id(mut ids)?
+    let session = reserve_lineage_id(mut ids)?
+    tree_spawn(mut tree, parent.agent_id, by_tool, child, session, name, root.owners[i].runtime.writer)?
+    publish_tree(mut root.store, .Some(root.tree.clone()), tree)?
+    root.tree = move tree
+    tree_record(root.tree, child)?
+}
+
+priv fn route_delivery(mut host: AgentHost, i: u64, sender: WorkKey, handle: u64) -> Delivery
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError } {
+    if i >= host.registry.roots.len() { fail .StorageUnavailable }
+    let source = owner_slot(host.registry.roots[i], sender)?
+    if host.registry.roots[i].owners[source].runtime.key != sender || host.registry.roots[i].owners[source].closing ||
+        host.registry.roots[i].owners[source].runtime.storage_error { fail .StorageBusy }
+    let recipient = tree_route_handle(host.registry.roots[i].tree, sender.agent_id, handle)?
+    let contexts = host.contexts.view_linear()
+    let _ = load_current(mut host.registry.roots[i], mut host.registry.ids, contexts[i], recipient.current_session_id, true)?
+    reserve_delivery(mut host.registry.roots[i], sender.agent_id, handle)?
+}

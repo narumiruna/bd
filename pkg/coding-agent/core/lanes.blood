@@ -3,6 +3,7 @@ namespace coding_agent
 @derive(Eq)
 priv struct ScriptPosition {
     chat: u64
+    runtime_id: str = ""
     journal: str
     at: u64
     call: str
@@ -10,6 +11,7 @@ priv struct ScriptPosition {
 }
 
 priv struct Batch {
+    key: WorkKey = WorkKey {}
     script: Option<ScriptPosition> = .None
     initial: str = ""
     files: ScriptFiles = ScriptFiles {}
@@ -18,6 +20,7 @@ priv struct Batch {
     read_only: bool
     codemode: Option<codemode.host.Dialect> = .None
     offered: McpSnapshot = McpSnapshot {}
+    search: Option<McpSearch> = .None
 }
 
 // A chat keeps its lane across focus changes. The completion handshake joins
@@ -56,22 +59,60 @@ priv fn release_lanes(move lanes: Vec<Lane>) {
     }
 }
 
+priv shareable service ModelWork {
+    fn run(job: Job, key: WorkKey, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, gate: std.sync.Channel<bool>) -> Reply
+}
+
+priv layer ProviderWork: ModelWork needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    fn run(job: Job, key: WorkKey, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, gate: std.sync.Channel<bool>) -> Reply {
+        work(job, project, dir, pending, gate)
+    }
+}
+
 priv fn run_lane(lane: Lane, project: std.os.Fd, dir: str, config_path: str, gate: std.sync.Channel<bool>, links: [McpLink])
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine } {
+    provide { CheckScriptAccess, ProviderWork } {
+        run_scoped_lane(lane, project, dir, config_path, gate, links, .None)
+    }
+}
+
+priv fn run_scoped_lane(lane: Lane, project: std.os.Fd, dir: str, config_path: str, gate: std.sync.Channel<bool>,
+    links: [McpLink], context: Option<view ExecutionContext>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine, ScriptAccess, ModelWork } {
     loop {
         let batch = lane.start.recv() ?? return
+        let ready: Result<(), StorageError> = if context is .Some(ctx) { try prepare_context_batch(ctx, mut batch) } else { .Ok(()) }
         scope {
             let worker = fork {
-                if batch.jobs[0] is .Tool { call, approval } && (call.name == "codemode" || mcp_action(call.name)) {
+                if ready is .Err(error) {
+                    for index in 0..batch.jobs.len() {
+                        let _ = lane.replies.send(Finished { key: batch.key.clone(), index, reply: .Storage(error), duration_ms: 0 })
+                    }
+                } else if batch.jobs[0] is .Model { .. } {
                     let start = std.sys.Clock.now()
-                    let (result, delta) = if call.name == "codemode" {
-                        run_codemode(call, approval, project, dir, lane.events, config_path, if batch.read_only { .None } else { batch.codemode }, batch.offered, links, batch.files, batch.initial)
+                    let reply = ModelWork.run(batch.jobs[0], batch.key, project, dir, lane.pending, gate)
+                    let duration_ms = (std.sys.Clock.now() - start) / 1_000_000
+                    let _ = lane.replies.send(Finished { key: batch.key.clone(), index: 0, reply, duration_ms })
+                } else if batch.jobs[0] is .Tool { call, approval } && (call.name == "codemode" || mcp_action(call.name)) {
+                    let start = std.sys.Clock.now()
+                    let (result, delta, loaded): (ToolResult, str, Vec<str>) = if call.name == "codemode" {
+                        let (output, state) = run_codemode(call, approval, project, dir, lane.events, config_path, if batch.read_only { .None } else { batch.codemode }, batch.offered, links, batch.files, batch.initial)
+                        (move output, move state, [])
+                    } else if call.name == "tool_search" && !batch.read_only && batch.search is .Some(search) {
+                        let (output, ids) = search_offered(search, batch.offered, links, call, dir)
+                        (move output, "", move ids)
                     } else {
-                        (mcp_dispatch(batch.offered, links, call, !batch.read_only, false, dir, config_path, start + 120_000_000_000), "")
+                        (mcp_dispatch(batch.offered, links, call, !batch.read_only, false, dir, config_path, start + 120_000_000_000), "", [])
                     }
                     let duration_ms = (std.sys.Clock.now() - start) / 1_000_000
-                    let _ = lane.replies.try_send(Finished { index: 0, reply: .Tool(move result), duration_ms, script: batch.script.clone(), delta })
-                } else { work_group(batch.jobs, project, dir, lane.pending, lane.replies, gate, batch.grants, batch.read_only, batch.files) }
+                    let _ = lane.replies.send(Finished {
+                        key: batch.key.clone(), index: 0, reply: .Tool(move result), duration_ms, script: batch.script.clone(), delta, loaded
+                    })
+                } else {
+                    let shell = batch.jobs.any { job => job is .Tool { call, .. } && call.name == "bash" }
+                    let env: Option<Vec<str>> = if shell { ScriptAccess.bash_env() } else { .None }
+                    work_group(batch.jobs, project, dir, lane.pending, lane.replies, gate, batch.key, batch.grants, batch.read_only, batch.files, env)
+                }
             }
             if lane.finish.recv() ?? false { worker.join_ok() } else { worker.cancel() }
         }

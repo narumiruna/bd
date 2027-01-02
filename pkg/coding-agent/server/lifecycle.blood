@@ -1,0 +1,131 @@
+namespace coding_agent
+
+priv struct DaemonState {
+    version: str
+    instance_id: str
+    closing: bool = false
+    drain_until: u64 = 0
+    clients: Map<u64, protocol.Connection> = Map.new()
+    slots: Vec<ActiveTree> = []
+    reviewing: Option<str> = .None
+    draining: bool = false
+}
+
+priv fn daemon_status(state: DaemonState, registry: AgentRegistry) -> protocol.DaemonStatus {
+    let status = protocol.DaemonStatus {
+        version: state.version.clone(), instance_id: state.instance_id.clone()
+        closing: state.closing, blockers: [], loaded: 0
+    }
+    if state.reviewing is .Some(id) { status.blockers.push(id.clone()) }
+    for tree in state.slots {
+        if tree.opening.is_some() { status.blockers.push(tree.opening.clone() ?? "loading") }
+        if tree.route is .Some(route) {
+            status.loaded += route.loaded.len()
+            for id in route.blockers { status.blockers.push(id.clone()) }
+            if !tree.pending.is_empty() { status.blockers.push(route.root.clone()) }
+        }
+    }
+    for root in registry.roots {
+        status.loaded += root.owners.len()
+        if root.store.blocked { status.blockers.push(root.tree.root_agent_id.clone()) }
+        for load in root.loads { status.blockers.push(load.session_id.clone()) }
+        for owner in root.owners {
+            if !owner_idle(owner) || (root.saving is .Some(key) && same_activation(owner.runtime.key, key)) {
+                status.blockers.push(owner.runtime.key.session_id.clone())
+            }
+        }
+    }
+    move status
+}
+
+priv fn stop_daemon(mut state: DaemonState, registry: AgentRegistry, now: u64) -> protocol.Shutdown {
+    state.closing = true
+    let status = daemon_status(state, registry)
+    if status.blockers.is_empty() {
+        if state.drain_until == 0 { state.drain_until = now + 1_000_000_000 }
+    } else { state.closing = false }
+    protocol.Shutdown { stopping: state.closing, blockers: status.blockers }
+}
+
+priv fn daemon_request(mut state: DaemonState, registry: AgentRegistry, client: u64, move method: protocol.Method, now: u64)
+    -> protocol.Reply fails { protocol.Error } {
+    match move method {
+        .Initialize(_) => {
+            let connection = state.clients.get_view(client) ?? fail .NotInitialized
+            let hello = connection.initialized()
+            hello.client_id = client
+            .Initialized(move hello)
+        }
+        .Ping => .Pong
+        .DaemonStatus => .DaemonStatus(daemon_status(state, registry))
+        .DaemonShutdown => .DaemonShutdown(stop_daemon(mut state, registry, now))
+        _ => {
+            if state.closing { fail .Closing }
+            fail .CapabilityRequired
+        }
+    }
+}
+
+priv enum DaemonResponse {
+    Immediate(str)
+    Heartbeat(str)
+    Read(protocol.Request)
+}
+
+priv fn daemon_message(mut state: DaemonState, registry: AgentRegistry, client: u64, object: str, now: u64)
+    -> DaemonResponse fails { protocol.Error } {
+    let conn = state.clients.remove(client) ?? fail .NotInitialized
+    let message = try conn.receive(object)
+    state.clients.insert(client, move conn)
+    let request = match move message {
+        .Err(rejection) => return .Immediate(protocol.encode_error(rejection.id, rejection.error)?)
+        .Ok(request) => move request
+    }
+    if !state.closing && !(request.method is .Initialize(_) | .Ping | .DaemonStatus | .DaemonShutdown) {
+        return .Read(move request)
+    }
+    if request.method is .Ping { return .Heartbeat(protocol.encode_response(request.id, .Pong)?) }
+    let result = try daemon_request(mut state, registry, client, move request.method, now)
+    .Immediate(encode_daemon_reply(request.id, move result)?)
+}
+
+priv fn encode_daemon_reply(id: u64, move result: Result<protocol.Reply, protocol.Error>) -> str fails { protocol.Error } {
+    match move result {
+        .Ok(reply) => protocol.encode_response(id, reply) catch { e => protocol.encode_error(.Some(id), e)? }
+        .Err(error) => protocol.encode_error(.Some(id), error)?
+    }
+}
+
+priv fn daemon_timeouts(mut host: AgentHost, now: u64) -> Option<u64>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc } fails { StorageError } {
+    let deadline: Option<u64> = .None
+    let i = host.registry.roots.len()
+    while i > 0 {
+        i -= 1
+        let j = host.registry.roots[i].owners.len()
+        while j > 0 {
+            j -= 1
+            let .Some(ticket) = plan_unload(mut host.registry.roots[i], j, now) else { continue }
+            if begin_unload(mut host.registry.roots[i], ticket, now) {
+                if !finish_unload(mut host.registry.roots[i], ticket) { fail .StorageBusy }
+            } else {
+                let at = ticket.since + SESSION_TIMEOUT
+                deadline = .Some(std.num.min(deadline ?? at, at))
+            }
+        }
+        if tree_drained(host.registry.roots[i]) { remove_drained(mut host, i)? }
+    }
+    deadline
+}
+
+priv fn drain_host(mut host: AgentHost) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { StorageError } {
+    while !host.registry.roots.is_empty() {
+        let i = host.registry.roots.len() - 1
+        for owner in mut host.registry.roots[i].owners {
+            if !owner_idle(owner) { fail .StorageBusy }
+            script_clear(mut owner.runtime.files)
+        }
+        host.registry.roots[i].owners.clear()
+        remove_drained(mut host, i)?
+    }
+}

@@ -1,0 +1,154 @@
+namespace coding_agent
+
+priv fn scripted_daemon_peer(endpoint: DaemonEndpoint, script: [(protocol.Method, str)]) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let deadline = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+    wait_daemon_socket(endpoint.listener, .Readable, deadline) ?? return false
+    let socket = provide { std.sys.Unix.Live } { accept_daemon_client(endpoint) ?? return false }
+    let peer = DaemonClient { socket: move socket }
+    defer close_daemon_client(move peer)
+    let conn = protocol.Connection.new("2.0", "test-instance", [])
+    for i in 0..script.len() {
+        let frames = receive_daemon_frames(mut peer, deadline) ?? return false
+        if frames.len() != 1 { return false }
+        let request = conn.receive(frames[0]) ?? return false
+        if request.id != i + 1 || request.method != script[i].0 { return false }
+        std.sys.Net.send(peer.socket, "${script[i].1}\n") ?? return false
+    }
+    true
+}
+
+priv fn scripted_daemon_command(endpoint: DaemonEndpoint, command: str, script: [(protocol.Method, str)]) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    scope {
+        let cli = fork { provide { std.sys.Unix.Live } { daemon_management([command.clone()]) } }
+        let ok = scripted_daemon_peer(endpoint, script)
+        let code = cli.join_ok()
+        assert ok
+        code
+    }
+}
+
+test "daemon management validates usage and leaves absent endpoints untouched for status and stop" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-cli") { home =>
+            provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+                assert daemon_management(["--help"]) == 0
+                assert daemon_management([]) == 2 && daemon_management(["restart", "--force"]) == 2
+                assert daemon_management(["status"]) == 1
+                std.sys.Env.Test.set("HOME", home)
+                assert daemon_management(["status"]) == 1 && daemon_management(["stop"]) == 0
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("not running")
+                assert !std.sys.Fs.exists("$home/.bd")?
+                assert daemon_management(["start"]) == 1
+                assert std.sys.Fs.exists("$home/.bd")?
+                assert daemon_management(["stop"]) == 0 && !std.sys.Fs.exists("$home/.bd/daemon.lock")?
+            }
+        }?
+    }
+}
+
+test "daemon launch uses only the resolved home, pinned private directory and current executable" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-cli") { temp =>
+            let home = std.sys.Fs.resolve(temp)?
+            let root = daemon_directory("$home/.bd", true)?
+            defer close_daemon_directory(move root)
+            let cmd = daemon_command(home, root)?
+            assert cmd.program == std.sys.Process.self_path()? && cmd.args == ["--daemon-serve"]
+            assert cmd.env == .Some(["HOME=$home"])
+            assert std.sys.Fs.stat(cmd.cwd)?.file_id() == std.sys.Fs.stat_fd(root.pin)?.file_id()
+        }?
+    }
+}
+
+test "daemon management never starts over an untrusted directory or a held lifetime lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-cli") { home =>
+            let dir = "$home/.bd"
+            provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("HOME", home)
+                std.sys.Fs.symlink(home, dir)?
+                assert daemon_management(["start"]) == 1 && std.sys.Clock.now() == 0
+                assert std.sys.Stdio.Capture.stderr_text()?.contains(std.sys.IoKind.Denied.message())
+                assert std.sys.Fs.read_link(dir)? == home
+                std.sys.Fs.remove(dir)?
+                let lease = acquire_daemon_lock(dir)?
+                defer release_daemon_lock(move lease)
+                assert daemon_management(["restart"]) == 1 && std.sys.Clock.now() == 5_000_000_000
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("waiting for the daemon endpoint")
+            }
+        }?
+    }
+}
+
+test "daemon start negotiates, but status and safe stop still work with an incompatible peer" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-cli") { home =>
+            let endpoint = bind_daemon_endpoint("$home/.bd")?
+            defer { let _ = try close_daemon_endpoint(move endpoint) }
+            let init: protocol.Method = .Initialize(protocol.Initialize {
+                major: protocol.MAJOR, minor: protocol.MINOR, capabilities: []
+            })
+            let hello = protocol.Connection.new("2.0", "test-instance", []).initialized()
+            let status: protocol.Reply = .DaemonStatus(protocol.DaemonStatus {
+                version: "2.0", instance_id: "test-instance", loaded: 2, closing: false, blockers: ["session-1", "session-2"]
+            })
+            let refused: protocol.Reply = .DaemonShutdown(protocol.Shutdown { stopping: false, blockers: ["session-1", "session-2"] })
+            let ready: Vec<(protocol.Method, str)> = [
+                (init.clone(), protocol.encode_response(1, .Initialized(hello))?),
+                (.DaemonStatus, protocol.encode_response(2, status)?)
+            ]
+            let incompatible = [(init, protocol.encode_error(.Some(1), .IncompatibleVersion)?)]
+            let inspect: Vec<(protocol.Method, str)> = [(.DaemonStatus, protocol.encode_response(1, status)?)]
+            let stop: Vec<(protocol.Method, str)> = [(.DaemonShutdown, protocol.encode_response(1, refused)?)]
+            provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("HOME", home)
+                assert scripted_daemon_command(endpoint, "start", ready) == 0
+                std.sys.Stdio.Capture.clear_stdout()
+                assert scripted_daemon_command(endpoint, "start", incompatible) == 1
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("Incompatible")
+                assert scripted_daemon_command(endpoint, "status", inspect) == 0
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("version 2.0") && out.contains("test-instance") && out.contains("loaded 2")
+                assert out.contains("session-1, session-2")
+                for action in ["stop", "restart"] {
+                    std.sys.Stdio.Capture.clear_stderr()
+                    assert scripted_daemon_command(endpoint, action, stop) == 1
+                    assert std.sys.Stdio.Capture.stderr_text()?.contains("session-1, session-2")
+                }
+            }
+            check_daemon_endpoint(endpoint)?
+        }?
+    }
+}
+
+test "daemon restart requires more than an acknowledgment or a missing socket before starting" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-cli") { home =>
+            let dir = "$home/.bd"
+            let endpoint = bind_daemon_endpoint(dir)?
+            {
+                errdefer { let _ = try close_daemon_endpoint(move endpoint) }
+                let ack: protocol.Reply = .DaemonShutdown(protocol.Shutdown { stopping: true, blockers: [] })
+                let script: Vec<(protocol.Method, str)> = [(.DaemonShutdown, protocol.encode_response(1, ack)?)]
+                provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+                    std.sys.Env.Test.set("HOME", home)
+                    assert scripted_daemon_command(endpoint, "restart", script) == 1
+                    assert std.sys.Stdio.Capture.stderr_text()?.contains("waiting for daemon shutdown")
+                    assert std.sys.Clock.now() == 5_000_000_000
+                }
+            }
+            let (lease, result) = shutdown_daemon_endpoint(move endpoint)
+            {
+                errdefer release_daemon_lock(move lease)
+                result?
+                provide { std.sys.Clock.Test } {
+                    assert (try confirm_daemon_shutdown(dir)) is .Err(std.sys.IoError { kind: .TimedOut, .. })
+                }
+            }
+            release_daemon_lock(move lease)
+            confirm_daemon_shutdown(dir)?
+        }?
+    }
+}

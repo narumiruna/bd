@@ -1,0 +1,349 @@
+namespace coding_agent
+
+@derive(Copy, Eq)
+priv enum ViewStatus { Live, OutOfSync, Disconnected, Retired }
+
+@derive(Copy, Eq)
+priv enum ViewUpdate { Applied, Ignored, Resnapshot, Retired }
+
+priv struct SessionView {
+    snapshot: protocol.Snapshot
+    status: ViewStatus = .Live
+    observed: u64
+    generation: u64
+    counter: u64 = 0
+    draft: str = ""
+    history: Vec<protocol.SerializedRow> = []
+    history_pages: HistoryPages
+    history_done: bool
+    preview_pages: HistoryPages
+    preview_tail: str = ""
+    tools: Vec<protocol.ToolStart> = []
+    completion: Option<protocol.Completion> = .None
+}
+
+priv struct ConversationView {
+    client_id: u64
+    selected: Option<str> = .None
+    sessions: Vec<SessionView> = []
+    uncertain: Option<protocol.CommandLookup> = .None
+}
+
+priv fn view_slot(state: ConversationView, id: str) -> u64 fails { protocol.Error } {
+    state.sessions.find_index { s => s.snapshot.session_id == id } ?? fail .NotFound
+}
+
+priv fn view_select(mut state: ConversationView, id: str) fails { protocol.Error } {
+    let _ = view_slot(state, id)?
+    state.selected = .Some(id.clone())
+}
+
+priv fn view_draft(mut state: ConversationView, id: str, move text: str) fails { protocol.Error } {
+    let i = view_slot(state, id)?
+    state.sessions[i].draft = move text
+}
+
+priv fn view_reconnect(state: ConversationView, id: str) -> protocol.Subscription fails { protocol.Error } {
+    let i = view_slot(state, id)?
+    if state.sessions[i].status == .Retired { fail .RuntimeGone }
+    protocol.Subscription { session_id: id.clone(), runtime_id: state.sessions[i].snapshot.runtime_id.clone() }
+}
+
+priv fn view_disconnect(mut state: ConversationView) {
+    state.client_id = 0
+    for s in mut state.sessions {
+        if s.status != .Retired { s.status = .Disconnected }
+        s.snapshot.control.controller = .None
+    }
+}
+
+priv fn view_control(mut state: ConversationView, control: protocol.Control) fails { protocol.Error } {
+    if state.client_id == 0 { fail .NotInitialized }
+    if control.controller.is_some() && control.control_epoch == 0 { fail .InvalidResponse }
+    for s in mut state.sessions {
+        if s.status == .Disconnected || s.status == .Retired || s.snapshot.agent.root_agent_id != control.root_agent_id { continue }
+        if control.control_epoch == s.snapshot.control.control_epoch && control.controller != s.snapshot.control.controller {
+            fail .InvalidResponse
+        }
+        if control.control_epoch > s.snapshot.control.control_epoch {
+            s.counter = 0
+            s.snapshot.control = control.clone()
+        }
+    }
+}
+
+priv fn view_snapshot(mut state: ConversationView, move snapshot: protocol.Snapshot) fails { protocol.Error } {
+    if state.client_id == 0 { fail .NotInitialized }
+    if snapshot.session_id.is_empty() || snapshot.runtime_id.is_empty() || snapshot.agent.agent_id.is_empty() ||
+        snapshot.agent.root_agent_id.is_empty() || snapshot.agent.current_session_id != snapshot.session_id ||
+        snapshot.agent.closed || snapshot.control.root_agent_id != snapshot.agent.root_agent_id ||
+        (snapshot.turn_id.is_some() && snapshot.run_id.is_none()) ||
+        (snapshot.cursor is .Some(c) && (c.revision != snapshot.revision || c.offset != 0)) ||
+        (snapshot.preview_cursor is .Some(p) && (p.revision != snapshot.event_seq || p.item_id != 0 || p.offset != 0 ||
+            !snapshot.partial.is_empty())) { fail .InvalidResponse }
+    let ids = Set.new<u64>()
+    for d in snapshot.decisions {
+        if snapshot.run_id != .Some(d.run_id) || !ids.insert(d.decision_id) { fail .InvalidResponse }
+    }
+    let slot = state.sessions.find_index { s => s.snapshot.session_id == snapshot.session_id }
+    let generation = 1u64
+    if slot is .Some(i) {
+        let old: view SessionView = state.sessions[i]
+        if old.snapshot.agent.agent_id != snapshot.agent.agent_id || old.snapshot.agent.root_agent_id != snapshot.agent.root_agent_id {
+            fail .StaleBinding
+        }
+        if old.snapshot.runtime_id == snapshot.runtime_id {
+            if old.status == .Retired { fail .RuntimeGone }
+            if old.status == .Disconnected && snapshot.control.controller == .Some(state.client_id) &&
+                snapshot.control.control_epoch <= old.snapshot.control.control_epoch { fail .StaleEpoch }
+            if snapshot.event_seq < old.observed || snapshot.revision < old.snapshot.revision { fail .StaleRevision }
+        }
+        generation = old.generation + 1
+    }
+    for s in state.sessions {
+        if s.status == .Retired || s.status == .Disconnected || s.snapshot.agent.root_agent_id != snapshot.agent.root_agent_id { continue }
+        if s.snapshot.agent.agent_id == snapshot.agent.agent_id && s.snapshot.runtime_id != snapshot.runtime_id { continue }
+        if s.snapshot.control.control_epoch > snapshot.control.control_epoch { fail .StaleEpoch }
+    }
+    view_control(mut state, snapshot.control)?
+    for s in mut state.sessions {
+        if s.snapshot.agent.agent_id == snapshot.agent.agent_id && s.snapshot.session_id != snapshot.session_id {
+            s.status = .Retired
+        }
+    }
+    let next = SessionView {
+        observed: snapshot.event_seq, generation, history_done: snapshot.cursor.is_none()
+        history_pages: HistoryPages { cursor: snapshot.cursor }
+        preview_pages: HistoryPages { cursor: snapshot.preview_cursor }
+        snapshot
+    }
+    if slot is .Some(i) {
+        if state.sessions[i].snapshot.runtime_id == next.snapshot.runtime_id { next.counter = state.sessions[i].counter }
+        next.draft = std.mem.take(mut state.sessions[i].draft)
+        state.sessions[i] = move next
+    } else { state.sessions.push(move next) }
+}
+
+priv fn view_preview(mut s: SessionView, cursor: Option<protocol.PageCursor> = .None) {
+    s.snapshot.partial = ""
+    s.preview_tail = ""
+    s.snapshot.preview_cursor = cursor
+    s.preview_pages = HistoryPages { cursor }
+}
+
+priv fn view_project(mut s: SessionView, n: protocol.Notification) -> bool {
+    match n {
+        .AgentChanged(p) => {
+            if p.agent.root_agent_id != s.snapshot.agent.root_agent_id { return false }
+            if p.agent.agent_id == s.snapshot.agent.agent_id {
+                s.snapshot.agent = p.agent.clone()
+                if p.agent.closed || p.agent.current_session_id != s.snapshot.session_id { s.status = .Retired }
+            }
+        }
+        .ControlChanged(_) => ()
+        .SessionChanged(p) => {
+            if p.revision < s.snapshot.revision || (p.preview_cursor is .Some(c) &&
+                (c.revision != p.event.event_seq || c.item_id != 0 || c.offset != 0)) { return false }
+            if p.revision != s.snapshot.revision {
+                s.history.clear()
+                s.history_pages = HistoryPages {}
+                s.history_done = false
+                s.snapshot.cursor = .None
+                s.snapshot.revision = p.revision
+            }
+            s.snapshot.model = p.model.clone()
+            s.snapshot.queue = p.queue.clone()
+            s.snapshot.activity = p.activity
+            if p.preview_cursor.is_some() || p.activity != .Running { view_preview(mut s, p.preview_cursor) }
+        }
+        .RunStarted(p) => {
+            if s.snapshot.run_id.is_some() { return false }
+            s.snapshot.run_id = .Some(p.run_id)
+            s.snapshot.activity = .Running
+            s.completion = .None
+            view_preview(mut s)
+        }
+        .TurnStarted(p) => {
+            if s.snapshot.run_id != .Some(p.run_id) || s.snapshot.turn_id.is_some() { return false }
+            s.snapshot.turn_id = .Some(p.turn_id)
+            s.snapshot.activity = .Running
+            view_preview(mut s)
+        }
+        .MessageDelta(p) => {
+            if s.snapshot.run_id != .Some(p.run_id) || s.snapshot.turn_id != .Some(p.turn_id) { return false }
+            if s.snapshot.preview_cursor.is_some() { s.preview_tail.push(p.text) }
+            else { s.snapshot.partial.push(p.text) }
+        }
+        .ToolStarted(p) => {
+            if s.snapshot.run_id != .Some(p.run_id) || s.snapshot.turn_id != .Some(p.turn_id) { return false }
+            view_preview(mut s)
+            s.tools.push(p.clone())
+        }
+        .ToolCompleted(p) => {
+            if s.snapshot.run_id != .Some(p.run_id) || s.snapshot.turn_id != .Some(p.turn_id) { return false }
+            s.tools.retain { tool => tool.operation_id != p.operation_id || tool.call_id != p.call_id }
+        }
+        .DecisionRequested(p) => {
+            if s.snapshot.run_id != .Some(p.decision.run_id) ||
+                (s.snapshot.decisions.any { d => d.decision_id == p.decision.decision_id }) { return false }
+            s.snapshot.decisions.push(p.decision.clone())
+            s.snapshot.activity = .Waiting
+        }
+        .DecisionResolved(p) => {
+            let i = s.snapshot.decisions.find_index { d =>
+                d.decision_id == p.decision_id && d.run_id == p.run_id && d.operation_id == p.operation_id
+            } ?? return false
+            let _ = s.snapshot.decisions.try_remove(i)
+            if s.snapshot.decisions.is_empty() && s.snapshot.activity == .Waiting { s.snapshot.activity = .Running }
+        }
+        .TurnCompleted(p) => {
+            if s.snapshot.run_id != .Some(p.run_id) || s.snapshot.turn_id != .Some(p.turn_id) { return false }
+            s.snapshot.turn_id = .None
+            s.tools.clear()
+            view_preview(mut s)
+        }
+        .RunCompleted(p) => {
+            if s.snapshot.run_id != .Some(p.run_id) { return false }
+            s.snapshot.activity = .Idle
+            s.snapshot.turn_id = .None
+            s.snapshot.run_id = .None
+            s.snapshot.decisions.clear()
+            s.tools.clear()
+            view_preview(mut s)
+            s.completion = .Some(p.clone())
+        }
+        .StorageChanged(p) => { s.snapshot.storage = p.storage }
+    }
+    true
+}
+
+priv fn view_notify(mut state: ConversationView, n: protocol.Notification) -> ViewUpdate {
+    let e = n.event()
+    let i = view_slot(state, e.session_id) ?? return .Ignored
+    if e.runtime_id != state.sessions[i].snapshot.runtime_id || e.event_seq <= state.sessions[i].observed { return .Ignored }
+    if state.sessions[i].status == .Disconnected || state.sessions[i].status == .Retired { return .Ignored }
+    state.sessions[i].observed = e.event_seq
+    if state.sessions[i].status == .OutOfSync { return .Ignored }
+    let valid = e.agent_id == state.sessions[i].snapshot.agent.agent_id && e.event_seq - state.sessions[i].snapshot.event_seq == 1
+    if valid && n is .ControlChanged(p) {
+        valid = p.control.root_agent_id == state.sessions[i].snapshot.agent.root_agent_id && (try view_control(mut state, p.control)).is_ok()
+    }
+    if !valid || !view_project(mut state.sessions[i], n) {
+        state.sessions[i].status = .OutOfSync
+        return .Resnapshot
+    }
+    state.sessions[i].snapshot.event_seq = e.event_seq
+    if state.sessions[i].status == .Retired { .Retired } else { .Applied }
+}
+
+@derive(Eq)
+priv struct ViewRead {
+    runtime_id: str
+    generation: u64
+    revision: u64
+    read: protocol.Read
+}
+
+priv fn view_read(state: ConversationView, id: str, preview: bool) -> Option<ViewRead> {
+    let i = view_slot(state, id) ?? return .None
+    let s: view SessionView = state.sessions[i]
+    if s.status != .Live || (!preview && s.history_done) { return .None }
+    let cursor = if preview { s.snapshot.preview_cursor } else { s.snapshot.cursor }
+    let revision = if preview { (cursor ?? return .None).revision } else { s.snapshot.revision }
+    .Some(ViewRead {
+        runtime_id: s.snapshot.runtime_id.clone(), generation: s.generation, revision
+        read: protocol.Read { session_id: id.clone(), cursor, preview }
+    })
+}
+
+priv fn view_page(mut state: ConversationView, pending: ViewRead, page: protocol.Page) fails { protocol.Error } {
+    let read = pending.read
+    let current = view_read(state, read.session_id, read.preview) ?? fail .StaleCursor
+    if current != pending || page.revision != pending.revision || (page.next is .Some(n) && n.revision != page.revision) {
+        fail .StaleCursor
+    }
+    if read.cursor is .Some(c) && (page.rows.is_empty() || page.rows[0].item_id != c.item_id || page.rows[0].offset != c.offset) {
+        fail .StaleCursor
+    }
+    for row in page.rows {
+        if row.offset > row.total_bytes || row.data.len() > row.total_bytes - row.offset { fail .InvalidResponse }
+    }
+    let i = view_slot(state, read.session_id)?
+    view_append_page(mut state.sessions[i], read.preview, page)?
+}
+
+priv fn view_append_page(mut s: SessionView, preview: bool, page: protocol.Page) fails { protocol.Error } {
+    errdefer { s.status = .OutOfSync }
+    if preview {
+        if page.rows.len() != 1 || (page.next is .Some(n) && n.item_id != page.rows[0].item_id) { fail .InvalidResponse }
+        advance_history_page(mut s.preview_pages, page)?
+        s.snapshot.preview_cursor = page.next
+        s.snapshot.partial.push(page.rows[0].data)
+        if page.next.is_none() {
+            let tail = std.mem.take(mut s.preview_tail)
+            s.snapshot.partial.push(tail)
+        }
+    } else {
+        advance_history_page(mut s.history_pages, page)?
+        s.snapshot.cursor = page.next
+        s.history_done = page.next.is_none()
+        for row in page.rows {
+            if row.offset == 0 {
+                s.history.push(protocol.SerializedRow { item_id: row.item_id, data: row.data.clone() })
+            } else {
+                let last = s.history.len() - 1
+                s.history[last].data.push(row.data)
+            }
+        }
+    }
+}
+
+priv fn view_target(state: ConversationView, id: str) -> view protocol.Snapshot from { state } fails { protocol.Error } {
+    if state.client_id == 0 { fail .NotInitialized }
+    if !(state.selected is .Some(selected) && selected == id) { fail .StaleBinding }
+    let i = view_slot(state, id)?
+    let s: view SessionView = state.sessions[i]
+    if s.status == .OutOfSync { fail .StaleRevision }
+    if s.status != .Live { fail .RuntimeGone }
+    if s.snapshot.agent.closed || s.snapshot.agent.current_session_id != id { fail .StaleBinding }
+    s.snapshot
+}
+
+priv fn view_command(state: ConversationView, target: protocol.Subscription, counter: u64) -> protocol.Command fails { protocol.Error } {
+    let s = view_target(state, target.session_id)?
+    let command = protocol.Command {
+        root_agent_id: s.agent.root_agent_id.clone(), agent_id: s.agent.agent_id.clone()
+        session_id: target.session_id.clone(), revision: s.revision
+        command_id: protocol.CommandId { runtime_id: target.runtime_id.clone(), control_epoch: s.control.control_epoch, counter }
+    }
+    command.check_grant(state.client_id, s.control, s.runtime_id)?
+    move command
+}
+
+priv fn view_start(state: ConversationView, target: protocol.Subscription, project_compatible: bool, counter: u64, text: str)
+    -> protocol.Method fails { protocol.Error } {
+    let command = view_command(state, target, counter)?
+    let i = view_slot(state, target.session_id)?
+    let s: view protocol.Snapshot = state.sessions[i].snapshot
+    if !project_compatible || s.cwd.is_empty() { fail .ProjectMismatch }
+    if s.storage == .ReviewRequired { fail .RecoveryRequired }
+    if s.storage != .Healthy { fail .StorageError }
+    if s.activity != .Idle || s.run_id.is_some() || s.turn_id.is_some() || !s.queue.is_empty() || !s.decisions.is_empty() ||
+        s.preview_cursor.is_some() || !s.partial.is_empty() { fail .Busy }
+    if text.trim().is_empty() { fail .InvalidParams }
+    .RunStart(protocol.Submit { command, text: text.clone() })
+}
+
+priv fn view_respond(state: ConversationView, response: protocol.Respond) -> protocol.Method fails { protocol.Error } {
+    let s = view_target(state, response.command.session_id)?
+    response.command.check_grant(state.client_id, s.control, s.runtime_id)?
+    if s.storage != .Healthy { fail .StorageError }
+    if s.activity == .Cancelling { fail .StaleDecision }
+    let d = s.decisions.find_index { d => d.decision_id == response.decision_id } ?? fail .StaleDecision
+    let method = protocol.Method.DecisionRespond(response.clone())
+    method.check_target(protocol.Target {
+        runtime_id: s.runtime_id.clone(), agent_id: s.agent.agent_id.clone(), session_id: s.session_id.clone()
+        revision: s.revision, run_id: s.run_id, decision: .Some(s.decisions[d].clone())
+    })?
+    move method
+}

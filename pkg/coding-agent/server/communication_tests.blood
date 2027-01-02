@@ -1,0 +1,268 @@
+namespace coding_agent
+
+priv fn communication_fixture(body: |mut RootRegistry, mut std.uuid.Sequence, ExecutionContext| -> () fails E)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError, std.sys.IoError, E } {
+    std.r#test.with_temp_dir_in("/tmp", "bd-communication") { home =>
+        let project = fixture_project(home)?
+        let host = start_agent_host(home, lineage_id(10))?
+        defer close_agent_host(move host)
+        save_login(host.dir, key_settings(), fake_key())?
+        let _ = open_root(mut host, project, .Start, true)?
+        let contexts = host.contexts.view_linear()
+        body(mut host.registry.roots[0], mut host.registry.ids, contexts[0])?
+    }?
+}
+
+priv fn peer_dispatch(mut root: RootRegistry, ctx: ExecutionContext, i: u64) -> Batch
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    loop {
+        match advance_owner(mut root.owners[i], ctx.project, 1) {
+            .Commit(key) => {
+                let result = run_save(prepare_save(mut root, key, ctx.cwd)?)
+                assert result.status.is_ok() && finish_save(mut root, move result)
+            }
+            .Dispatch(batch) => return move batch
+            _ => fail .StorageUnavailable
+        }
+    }
+}
+
+priv fn peer_request(mut root: RootRegistry, ctx: ExecutionContext, i: u64, move call: ai.Call) -> Batch
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if !root.owners[i].runtime.running { assert runtime_submit(mut root.owners[i].runtime, "private request", false) }
+    let model = peer_dispatch(mut root, ctx, i)?
+    assert !communication_batch(model)
+    call.call_id = "call${model.key.turn_id}"
+    answer(mut root.owners[i].runtime, ctx.project, move model, ai.Completion { text: "", calls: [move call], usage: .None })
+    let batch = peer_dispatch(mut root, ctx, i)?
+    assert communication_batch(batch)
+    move batch
+}
+
+priv fn peer_tool(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, i: u64, move call: ai.Call)
+    -> ToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError } {
+    let batch = peer_request(mut root, ctx, i, move call)?
+    let done = run_communication(mut root, mut ids, ctx, batch)
+    assert done.len() == 1 && done[0].key == batch.key && done[0].index == 0
+    let item = done.pop() ?? fail .StorageUnavailable
+    let .Tool(tool) = item.reply.clone() else { fail .StorageUnavailable }
+    let slot = owner_slot(root, batch.key)?
+    assert runtime_collect(mut root.owners[slot].runtime, move item)
+    join_group(mut root.owners[slot].runtime, ctx.project, move batch)
+    move tool
+}
+
+priv fn peer_letter(ctx: ExecutionContext, owner: SessionOwner) -> Letter needs { std.sys.Fs } fails { StorageError } {
+    let r = owner.runtime
+    assert r.running && r.journal.saved == 2 && r.session.history.len() == 2 && r.journal.received.contains(1)
+    let text = std.sys.Fs.read_text("${ctx.dir}/sessions/${r.journal.name}") ?? fail .StorageUnavailable
+    let entries = decode_journal(text)?
+    let .Message { role: .Assistant, peer: .Some(true), content, .. } = entries[1] else { fail .StorageUnavailable }
+    assert !content.contains("private request")
+    decode_letter(content)?
+}
+
+test "nested tool spawn commits a private read-only peer, which can list and wake its unloaded root" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let original = root.owners[0].runtime.key.clone()
+            let reviewer = child_session(mut root, mut ids, original, false, "review")?
+            let _ = load_current(mut root, mut ids, ctx, reviewer.current_session_id, true)?
+            evict_idle(mut root, 0)?
+            let result = peer_tool(mut root, mut ids, ctx, 0, spawn_call("audit", "inspect"))?
+            let receipt = std.json.decode<SpawnReceipt>(result.output)?
+            let child = root.tree.agents[2].clone()
+            assert receipt.agent_id == child.handle && receipt.status == "queued" && root.messages == 1
+            assert child.parent_agent_id == .Some(reviewer.agent_id.clone()) && child.by_tool && !child.writer
+            assert (root.owners[0].view.pending.any { e => e is .AgentChanged(p) && p.agent.agent_id == child.agent_id && !p.agent.closed })
+            assert root.owners.len() == 2 && !root.owners[1].runtime.writer
+            let first = peer_letter(ctx, root.owners[1])?
+            assert first.id == receipt.message_id && first.sender == "review" && first.sender_id == .Some(reviewer.handle)
+            assert first.message == "inspect"
+            let list = ai.Call { name: "agent_list", call_id: "list", arguments: "{}" }
+            let roster = std.json.decode<Vec<AgentInfo>>(peer_tool(mut root, mut ids, ctx, 1, list)?.output)?
+            assert roster.len() == 3 && roster[0].name == "root" && !roster[0].you && roster[0].status == "idle"
+            assert roster[2].you && roster[2].role == "read-only" && roster[2].status == "working" && root.owners.len() == 2
+            for call in [spawn_call("nested", "ignored"), agent_control("agent_cancel", [reviewer.handle]), agent_control("agent_close", [reviewer.handle])] {
+                assert peer_tool(mut root, mut ids, ctx, 1, call.clone())?.status == .Error
+            }
+            assert root.tree.agents.len() == 3 && root.owners[0].runtime.stopping.is_none()
+            let sent = peer_tool(mut root, mut ids, ctx, 1, direct(roster[0].agent_id, "checked"))?
+            assert sent.status == .Ok && root.owners.len() == 3
+            let reloaded = root.owners[2].runtime.key
+            assert reloaded.agent_id == original.agent_id && reloaded.session_id == original.session_id && reloaded.runtime_id != original.runtime_id
+            let reply = peer_letter(ctx, root.owners[2])?
+            assert reply.message == "checked" && reply.sender_id == .Some(child.handle) && root.messages == 2
+        }?
+    }
+}
+
+test "communication rejects forged or stale operations and preserves each completion key and index" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let batch = peer_request(mut root, ctx, 0, spawn_call("audit", "inspect"))?
+            for n in 0..9 {
+                let forged = batch.clone()
+                match n {
+                    0 => forged.key.agent_id = lineage_id(31)
+                    1 => forged.key.session_id = lineage_id(32)
+                    2 => forged.key.runtime_id = lineage_id(33)
+                    3 => forged.key.run_id += 1
+                    4 => forged.key.turn_id += 1
+                    5 => forged.key.operation_id += 1
+                    6 => forged.read_only = true
+                    7 => forged.jobs[0] = .Tool { call: spawn_call("forged", "injected"), approval: .Yolo }
+                    _ => forged.jobs.push(forged.jobs[0].clone())
+                }
+                let done = run_communication(mut root, mut ids, ctx, forged)
+                assert done.len() == forged.jobs.len()
+                for j in 0..done.len() {
+                    assert done[j].key == forged.key && done[j].index == j && done[j].reply is .Tool(tool) && tool.status == .Error
+                }
+            }
+            assert root.tree.agents.len() == 1 && root.messages == 0
+            let done = run_communication(mut root, mut ids, ctx, batch)
+            assert done[0].reply is .Tool(result) && result.status == .Ok
+            assert runtime_collect(mut root.owners[0].runtime, done.pop()?)
+            assert run_communication(mut root, mut ids, ctx, batch)[0].reply is .Tool(error) && error.status == .Error
+            assert root.tree.agents.len() == 2 && root.messages == 1
+            join_group(mut root.owners[0].runtime, ctx.project, move batch)
+            let next = peer_request(mut root, ctx, 0, spawn_call("later", "ignore"))?
+            assert runtime_interrupt(mut root.owners[0].runtime, next.key.runtime_id, next.key.run_id)
+            assert run_communication(mut root, mut ids, ctx, next)[0].reply is .Tool(error) && error.status == .Error
+            assert root.tree.agents.len() == 2
+        }?
+    }
+}
+
+test "runtime policy can only lower the stored role and invalid spawns never consume a delivery" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let user_child = child_session(mut root, mut ids, parent, false, "writer")?
+            let _ = load_current(mut root, mut ids, ctx, user_child.current_session_id, false)?
+            assert user_child.writer && !root.owners[1].runtime.writer
+            let request = peer_request(mut root, ctx, 1, spawn_call("audit", "no"))?
+            assert request.read_only
+            request.read_only = false
+            assert run_communication(mut root, mut ids, ctx, request)[0].reply is .Tool(error) && error.status == .Error
+            for invalid in [spawn_call("WRITER", "duplicate"), spawn_call("root", "reserved"), spawn_call("bad name", "invalid"),
+                spawn_call("audit", "  "), spawn_call("audit", std.text.repeat("x", 8193))] {
+                assert peer_tool(mut root, mut ids, ctx, 0, invalid.clone())?.status == .Error
+            }
+            assert root.tree.agents.len() == 2
+            let active = root.owners[0].runtime.key.clone()
+            for n in 2..AGENT_LIMIT { let _ = child_session(mut root, mut ids, active, false, "member$n")? }
+            assert peer_tool(mut root, mut ids, ctx, 0, spawn_call("audit", "full"))?.status == .Error
+            assert root.tree.agents.len() == AGENT_LIMIT && root.messages == 0 && root.next_delivery == 0
+        }?
+    }
+}
+
+test "a peer group validates every handle, login, stop and capacity before waking or steering any recipient" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let first = child_session(mut root, mut ids, parent, false, "first")?
+            let second = child_session(mut root, mut ids, parent, false, "second")?
+            let _ = load_current(mut root, mut ids, ctx, first.current_session_id, true)?
+            let _ = load_current(mut root, mut ids, ctx, second.current_session_id, true)?
+            let both: Vec<u64> = [first.handle, second.handle]
+            let bad: Vec<Vec<u64>> = [[first.handle, first.handle], [first.handle, root.tree.agents[0].handle], [first.handle, second.handle + 1]]
+            for invalid in bad {
+                assert peer_tool(mut root, mut ids, ctx, 0, send_to(invalid, "invalid"))?.status == .Error
+            }
+            root.owners[2].runtime.paused = true
+            assert peer_tool(mut root, mut ids, ctx, 0, send_to(both, "stopped"))?.status == .Error
+            root.owners[2].runtime.paused = false
+            root.owners[2].runtime.binding = .None
+            assert peer_tool(mut root, mut ids, ctx, 0, send_to(both, "unbound"))?.status == .Error
+            root.owners[2].runtime.binding = ctx.binding
+            root.messages = MAX_MESSAGES - 1
+            assert peer_tool(mut root, mut ids, ctx, 0, send_to(both, "over budget"))?.status == .Error
+            assert owner_idle(root.owners[1]) && owner_idle(root.owners[2]) && root.owners[1].runtime.journal.saved == 0
+            root.messages = MAX_MESSAGES - 2
+            assert runtime_submit(mut root.owners[2].runtime, "working", false)
+            let busy = peer_dispatch(mut root, ctx, 2)?
+            for _ in 0..64 { assert enqueue_input(mut root.owners[2], busy.key, .Prompt { text: "later", follow: true }) }
+            assert peer_tool(mut root, mut ids, ctx, 0, send_to(both, "queue full"))?.status == .Error
+            assert owner_idle(root.owners[1]) && root.owners[2].deliveries.is_empty() && root.messages == MAX_MESSAGES - 2
+            root.owners[2].mailbox.clear()
+            assert peer_tool(mut root, mut ids, ctx, 0, send_to(both, "check"))?.status == .Ok
+            let letter = peer_letter(ctx, root.owners[1])?
+            assert root.messages == MAX_MESSAGES && root.owners[2].mailbox.len() == 1 && root.owners[2].deliveries.is_empty()
+            assert advance_owner(mut root.owners[2], ctx.project, 2) is .Wait
+            let queued = root.owners[2].runtime.session.queued_input(0) ?? fail StorageError.StorageUnavailable
+            assert queued.peer && decode_letter(queued.text)?.id == letter.id && letter.message == "check"
+            assert peer_tool(mut root, mut ids, ctx, 0, spawn_call("extra", "over limit"))?.status == .Error
+            assert root.tree.agents.len() == 3
+            answer(mut root.owners[2].runtime, ctx.project, move busy, ai.Completion { text: "done", usage: .None })
+            let next = peer_dispatch(mut root, ctx, 2)?
+            assert next.jobs[0] is .Model { .. } && root.owners[2].runtime.journal.received.contains(3)
+            assert root.owners[2].runtime.journal.saved == 4
+        }?
+    }
+}
+
+test "peer cancellation targets the active run without pausing it and close retires the handle only after drain" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let peer = child_session(mut root, mut ids, parent, false, "writer")?
+            let key = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+            let handle = root.tree.agents[0].handle
+            for op in ["agent_cancel", "agent_close"] {
+                assert peer_tool(mut root, mut ids, ctx, 1, agent_control(op, [handle]))?.status == .Error
+            }
+            let model = peer_dispatch(mut root, ctx, 1)?
+            let close = agent_control("agent_close", [peer.handle])
+            assert peer_tool(mut root, mut ids, ctx, 0, close.clone())?.status == .Error
+            let _ = ask_decision(mut root.owners[1], model.key, "continue?", [.Cancel])?
+            assert peer_tool(mut root, mut ids, ctx, 0, agent_control("agent_cancel", [peer.handle]))?.status == .Ok
+            assert root.owners[1].decision.is_none() && root.owners[1].question.is_none()
+            assert root.owners[1].runtime.stopping.is_some() && !root.owners[1].runtime.paused
+            join_group(mut root.owners[1].runtime, ctx.project, move model, true)
+            let .Commit(commit) = advance_owner(mut root.owners[1], ctx.project, 1) else { assert false; return }
+            let saved = run_save(prepare_save(mut root, commit, ctx.cwd)?)
+            assert finish_save(mut root, move saved) && owner_idle(root.owners[1])
+            attach_owner(mut root, key, 55)?
+            assert peer_tool(mut root, mut ids, ctx, 0, close.clone())?.status == .Error
+            assert detach_owner(mut root, key, 55)
+            let parent_key = root.owners[1].runtime.key.clone()
+            let child = child_session(mut root, mut ids, parent_key, true, "leaf")?
+            assert peer_tool(mut root, mut ids, ctx, 0, close.clone())?.status == .Error
+            assert peer_tool(mut root, mut ids, ctx, 0, agent_control("agent_close", [child.handle]))?.status == .Ok
+            assert peer_tool(mut root, mut ids, ctx, 0, close)?.status == .Ok
+            assert root.owners.len() == 1 && read_agent_tree(ctx.dir, ctx.config_path, parent.agent_id)?.agents[1].closed
+            assert (root.owners[0].view.pending.any { e => e is .AgentChanged(p) && p.agent.agent_id == peer.agent_id && p.agent.closed })
+            let result = peer_tool(mut root, mut ids, ctx, 0, spawn_call("writer", "new"))?
+            assert std.json.decode<SpawnReceipt>(result.output)?.agent_id != peer.handle
+            assert peer_tool(mut root, mut ids, ctx, 0, direct(peer.handle, "late"))?.status == .Error
+            assert root.owners[1].mailbox.is_empty() && root.messages == 1
+        }?
+    }
+}
+
+test "a partial peer journal commit holds both wakeups without reporting success or leaking reservations" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let first = child_session(mut root, mut ids, parent, true, "one")?
+            let second = child_session(mut root, mut ids, parent, true, "two")?
+            let _ = load_current(mut root, mut ids, ctx, first.current_session_id, true)?
+            let _ = load_current(mut root, mut ids, ctx, second.current_session_id, true)?
+            let batch = peer_request(mut root, ctx, 0, send_to([first.handle, second.handle], "pair"))?
+            let path = "${ctx.dir}/sessions/${second.current_session_id}.jsonl"
+            write_private(path, "conflict")?
+            let done = run_communication(mut root, mut ids, ctx, batch)
+            assert done[0].key == batch.key && done[0].reply is .Tool(error) && error.status == .Error
+            assert peer_letter(ctx, root.owners[1])?.message == "pair" && std.sys.Fs.read_text(path)? == "conflict"
+            assert root.store.blocked && root.owners[2].unsaved.is_some() && root.saving.is_none() && root.messages == 0
+            for i in 1..3 {
+                assert root.owners[i].deliveries.is_empty() && root.owners[i].runtime.storage_error
+                assert (try prepare_recheck(mut root, i)).is_err()
+                assert advance_owner(mut root.owners[i], ctx.project, 3) is .Wait && !owner_idle(root.owners[i])
+            }
+        }?
+    }
+}

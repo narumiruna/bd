@@ -1,0 +1,97 @@
+namespace coding_agent
+
+priv layer DelayJournal(marker: str): std.sys.Fs needs { std.sys.Fs, ReactorSyncGate } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let paused: Option<str> = try std.sys.Fs.read_text(marker)
+        if paused is .Some(path) &&
+            (try std.sys.Fs.lstat(path)) is .Ok(st) && st.file_id() == std.sys.Fs.stat_fd(fd)?.file_id() {
+            let _ = ReactorSyncGate.hold()
+            fail std.sys.io(.Denied, "journal sync")
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv layer PausedSubmission(marker: str): SubmissionStore needs { std.sys.Fs, std.os.Libc, ReactorSyncGate } {
+    fn save(mut job: SubmissionJob) fails { StorageError } {
+        provide { DelayJournal(marker) } { write_submission(mut job)? }
+    }
+}
+
+priv layer BlockedModel: ModelWork {
+    fn run(job: Job, key: WorkKey, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, gate: std.sync.Channel<bool>) -> Reply {
+        let _ = std.sync.WaitFlag.new().wait_cancel(.Some(2 * DAEMON_RPC_NS))
+        .Storage(.StorageBusy)
+    }
+}
+
+test "one root blocks inside journal sync; status, shutdown refusal and interrupt on another root do not wait" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-delay")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let project = fixture_project(home)?
+        let dir = open_dir(home)?
+        let ready = std.sync.WaitFlag.new()
+        let marker = "$home/pause"
+        provide { std.tasks.PoolTasks, codemode.host.ScriptEngine, ReactorBarrier, BlockedModel, PausedSubmission(marker) } {
+            scope {
+                let server = fork { live_server(home, dir, ready) }
+                errdefer { ReactorSyncGate.release(); server.cancel() }
+                assert ready.wait_timeout(DAEMON_RPC_NS)
+                let (monitor, _) = live_client(dir)?
+                defer close_daemon_client(move monitor)
+                let (other, v) = live_client(dir)?
+                defer close_daemon_client(move other)
+                let start = protocol.Method.SessionStart(protocol.Start { project: live_project(project) })
+                let .Snapshot(active) = conversation_rpc(mut other, mut v, start)? else { fail protocol.Error.InvalidResponse }
+                view_select(mut v, active.session_id)?
+                let target = view_reconnect(v, active.session_id)?
+                let prompt = view_start(v, target, true, 1, "first")?
+                let reply = conversation_rpc(mut other, mut v, prompt)?
+                assert reply is .Receipt(r) && r.outcome is .Accepted { run_id: .Some(1) }
+                let (writer, w) = live_client(dir)?
+                defer close_daemon_client(move writer)
+                let .Snapshot(pending) = conversation_rpc(mut writer, mut w, start)? else { fail protocol.Error.InvalidResponse }
+                view_select(mut w, pending.session_id)?
+                let second = view_reconnect(w, pending.session_id)?
+                let submit = view_start(w, second, true, 1, "second")?
+                let path = "$dir/sessions/${pending.session_id}.jsonl"
+                std.sys.write_text(marker, path)?
+                let id = send_daemon_request(mut writer, submit, std.sync.wait_clock_ns() + DAEMON_RPC_NS)?
+                assert ReactorSyncGate.entered()
+                let bytes = std.sys.Fs.read_text(path)?
+                assert decode_journal(bytes)?.len() == 2
+                assert daemon_rpc(mut monitor, .DaemonStatus)? is .DaemonStatus(info) && info.loaded == 2 &&
+                    info.blockers.contains(pending.agent.root_agent_id)
+                assert daemon_rpc(mut monitor, .DaemonShutdown)? is .DaemonShutdown(stop) && !stop.stopping
+                let command = view_command(v, target, 2)?
+                command.revision = active.revision + 1
+                let interrupt = protocol.Method.RunInterrupt(protocol.RunTarget { command, run_id: 1 })
+                assert conversation_rpc(mut other, mut v, interrupt)? is .Receipt(r) && r.outcome is .Accepted { run_id: .Some(1) }
+                wait_loaded(mut monitor, active.session_id, 1, .Idle)?
+                ReactorSyncGate.release()
+                let rejected = conversation_reply(mut writer, mut w, submit, id, std.sync.wait_clock_ns() + DAEMON_RPC_NS)?
+                assert rejected is .Receipt(r) && r.outcome is .Rejected { error: .StorageError }
+                assert daemon_rpc(mut monitor, .DaemonShutdown)? is .DaemonShutdown(stop) &&
+                    !stop.stopping && stop.blockers.contains(pending.session_id)
+                std.sys.Fs.remove(marker)?
+                let reconnect = protocol.Method.SessionReconnect(second.clone())
+                let .Snapshot(held) = conversation_rpc(mut writer, mut w, reconnect)? else { fail protocol.Error.InvalidResponse }
+                assert held.storage == .StorageError && held.revision == pending.revision
+                let check = protocol.Method.StorageRecheck(view_command(w, second, 2)?)
+                assert conversation_rpc(mut writer, mut w, check)? is .Receipt(r) && r.outcome is .Accepted { .. }
+                assert std.sys.Fs.read_text(path)? == bytes
+                let stop = view_command(w, second, 3)?
+                stop.revision = pending.revision + 1
+                let cancel = protocol.Method.RunInterrupt(protocol.RunTarget { command: stop, run_id: 1 })
+                assert conversation_rpc(mut writer, mut w, cancel)? is .Receipt(r) && r.outcome is .Accepted { .. }
+                wait_loaded(mut monitor, pending.session_id, 1, .Idle)?
+                assert daemon_rpc(mut monitor, .DaemonShutdown)? is .DaemonShutdown(ok) && ok.stopping
+                assert server.join_ok()
+            }
+        }
+        assert scan_guards(dir, dir)?.is_empty()
+    }
+}

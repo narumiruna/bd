@@ -1,0 +1,220 @@
+namespace coding_agent
+
+priv struct RecheckJob {
+    key: WorkKey
+    store: TreeStore
+    tree: AgentTree
+    waiting_for: Option<protocol.CommandId>
+    inputs: Vec<RecipientInput>
+}
+
+priv struct RecheckResult {
+    job: RecheckJob
+    status: Result<(), StorageError>
+}
+
+priv fn unresolved_owner(root: RootRegistry, owner: u64) fails { StorageError } {
+    if owner >= root.owners.len() { fail .StorageUnavailable }
+    let o = root.owners[owner]
+    if o.closing || o.runtime.commit.is_some() { fail .StorageBusy }
+    if !o.runtime.storage_error { fail .StorageUnavailable }
+    let key = o.runtime.key
+    let at = tree_open_index(root.tree, key.agent_id)?
+    let journal = o.runtime.journal
+    if root.tree.agents[at].current_session_id != key.session_id || journal.name != "${key.session_id}.jsonl" ||
+        !valid_lineage_id(key.runtime_id) { fail .ConfigChanged }
+    tree_check_owner(root.tree, key.session_id, journal.root_agent_id, journal.agent_id)?
+}
+
+priv fn same_journal_target(base: Journal, next: Journal) -> bool {
+    next.name == base.name && next.agent_id == base.agent_id && next.root_agent_id == base.root_agent_id &&
+        (base.file.is_none() || base.file == next.file) && (base.directory.is_none() || base.directory == next.directory)
+}
+
+priv fn recheck_members(root: RootRegistry, owner: u64) -> Vec<u64> needs { std.sys.Fs } fails { StorageError } {
+    if root.store.blocked || owner >= root.owners.len() { fail .StorageUnavailable }
+    let members: Vec<u64> = [owner]
+    if root.owners[owner].waiting_for is .Some(id) {
+        let origin = false
+        for i in 0..root.owners.len() {
+            if root.owners[i].waiting_for != .Some(id.clone()) { continue }
+            if root.owners[i].runtime.key.runtime_id == id.runtime_id { origin = true }
+            if i != owner { members.push(i) }
+        }
+        if !origin { fail .ConfigChanged }
+    }
+    for i in members {
+        unresolved_owner(root, i)?
+        let o = root.owners[i]
+        let .Some(staged) = o.unsaved.view_of() else { fail .StorageUnavailable }
+        let base = o.runtime.journal
+        check_journal_base(base)?
+        let next = staged.candidate
+        if o.pending_model is .Some(change) {
+            if next.choice != .Some(change.choice.clone()) { fail .ConfigChanged }
+            let _ = bound_login(root.store.dir, change.model.provider, .Some(change.binding))?
+        }
+        if !same_journal_target(base, next) || staged.prefix != base.prefix ||
+            next.bytes != journal_size(base, staged.tail)? || next.failed ||
+            (next.bytes > 0 && !tree_binding(root.tree, o.runtime.key.session_id)?.has_history) { fail .ConfigChanged }
+    }
+    move members
+}
+
+priv fn prepare_recheck(mut root: RootRegistry, owner: u64) -> RecheckJob needs { std.sys.Fs } fails { StorageError } {
+    if root.saving.is_some() { fail .StorageBusy }
+    let members = recheck_members(root, owner)?
+    let key = runtime_operation(mut root.owners[owner].runtime)
+    let inputs: Vec<RecipientInput> = []
+    for i in members {
+        let o = root.owners[i]
+        let .Some(journal) = o.unsaved.clone() else { fail .StorageUnavailable }
+        inputs.push(RecipientInput { key: o.runtime.key.clone(), journal })
+    }
+    root.saving = .Some(key.clone())
+    RecheckJob { key, store: root.store.clone(), tree: root.tree.clone(), waiting_for: root.owners[owner].waiting_for.clone(), inputs }
+}
+
+priv fn run_recheck(move job: RecheckJob) -> RecheckResult needs { std.sys.Fs, std.os.Libc } {
+    let status: Result<(), StorageError> = try {
+        if job.store.guard != .Some(tree_guard(job.store, job.tree)) { job.store.blocked = true; fail StorageError.ConfigChanged }
+        publish_tree(mut job.store, .Some(job.tree.clone()), job.tree)?
+        for input in mut job.inputs {
+            commit_journal(job.store.dir, job.store.config_path, mut input.journal)?
+        }
+    }
+    RecheckResult { job, status }
+}
+
+priv fn finish_storage_job(mut root: RootRegistry, key: WorkKey, store: TreeStore) -> u64 fails { StorageError } {
+    if !(root.saving is .Some(ticket) && ticket == key) { fail .StorageUnavailable }
+    root.saving = .None
+    let i = owner_slot(root, key)?
+    if root.owners[i].runtime.key != key || root.store.instance_id != store.instance_id || root.store.project != store.project ||
+        root.store.dir != store.dir || root.store.config_path != store.config_path { fail .ConfigChanged }
+    i
+}
+
+priv fn finish_recheck(mut root: RootRegistry, move result: RecheckResult) needs { std.sys.Fs } fails { StorageError } {
+    let job = move result.job
+    let owner = finish_storage_job(mut root, job.key, job.store)?
+    if root.tree != job.tree || root.store.guard != job.store.guard || job.store.blocked {
+        root.store.blocked = true
+        result.status?
+        fail .ConfigChanged
+    }
+    let members = recheck_members(root, owner)?
+    if root.owners[owner].waiting_for != job.waiting_for || members.len() != job.inputs.len() { fail .ConfigChanged }
+    for j in 0..members.len() {
+        let o = root.owners[members[j]]
+        let input = job.inputs[j]
+        let .Some(staged) = o.unsaved.view_of() else { fail .ConfigChanged }
+        if o.runtime.key != input.key || staged.tail != input.journal.tail || staged.prefix != input.journal.prefix ||
+            !same_journal_target(staged.candidate, input.journal.candidate) { fail .ConfigChanged }
+    }
+    let ok = result.status.is_ok()
+    if ok && job.waiting_for.is_some() { root.messages = 0 }
+    let j: u64 = 0
+    for input in move job.inputs {
+        let i = members[j]
+        j += 1
+        if !ok { root.owners[i].unsaved = .Some(move input.journal); continue }
+        root.owners[i].runtime.journal = move input.journal.candidate
+        finish_model_action(mut root.owners[i])
+        root.owners[i].unsaved = .None
+        root.owners[i].waiting_for = .None
+        root.owners[i].runtime.storage_error = false
+        root.owners[i].runtime.commit = .Some(input.key.clone())
+        let _ = runtime_confirm(mut root.owners[i].runtime, input.key, true)
+    }
+    result.status?
+}
+
+priv struct ExportJob {
+    key: WorkKey
+    store: TreeStore
+    tail: std.Redacted<str>
+}
+
+priv struct ExportResult {
+    job: ExportJob
+    status: Result<(), StorageError>
+}
+
+priv fn export_tail(owner: SessionOwner) -> str fails { StorageError } {
+    if owner.unsaved.view_of() is .Some(staged) { return staged.tail.clone() }
+    let r = owner.runtime
+    if r.staged.is_empty() { fail .StorageUnavailable }
+    let journal = r.journal.clone()
+    journal.bytes = 0
+    let tail = ""
+    let choice: Option<ModelChoice> = if owner.pending_model is .Some(next) { .Some(next.choice.clone()) } else { .None }
+    append_records(mut journal, r.session, r.commands, "", move choice) { record =>
+        tail.push(record)
+        true
+    }?
+    move tail
+}
+
+priv fn prepare_export(mut root: RootRegistry, owner: u64) -> ExportJob fails { StorageError } {
+    if root.saving.is_some() { fail .StorageBusy }
+    unresolved_owner(root, owner)?
+    let tail = export_tail(root.owners[owner])?
+    if tail.is_empty() { fail .StorageUnavailable }
+    let key = runtime_operation(mut root.owners[owner].runtime)
+    root.saving = .Some(key.clone())
+    ExportJob { key, store: root.store.clone(), tail: std.Redacted.new(move tail) }
+}
+
+priv fn export_name(key: WorkKey) -> str {
+    "export-${key.session_id}-${key.runtime_id}-${key.operation_id}.jsonl"
+}
+
+priv fn write_export(job: ExportJob) needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let dir = std.sys.Fs.open(job.store.dir, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move dir)
+    journal_owner(dir)?
+    let anchor = "${directory_path(dir)?}/."
+    check_config_path(anchor, job.store.config_path)?
+    let path = "$anchor/${export_name(job.key)}"
+    let stage = std.sys.AtomicFile.create(path, 0o600) ?? fail .StorageUnavailable
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move stage)
+    let status: Result<std.sys.FileId, StorageError> = try {
+        let initial = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+        let id = initial.file_id() ?? fail .UnsafePermissions
+        defer {
+            if (try std.sys.Fs.stat_os(tmp)) is .Ok(st) && st.file_id() == .Some(id) { let _ = try std.sys.Fs.remove_os(tmp) }
+        }
+        journal_owner(fd)?
+        check_private(initial)?
+        let tail: view str = job.tail.expose()
+        std.sys.Fs.write_all(fd, tail) ?? fail .StorageUnavailable
+        std.sys.Fs.sync(fd, .Stable) ?? fail .StorageUnavailable
+        let ready = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+        check_private(ready)?
+        if ready.len != job.tail.expose().len() || (std.sys.Fs.stat_os(tmp) ?? fail .ConfigChanged) != ready { fail .ConfigChanged }
+        check_config_path(anchor, job.store.config_path)?
+        std.sys.Fs.link_os(tmp, std.path.OsPath.from_str(path)) ?? fail .StorageUnavailable
+        id
+    }
+    std.sys.Fs.close(move fd) ?? fail .StorageUnavailable
+    let id = status?
+    std.sys.Fs.sync(dir, .Stable) ?? fail .StorageUnavailable
+    check_config_path(anchor, job.store.config_path)?
+    let published = std.sys.Fs.lstat(path) ?? fail .ConfigChanged
+    check_private(published)?
+    if published.file_id() != .Some(id) || published.len != job.tail.expose().len() { fail .ConfigChanged }
+}
+
+priv fn run_export(move job: ExportJob) -> ExportResult needs { std.sys.Fs, std.os.Libc } {
+    let status = try write_export(job)
+    ExportResult { job, status }
+}
+
+priv fn finish_export(mut root: RootRegistry, move result: ExportResult) -> str fails { StorageError } {
+    let job = move result.job
+    let owner = finish_storage_job(mut root, job.key, job.store)?
+    unresolved_owner(root, owner)?
+    result.status?
+    "${job.store.config_path}/${export_name(job.key)}"
+}

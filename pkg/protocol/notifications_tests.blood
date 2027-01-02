@@ -1,0 +1,60 @@
+namespace protocol
+
+priv fn event_at(seq: u64) -> Event {
+    Event { agent_id: "child", session_id: "saved", runtime_id: "active", event_seq: seq }
+}
+
+test "subscription sequence carries exact identities through binding decision and storage events" {
+    let agent = sample_agent()
+    agent.current_session_id = "replacement"
+    let events: Vec<Notification> = [
+        .SessionChanged(SessionChange { event: event_at(8), revision: 12, activity: .Running, queue: [] }),
+        .ControlChanged(ControlChange { event: event_at(9), control: sample_control() }),
+        .RunStarted(RunEvent { event: event_at(10), run_id: 4 }),
+        .TurnStarted(TurnEvent { event: event_at(11), run_id: 4, turn_id: 3 }),
+        .MessageDelta(Delta { event: event_at(12), run_id: 4, turn_id: 3, text: "🌏\n" }),
+        .ToolStarted(ToolStart { event: event_at(13), run_id: 4, turn_id: 3, operation_id: 9, call_id: "c", name: "read" }),
+        .DecisionRequested(DecisionRequest { event: event_at(14), decision: sample_decision() }),
+        .DecisionResolved(Resolution { event: event_at(15), run_id: 4, operation_id: 9, decision_id: 16, answer: .Allow }),
+        .ToolCompleted(ToolEnd { event: event_at(16), run_id: 4, turn_id: 3, operation_id: 9, call_id: "c", failed: false }),
+        .TurnCompleted(TurnEvent { event: event_at(17), run_id: 4, turn_id: 3 }),
+        .RunCompleted(Completion { event: event_at(18), run_id: 4, outcome: .Success }),
+        .StorageChanged(StorageChange { event: event_at(19), storage: .Healthy }),
+        .AgentChanged(AgentChange { event: event_at(20), agent, previous_session_id: "saved" })
+    ]
+    let c = ready_connection()?
+    let seq = fixture_snapshot().event_seq
+    for event in events {
+        let wire = encode_notification(event)?
+        assert rejected(mut c, wire).error == .InvalidRequest
+        let received = decode_notification(wire)?
+        seq += 1
+        assert received == event && received.event() == event_at(seq)
+    }
+    let .AgentChanged(change) = events[12] else { assert false; return }
+    assert change.previous_session_id == "saved" && change.agent.current_session_id == "replacement"
+}
+
+test "turn completed cannot carry Run outcome and only run completed is final" {
+    let done = r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"event":{"agent_id":"child","session_id":"saved","runtime_id":"active","event_seq":12},"run_id":4,"turn_id":3}}"#
+    let .TurnCompleted(t) = decode_notification(done)? else { assert false; return }
+    assert t.turn_id == 3 && t.run_id == 4
+    assert (try decode_notification(done.replace("turn/completed", "run/completed"))) is .Err(.InvalidParams)
+    assert (try decode_notification(done.replace("turn/completed", "turn/unknown"))) is .Err(.UnknownMethod)
+    assert (try decode_notification(done.replace(r#""event_seq":12"#, r#""event_seq":0"#))) is .Err(.InvalidParams)
+    assert (try decode_notification(done.replace(r#""method":"#, r#""id":1,"method":"#))) is .Err(.InvalidRequest)
+    let completed = done.replace(r#""turn_id":3"#, r#""outcome":"interrupted""#)
+    assert (try decode_notification(completed)) is .Err(.InvalidParams)
+    let final = completed.replace("turn/completed", "run/completed")
+    assert decode_notification(final)? is .RunCompleted(r) && r.run_id == 4 && r.outcome == .Interrupted
+    assert (try decode_notification(final.replace("interrupted", "unknown"))) is .Err(.InvalidParams)
+}
+
+test "oversized notifications and snapshots cannot bypass the encoded limit" {
+    let text = std.text.repeat("\x01", LIMIT / 6 + 1)
+    let delta = Delta { event: event_at(7), run_id: 4, turn_id: 3, text: text.clone() }
+    assert (try encode_notification(.MessageDelta(move delta))) is .Err(.TooLarge)
+    let snapshot = fixture_snapshot()
+    snapshot.partial = move text
+    assert (try encode_response(1, .Snapshot(move snapshot))) is .Err(.TooLarge)
+}

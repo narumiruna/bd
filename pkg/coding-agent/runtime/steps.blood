@@ -1,0 +1,90 @@
+namespace coding_agent
+
+priv struct ScheduledStep {
+    step: agent.Step
+    dispatched: Option<u64> = .None
+    boundary: bool = false
+}
+
+priv fn skip_failed_actions(mut session: agent.Session, failed: bool) {
+    while failed && session.pending_call(0) is .Some(call) && call.name != "read" {
+        session.result(agent.SKIP_FAILED.clone())
+    }
+}
+
+priv fn schedule_step(mut session: agent.Session, mut commands: Map<u64, str>) -> ScheduledStep {
+    let at = session.history.len()
+    let steering = session.has_steering()
+    let step = session.next_named(mut commands)
+    let dispatched = at < session.history.len()
+    let boundary = step is .Idle || (dispatched && !steering)
+    ScheduledStep { step, dispatched: if dispatched { .Some(at) } else { .None }, boundary }
+}
+
+priv fn accept_model(mut session: agent.Session, mut compact: Compaction, mut journal: Journal, choice: ModelChoice,
+    move response: ai.Completion, current_catalog: bool) {
+    if current_catalog { measure_context(mut compact, session, response.usage) }
+    record_meter(mut journal, session.history.len(), choice, response.usage, response.response_model, false)
+    session.reply(move response)
+}
+
+priv fn validate_script_reply(session: agent.Session, journal: Journal, item: Finished, expected: Option<ScriptPosition>,
+    cancelled: bool, chat: u64, serial: u64, runtime_id: str = "") -> Result<Option<ScriptDelta>, str> {
+    if item.script != expected { return .Err("stale script completion") }
+    let .Some(position) = expected else {
+        if !item.delta.is_empty() { return .Err("unexpected script state") }
+        return .Ok(.None)
+    }
+    let .Some(call) = session.pending_call(0) else { return .Err("no pending script") }
+    if item.index != 0 || call.name != "codemode" || position.chat != chat || position.runtime_id != runtime_id ||
+        position.journal != journal.name || position.at != session.history.len() || position.call != call.call_id ||
+        position.serial != serial {
+        return .Err("script position changed")
+    }
+    if item.delta.is_empty() { return .Ok(.None) }
+    if cancelled { return .Err("interrupted") }
+    let .Tool(result) = item.reply else { return .Err("invalid script reply") }
+    if result.status != .Ok || result.image.is_some() || !block_output_call(call) {
+        return .Err("unexpected script state")
+    }
+    let delta = script_delta(item.delta) ?? return .Err("invalid script state")
+    if script_next_units(journal.state, delta).is_none() { return .Err("invalid script state change") }
+    .Ok(.Some(move delta))
+}
+
+priv fn prepare_result(session: agent.Session, mut result: ToolResult, loaded: [str], state: Option<ScriptDelta>, images: bool) -> bool {
+    if !result.blocks.is_empty() || state.is_some() {
+        let script = session.pending_call(0) is .Some(call) && block_output_call(call)
+        if !script || result.image.is_some() || !loaded.is_empty() ||
+            (!result.blocks.is_empty() && !block_output_matches(result.blocks, result.output)) { return false }
+    }
+    if !images && (result.image.is_some() || !result.blocks.is_empty()) {
+        let error = "Error: The current model cannot accept images."
+        if result.blocks.is_empty() { result = ToolResult { status: .Error, output: error } }
+        else {
+            result.blocks.clear()
+            if result.status == .Ok { result.status = .Error }
+            result.output = "$error Images were not sent.\n${result.output}"
+        }
+    }
+    if result.blocks.is_empty() { result.output = text_output(result.status, std.mem.take(mut result.output)) }
+    true
+}
+
+priv fn accept_tool(mut session: agent.Session, mut journal: Journal, move result: ToolResult, loaded: Vec<str>,
+    move state: Option<ScriptDelta>) {
+    if move result.image is .Some(image) {
+        session.image_result(move result.output, move image)
+        return
+    }
+    if result.status != .Ok { state = .None }
+    if !journal.failed {
+        journal.results.push_back(ResultInfo {
+            status: result.status, truncated: result.truncated, at: session.history.len(), loaded: loaded.clone(), state
+        })
+    }
+    let is_error = result.status != .Ok && (!result.blocks.is_empty() ||
+        (session.pending_call(0) is .Some(call) && mcp_action(call.name)))
+    session.result_with_status(move result.output, is_error, move result.blocks)
+    if !loaded.is_empty() && result.status == .Ok { mcp_remember(mut journal.loaded, loaded) }
+}

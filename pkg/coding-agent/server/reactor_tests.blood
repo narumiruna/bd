@@ -1,0 +1,258 @@
+namespace coding_agent
+
+priv const REACTOR_TIMEOUT: u64 = 5_000_000_000
+priv const REACTOR_QUERY: str = r#"{"jsonrpc":"2.0","id":1,"method":"daemon/status"}"#
+priv const REACTOR_INTERRUPT: str = r#"{"jsonrpc":"2.0","id":2,"method":"run/interrupt"}"#
+priv const REACTOR_REPLY: str = r#"{"jsonrpc":"2.0","id":1,"result":true}"#
+priv const REACTOR_STOPPED: str = r#"{"jsonrpc":"2.0","id":2,"result":true}"#
+
+priv fn reactor_fixture(body: |str, DaemonEndpoint, std.sys.SignalWatcher, std.sync.Channel<u64>, mut Reactor<u64>| -> () fails E)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Signals, std.sys.Poll } fails { std.sys.IoError, E } {
+    std.r#test.with_temp_dir_in("/tmp", "bd-reactor") { dir =>
+        let endpoint = bind_daemon_endpoint(dir)?
+        defer { close_daemon_endpoint(move endpoint) ?? () }
+        let signals = std.sys.Signals.open([.Usr2])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let done = std.sync.Channel.new<u64>(2)
+        defer std.sync.Channel.release(move done)
+        let reactor = new_reactor(endpoint, signals, done)?
+        defer close_reactor(move reactor)
+        body(dir, endpoint, signals, done, mut reactor)?
+    }?
+}
+
+priv fn reactor_turn(mut reactor: Reactor<u64>, endpoint: DaemonEndpoint) -> Vec<ReactorEvent>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+    let events = reactor_poll(mut reactor, endpoint, .Some(std.sync.wait_clock_ns() + REACTOR_TIMEOUT))?
+    assert !events.contains(.Timer)
+    move events
+}
+
+priv fn reactor_query(mut reactor: Reactor<u64>, endpoint: DaemonEndpoint, client: u64, fd: std.os.Fd)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+    std.sys.Net.send(fd, "$REACTOR_QUERY\n$REACTOR_INTERRUPT\n")?
+    assert reactor_turn(mut reactor, endpoint)? == [
+        .Received { client, object: REACTOR_QUERY }, .Received { client, object: REACTOR_INTERRUPT }
+    ]
+    reactor_send(mut reactor, client, REACTOR_REPLY.clone())
+    reactor_send(mut reactor, client, REACTOR_STOPPED.clone())
+    let response = std.bytes.Bytes.new()
+    for _ in 0..2 {
+        assert reactor_turn(mut reactor, endpoint)?.is_empty()
+        assert std.sys.Net.recv_upto(fd, mut response, 1024)? > 0
+    }
+    assert (response.to_str() ?? "") == "$REACTOR_REPLY\n$REACTOR_STOPPED\n"
+}
+
+test "reactor isolates a full Unix send buffer and evicts only the slow reader on byte overflow" {
+    provide { std.sys.Host, std.os.Libc } {
+        reactor_fixture { dir, endpoint, _, _, mut reactor =>
+            let slow = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move slow)
+            let fast = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move fast)
+            assert reactor_turn(mut reactor, endpoint)? == [.Connected(1)]
+            assert reactor_turn(mut reactor, endpoint)? == [.Connected(2)]
+            let prefix = r#"{"jsonrpc":"2.0","id":1,"result":""#
+            let data = std.text.repeat("s", protocol.LIMIT - prefix.len() - 2)
+            reactor_send(mut reactor, 1, "$prefix$data\"}")
+            assert reactor_pending(reactor)
+            let blocked = false
+            for _ in 0..=REACTOR_BYTES / REACTOR_WRITE {
+                let before = reactor.clients[0].offset
+                let _ = reactor_poll(mut reactor, endpoint, .Some(0))?
+                if reactor.clients[0].offset == before { blocked = true; break }
+            }
+            assert blocked && reactor.clients[0].offset > 0 && reactor.clients[0].bytes == REACTOR_BYTES
+            reactor_query(mut reactor, endpoint, 2, fast)?
+            assert reactor_pending(reactor)
+            reactor_send(mut reactor, 1, REACTOR_REPLY.clone())
+            assert reactor_turn(mut reactor, endpoint)? == [.Disconnected(1)]
+            assert !reactor_pending(reactor)
+            reactor_query(mut reactor, endpoint, 2, fast)?
+        }?
+    }
+}
+
+test "reactor preserves ordered LF framing over partial writes and never reuses a disconnected identity" {
+    provide { std.sys.Host, std.os.Libc } {
+        reactor_fixture { dir, endpoint, _, _, mut reactor =>
+            let fd = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move fd)
+            assert reactor_turn(mut reactor, endpoint)? == [.Connected(1)]
+            std.sys.Net.send(fd, REACTOR_QUERY)?
+            assert reactor_turn(mut reactor, endpoint)?.is_empty()
+            std.sys.Net.send(fd, "\n")?
+            assert reactor_turn(mut reactor, endpoint)? == [.Received { client: 1, object: REACTOR_QUERY }]
+            let text = std.text.repeat("界", REACTOR_WRITE + 1)
+            let first = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\"$text\"}"
+            reactor_send(mut reactor, 1, first.clone())
+            reactor_send(mut reactor, 1, REACTOR_REPLY.clone())
+            let response = std.bytes.Bytes.new()
+            while reactor_pending(reactor) {
+                assert reactor_turn(mut reactor, endpoint)?.is_empty()
+                assert std.sys.Net.recv_upto(fd, mut response, REACTOR_WRITE + 1)? > 0
+            }
+            assert response.to_str()? == "$first\n$REACTOR_REPLY\n"
+            reactor_disconnect(mut reactor, 1)
+            assert reactor_turn(mut reactor, endpoint)? == [.Disconnected(1)]
+            let other = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move other)
+            assert reactor_turn(mut reactor, endpoint)? == [.Connected(2)]
+            reactor_send(mut reactor, 1, REACTOR_REPLY.clone())
+            assert !reactor_pending(reactor)
+            reactor_query(mut reactor, endpoint, 2, other)?
+            for _ in 0..REACTOR_FRAMES { reactor_send(mut reactor, 2, REACTOR_REPLY.clone()) }
+            assert reactor_pending(reactor)
+            reactor_send(mut reactor, 2, REACTOR_REPLY.clone())
+            assert reactor_turn(mut reactor, endpoint)? == [.Disconnected(2)]
+        }?
+    }
+}
+
+test "reactor closes malformed and truncated clients without taking down the listener" {
+    provide { std.sys.Host, std.os.Libc } {
+        reactor_fixture { dir, endpoint, _, _, mut reactor =>
+            let malformed = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move malformed)
+            assert reactor_turn(mut reactor, endpoint)? == [.Connected(1)]
+            std.sys.Net.send(malformed, "[]\n")?
+            assert reactor_turn(mut reactor, endpoint)? == [.Disconnected(1)]
+            let truncated = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move truncated)
+            assert reactor_turn(mut reactor, endpoint)? == [.Connected(2)]
+            std.sys.Net.send(truncated, REACTOR_QUERY)?
+            std.sys.Net.shutdown_write(truncated)?
+            assert reactor_turn(mut reactor, endpoint)?.is_empty()
+            assert reactor_turn(mut reactor, endpoint)? == [.Disconnected(2)]
+            let valid = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move valid)
+            assert reactor_turn(mut reactor, endpoint)? == [.Connected(3)]
+            reactor_query(mut reactor, endpoint, 3, valid)?
+        }?
+    }
+}
+
+test "a full reactor services every ready peer alongside completions and refuses only excess connections" {
+    provide { std.sys.Host, std.os.Libc } {
+        reactor_fixture { dir, endpoint, _, done, mut reactor =>
+            let clients = Vec.new_linear<std.os.Fd>()
+            defer { for fd in move clients { std.sys.Net.close_quiet(move fd) } }
+            for id in 1..=REACTOR_CLIENTS {
+                clients.push_linear(connect_daemon_endpoint(dir)?)
+                assert reactor_turn(mut reactor, endpoint)? == [.Connected(id)]
+            }
+            let excess = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move excess)
+            for fd in clients { std.sys.Net.send(fd, "$REACTOR_QUERY\n")? }
+            assert done.try_send(42).is_ok()
+            let events = reactor_poll(mut reactor, endpoint, .None)?
+            assert events.len() == REACTOR_CLIENTS + 1 && events.contains(.CompletionReady)
+            for id in 1..=REACTOR_CLIENTS { assert events.contains(.Received { client: id, object: REACTOR_QUERY }) }
+            assert reactor_completion(mut reactor) == .Some(42)
+            let bytes = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(excess, mut bytes, 1)? == 0
+            reactor_disconnect(mut reactor, 1)
+            assert reactor_turn(mut reactor, endpoint)? == [.Disconnected(1)]
+            let next = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move next)
+            assert reactor_turn(mut reactor, endpoint)? == [.Connected(REACTOR_CLIENTS + 1)]
+            reactor_query(mut reactor, endpoint, REACTOR_CLIENTS, clients[REACTOR_CLIENTS - 1])?
+        }?
+    }
+}
+
+test "reactor reports a signal and a deadline even with queued completions" {
+    provide { std.sys.Host, std.os.Libc } {
+        reactor_fixture { _, endpoint, signals, done, mut reactor =>
+            let deadline = std.sync.wait_clock_ns() + 1_000_000
+            assert reactor_poll(mut reactor, endpoint, .Some(deadline))? == [.Timer]
+            assert std.sync.wait_clock_ns() >= deadline
+            std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGUSR2)?
+            assert done.try_send(1).is_ok() && done.try_send(2).is_ok()
+            let events = reactor_poll(mut reactor, endpoint, .Some(deadline))?
+            assert events.contains(.Signals) && events.contains(.Timer) && events.contains(.CompletionReady)
+            assert std.sys.Signals.try_recv(signals)? == .Some(.Usr2)
+            assert reactor_completion(mut reactor) == .Some(1)
+            assert reactor_completion(mut reactor) == .Some(2)
+            assert reactor_completion(mut reactor).is_none()
+        }?
+    }
+}
+
+priv shareable service ReactorSyncGate {
+    fn hold() -> bool
+    fn entered() -> bool
+    fn release()
+}
+
+priv layer ReactorBarrier: ReactorSyncGate {
+    let entered_sync: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let proceed: std.sync.WaitFlag = std.sync.WaitFlag.new()
+
+    fn hold() -> bool {
+        entered_sync.notify_all()
+        proceed.wait_cancel(.Some(REACTOR_TIMEOUT))
+    }
+    fn entered() -> bool { entered_sync.wait_timeout(REACTOR_TIMEOUT) }
+    fn release() { proceed.notify_all() }
+}
+
+priv layer PausedReactorSync: std.sys.Fs needs { std.sys.Fs, ReactorSyncGate } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if !ReactorSyncGate.hold() { fail std.sys.io(.TimedOut, "reactor sync") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "reactor serves status and interrupt while a bounded pool worker is inside sync" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new_in("/tmp", "bd-sync")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = home.path()
+        let endpoint = bind_daemon_endpoint(dir)?
+        defer { close_daemon_endpoint(move endpoint) ?? () }
+        let signals = std.sys.Signals.open([.Term])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let done = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move done)
+        let reactor = new_reactor(endpoint, signals, done)?
+        defer close_reactor(move reactor)
+        let owner = connect_daemon_endpoint(dir)?
+        defer std.sys.Net.close_quiet(move owner)
+        assert reactor_turn(mut reactor, endpoint)? == [.Connected(1)]
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"run/start"}"#
+        std.sys.Net.send(owner, "$request\n")?
+        assert reactor_turn(mut reactor, endpoint)? == [.Received { client: 1, object: request.clone() }]
+        let file = std.sys.Fs.open("$dir/journal", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, "staged\n")?
+        let jobs = std.sync.Channel.new<str>(1)
+        defer std.sync.Channel.release(move jobs)
+        assert jobs.try_send(move request).is_ok()
+        assert jobs.try_send("excess") is .Err(.Full { item: "excess" })
+        provide { std.tasks.PoolTasks, ReactorBarrier, PausedReactorSync } {
+            scope {
+                let worker = fork {
+                    reactor_worker(jobs, done) { move job =>
+                        if job.contains("run/start") && (try std.sys.Fs.sync(file, .Stable)).is_ok() { 1 } else { 0 }
+                    }
+                }
+                errdefer worker.cancel()
+                assert ReactorSyncGate.entered()
+                let other = connect_daemon_endpoint(dir)?
+                defer std.sys.Net.close_quiet(move other)
+                assert reactor_turn(mut reactor, endpoint)? == [.Connected(2)]
+                reactor_query(mut reactor, endpoint, 2, other)?
+                assert reactor_completion(mut reactor).is_none()
+                jobs.close()
+                ReactorSyncGate.release()
+                assert reactor_turn(mut reactor, endpoint)? == [.CompletionReady]
+                assert reactor_completion(mut reactor) == .Some(1)
+                assert reactor_completion(mut reactor).is_none()
+                worker.join_ok()
+            }
+        }
+    }
+}

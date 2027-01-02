@@ -1,0 +1,340 @@
+namespace coding_agent
+
+priv fn view_fixture(id: str = "s", agent: str = "root", runtime: str = "rt") -> protocol.Snapshot {
+    protocol.Snapshot {
+        session_id: id.clone(), runtime_id: runtime.clone(), revision: 4, event_seq: 7, cursor: .None
+        agent: protocol.Agent {
+            root_agent_id: "root", agent_id: agent.clone(), current_session_id: id.clone(), name: agent.clone()
+            parent_agent_id: if agent == "root" { .None } else { .Some("root") }
+            writer: agent == "root", closed: false, paused: false
+        }
+        cwd: "/fixture", control: protocol.Control { root_agent_id: "root", controller: .Some(1), control_epoch: 3 }
+        queue: [], activity: .Idle, run_id: .None, turn_id: .None, partial: "", decisions: [], storage: .Healthy, restored: false
+    }
+}
+
+priv fn streaming_fixture() -> protocol.Snapshot {
+    let snapshot = view_fixture()
+    snapshot.activity = .Running
+    snapshot.run_id = .Some(5)
+    snapshot.turn_id = .Some(1)
+    snapshot
+}
+
+priv fn client_event(seq: u64, id: str = "s", agent: str = "root", runtime: str = "rt") -> protocol.Event {
+    protocol.Event { agent_id: agent.clone(), session_id: id.clone(), runtime_id: runtime.clone(), event_seq: seq }
+}
+
+priv fn client_delta(seq: u64, text: str) -> protocol.Notification {
+    .MessageDelta(protocol.Delta { event: client_event(seq), run_id: 5, turn_id: 1, text: text.clone() })
+}
+
+priv fn client_change(seq: u64, activity: protocol.Activity, preview: bool = false) -> protocol.Notification {
+    .SessionChanged(protocol.SessionChange {
+        event: client_event(seq), revision: 4, activity, queue: []
+        preview_cursor: if preview { .Some(protocol.PageCursor { revision: seq, item_id: 0 }) } else { .None }
+    })
+}
+
+test "two conversation clients select independently and keep drafts on a retired agent binding" {
+    let a = ConversationView { client_id: 1 }
+    let b = ConversationView { client_id: 2 }
+    view_snapshot(mut a, view_fixture())?
+    view_snapshot(mut a, view_fixture("c", "child", "live"))?
+    view_snapshot(mut b, view_fixture())?
+    view_snapshot(mut b, view_fixture("c", "child", "live"))?
+    view_select(mut a, "s")?
+    view_select(mut b, "c")?
+    view_draft(mut a, "s", "local root")?
+    view_draft(mut a, "c", "local child")?
+    view_draft(mut b, "c", "observer")?
+    assert a.selected == .Some("s") && b.selected == .Some("c")
+    assert (try view_select(mut a, "missing")) is .Err(.NotFound)
+    assert a.selected == .Some("s")
+    let replacement = view_fixture("fork", "child", "new")
+    let changed = protocol.Notification.AgentChanged(protocol.AgentChange {
+        event: client_event(8, "c", "child", "live"), agent: replacement.agent.clone(), previous_session_id: "c"
+    })
+    assert view_notify(mut a, changed) == .Retired && view_notify(mut b, changed) == .Retired
+    assert (try view_reconnect(b, "c")) is .Err(.RuntimeGone)
+    view_snapshot(mut a, move replacement)?
+    assert a.selected == .Some("s") && a.sessions[2].draft.is_empty()
+    view_select(mut a, "fork")?
+    view_draft(mut a, "fork", "returned prompt")?
+    assert a.sessions[0].draft == "local root" && a.sessions[1].draft == "local child"
+    assert a.sessions[2].draft == "returned prompt" && a.sessions[2].snapshot.queue.is_empty()
+    assert b.selected == .Some("c") && b.sessions[1].draft == "observer" && b.sessions.len() == 2
+    assert b.sessions[1].snapshot.agent.current_session_id == "fork"
+    assert (try view_command(b, protocol.Subscription { session_id: "c", runtime_id: "live" }, 1)) is .Err(.RuntimeGone)
+}
+
+test "the projected Run spans tools and multiple Turns and only run completed ends it" {
+    let state = ConversationView { client_id: 1 }
+    view_snapshot(mut state, view_fixture())?
+    let events: Vec<protocol.Notification> = [
+        .RunStarted(protocol.RunEvent { event: client_event(8), run_id: 5 }),
+        .TurnStarted(protocol.TurnEvent { event: client_event(9), run_id: 5, turn_id: 1 }),
+        client_delta(10, "hi"),
+        .ToolStarted(protocol.ToolStart { event: client_event(11), run_id: 5, turn_id: 1, operation_id: 8, call_id: "c", name: "read" }),
+        .ToolCompleted(protocol.ToolEnd { event: client_event(12), run_id: 5, turn_id: 1, operation_id: 8, call_id: "c", failed: false }),
+        .TurnCompleted(protocol.TurnEvent { event: client_event(13), run_id: 5, turn_id: 1 }),
+        .TurnStarted(protocol.TurnEvent { event: client_event(14), run_id: 5, turn_id: 2 }),
+        .TurnCompleted(protocol.TurnEvent { event: client_event(15), run_id: 5, turn_id: 2 })
+    ]
+    for event in events {
+        assert view_notify(mut state, event) == .Applied
+        assert view_notify(mut state, event) == .Ignored
+        assert state.sessions[0].snapshot.run_id == .Some(5) && state.sessions[0].completion.is_none()
+        let seq = event.event().event_seq
+        assert state.sessions[0].snapshot.event_seq == seq
+        assert state.sessions[0].snapshot.partial == if seq == 10 { "hi" } else { "" }
+        assert state.sessions[0].tools.is_empty() == (seq != 11)
+    }
+    let done = protocol.Completion { event: client_event(16), run_id: 5, outcome: .Interrupted }
+    assert view_notify(mut state, .RunCompleted(done.clone())) == .Applied
+    assert state.sessions[0].snapshot.run_id.is_none() && state.sessions[0].snapshot.activity == .Idle
+    assert state.sessions[0].completion == .Some(done)
+    assert view_notify(mut state, .StorageChanged(protocol.StorageChange { event: client_event(17), storage: .StorageError })) == .Applied
+    assert state.sessions[0].snapshot.storage == .StorageError
+}
+
+test "a sequence gap latches until a complete new snapshot and old activations cannot mutate a replacement" {
+    let state = ConversationView { client_id: 1 }
+    let snapshot = streaming_fixture()
+    snapshot.partial = "prefix"
+    snapshot.cursor = .Some(protocol.PageCursor { revision: 4, item_id: 24 })
+    view_snapshot(mut state, snapshot.clone())?
+    view_select(mut state, "s")?
+    view_draft(mut state, "s", "mine")?
+    let original = view_reconnect(state, "s")?
+    let pending = view_read(state, "s", false) ?? fail protocol.Error.NotFound
+    assert view_notify(mut state, client_delta(7, "duplicate")) == .Ignored
+    assert view_notify(mut state, client_delta(9, "gap")) == .Resnapshot
+    assert view_notify(mut state, client_delta(8, "late")) == .Ignored
+    assert view_notify(mut state, client_delta(10, "ahead")) == .Ignored
+    assert state.sessions[0].snapshot == snapshot && view_read(state, "s", false).is_none()
+    assert (try view_command(state, original, 1)) is .Err(.StaleRevision)
+    snapshot.event_seq = 9
+    assert (try view_snapshot(mut state, snapshot.clone())) is .Err(.StaleRevision)
+    snapshot.event_seq = 10
+    snapshot.partial = "restored"
+    view_snapshot(mut state, snapshot.clone())?
+    let page = protocol.page([protocol.SerializedRow { item_id: 24, data: "row" }], 4, pending.read.cursor, 1)?
+    assert (try view_page(mut state, pending, page)) is .Err(.StaleCursor)
+    assert view_notify(mut state, client_delta(11, "!")) == .Applied && state.sessions[0].snapshot.partial == "restored!"
+    let next = view_read(state, "s", false) ?? fail protocol.Error.NotFound
+    view_page(mut state, next, page)?
+    assert state.sessions[0].history.len() == 1
+    snapshot.event_seq = 0
+    snapshot.runtime_id = "new"
+    snapshot.partial = ""
+    view_snapshot(mut state, move snapshot)?
+    assert state.sessions[0].history.is_empty() && state.sessions[0].draft == "mine"
+    assert state.selected == .Some("s") && view_notify(mut state, client_delta(12, "old")) == .Ignored
+    assert state.sessions[0].snapshot.partial.is_empty() && (try view_command(state, original, 1)) is .Err(.RuntimeGone)
+    assert (try view_page(mut state, next, page)) is .Err(.StaleCursor)
+}
+
+test "history pages reassemble ordered UTF-8 rows independently of live deltas and invalidate on revision changes" {
+    let state = ConversationView { client_id: 1 }
+    let snapshot = streaming_fixture()
+    snapshot.cursor = .Some(protocol.PageCursor { revision: 4, item_id: 9 })
+    view_snapshot(mut state, move snapshot)?
+    let rows = [protocol.SerializedRow { item_id: 9, data: std.text.repeat("夜🌏\t", 120) }, protocol.SerializedRow { item_id: 2, data: "end" }]
+    let first = view_read(state, "s", false) ?? fail protocol.Error.NotFound
+    let page = protocol.page(rows, 4, first.read.cursor, 1, 244)?
+    assert page.next.is_some()
+    assert view_notify(mut state, client_delta(8, "live")) == .Applied
+    view_page(mut state, first, page)?
+    assert (try view_page(mut state, first, page)) is .Err(.StaleCursor)
+    while view_read(state, "s", false) is .Some(request) {
+        let part = protocol.page(rows, 4, request.read.cursor, 1, 244)?
+        view_page(mut state, request, part)?
+    }
+    assert state.sessions[0].history.len() == 2
+    for i in 0..rows.len() {
+        assert state.sessions[0].history[i].item_id == rows[i].item_id && state.sessions[0].history[i].data == rows[i].data
+    }
+    let queued = protocol.QueueItem { text: "later", follow_up: true, sender_agent_id: .None }
+    let next = protocol.SessionChange { event: client_event(9), revision: 5, activity: .Running, queue: [queued.clone()] }
+    assert view_notify(mut state, .SessionChanged(move next)) == .Applied
+    assert state.sessions[0].snapshot.queue == [queued] && state.sessions[0].snapshot.partial == "live"
+    let refresh = view_read(state, "s", false) ?? fail protocol.Error.NotFound
+    assert refresh.read.cursor.is_none() && refresh.revision == 5 && state.sessions[0].history.is_empty()
+    assert (try view_page(mut state, refresh, page)) is .Err(.StaleCursor)
+    view_page(mut state, refresh, protocol.page([], 5, .None, 1)?)?
+    assert state.sessions[0].history_done && view_read(state, "s", false).is_none()
+}
+
+test "preview chunks keep a pinned event revision and precede deltas arriving during paging" {
+    let state = ConversationView { client_id: 1 }
+    let snapshot = streaming_fixture()
+    snapshot.preview_cursor = .Some(protocol.PageCursor { revision: 7, item_id: 0 })
+    view_snapshot(mut state, move snapshot)?
+    let rows = [protocol.SerializedRow { item_id: 0, data: std.text.repeat("語\n🌏", 55) }]
+    let chunks = 0u64
+    while view_read(state, "s", true) is .Some(request) {
+        assert request.read.preview && request.revision == 7
+        let page = protocol.page(rows, 7, request.read.cursor, 1, 241)?
+        if page.next.is_none() { assert view_notify(mut state, client_delta(8, "tail")) == .Applied }
+        view_page(mut state, request, page)?
+        chunks += 1
+    }
+    assert chunks > 1 && state.sessions[0].snapshot.partial == "${rows[0].data}tail"
+    assert view_notify(mut state, client_change(9, .Running, true)) == .Applied
+    let pending = view_read(state, "s", true) ?? fail protocol.Error.NotFound
+    let page = protocol.page(rows, 9, pending.read.cursor, 1)?
+    assert state.sessions[0].snapshot.partial.is_empty()
+    assert view_notify(mut state, client_change(10, .Waiting)) == .Applied
+    assert (try view_page(mut state, pending, page)) is .Err(.StaleCursor)
+    assert view_notify(mut state, client_change(11, .Running)) == .Applied
+    assert view_notify(mut state, client_delta(12, "live")) == .Applied
+    assert view_notify(mut state, client_change(13, .Running)) == .Applied && state.sessions[0].snapshot.partial == "live"
+    assert view_notify(mut state, client_change(14, .Cancelling)) == .Applied && state.sessions[0].snapshot.partial.is_empty()
+}
+
+test "malformed pages cannot skip offsets change byte totals or advance through a cursor cycle" {
+    let state = ConversationView { client_id: 1 }
+    let snapshot = view_fixture()
+    snapshot.cursor = .Some(protocol.PageCursor { revision: 4, item_id: 9 })
+    view_snapshot(mut state, move snapshot)?
+    let first = view_read(state, "s", false) ?? fail protocol.Error.NotFound
+    let row = protocol.PageRow { item_id: 9, total_bytes: 4, data: "ab" }
+    let cursor = protocol.PageCursor { revision: 4, item_id: 9, offset: 2 }
+    let page = protocol.Page { revision: 4, rows: [row], next: .Some(cursor) }
+    page.rows[0].item_id = 5
+    assert (try view_page(mut state, first, page)) is .Err(.StaleCursor)
+    page.rows[0].item_id = 9
+    view_page(mut state, first, page)?
+    let next = view_read(state, "s", false) ?? fail protocol.Error.NotFound
+    page.rows[0].offset = 1
+    assert (try view_page(mut state, next, page)) is .Err(.StaleCursor)
+    page.rows[0].offset = 2
+    page.rows[0].total_bytes = 5
+    assert (try view_page(mut state, next, page)) is .Err(.InvalidResponse)
+    assert state.sessions[0].status == .OutOfSync && state.sessions[0].history[0].data == "ab"
+    let fresh = view_fixture()
+    fresh.cursor = first.read.cursor
+    view_snapshot(mut state, move fresh)?
+    let reload = view_read(state, "s", false) ?? fail protocol.Error.NotFound
+    page.rows[0] = protocol.PageRow { item_id: 9, total_bytes: 2, data: "ab" }
+    page.next = first.read.cursor
+    assert (try view_page(mut state, reload, page)) is .Err(.InvalidResponse)
+    assert state.sessions[0].history.is_empty()
+}
+
+test "a runtime switch cannot grant control from an old projection and a stale preview never replaces live text" {
+    let state = ConversationView { client_id: 1 }
+    view_snapshot(mut state, view_fixture())?
+    view_select(mut state, "s")?
+    let next = view_fixture("s", "root", "fresh")
+    next.control = protocol.Control { root_agent_id: "root", controller: .None, control_epoch: 0 }
+    view_snapshot(mut state, move next)?
+    let target = view_reconnect(state, "s")?
+    assert (try view_start(state, target, true, 1, "text")) is .Err(.NotController)
+    let stream = streaming_fixture()
+    stream.preview_cursor = .Some(protocol.PageCursor { revision: 6, item_id: 0 })
+    assert (try view_snapshot(mut state, stream.clone())) is .Err(.InvalidResponse)
+    stream.preview_cursor = .None
+    stream.partial = "live"
+    view_snapshot(mut state, move stream)?
+    let invalid = protocol.SessionChange {
+        event: client_event(8), revision: 4, activity: .Running, queue: []
+        preview_cursor: .Some(protocol.PageCursor { revision: 7, item_id: 0 })
+    }
+    assert view_notify(mut state, .SessionChanged(move invalid)) == .Resnapshot
+    assert state.sessions[0].snapshot.partial == "live" && view_read(state, "s", true).is_none()
+}
+
+test "grant loss invalidates sibling sessions without rolling back for a delayed control event" {
+    let state = ConversationView { client_id: 1 }
+    view_snapshot(mut state, view_fixture())?
+    view_snapshot(mut state, view_fixture("c", "child", "live"))?
+    view_select(mut state, "c")?
+    let target = view_reconnect(state, "c")?
+    let old = state.sessions[1].snapshot.control.clone()
+    let lost = protocol.Control { root_agent_id: "root", controller: .None, control_epoch: 4 }
+    let event = protocol.ControlChange { event: client_event(8), control: lost.clone() }
+    assert view_notify(mut state, .ControlChanged(move event)) == .Applied
+    let late = protocol.ControlChange { event: client_event(8, "c", "child", "live"), control: old }
+    assert view_notify(mut state, .ControlChanged(move late)) == .Applied
+    assert state.sessions[1].snapshot.control == lost && state.sessions[1].snapshot.event_seq == 8
+    assert (try view_start(state, target, true, 1, "test")) is .Err(.NotController)
+    view_control(mut state, protocol.Control { root_agent_id: "root", controller: .Some(1), control_epoch: 5 })?
+    assert view_command(state, target, 1)?.command_id.control_epoch == 5
+    assert state.sessions[0].snapshot.control.control_epoch == 5
+}
+
+test "disconnection retains an unresolved decision without approval or replay and rejects an old answer after reclaim" {
+    let state = ConversationView { client_id: 1 }
+    view_snapshot(mut state, streaming_fixture())?
+    view_select(mut state, "s")?
+    view_draft(mut state, "s", "not sent")?
+    let d = protocol.Decision { decision_id: 11, run_id: 5, operation_id: 9, reason: "confirm", allowed: [.Deny] }
+    let ask = protocol.DecisionRequest { event: client_event(8), decision: d.clone() }
+    assert view_notify(mut state, .DecisionRequested(move ask)) == .Applied
+    let target = view_reconnect(state, "s")?
+    let response = protocol.Respond { command: view_command(state, target, 1)?, decision_id: 11, run_id: 5, operation_id: 9, answer: .Allow }
+    assert (try view_respond(state, response)) is .Err(.StaleDecision)
+    response.answer = .Deny
+    assert view_respond(state, response)? == .DecisionRespond(response.clone())
+    let snapshot = state.sessions[0].snapshot.clone()
+    view_disconnect(mut state)
+    assert state.client_id == 0 && state.sessions[0].snapshot.control.controller.is_none()
+    assert state.sessions[0].snapshot.decisions == [d.clone()] && state.sessions[0].draft == "not sent"
+    assert view_reconnect(state, "s")? == target && (try view_respond(state, response)) is .Err(.NotInitialized)
+    assert view_notify(mut state, client_delta(9, "late")) == .Ignored
+    state.client_id = 1
+    assert (try view_snapshot(mut state, snapshot.clone())) is .Err(.StaleEpoch)
+    state.client_id = 2
+    snapshot.control = protocol.Control { root_agent_id: "root", controller: .None, control_epoch: 4 }
+    view_snapshot(mut state, move snapshot)?
+    assert (try view_respond(state, response)) is .Err(.NotController)
+    view_control(mut state, protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 5 })?
+    assert (try view_respond(state, response)) is .Err(.StaleEpoch)
+    response.command = view_command(state, target, 1)?
+    assert view_respond(state, response)? is .DecisionRespond(_)
+    assert state.sessions[0].snapshot.decisions == [d] && state.sessions[0].draft == "not sent"
+    let resolution = protocol.Resolution { event: client_event(9), decision_id: 11, run_id: 5, operation_id: 9, answer: .Deny }
+    assert view_notify(mut state, .DecisionResolved(move resolution)) == .Applied
+    assert state.sessions[0].snapshot.decisions.is_empty() && (try view_respond(state, response)) is .Err(.StaleDecision)
+}
+
+test "a command line prompt needs this exact live idle healthy binding grant and verified project" {
+    let state = ConversationView { client_id: 1 }
+    view_snapshot(mut state, view_fixture())?
+    let target = view_reconnect(state, "s")?
+    assert (try view_start(state, target, true, 1, "text")) is .Err(.StaleBinding)
+    view_select(mut state, "s")?
+    view_draft(mut state, "s", "private")?
+    assert (try view_start(state, target, false, 1, "text")) is .Err(.ProjectMismatch)
+    assert (try view_start(state, target, true, 0, "text")) is .Err(.InvalidParams)
+    assert (try view_start(state, target, true, 1, " ")) is .Err(.InvalidParams)
+    let .RunStart(submit) = view_start(state, target, true, 1, "explicit prompt")? else { assert false; return }
+    assert submit.command == view_command(state, target, 1)? && submit.text == "explicit prompt"
+    assert submit.recipients.is_empty() && state.sessions[0].draft == "private"
+    for activity in [protocol.Activity.Running, protocol.Activity.Waiting, protocol.Activity.Cancelling] {
+        let snapshot = view_fixture()
+        snapshot.activity = activity
+        view_snapshot(mut state, move snapshot)?
+        assert (try view_start(state, target, true, 1, "text")) is .Err(.Busy)
+    }
+    let queued = view_fixture()
+    queued.queue.push(protocol.QueueItem { text: "pending", follow_up: true, sender_agent_id: .None })
+    view_snapshot(mut state, move queued)?
+    assert (try view_start(state, target, true, 1, "text")) is .Err(.Busy)
+    let busy = view_fixture()
+    busy.run_id = .Some(1)
+    view_snapshot(mut state, move busy)?
+    assert (try view_start(state, target, true, 1, "text")) is .Err(.Busy)
+    let unhealthy = view_fixture()
+    unhealthy.storage = .StorageError
+    view_snapshot(mut state, unhealthy.clone())?
+    assert (try view_start(state, target, true, 1, "text")) is .Err(.StorageError)
+    unhealthy.storage = .ReviewRequired
+    view_snapshot(mut state, move unhealthy)?
+    assert (try view_start(state, target, true, 1, "text")) is .Err(.RecoveryRequired)
+    view_snapshot(mut state, view_fixture())?
+    view_control(mut state, protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 5 })?
+    assert (try view_start(state, target, true, 1, "text")) is .Err(.NotController)
+}

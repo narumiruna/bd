@@ -1,0 +1,139 @@
+namespace coding_agent
+
+priv struct RuntimeOffers {
+    image: Option<ImageAccess> = .None
+    dialect: Option<codemode.host.Dialect> = .None
+    extended: bool = false
+    revision: Option<McpRevision> = .None
+    waiting: bool = false
+    versions: Map<str, u64> = Map.new()
+    summary: str = ""
+    disclosure: Option<McpDisclosure> = .None
+    snapshot: McpSnapshot = McpSnapshot {}
+}
+
+priv struct McpSearch {
+    model: ai.Model
+    loaded: Vec<str>
+    disclosure: Option<McpDisclosure>
+}
+
+priv fn prepare_runtime_files(mut r: SessionRuntime, ctx: ExecutionContext)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { StorageError } {
+    validate_context(ctx)?
+    if r.approval != ctx.settings.approval { fail .ApprovalChanged }
+    if !r.writer || ctx.options.dialect != .Script { script_clear(mut r.files) }
+    else { script_start(mut r.files, ctx.script.root) }
+    initialize_offers(mut r, ctx)
+}
+
+priv fn initialize_offers(mut r: SessionRuntime, ctx: ExecutionContext) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    r.offers = RuntimeOffers {}
+    r.mcp_wait_until = 0
+    if !r.writer { return }
+    let mcp = !ctx.options.no_mcp && !ctx.links.view_linear().is_empty()
+    if ctx.options.dialect == .Script {
+        r.offers.dialect = .Some(.Script)
+        r.offers.extended = mcp
+    } else if codemode.host.available() {
+        r.offers.dialect = .Some(.Blood)
+        r.offers.extended = mcp && codemode.host.extended()
+    }
+    if mcp { r.mcp_wait_until = std.sys.Clock.now() + 10_000_000_000 }
+}
+
+priv fn refresh_offers(mut r: SessionRuntime, ctx: ExecutionContext) needs { std.sys.Fs } fails { StorageError } {
+    validate_context(ctx)?
+    if r.approval != ctx.settings.approval { fail .ApprovalChanged }
+    if !r.writer {
+        r.offers = RuntimeOffers {}
+        return
+    }
+    if r.offers.dialect is .Some(dialect) && dialect != ctx.options.dialect { fail .ConfigChanged }
+    if r.files.id.is_some() && r.files.root.id != ctx.script.root.id { fail .ConfigChanged }
+    let links = ctx.links.view_linear()
+    if r.offers.revision is .Some(revision) && (ctx.options.no_mcp || links.is_empty() || ctx.mcp.revision != revision) {
+        fail .McpChanged
+    }
+    if r.flight.is_some() || r.retry.is_some() || r.prepared.is_some() { return }
+    if r.session.pending_call(0).is_some() {
+        if r.image is .Some(pending) && pending.approved && !media_current(ctx.dir, ctx.config_path, pending.review.access.binding) {
+            fail .LoginChanged
+        }
+        return
+    }
+    let binding: Option<[u8; 32]> = if ctx.settings.codex_imagegen { saved_identity(ctx.dir, "openai-codex")? } else { .None }
+    if binding.is_some() != r.offers.image.is_some() { r.compact.measured = 0 }
+    r.offers.image = if binding.is_some() { .Some(ImageAccess { binding, config: ctx.config_path.clone() }) } else { .None }
+    if ctx.options.no_mcp || links.is_empty() { return }
+    if r.offers.revision.is_some() {
+        for i in 0..links.len() {
+            let version = links[i].report.with { mut report => report.menu_version }
+            if version != (r.offers.versions.lookup(links[i].server.name) ?? 0) { break }
+        } else { return }
+    }
+    let reports = mcp_reports(links, false) { _, _ => () }
+    r.compact.measured = 0
+    r.offers.revision = .Some(ctx.mcp.revision.clone())
+    r.offers.waiting = mcp_pending(ctx.mcp, reports.versions)
+    r.offers.summary = if r.offers.dialect == .Some(.Script) {
+        mcp_script_summary(ctx.mcp, reports.catalog, reports.versions)
+    } else { mcp_summary(reports.catalog) }
+    r.offers.disclosure = if reports.catalog.tools.is_empty() && r.offers.summary.is_empty() { .None } else {
+        .Some(McpDisclosure { pin: mcp_pin(ctx.config_path, ctx.cwd, ctx.mcp.revision), accounts: move reports.accounts })
+    }
+    r.offers.versions = move reports.versions
+    r.offers.snapshot = McpSnapshot { catalog: move reports.catalog }
+}
+
+priv fn runtime_tools(mut r: SessionRuntime) -> Vec<ai.Tool> {
+    if !r.writer { r.offers = RuntimeOffers {} }
+    let tools = agent_tools(r.approval, r.writer, r.offers.dialect, r.offers.image.is_some())
+    if r.offers.revision.is_some() {
+        let snapshot = std.mem.replace(mut r.offers.snapshot, McpSnapshot {})
+        r.offers.snapshot = mcp_declare_owned(mut tools, move snapshot.catalog, r.model, r.journal.loaded,
+            r.offers.extended, r.offers.dialect == .Some(.Script))
+    }
+    move tools
+}
+
+priv fn prepare_runtime_tools(mut r: SessionRuntime, mut batch: Batch) {
+    let .Tool { call, .. } = batch.jobs[0] else { return }
+    if batch.read_only { return }
+    if call.name == "read" || call.name == "codemode" { batch.files = r.files.clone() }
+    if call.name != "codemode" && !mcp_action(call.name) { return }
+    batch.offered = std.mem.replace(mut r.offers.snapshot, McpSnapshot {})
+    if call.name == "tool_search" && batch.offered.search {
+        batch.search = .Some(McpSearch {
+            model: r.model.clone(), loaded: r.journal.loaded.clone(), disclosure: r.offers.disclosure.clone()
+        })
+    }
+    if call.name != "codemode" { return }
+    batch.codemode = r.offers.dialect
+    if batch.codemode == .Some(.Script) {
+        batch.script = .Some(ScriptPosition {
+            chat: 0, runtime_id: batch.key.runtime_id.clone(), journal: r.journal.name.clone(),
+            at: r.session.history.len(), call: call.call_id.clone(), serial: batch.key.operation_id
+        })
+        batch.initial = script_initial(r.journal.state)
+    }
+}
+
+priv fn valid_search_ids(snapshot: McpSnapshot, ids: [str]) -> bool {
+    if !snapshot.search || ids.len() > 8 { return false }
+    for id in ids {
+        if !(snapshot.catalog.tools.any { entry =>
+            entry.identity == id && entry.exposure != .Hidden && entry.exposure != .Direct
+        }) { return false }
+    }
+    true
+}
+
+priv fn search_offered(search: McpSearch, snapshot: McpSnapshot, links: [McpLink], call: ai.Call, dir: str)
+    -> (ToolResult, Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    if search.disclosure.is_none() || !mcp_may_disclose(dir, search.disclosure) {
+        return (message_error("Tool search unavailable."), [])
+    }
+    let current = guest_snapshot(snapshot, links, dir)
+    mcp_selected(snapshot, current.catalog, call, search.model, true, search.loaded)
+}

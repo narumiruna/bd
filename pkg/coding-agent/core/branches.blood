@@ -30,15 +30,29 @@ priv fn write_branch(config_dir: str, config_path: str, mut ids: std.uuid.Sequen
 }
 
 priv fn fork_prefix(first: SessionEntry, mut path: Vec<SessionEntry>) -> str {
+    let .Message { role, content, cwd, .. } = first else { return "" }
+    fork_records(.Message { role, content: content.clone(), images: [], cwd: cwd.clone() }, mut path, false)
+}
+
+priv fn fork_records(first: SessionEntry, mut path: Vec<SessionEntry>, all_branches: bool) -> str {
+    let .Message { role, content, cwd, root_agent_id, agent_id, choice: model, .. } = first else { return "" }
     let text = ""
-    let choice: Option<ModelChoice> = .None
+    let choice = model.clone()
     let leading_stops: u64 = 0
+    let positions: Vec<(u64, u64)> = []
     for entry in move std.mem.take(mut path) {
+        if all_branches { positions.push((if path.is_empty() { 0 } else { path.len() - 1 }, leading_stops)) }
         let copied = match move entry {
+            .Branch { parent } if all_branches => {
+                let (line, stops) = positions[parent]
+                leading_stops = stops
+                if text.is_empty() { continue }
+                SessionEntry.Branch { parent: line }
+            }
             .Queued { .. } | .Discard {} | .Branch { .. } => continue
             .Selection { choice: initial } if text.is_empty() => {
                 choice = .Some(initial.clone())
-                path.push(.Selection { choice: initial })
+                if !all_branches { path.push(.Selection { choice: initial }) }
                 continue
             }
             .Message { role: .Developer, .. } if text.is_empty() => { leading_stops += 1; continue }
@@ -51,12 +65,17 @@ priv fn fork_prefix(first: SessionEntry, mut path: Vec<SessionEntry>) -> str {
             other => move other
         }
         if text.is_empty() {
-            let .Message { role, content, cwd, .. } = first else { return "" }
-            text.push(journal_record(.Message { role, content: content.clone(), images: [], cwd: cwd.clone(), choice: choice.take() }))
+            let header = SessionEntry.Message {
+                role, content: content.clone(), images: [], cwd: cwd.clone(), choice: choice.take()
+                root_agent_id: root_agent_id.clone(), agent_id: agent_id.clone()
+            }
+            text.push(journal_record(header))
+            if all_branches { path.push(move header) }
         }
         text.push(journal_record(copied))
         path.push(move copied)
     }
+    if all_branches && !path.is_empty() { path = session_path(std.mem.take(mut path)) }
     move text
 }
 

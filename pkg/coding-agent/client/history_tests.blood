@@ -1,0 +1,204 @@
+namespace coding_agent
+
+priv const WATCH_FIXTURE_ID: str = "AAAAAAAAAAAAAAAAAAAAAA"
+
+priv fn watch_request(cursor: Option<protocol.PageCursor> = .None) -> protocol.Method {
+    .SessionRead(protocol.Read { session_id: WATCH_FIXTURE_ID, cursor })
+}
+
+priv fn history_peer(endpoint: DaemonEndpoint, script: [(protocol.Method, str)], supported: bool) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let deadline = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+    wait_daemon_socket(endpoint.listener, .Readable, deadline) ?? return false
+    let peer = provide { std.sys.Unix.Live } { accept_daemon_client(endpoint) ?? return false }
+    defer std.sys.Net.close_quiet(move peer)
+    let init = protocol.Initialize { major: protocol.MAJOR, minor: protocol.MINOR, capabilities: ["history", "session"] }
+    let hello = protocol.Initialized {
+        major: protocol.MAJOR, minor: protocol.MINOR, version: "test", instance_id: "history-fixture"
+        capabilities: if supported { ["history"] } else { [] }
+    }
+    let request = protocol.encode_request(1, .Initialize(move init)) ?? return false
+    if !expect_daemon_bytes(peer, "$request\n") { return false }
+    let reply = protocol.encode_response(1, .Initialized(move hello)) ?? return false
+    std.sys.Net.send(peer, "$reply\n") ?? return false
+    for i in 0..script.len() {
+        let expected = protocol.encode_request(i + 2, script[i].0) ?? return false
+        if !expect_daemon_bytes(peer, "$expected\n") { return false }
+        std.sys.Net.send(peer, "${script[i].1}\n") ?? return false
+    }
+    wait_daemon_socket(peer, .Readable, deadline) ?? return false
+    let extra = std.bytes.Bytes.new()
+    (std.sys.Net.recv_upto(peer, mut extra, 1) ?? return false) == 0
+}
+
+priv fn history_cli(args: [str], script: [(protocol.Method, str)], supported: bool = true) -> (u8, str, str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    std.r#test.with_temp_dir_in("/tmp", "bd-history") { home =>
+        let endpoint = bind_daemon_endpoint("$home/.bd")?
+        defer { let _ = try close_daemon_endpoint(move endpoint) }
+        provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Stdio.Capture.feed_text("untouched")
+            scope {
+                let cli = fork { provide { std.sys.Unix.Live } { daemon_history(args) } }
+                let ok = history_peer(endpoint, script, supported)
+                let code = cli.join_ok()
+                assert ok && std.sys.Stdio.Capture.stdin_left() == 9
+                (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+            }
+        }
+    }?
+}
+
+test "history usage rejects invalid commands and IDs before auto-start" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-history") { home =>
+            provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("HOME", home)
+                assert daemon_history([]) == 2 && daemon_history(["ls", "extra"]) == 2
+                assert daemon_history(["watch"]) == 2 && daemon_history(["watch", "../bad"]) == 2
+                assert daemon_history(["watch", WATCH_FIXTURE_ID, "-p", "no"]) == 2
+                assert !std.sys.Fs.exists("$home/.bd")?
+                assert daemon_history(["ls"]) == 1 && std.sys.Fs.exists("$home/.bd")?
+            }
+        }?
+    }
+}
+
+test "history commands require history negotiation and never fall back" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (code, out, err) = history_cli(["watch", WATCH_FIXTURE_ID], [], false)?
+        assert code == 1 && out.is_empty() && err.contains("daemon restart")
+    }
+}
+
+test "daemon ls groups interleaved agents and distinguishes saved current and legacy sessions" {
+    let root = protocol.Agent {
+        root_agent_id: "one", agent_id: "one", parent_agent_id: .None, current_session_id: "live"
+        name: "root", writer: true, closed: false, paused: false
+    }
+    let other = protocol.Agent { root_agent_id: "two", agent_id: "two", current_session_id: "blank", ..root.clone() }
+    let child = protocol.Agent {
+        agent_id: "child", parent_agent_id: .Some("one"), current_session_id: "paused", name: "worker\u{202e}", paused: true, ..root.clone()
+    }
+    let saved = protocol.Session {
+        session_id: "earlier", agent_id: "one", revision: 7, forked_from_session_id: .None, cwd: "/project"
+        activity: .Idle, residency: .Unloaded, subscribers: 0, storage: .Healthy
+    }
+    let live = protocol.Session { session_id: "live", activity: .Running, residency: .Loaded, subscribers: 3, ..saved.clone() }
+    let paused = protocol.Session { session_id: "paused", agent_id: "child", storage: .StorageError, ..saved.clone() }
+    let legacy = protocol.Session {
+        session_id: WATCH_FIXTURE_ID, agent_id: "", cwd: "/old\x1b[2J\n", storage: .ReviewRequired, ..saved.clone()
+    }
+    let agents = protocol.Agents { agents: [root, other, child] }
+    let sessions = protocol.Sessions { sessions: [legacy, paused, live, saved] }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (code, out, err) = history_cli(["ls"], [
+            (.AgentList, protocol.encode_response(2, .Agents(move agents))?),
+            (.SessionList, protocol.encode_response(3, .Sessions(move sessions))?)
+        ])?
+        assert code == 0 && err.is_empty()
+        assert out.starts_with("root one\n  agent one (root)\n")
+        assert out.contains("current live  activity=running  residency=loaded  subscribers=3  storage=healthy  cwd=/project")
+        assert out.contains("saved earlier  activity=idle  residency=unloaded  subscribers=0")
+        assert out.contains(r"agent child (worker\u{202e}) paused") && out.contains("current paused")
+        assert out.find("storage=storage_error")? < out.find("root two")? && out.contains("current blank")
+        assert out.contains("legacy (no agent metadata)\n    saved $WATCH_FIXTURE_ID")
+        assert out.contains("storage=review_required") && out.contains(r"cwd=/old\x1b[2J\n")
+        assert history_listing([], []) == "No sessions.\n"
+    }
+}
+
+test "inactive watch distinguishes empty history from missing sessions and invalid byte ranges" {
+    let empty = protocol.Page { revision: 0, next: .None, rows: [] }
+    let invalid = protocol.PageRow { item_id: 4, data: "x", offset: std.u64.MAX, total_bytes: std.u64.MAX }
+    let malformed = protocol.Page { revision: 1, next: .None, rows: [invalid] }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args = ["watch", WATCH_FIXTURE_ID]
+        let (ok, out, err) = history_cli(args, [(watch_request(), protocol.encode_response(2, .Page(move empty))?)])?
+        assert ok == 0 && out.is_empty() && err.is_empty()
+        let (missing, output, message) = history_cli(args, [(watch_request(), protocol.encode_error(.Some(2), .NotFound)?)])?
+        assert missing == 1 && output.is_empty() && message.contains("session not found")
+        let (bad, text, error) = history_cli(args, [(watch_request(), protocol.encode_response(2, .Page(move malformed))?)])?
+        assert bad == 1 && text.is_empty() && !error.is_empty()
+    }
+}
+
+test "inactive watch follows byte cursors and separates escaped text only at row boundaries" {
+    let head = "user: 雪\x1b"
+    let tail = "[2J\u{9b}C\u{202e}\r\n"
+    let total = head.len() + tail.len()
+    let chunk = protocol.PageCursor { revision: 19, item_id: 80, offset: head.len() }
+    let next = protocol.PageCursor { revision: 19, item_id: 2 }
+    let first = protocol.Page {
+        revision: 19, rows: [protocol.PageRow { item_id: 80, data: head, total_bytes: total }], next: .Some(chunk)
+    }
+    let second = protocol.Page {
+        revision: 19, rows: [protocol.PageRow { item_id: 80, data: tail, offset: chunk.offset, total_bytes: total }], next: .Some(next)
+    }
+    let last = protocol.Page {
+        revision: 19, next: .None, rows: [
+            protocol.PageRow { item_id: 2, data: "tool: ok", total_bytes: 8 },
+            protocol.PageRow { item_id: 9, data: "assistant: done", total_bytes: 15 }
+        ]
+    }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (code, out, err) = history_cli(["watch", WATCH_FIXTURE_ID], [
+            (watch_request(), protocol.encode_response(2, .Page(move first))?),
+            (watch_request(.Some(chunk)), protocol.encode_response(3, .Page(move second))?),
+            (watch_request(.Some(next)), protocol.encode_response(4, .Page(move last))?)
+        ])?
+        assert code == 0 && err.is_empty()
+        assert out == "user: 雪\\x1b[2J\\u{009b}C\\u{202e}\\r\\n\ntool: ok\nassistant: done\n"
+    }
+}
+
+test "inactive watch stops on a stale cursor or mismatched continuation without restarting" {
+    let cursor = protocol.PageCursor { revision: 1, item_id: 2 }
+    let first = protocol.Page {
+        revision: 1, next: .Some(cursor), rows: [protocol.PageRow { item_id: 1, data: "user: hello", total_bytes: 11 }]
+    }
+    let row = protocol.PageRow { item_id: 2, data: "wrong", total_bytes: 5 }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for reply in [
+            protocol.encode_error(.Some(3), .StaleCursor)?,
+            protocol.encode_response(3, .Page(protocol.Page { revision: 2, next: .None, rows: [row.clone()] }))?,
+            protocol.encode_response(3, .Page(protocol.Page { revision: 1, next: .None, rows: [protocol.PageRow { item_id: 3, ..row }] }))?
+        ] {
+            let (code, out, err) = history_cli(["watch", WATCH_FIXTURE_ID], [
+                (watch_request(), protocol.encode_response(2, .Page(first.clone()))?),
+                (watch_request(.Some(cursor)), reply.clone())
+            ])?
+            assert code == 1 && out == "user: hello\n" && err.contains("stale history cursor")
+        }
+    }
+}
+
+test "history pages reject nonprogress gaps duplicate items and changed chunk totals" {
+    let cursor = protocol.PageCursor { revision: 1, item_id: 4, offset: 2 }
+    let row = protocol.PageRow { item_id: 4, data: "ab", total_bytes: 4 }
+    let done = protocol.PageRow { item_id: 7, data: "ok", total_bytes: 2 }
+    for malformed in [
+        protocol.Page { revision: 1, next: .Some(cursor), rows: [] },
+        protocol.Page { revision: 1, next: .None, rows: [protocol.PageRow { item_id: 1, data: "", total_bytes: 0 }] },
+        protocol.Page { revision: 1, next: .None, rows: [row.clone()] },
+        protocol.Page { revision: 1, next: .None, rows: [row.clone(), done.clone()] },
+        protocol.Page { revision: 1, next: .None, rows: [done.clone(), done.clone()] },
+        protocol.Page { revision: 1, next: .Some(cursor), rows: [done.clone()] },
+        protocol.Page { revision: 1, next: .Some(cursor), rows: [protocol.PageRow { data: "a", ..row.clone() }] },
+        protocol.Page { revision: 1, next: .Some(cursor), rows: [protocol.PageRow { data: "", ..row.clone() }] }
+    ] {
+        let pages = HistoryPages {}
+        assert (try advance_history_page(mut pages, malformed)) is .Err(.InvalidResponse)
+    }
+    let pages = HistoryPages {}
+    advance_history_page(mut pages, protocol.Page { revision: 1, next: .Some(cursor), rows: [done, row.clone()] })?
+    let stuck = protocol.PageRow { offset: 2, data: "", ..row.clone() }
+    assert (try advance_history_page(mut pages, protocol.Page { revision: 1, next: .Some(cursor), rows: [stuck] })) is .Err(.InvalidResponse)
+    let changed = protocol.PageRow { offset: 2, data: "c", total_bytes: 3, ..row.clone() }
+    assert (try advance_history_page(mut pages, protocol.Page { revision: 1, next: .None, rows: [changed] })) is .Err(.InvalidResponse)
+    let cycle = protocol.PageCursor { revision: 1, item_id: 7 }
+    let end = protocol.PageRow { offset: 2, ..row }
+    assert (try advance_history_page(mut pages, protocol.Page { revision: 1, next: .Some(cycle), rows: [end] })) is .Err(.InvalidResponse)
+}

@@ -53,78 +53,48 @@ priv fn receive(mut app: App, move reply: Reply, retries: u64 = 0, loaded: Vec<s
             .Provider(e)
         }
         .Model(response) => {
-            if app.chat.compact.sent_generation == app.chat.session.generation() && (!app.chat.writer || app.chat.offered.catalog == app.mcp.catalog) {
-                app.chat.compact.measured_at = app.chat.session.history.len()
-                app.chat.compact.measured = if response.usage is .Some(u) { std.num.min(u.input_tokens, 10000000) } else { 0 }
-            }
             app.chat.streaming = ""
             if !response.text.is_empty() { app.chat.transcript.push_markdown(agent_label(app.chat.name), response.text, rendering(app.settings)) }
             else { app.chat.transcript.dismiss_preview() }
             if response.calls.is_empty() && !response.text.is_empty() && app.chat.tab_turn.outcome is .None {
                 app.chat.tab_turn.outcome = .Answered
             }
-            record_usage(mut app, response, false)
-            app.chat.session.reply(move response)
+            let choice = journal_choice(app)
+            let current_catalog = !app.chat.writer || app.chat.offered.catalog == app.mcp.catalog
+            accept_model(mut app.chat.session, mut app.chat.compact, mut app.chat.journal, choice, move response, current_catalog)
             app.chat.action_failed = false
             update_percent(mut app)
             .Ok
         }
         .Tool(result) => {
             let display = active ?? Activity { tool: "Tool", literal: "Tool" }
-            if !result.blocks.is_empty() || state.is_some() {
-                let script = app.chat.session.pending_call(0) is .Some(call) && block_output_call(call)
-                if !script || result.image.is_some() || !loaded.is_empty() ||
-                    (!result.blocks.is_empty() && !block_output_matches(result.blocks, result.output)) {
-                    stop(mut app, "Invalid CodeMode result. Completed actions were not rolled back.")
-                    return .ToolError
-                }
-            }
+            let images = true
             if (result.image.is_some() || !result.blocks.is_empty()) && (try active_provider(app)) is .Ok(provider) &&
-                (try selected_model(app, provider, app.settings.model, app.binding)) is .Ok(model) && !model.images {
-                let error = "Error: The current model cannot accept images."
-                if result.blocks.is_empty() { result = ToolResult { status: .Error, output: error } }
-                else {
-                    result.blocks.clear()
-                    if result.status == .Ok { result.status = .Error }
-                    result.output = "$error Images were not sent.\n${result.output}"
-                }
+                (try selected_model(app, provider, app.settings.model, app.binding)) is .Ok(model) { images = model.images }
+            if !prepare_result(app.chat.session, mut result, loaded, state, images) {
+                stop(mut app, "Invalid CodeMode result. Completed actions were not rolled back.")
+                return .ToolError
             }
             if result.status == .Error && display.tool != "Read" { app.chat.action_failed = true }
-            let output = if result.blocks.is_empty() { text_output(result.status, move result.output) } else { move result.output }
             app.chat.transcript.kitty(app.kitty)
             let picture: Option<view ai.Image> = if result.image is .Some(pic) { .Some(pic) } else { .None }
-            let outcome = completed(mut app.chat.transcript, display, output, result.status, result.truncated, result.blocks, picture)
+            let outcome = completed(mut app.chat.transcript, display, result.output, result.status, result.truncated, result.blocks, picture)
             if outcome is .Ok && (display.tool == "Edit" || display.tool == "Write") && !display.file.is_empty() {
                 let _ = app.chat.changed.insert(display.file.clone())
             }
-            if move result.image is .Some(image) { app.chat.session.image_result(move output, move image) }
-            else {
-                if result.status != .Ok { state = .None }
-                if !app.chat.journal.failed {
-                    app.chat.journal.results.push_back(ResultInfo {
-                        status: result.status, truncated: result.truncated, at: app.chat.session.history.len(), loaded: loaded.clone(), state
-                    })
-                } else if state.is_some() { unsaved_script_state(mut app) }
-                let is_error = result.status != .Ok && (!result.blocks.is_empty() ||
-                    (app.chat.session.pending_call(0) is .Some(call) && mcp_action(call.name)))
-                app.chat.session.result_with_status(move output, is_error, move result.blocks)
-                if !loaded.is_empty() && result.status == .Ok {
-                    mcp_remember(mut app.chat.journal.loaded, loaded)
-                    mcp_refresh_context(mut app)
-                }
-            }
+            let refresh = !loaded.is_empty() && result.status == .Ok && result.image.is_none()
+            if app.chat.journal.failed && state.is_some() && result.status == .Ok { unsaved_script_state(mut app) }
+            accept_tool(mut app.chat.session, mut app.chat.journal, move result, loaded, move state)
+            if refresh { mcp_refresh_context(mut app) }
             outcome
         }
     }
 }
 
 priv fn next_step(mut app: App) -> agent.Step {
-    let i = app.chat.session.history.len()
-    let steering = app.chat.session.has_steering()
-    let step = app.chat.session.next_named(mut app.chat.skill_commands)
-    let dispatched = i < app.chat.session.history.len()
-    if step is .Idle || (dispatched && !steering) { finish_turn(mut app) }
-    if dispatched && app.chat.session.history[i] is .Message(msg) {
+    let next = schedule_step(mut app.chat.session, mut app.chat.skill_commands)
+    if next.boundary { finish_turn(mut app) }
+    if next.dispatched is .Some(i) && app.chat.session.history[i] is .Message(msg) {
         if msg.role == .User {
             app.chat.transcript.push_prompt(app.chat.skill_commands.get_view(i) ?? msg.content, "", rendering(app.settings))
         } else if msg.role == .Assistant && (try decode_letter(msg.content)) is .Ok(letter) {
@@ -132,7 +102,7 @@ priv fn next_step(mut app: App) -> agent.Step {
         }
         update_percent(mut app)
     }
-    move step
+    move next.step
 }
 
 priv fn task_screen(screen: Screen) -> bool {
@@ -148,9 +118,7 @@ priv fn schedule(mut app: App) {
     if !task_screen(app.chat.screen) || !mcp_ready(app, app.chat.compact.now) { return }
     let before = app.chat.session.history.len()
     if app.chat.compact.waiting && app.chat.compact.active.is_some() { return }
-    while app.chat.action_failed && app.chat.session.pending_call(0) is .Some(call) && call.name != "read" {
-        app.chat.session.result(agent.SKIP_FAILED.clone())
-    }
+    skip_failed_actions(mut app.chat.session, app.chat.action_failed)
     show_undispatched(mut app, before)
     let step = if app.chat.session.peek_steer().is_some() { agent.Step.Model } else { next_step(mut app) }
     if !(step is .Tool(_)) { app.chat.action_failed = false }

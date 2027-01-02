@@ -167,7 +167,7 @@ runner.serve(test_runner.guest(json.loads(Path('/mock/wat-requests').read_text()
 """
 BD = "./bin/bd"
 RUNTIME = Path("/usr/local/lib/bd-codemode")
-MAIN_TOOLS = ["read", "write", "edit", "bash", "codemode", "agent_list", "agent_send", "agent_spawn", "agent_cancel", "agent_close"]
+ROOT_TOOLS = ["read", "write", "edit", "bash", "codemode", "agent_list", "agent_send", "agent_spawn", "agent_cancel", "agent_close"]
 UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 FOLLOW, TAKE, DELETE = b"\x1b\r", b"\x1b[1;3A", b"\x1b[3~"
 CLEAR, CTRL_D, CTRL_Q, ALT_Q = b"\x03", b"\x04", b"\x11", b"\x1bq"
@@ -1581,7 +1581,7 @@ def cancelled_provider_round(t):
     auth = log.parent / "auth.json"
     original = auth.read_bytes()
     t.send("/agent new Bob\r")
-    t.chat_frame("Bob · Same tools as main")
+    t.chat_frame("Bob · Same tools as root")
     t.send("smoke-private-Bob\r")
     t.request("bob-")
     t.send(ESC + b"1")
@@ -1601,16 +1601,16 @@ def cancelled_provider_round(t):
             t.send(ENTER)
             assert "127.0.0.1:9931/models" in t.request(get=True)[0]
         receipt = agent_call(t, "agent_send", f"send-{i}", prefix="bob-", to=[1], message=text)
-        assert receipt == f"Queued #{i} for main."
+        assert receipt == f"Queued #{i} for root."
         if i == 2:
             t.send(CLEAR)
         raw, body = t.request()
         assert "api.openai.com" in raw and "dummy-cancel" not in raw
         assert letters(json.loads(body)["input"])[-1]["message"] == text
         t.respond(result(message(f"received {i}")))
-        t.chat_frame(f"received {i}", "✓ main", "● Bob")
+        t.chat_frame(f"received {i}", "✓ root", "● Bob")
     t.respond(result(message("done")), prefix="bob-")
-    t.chat_frame("✓ main  ↙ Bob")
+    t.chat_frame("✓ root  ↙ Bob")
     t.close()
     assert auth.read_bytes() == original
     check_login_privacy(t, log, b"dummy-cancel")
@@ -1623,13 +1623,13 @@ def peer_cancel_login_round(t):
     auth = log.parent / "auth.json"
     original = auth.read_bytes()
     t.send("/agent new Bob\r")
-    t.chat_frame("Bob · Same tools as main")
+    t.chat_frame("Bob · Same tools as root")
     t.send("smoke-private-Bob\r")
     t.request("bob-")
     t.send(ESC + b"1")
     t.chat_frame("● Bob", "openai · gpt-5.4-mini")
     t.send("/agent new Alice\r")
-    t.chat_frame("Alice · Same tools as main")
+    t.chat_frame("Alice · Same tools as root")
     t.send("/login openai-codex\r")
     _, redirect, state = browser_prompt(t)
     t.send(f"{redirect}?code=dummy-peer-cancel&state={state}\r")
@@ -1666,7 +1666,7 @@ def refused_login_round(t):
     t.send("dummy-google-key\r")
     t.chat_frame("Key saved for google")
     t.send("/agent new Bob\r")
-    t.chat_frame("Bob · Same tools as main")
+    t.chat_frame("Bob · Same tools as root")
     t.send("/model google/gemini-2.5-flash\r")
     t.chat_frame("google · gemini-2.5-flash")
     t.send("smoke-private-Bob\r")
@@ -1912,7 +1912,7 @@ def provider_round(t):
     t.send("Read sample\r")
     body = anthropic_request()
     assert body["stream"] and body["model"] == "claude-sonnet-4-6"
-    assert [tool["name"] for tool in body["tools"]] == MAIN_TOOLS
+    assert [tool["name"] for tool in body["tools"]] == ROOT_TOOLS
     reply({"type": "tool_use", "id": "read-file", "name": "read", "input": {"path": "sample"}}, "tool_use")
     tool_result = anthropic_request()["messages"][-1]["content"][0]
     assert tool_result["type"] == "tool_result" and tool_result["tool_use_id"] == "read-file"
@@ -2178,7 +2178,7 @@ def imagegen_round(t):
         assert request["model"] == "gpt-5.4-mini"
         names = [tool["name"] for tool in request["tools"]]
         assert names.count("codex_imagegen") == int(enabled)
-        assert [name for name in names if name != "codex_imagegen"] == MAIN_TOOLS
+        assert [name for name in names if name != "codex_imagegen"] == ROOT_TOOLS
         return request
 
     def unavailable(label):
@@ -2305,14 +2305,14 @@ def media_refresh_round(t):
     t.send(DOWN + ENTER)
     t.chat_frame("Codex Imagegen  On")
     t.send("/agent new agent1\r")
-    t.chat_frame("agent1 · Same tools as main")
+    t.chat_frame("agent1 · Same tools as root")
     t.send("/agent new Bob\r")
-    t.chat_frame("Bob · Same tools as main")
+    t.chat_frame("Bob · Same tools as root")
     t.send("smoke-private-Bob\r")
     assert "codex_imagegen" in t.request("bob-")[1]
     t.send(ESC + b"1")
     t.chat_frame("● Bob", "openai · gpt-5.4-mini")
-    t.send("draw Main\r")
+    t.send("draw root\r")
     assert "codex_imagegen" in t.request()[1]
 
     def picture(name):
@@ -2329,7 +2329,7 @@ def media_refresh_round(t):
     assert "oauth/token" in raw and "refresh_token=dummy-refresh" in data
     t.respond(picture("peer"), prefix="bob-")
     t.send(ESC + b"2")
-    t.chat_frame("agent1 · Same tools as main")
+    t.chat_frame("agent1 · Same tools as root")
     t.send("during rotation\r")
     t.chat_frame("during rotation")
     t.send(ESC + b"3")
@@ -2342,11 +2342,11 @@ def media_refresh_round(t):
     t.expect("Send to OpenAI")
     t.respond({"error": "private-media-error"}, 401, prefix="media-")
     assert "HTTP 401" in t.request()[1]
-    t.respond(result(message("Main done")))
+    t.respond(result(message("Root done")))
     t.send(DOWN + ENTER)
     media_request(t, "codex/images/generations")
     t.send(ESC + b"1")
-    t.chat_frame("Main done", "● Bob")
+    t.chat_frame("Root done", "● Bob")
     current = auth.read_bytes()
     t.send("/logout\r")
     t.highlight("openai-codex")
@@ -2539,10 +2539,10 @@ def voice_round(t):
     t.send(CLEAR)
     t.chat_frame("Ctrl+D exit")
     t.send("/agent new Bob\r")
-    t.chat_frame("Bob · Same tools as main")
+    t.chat_frame("Bob · Same tools as root")
     record(F8)
     t.send(ESC + b"1")
-    t.chat_frame("main", "Ctrl+D exit")
+    t.chat_frame("root", "Ctrl+D exit")
     reaped()
     record(F8)
     t.send(CLEAR)
@@ -3000,9 +3000,9 @@ def letters(history):
     return parsed
 
 
-def check_main_roster(output, *peers):
+def check_root_roster(output, *peers):
     roster = json.loads(output)
-    expected = [{"agent_id": 1, "name": "main", "role": "writer", "status": "working", "you": True}]
+    expected = [{"agent_id": 1, "name": "root", "role": "writer", "status": "working", "you": True}]
     expected.extend({"agent_id": uid, "name": name, "role": "read-only", "status": status, "you": False}
                     for uid, name, status in peers)
     assert all(type(row["agent_id"]) is int and type(row["you"]) is bool for row in roster)
@@ -3010,8 +3010,8 @@ def check_main_roster(output, *peers):
 
 
 def agents_round(t):
-    routes = {"main": "", "Bob": "bob-"}
-    ids = {"main": 1, "Bob": 2}
+    routes = {"root": "", "Bob": "bob-"}
+    ids = {"root": 1, "Bob": 2}
 
     def direct(message_id, sender, recipient, text, *private):
         output = agent_call(t, "agent_send", "to-" + recipient, prefix=routes[sender], to=[ids[recipient]], message=text)
@@ -3027,12 +3027,12 @@ def agents_round(t):
     t.expect("/login to sign in")
     login_with_debug(t)
     t.send("/agent\r")
-    assert t.chat_frame("main · writer · idle · you", "/agent new [name]").count(" · idle") == 1
+    assert t.chat_frame("root · writer · idle · you", "/agent new [name]").count(" · idle") == 1
     t.send("/agent new\r")
-    assert "main · writer" not in t.chat_frame("○ main", "Same tools as main", "Ask bd to work")
+    assert "root · writer" not in t.chat_frame("○ root", "Same tools as root", "Ask bd to work")
     start = len(t.transcript)
     t.send("/agent rename Bob\r")
-    t.chat_frame("○ main", "○ Bob", "to Bob.")
+    t.chat_frame("○ root", "○ Bob", "to Bob.")
     assert "\x1b[38;2;10;10;10;48;2;242;54;82m○ Bob\x1b[0m".encode() in t.transcript[start:]
     t.send("/agent\r")
     assert "/agent stop" not in t.chat_frame("▸ /agent commands · Ctrl+O")
@@ -3046,21 +3046,21 @@ def agents_round(t):
     t.send("draft for Bob")
     t.chat_frame("❯ draft for Bob", "Esc stop")
     t.send(ESC + b"1")
-    t.chat_frame("○ main", "● Bob", "Ask bd to work")
-    t.send("smoke-private-main\r")
-    main = json.loads(t.request()[1])
+    t.chat_frame("○ root", "● Bob", "Ask bd to work")
+    t.send("smoke-private-root\r")
+    root = json.loads(t.request()[1])
     # Neither curl has received a byte yet. A serialized worker cannot reach this frame.
-    t.send("draft for Main")
-    t.chat_frame("● main", "● Bob", "❯ draft for Main", "Esc stop")
+    t.send("draft for root")
+    t.chat_frame("● root", "● Bob", "❯ draft for root", "Esc stop")
     assert (t.root / "curl-count").read_bytes() == b"xx"
     targets = {"type": "array", "items": {"type": "integer", "minimum": 1}}
-    assert bob["tools"] == main["tools"]
-    for request, name in ((main, "main"), (bob, "Bob")):
+    assert bob["tools"] == root["tools"]
+    for request, name in ((root, "root"), (bob, "Bob")):
         _, user = request["input"]
         prompt = check_agent_prompt(request)
         assert f"You are {name}." in prompt and "sole writer" not in prompt and "You are read-only" not in prompt
         assert user["role"] == "user" and user["content"][0]["text"] == "smoke-private-" + name
-        assert [tool["name"] for tool in request["tools"]] == MAIN_TOOLS
+        assert [tool["name"] for tool in request["tools"]] == ROOT_TOOLS
         tools = {tool["name"]: tool["parameters"] for tool in request["tools"]}
         assert tools["agent_list"]["required"] == [] and tools["agent_list"]["properties"] == {}
         assert tools["agent_send"]["required"] == ["to", "message"]
@@ -3071,11 +3071,11 @@ def agents_round(t):
     # Complete each turn in the background. The changed tab marker fences the redraw.
     t.send(ESC + b"2")
     t.chat_frame("❯ draft for Bob", "Esc stop")
-    t.respond(result(message("Main-only answer")))
-    frame = t.chat_frame("✓ main", "● Bob", "❯ draft for Bob", "Esc stop")
-    assert "Main-only answer" not in frame and "smoke-private-main" not in frame
+    t.respond(result(message("Root-only answer")))
+    frame = t.chat_frame("✓ root", "● Bob", "❯ draft for Bob", "Esc stop")
+    assert "Root-only answer" not in frame and "smoke-private-root" not in frame
     t.send(b"\x1b[<0;4;2M")
-    t.chat_frame("Main-only answer", "❯ draft for Main")
+    t.chat_frame("Root-only answer", "❯ draft for root")
     t.respond(result(call("write", "write", path="peer-write", content="old"),
                      call("edit", "edit", path="peer-write", edits=[{"old_text": "old", "new_text": "updated"}]),
                      call("bash", "copy", command="cp peer-write peer-copy"),
@@ -3084,39 +3084,39 @@ def agents_round(t):
     assert verified["call_id"] == "verify" and script_output(verified["output"]) == "updated", verified
     assert (t.root / "project/peer-copy").read_text() == "updated"
     t.respond(result(message("Bob-only answer")), prefix="bob-")
-    frame = t.chat_frame("✓ main  ✓ Bob", "✓ Answered here", "Main-only answer", "❯ draft for Main")
+    frame = t.chat_frame("✓ root  ✓ Bob", "✓ Answered here", "Root-only answer", "❯ draft for root")
     assert "Bob-only answer" not in frame and "smoke-private-Bob" not in frame
     t.send(b"\x1b[<0;13;2M")
     t.chat_frame("Bob-only answer", "❯ draft for Bob")
     t.send(ESC + b"1")
-    t.chat_frame("Main-only answer", "❯ draft for Main")
+    t.chat_frame("Root-only answer", "❯ draft for root")
     t.send(ENTER)
-    assert users(t) == ["smoke-private-main", "draft for Main"]
-    direct(1, "main", "Bob", "Check sample 42", "smoke-private-main", "Main-only answer", "draft for Main", "draft for Bob")
+    assert users(t) == ["smoke-private-root", "draft for root"]
+    direct(1, "root", "Bob", "Check sample 42", "smoke-private-root", "Root-only answer", "draft for root", "draft for Bob")
     t.respond(result(message("Request sent")))
-    t.chat_frame("✓ main", "● Bob", "↗ Bob", "Request sent", "Ask bd to work")
-    direct(2, "Bob", "main", "Sample 42 passed", "smoke-private-Bob", "Bob-only answer", "peer-write", "draft for Bob")
-    t.chat_frame("● main", "● Bob", "↙ Bob", "Sample 42 passed", "Esc stop")
+    t.chat_frame("✓ root", "● Bob", "↗ Bob", "Request sent", "Ask bd to work")
+    direct(2, "Bob", "root", "Sample 42 passed", "smoke-private-Bob", "Bob-only answer", "peer-write", "draft for Bob")
+    t.chat_frame("● root", "● Bob", "↙ Bob", "Sample 42 passed", "Esc stop")
 
-    # Stop Bob's tool continuation without supplying a late reply. Main must still finish.
+    # Stop Bob's tool continuation without supplying a late reply. Root must still finish.
     curl = Path("/proc") / (t.root / "bob-pid").read_text().strip()
     assert curl.exists()
     t.send("/agent stop b\t")
-    t.chat_frame("❯ /agent stop Bob", "● main", "● Bob")
+    t.chat_frame("❯ /agent stop Bob", "● root", "● Bob")
     t.send(ENTER + b"next draft")
-    t.chat_frame("● main  ■ Bob", "Sample 42 passed", "❯ next draft", "Esc stop")
+    t.chat_frame("● root  ■ Bob", "Sample 42 passed", "❯ next draft", "Esc stop")
     t.send(CLEAR)
-    t.respond(result(message("Main still running")))
-    t.chat_frame("Main still running", "Ask bd to work")
+    t.respond(result(message("Root still running")))
+    t.chat_frame("Root still running", "Ask bd to work")
     assert not curl.exists()
     t.send("/agent use b\t\r")
     t.chat_frame("■ Stopped", "Stopped.", "❯ draft for Bob")
-    t.send(CLEAR + b"/agent use Main\r")
-    t.chat_frame("Main still running", "■ Bob")
+    t.send(CLEAR + b"/agent use root\r")
+    t.chat_frame("Root still running", "■ Bob")
     t.send("/agent close b\t\r")
-    assert "■ Bob" not in t.chat_frame("Main still running", "Ask bd to work")
+    assert "■ Bob" not in t.chat_frame("Root still running", "Ask bd to work")
     t.send("solo again\r")
-    assert [tool["name"] for tool in json.loads(t.request()[1])["tools"]] == MAIN_TOOLS
+    assert [tool["name"] for tool in json.loads(t.request()[1])["tools"]] == ROOT_TOOLS
     t.respond(result(message("Solo confirmed")))
     t.chat_frame("Solo confirmed")
     t.close()
@@ -3127,18 +3127,18 @@ def start_team(t):
     t.start()
     t.expect("/login to sign in")
     login_with_debug(t)
-    t.send("Ask three agents to say hello. Private Main context.\r")
+    t.send("Ask three agents to say hello. Private root context.\r")
     first = json.loads(t.request()[1])
     check_agent_prompt(first)
     tools = {item["name"]: item["parameters"] for item in first["tools"]}
-    assert list(tools) == MAIN_TOOLS
+    assert list(tools) == ROOT_TOOLS
     assert tools["agent_spawn"]["required"] == ["name", "message"]
     assert tools["agent_spawn"]["properties"] == {"name": {"type": "string"}, "message": {"type": "string"}}
     peers = ["agent1", "agent2", "agent3"]
     t.respond(result(*(call("agent_spawn", f"start-{name}", name=name, message=f"Say hello {n}")
                        for n, name in enumerate(peers, 1))))
-    main = json.loads(t.request()[1])
-    receipts = [item for item in main["input"] if item["type"] == "function_call_output"]
+    root = json.loads(t.request()[1])
+    receipts = [item for item in root["input"] if item["type"] == "function_call_output"]
     assert [item["call_id"] for item in receipts] == [f"start-{name}" for name in peers]
     # All four requests must be in flight before we let any teammate answer.
     starts = {}
@@ -3149,11 +3149,11 @@ def start_team(t):
         body = t.request(name + "-")[1]
         request = json.loads(body)
         check_agent_prompt(request)
-        assert "Private Main context" not in body and len(request["input"]) == 2
-        assert letters(request["input"]) == [{"id": n, "sender_id": 1, "sender": "main", "message": f"Say hello {n}"}]
+        assert "Private root context" not in body and len(request["input"]) == 2
+        assert letters(request["input"]) == [{"id": n, "sender_id": 1, "sender": "root", "message": f"Say hello {n}"}]
         assert [tool["name"] for tool in request["tools"]] == ["read", "agent_list", "agent_send"]
         starts[name] = request["input"]
-    t.chat_frame("● main", "● agent1", "● agent2", "● agent3", "Start agent3")
+    t.chat_frame("● root", "● agent1", "● agent2", "● agent3", "Start agent3")
     return starts
 
 
@@ -3161,28 +3161,28 @@ def spawn_round(t):
     peers = start_team(t)
     selected = [2, 4]
     t.respond(result(call("agent_list", "roster"), call("agent_send", "pair", to=selected, message="Only these two")))
-    main = json.loads(t.request()[1])
-    roster, receipt = main["input"][-2:]
+    root = json.loads(t.request()[1])
+    roster, receipt = root["input"][-2:]
     assert roster["call_id"] == "roster"
-    check_main_roster(roster["output"], (2, "agent1", "working"), (3, "agent2", "working"), (4, "agent3", "working"))
+    check_root_roster(roster["output"], (2, "agent1", "working"), (3, "agent2", "working"), (4, "agent3", "working"))
     assert receipt["call_id"] == "pair" and receipt["output"] == "Queued #4 for agent1, agent3."
-    # Keep Main waiting while each worker independently reports its result.
-    pair = {"id": 4, "sender_id": 1, "sender": "main", "message": "Only these two"}
+    # Keep root waiting while each worker independently reports its result.
+    pair = {"id": 4, "sender_id": 1, "sender": "root", "message": "Only these two"}
     for n, (name, before) in enumerate(peers.items(), 1):
         prefix = name + "-"
         report = call("agent_send", f"reply-{n}", to=[1], message=f"Hello {n}!")
         t.respond(result(report), prefix=prefix)
         following = json.loads(t.request(prefix)[1])["input"]
-        sent = before + tool_items([report], [f"Queued #{n + 4} for main."])
+        sent = before + tool_items([report], [f"Queued #{n + 4} for root."])
         assert following[:len(sent)] == sent, following[len(before):]
         expected = [pair] if n + 1 in selected else []
         delivered = following[len(sent):]
         assert len(delivered) == len(expected) and letters(delivered) == expected, delivered
         t.respond(result(message("Sent")), prefix=prefix)
-    t.chat_frame("● main  ✓ agent1  ✓ agent2  ✓ agent3", "↗ agent1, agent3", "3 queued")
+    t.chat_frame("● root  ✓ agent1  ✓ agent2  ✓ agent3", "↗ agent1, agent3", "3 queued")
     write = call("write", "report", path="report", content="ready")
     t.respond(result(write))
-    history = main["input"]
+    history = root["input"]
     tabs = ["✓ " + name for name in peers]
     for n, name in enumerate(peers, 1):
         following = json.loads(t.request()[1])["input"]
@@ -3195,14 +3195,14 @@ def spawn_round(t):
             assert len(added) == 2 and added[0]["content"][0]["text"] == f"Received {n - 1}", added
         assert letters(added[-1:]) == [{"id": n + 4, "sender_id": n + 1, "sender": name, "message": f"Hello {n}!"}]
         tabs[n - 1] = "↙ " + name
-        t.chat_frame("● main  " + "  ".join(tabs), f"◆ Agent ↙ {name}", f"Hello {n}!")
+        t.chat_frame("● root  " + "  ".join(tabs), f"◆ Agent ↙ {name}", f"Hello {n}!")
         history = following
         if n < len(peers):
             t.respond(result(message(f"Received {n}")))
     t.respond(result(message("Three replies received")))
-    t.chat_frame("✓ main  ↙ agent1  ↙ agent2  ↙ agent3", "Three replies received", "Ask bd to work")
+    t.chat_frame("✓ root  ↙ agent1  ↙ agent2  ↙ agent3", "Three replies received", "Ask bd to work")
     t.send(ESC + b"2")
-    t.chat_frame("↙ Delivered to main", "Say hello 1", "Sent")
+    t.chat_frame("↙ Delivered to root", "Say hello 1", "Sent")
     t.close()
     assert (t.root / "curl-count").stat().st_size == 12
 
@@ -3246,9 +3246,9 @@ def gated_batch(t, *, peer=False, five_bash=False, cancel=False):
         t.chat_frame("… 4 tools · Ctrl+O expand")
     if peer:
         sent = agent_call(t, "agent_send", "report", prefix="agent1-", to=[1], message="Redirect")
-        assert sent == "Queued #2 for main."
+        assert sent == "Queued #2 for root."
         t.respond(result(message("Sent")), prefix="agent1-")
-        t.chat_frame(activity, "● main  ✓ agent1", "Steering · agent1  Redirect", "1 queued")
+        t.chat_frame(activity, "● root  ✓ agent1", "Steering · agent1  Redirect", "1 queued")
     else:
         t.send("Redirect\r")
         t.chat_frame(activity, "Steering  Redirect", "1 queued")
@@ -3270,7 +3270,7 @@ def gated_batch(t, *, peer=False, five_bash=False, cancel=False):
     assert marker.read_text() == ("fifth" if five_bash else "written")
     if peer:
         assert letters(history[-1:]) == [{"id": 2, "sender_id": 2, "sender": "agent1", "message": "Redirect"}]
-        t.chat_frame("● main  ↙ agent1", "◆ Agent ↙ agent1", "Redirect")
+        t.chat_frame("● root  ↙ agent1", "◆ Agent ↙ agent1", "Redirect")
     else:
         assert user_texts(history[-1:]) == ["Redirect"]
         if five_bash:
@@ -3279,7 +3279,7 @@ def gated_batch(t, *, peer=False, five_bash=False, cancel=False):
             assert following[:-2] == history and following[-2]["content"][0]["text"] == "Redirected"
             assert user_texts(following[-1:]) == ["Then summarize"]
     t.respond(result(message("Batch complete")))
-    frame = t.chat_frame("◆ Agent main", "Batch complete", "Ask bd to work")
+    frame = t.chat_frame("◆ Agent root", "Batch complete", "Ask bd to work")
     if five_bash:
         assert "▎ ✓ Tool · Bash" in frame and "▎   printf" in frame and "printf 4" not in frame, frame
     t.close()
@@ -3300,21 +3300,21 @@ def agent_control_round(t):
         assert time.monotonic() < deadline, "cancelled curl still running"
         t.read(0.02)
     assert t.proc.poll() is None and survivor.exists()
-    check_main_roster(agent_call(t, "agent_list", "cancelled"),
+    check_root_roster(agent_call(t, "agent_list", "cancelled"),
                       (2, "agent1", "idle"), (3, "agent2", "working"), (4, "agent3", "idle"))
     denied = agent_call(t, "write", "denied", prefix="agent2-", path="peer-write", content="unexpected")
     assert denied.startswith("Error:") and not (t.root / "project/peer-write").exists()
     t.respond(result(message("Uninterrupted reply")), prefix="agent2-")
-    t.chat_frame("● main  ○ agent1  ✓ agent2  ○ agent3", "Uninterrupted reply", "Ask bd to work")
+    t.chat_frame("● root  ○ agent1  ✓ agent2  ○ agent3", "Uninterrupted reply", "Ask bd to work")
     t.send("keep this draft")
     t.chat_frame("❯ keep this draft")
     assert agent_call(t, "agent_close", "draft", to=[3]).startswith("Error:")
 
-    # A cancellation by Main, unlike a user stop, allows later messages.
+    # A cancellation by root, unlike a user stop, allows later messages.
     assert agent_call(t, "agent_send", "reuse", to=[2, 4], message="Try again") == "Queued #4 for agent1, agent3."
     for name in ("agent1", "agent3"):
         request = json.loads(t.request(name + "-")[1])
-        assert letters(request["input"])[-1] == {"id": 4, "sender_id": 1, "sender": "main", "message": "Try again"}
+        assert letters(request["input"])[-1] == {"id": 4, "sender_id": 1, "sender": "root", "message": "Try again"}
         notices = [item["content"][0]["text"] for item in request["input"][1:] if item.get("role") == "developer"]
         assert len(notices) == 1 and "cancelled" in notices[0] and "Wait for a new user" not in notices[0], notices
         t.respond(result(message(f"{name} finished")), prefix=name + "-")
@@ -3322,7 +3322,7 @@ def agent_control_round(t):
     closed = agent_call(t, "agent_close", "close", to=[2, 4])
     assert "Closed" in closed and "2" in closed and "4" in closed, closed
     t.send("!")  # Fence the redraw after both neighbors of the selected tab disappear.
-    frame = t.chat_frame("● main  ✓ agent2", "Uninterrupted reply", "❯ keep this draft!")
+    frame = t.chat_frame("● root  ✓ agent2", "Uninterrupted reply", "❯ keep this draft!")
     assert "✓ agent1" not in frame and "✓ agent3" not in frame
     t.send(CLEAR)
 
@@ -3330,16 +3330,16 @@ def agent_control_round(t):
     fresh = agent_call(t, "agent_spawn", "fresh", name="agent1", message="Fresh work")
     assert json.loads(fresh) == {"agent_id": 5, "name": "agent1", "message_id": 5, "status": "queued"}
     assert letters(json.loads(t.request("agent1-")[1])["input"]) == [
-        {"id": 5, "sender_id": 1, "sender": "main", "message": "Fresh work"},
+        {"id": 5, "sender_id": 1, "sender": "root", "message": "Fresh work"},
     ]
     assert agent_call(t, "agent_send", "stale", to=[2], message="Expired address").startswith("Error:")
-    check_main_roster(agent_call(t, "agent_list", "remaining"), (3, "agent2", "idle"), (5, "agent1", "working"))
+    check_root_roster(agent_call(t, "agent_list", "remaining"), (3, "agent2", "idle"), (5, "agent1", "working"))
     t.respond(result(message("Fresh reply")), prefix="agent1-")
     t.chat_frame("✓ agent2  ✓ agent1", "Uninterrupted reply", "Ask bd to work")
-    # Closing the selected tab from a background Main returns focus to Main.
+    # Closing the selected tab from a background root returns focus to root.
     assert "Closed" in agent_call(t, "agent_close", "selected", to=[3])
     t.respond(result(message("Agent controls checked")))
-    t.chat_frame("✓ main", "Agent controls checked", "Ask bd to work")
+    t.chat_frame("✓ root", "Agent controls checked", "Ask bd to work")
     t.close()
 
 
@@ -4293,8 +4293,8 @@ def run(t):
     req = json.loads(data)
     assert req["model"] == "gpt-5.4" and "sk-dummy-private" not in data
     assert req["input"][-1]["content"][0]["text"] == "你好"
-    assert [f["name"] for f in req["tools"]] == MAIN_TOOLS
-    assert req["tools"][MAIN_TOOLS.index("bash")]["parameters"] == {
+    assert [f["name"] for f in req["tools"]] == ROOT_TOOLS
+    assert req["tools"][ROOT_TOOLS.index("bash")]["parameters"] == {
         "type": "object", "properties": {"command": {"type": "string"}},
         "required": ["command"], "additionalProperties": False,
     }
@@ -4362,7 +4362,7 @@ def run(t):
             assert before["parameters"] == after["parameters"] and "approved" in after["description"]
         elif before["name"] != "bash":
             assert before == after
-    bash = auto["tools"][MAIN_TOOLS.index("bash")]
+    bash = auto["tools"][ROOT_TOOLS.index("bash")]
     assert bash["name"] == "bash" and bash["strict"]
     params = bash["parameters"]
     assert not params["additionalProperties"]
@@ -4643,7 +4643,7 @@ def codemode_request(t, auto, language="blood"):
     request = json.loads(t.request()[1])
     check_agent_prompt(request)
     tools = {item["name"]: item for item in request["tools"]}
-    assert list(tools) == MAIN_TOOLS, tools.keys()
+    assert list(tools) == ROOT_TOOLS, tools.keys()
     tool = tools["codemode"]
     assert tool["strict"] and ("approved" in tool["description"]) == auto
     codemode_schema(tool, language)
@@ -5492,10 +5492,10 @@ def mcp_guest(t, mode):
 
 def mcp_peer(t, wat, expected):
     t.send("/agent new Bob\r")
-    t.chat_frame("Bob · Same tools as main")
+    t.chat_frame("Bob · Same tools as root")
     t.send("smoke-private-Bob\r")
     request, tools = mcp_request(t, "bob-")
-    assert set(tools) == {*MAIN_TOOLS, MCP_INDEX, MCP_ARCHIVE, "tool_search"}
+    assert set(tools) == {*ROOT_TOOLS, MCP_INDEX, MCP_ARCHIVE, "tool_search"}
     assert "mcp__docs" in request["input"][0]["content"][0]["text"]
     tools, _ = mcp_exchange(t, call("tool_search", "load", query="get_page"), prefix="bob-")
     assert MCP_PAGE in tools
@@ -5636,7 +5636,7 @@ def mcp_untrusted(t):
         (folder / "mcp.json").write_text(json.dumps(settings))
     t.start("/mock/project", "-p", "Current session")
     _, tools = mcp_request(t)
-    assert list(tools) == MAIN_TOOLS
+    assert list(tools) == ROOT_TOOLS
     t.respond(result(message("Current reply")))
     t.chat_frame("Current reply")
     t.send("/resume\r")
@@ -5648,7 +5648,7 @@ def mcp_untrusted(t):
     t.chat_frame("Other reply")
     t.send("Check access\r")
     _, tools = mcp_request(t)
-    assert list(tools) == MAIN_TOOLS
+    assert list(tools) == ROOT_TOOLS
     t.respond(result(message("No project grant")))
     t.chat_frame("No project grant")
     t.close()
@@ -6085,7 +6085,7 @@ def mcp_firecrawl_pending(t):
     login_with_debug(t)
     t.send("Check connecting catalogs\r")
     request, tools = mcp_request(t)
-    assert list(tools) == MAIN_TOOLS
+    assert list(tools) == ROOT_TOOLS
     prompt = check_agent_prompt(request)
     assert "connecting:" in prompt and "mcp__slow" in prompt, prompt
     _, (preview,) = mcp_exchange(t, blood_script("broad", 'return await api({query:"nonesuch"})'))
@@ -6126,7 +6126,7 @@ def mcp_firecrawl(t):
     t.chat_frame("Ask bd to work")
     t.send("Inspect the offline catalog\r")
     request, initial = mcp_request(t)
-    assert list(initial) == MAIN_TOOLS, initial.keys()
+    assert list(initial) == ROOT_TOOLS, initial.keys()
     codemode_schema(initial["codemode"], "blood-script")
     prompt = check_agent_prompt(request)
     assert "firecrawl" in prompt and "firecrawl_task_" not in prompt and "quartzneedle" not in prompt
@@ -6513,7 +6513,7 @@ def mcp_round(t, mode="bundled"):
     log = login_with_debug(t)
     t.send(b"\x0fCheck docs\r")
     request, tools = mcp_request(t)
-    initial = {*MAIN_TOOLS, MCP_INDEX, MCP_ARCHIVE, "tool_search"}
+    initial = {*ROOT_TOOLS, MCP_INDEX, MCP_ARCHIVE, "tool_search"}
     assert set(tools) == initial, tools.keys()
     assert MCP_HIDDEN not in str(request) and "tags" in str(tools[MCP_INDEX]["parameters"])
     assert {row["server"] for row in mcp_events(t) if row["event"] == "tools/list"} == {"docs", "archive"}
@@ -6571,7 +6571,7 @@ return "unexpected"''')
         t.chat_frame(RELOADED)
         t.send("Disabled\r")
         _, tools = mcp_request(t)
-        assert list(tools) == MAIN_TOOLS
+        assert list(tools) == ROOT_TOOLS
         _, outputs = mcp_exchange(t, call(MCP_INDEX, "disabled"))
         assert outputs[0].startswith("Error:")
         t.respond(result(message("Disabled safely")))
@@ -6742,7 +6742,7 @@ class PackagedTerminal(Terminal):
         request = json.loads(self.exchange("/v1/chat/completions", response))
         assert request["model"] == "smoke" and request["stream"]
         tools = {row["function"]["name"]: row["function"] for row in request["tools"]}
-        assert list(tools) == [name for name in MAIN_TOOLS if not self.legacy or name != "codemode"], tools.keys()
+        assert list(tools) == [name for name in ROOT_TOOLS if not self.legacy or name != "codemode"], tools.keys()
         if not self.legacy:
             codemode_schema(tools["codemode"], "blood-script")
         return request["messages"]

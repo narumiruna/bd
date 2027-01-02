@@ -1,5 +1,23 @@
 namespace coding_agent
 
+priv fn terminal_storage_available(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["agents", "recovery"] {
+        let path = "$dir/$name"
+        let stat = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue
+            e => fail e
+        }
+        if (try check_dir(stat)).is_err() || !std.sys.Fs.list(path)?.is_empty() { return false }
+    }
+    true
+}
+
+priv fn embedded_entries(text: str) -> Vec<SessionEntry> fails { StorageError } {
+    let entries = decode_journal(text)?
+    if !(entries[0] is .Message { root_agent_id: .None, agent_id: .None, .. }) { fail .StorageUnavailable }
+    move entries
+}
+
 priv fn chat_by_id(app: App, id: str) -> SavedChat needs { std.sys.Fs } fails { StorageError } {
     if !valid_session_id(id) { fail .StorageUnavailable }
     saved_chat(app.dir, app.config_path, "$id.jsonl")?
@@ -257,7 +275,7 @@ priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
 }
 
 priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails { StorageError } {
-    let entries = decode_journal(read_journal(app.dir, app.config_path, chat)?)?
+    let entries = embedded_entries(read_journal(app.dir, app.config_path, chat)?)?
     let playback = replay_chat(app.skills.prompt(app.codemode), session_path(move entries))?
     install_chat(mut app, move playback, existing_journal(chat))?
 }

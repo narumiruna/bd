@@ -1,0 +1,159 @@
+namespace coding_agent
+
+priv enum SwitchAction {
+    New
+    Resume(str)
+    Fork(u64)
+    Branch(u64)
+}
+
+priv struct SwitchJob {
+    ticket: WorkKey
+    revision: u64
+    action: SwitchAction
+    store: TreeStore
+    previous: AgentTree
+    tree: AgentTree
+    source: Journal
+    key: WorkKey
+    model: ai.Model
+    writer: bool
+    approval: Approval
+    staged: Option<JournalCommit> = .None
+}
+
+priv struct SwitchView {
+    runtime: SessionRuntime
+    draft: Option<PromptDraft> = .None
+}
+
+priv struct SwitchNotice {
+    previous: WorkKey
+    current: WorkKey
+    subscribers: Set<u64>
+    draft: Option<PromptDraft>
+}
+
+priv fn begin_switch(mut root: RootRegistry, mut ids: std.uuid.Sequence, target: SwitchTarget, move action: SwitchAction) -> SwitchJob
+    needs { std.sys.Clock, std.sys.Random } fails { StorageError } {
+    let i = switch_slot(root, target)?
+    let tree = root.tree.clone()
+    let key = target.key.clone()
+    match action {
+        .New | .Fork(_) => {
+            key.session_id = reserve_lineage_id(mut ids)?
+            tree_bind_new(mut tree, key.agent_id, key.session_id, action is .Fork(_))?
+        }
+        .Resume(id) => {
+            if id == key.session_id { fail .StorageUnavailable }
+            tree_resume(mut tree, key.agent_id, id)?
+            key.session_id = id.clone()
+        }
+        .Branch(_) => {}
+    }
+    if !(action is .Branch(_)) {
+        key.runtime_id = reserve_lineage_id(mut ids)?
+        key.run_id = 0
+        key.turn_id = 0
+        key.operation_id = 0
+    }
+    let ticket = runtime_operation(mut root.owners[i].runtime)
+    if action is .Branch(_) { key = ticket.clone() }
+    root.owners[i].closing = true
+    root.saving = .Some(ticket.clone())
+    let r = root.owners[i].runtime
+    SwitchJob {
+        ticket, revision: target.revision, action, store: root.store.clone(), previous: root.tree.clone(), tree
+        source: r.journal.clone(), key, model: r.model.clone(), writer: r.writer, approval: r.approval
+    }
+}
+
+priv fn switch_history(mut job: SwitchJob, action: HistoryAction, prompt: str, cwd: str) -> SwitchView
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let source = saved_chat(job.store.dir, job.store.config_path, job.source.name.clone())?
+    if job.source.file.is_none() || job.source.file != source.stat.file_id() { fail .ConfigChanged }
+    let text = read_journal(job.store.dir, job.store.config_path, source)?
+    let dest = if action is .Branch(_) { job.source.clone() } else { session_journal(job.tree, job.key)? }
+    let change = prepare_history(job.source, text, dest, action, prompt, cwd)?
+    job.staged = .Some(move change.staged)
+    let runtime = SessionRuntime {
+        key: job.key.clone(), session: agent.Session.new(prompt), model: job.model.clone()
+        writer: job.writer, approval: job.approval
+    }
+    if job.staged.take() is .Some(staged) {
+        if staged.candidate.bytes > 0 {
+            for s in mut job.tree.sessions { if s.session_id == job.key.session_id { s.has_history = true } }
+        }
+        let guard = tree_guard(job.store, job.tree)
+        publish_guard(mut job.store, move guard)?
+        errdefer {
+            job.store.blocked = true
+            job.staged = .Some(move staged)
+        }
+        commit_journal(job.store.dir, job.store.config_path, mut staged)?
+        install_history(mut runtime, move change.playback, move staged.candidate)
+    } else { fail .StorageUnavailable }
+    SwitchView { runtime, draft: change.draft }
+}
+
+priv fn run_switch(mut job: SwitchJob, prompt: str, cwd: str) -> SwitchView
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let view = match job.action {
+        .New | .Resume(_) => SwitchView {
+            runtime: read_session(job.store, job.tree, job.key, prompt, job.model, job.approval, job.writer)?
+        }
+        .Fork(at) => switch_history(mut job, .Fork(at), prompt, cwd)?
+        .Branch(at) => switch_history(mut job, .Branch(at), prompt, cwd)?
+    }
+    publish_tree(mut job.store, .Some(job.previous.clone()), job.tree)?
+    move view
+}
+
+priv fn run_context_switch(mut job: SwitchJob, ctx: ExecutionContext) -> SwitchView
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Clock } fails { StorageError } {
+    validate_context(ctx)?
+    if ctx.dir != job.store.dir || job.store.project != ctx.id { fail .ConfigChanged }
+    let view = run_switch(mut job, context_prompt(ctx, job.writer), ctx.cwd)?
+    errdefer { job.store.blocked = true }
+    configure_session(mut view.runtime, ctx)?
+    move view
+}
+
+priv fn finish_switch(mut root: RootRegistry, move job: SwitchJob, move result: Result<SwitchView, StorageError>)
+    -> SwitchNotice needs { std.sys.Fs } fails { StorageError } {
+    if !(root.saving is .Some(key) && key == job.ticket) { fail .StorageUnavailable }
+    let i = owner_slot(root, job.ticket)?
+    if !root.owners[i].closing || root.owners[i].runtime.revision != job.revision || root.tree != job.previous {
+        root.store.blocked = true
+        fail .ConfigChanged
+    }
+    root.saving = .None
+    root.owners[i].closing = false
+    root.store = move job.store
+    let view = match move result {
+        .Err(e) => {
+            if root.store.blocked {
+                root.owners[i].unsaved = move job.staged
+                root.owners[i].runtime.storage_error = true
+                runtime_emit(mut root.owners[i].runtime, .StorageFailed)
+            }
+            fail e
+        }
+        .Ok(ready) => move ready
+    }
+    let current = view.runtime.key.clone()
+    if current != job.key || root.store.blocked { root.store.blocked = true; fail .ConfigChanged }
+    let old = std.mem.replace(mut root.owners[i].runtime, move view.runtime)
+    root.owners[i].runtime.paused = old.paused
+    script_clear(mut old.files)
+    let notice = SwitchNotice {
+        previous: old.key, current, subscribers: root.owners[i].subscribers.clone(), draft: view.draft
+    }
+    if job.action is .Branch(_) {
+        root.owners[i].runtime.revision = old.revision + 1
+        root.owners[i].runtime.events = move old.events
+    } else { root.owners[i].subscribers = Set.new() }
+    root.tree = move job.tree
+    root.owners[i].idle_since = .None
+    move notice
+}

@@ -1,0 +1,123 @@
+namespace coding_agent
+
+priv fn at_owner(root: RootRegistry) -> SwitchTarget {
+    let r = root.owners[0].runtime
+    SwitchTarget { key: r.key.clone(), revision: r.revision, client: 10, control_epoch: 1 }
+}
+
+priv fn transition(mut root: RootRegistry, mut ids: std.uuid.Sequence, move action: SwitchAction, cwd: str)
+    -> SwitchNotice needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    let current = at_owner(root)
+    let job = begin_switch(mut root, mut ids, current, move action)?
+    let result = try run_switch(mut job, "instructions", cwd)
+    finish_switch(mut root, move job, move result)?
+}
+
+priv fn save_step(mut root: RootRegistry, project: std.os.Fd, home: str)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let .Commit(key) = advance_owner(mut root.owners[0], project, 1) else { fail .StorageUnavailable }
+    let result = run_save(prepare_save(mut root, key, home)?)
+    if !finish_save(mut root, move result) || root.owners[0].runtime.storage_error { fail .StorageUnavailable }
+}
+
+priv fn saved_exchange(mut root: RootRegistry, project: std.os.Fd, home: str, text: str)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let key = root.owners[0].runtime.key.clone()
+    assert enqueue_input(mut root.owners[0], key, .Prompt { text: text.clone(), follow: false })
+    save_step(mut root, project, home)?
+    let .Dispatch(request) = advance_owner(mut root.owners[0], project, 2) else { fail .StorageUnavailable }
+    answer(mut root.owners[0].runtime, project, move request, ai.Completion { text: "reply $text", usage: .None })
+    save_step(mut root, project, home)?
+    assert advance_owner(mut root.owners[0], project, 3) is .Wait && owner_idle(root.owners[0])
+}
+
+test "switch commits a blank binding before retiring the old activation and invalidates its commands" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-switch") { home =>
+            let ids = std.uuid.Sequence {}
+            let root = registered_root(home)?
+            let old = load_owner(mut root, mut ids, lineage_id(6))?
+            let _ = root.owners[0].subscribers.insert(10)
+            let _ = root.owners[0].subscribers.insert(11)
+            let target = at_owner(root)
+            let job = begin_switch(mut root, mut ids, target, .New)?
+            assert (try reserve_delivery(mut root, lineage_id(1), root.tree.agents[2].handle)).is_err()
+            assert (try begin_switch(mut root, mut ids, target, .New)).is_err()
+            let result = try run_switch(mut job, "instructions", home)
+            let tree = read_agent_tree(root.store.dir, root.store.config_path, lineage_id(1))?
+            assert tree.agents[2].current_session_id == job.key.session_id && root.owners[0].runtime.key.session_id == old.session_id
+            let notice = finish_switch(mut root, move job, move result)?
+            assert notice.previous.session_id == old.session_id && notice.current.session_id != old.session_id
+            assert notice.subscribers.len() == 2 && notice.draft.is_none()
+            assert root.owners[0].subscribers.is_empty() && root.owners[0].runtime.session.history.len() == 1
+            assert root.tree == tree && !root.owners[0].runtime.writer
+            assert !enqueue_input(mut root.owners[0], old, .Prompt { text: "wrong", follow: false })
+            let delivery = reserve_delivery(mut root, lineage_id(1), tree.agents[2].handle)?
+            assert delivery.key == notice.current
+            assert (try transition(mut root, mut ids, .Resume(old.session_id.clone()), home)).is_err()
+            settle_delivery(mut root, delivery, .None)?
+            let again = transition(mut root, mut ids, .Resume(old.session_id.clone()), home)?
+            assert again.current.agent_id == old.agent_id && again.current.session_id == old.session_id
+            assert again.current.runtime_id != old.runtime_id && (try switch_slot(root, target)).is_err()
+            assert !std.sys.Fs.exists("${root.store.dir}/sessions")?
+        }?
+    }
+}
+
+test "both root and child fork restore only the chosen prefix, branch in place and resume the original" {
+    provide { std.sys.Host, std.os.Libc } {
+        for id in [2u64, 6] {
+            std.r#test.with_temp_dir("bd-fork-runtime") { home =>
+                let root = registered_root(home)?
+                let project = std.sys.Fs.open(home, .Read)?
+                defer std.sys.Fs.close_quiet(move project)
+                let ids = std.uuid.Sequence {}
+                let source = load_owner(mut root, mut ids, lineage_id(id))?
+                saved_exchange(mut root, project, home, "first")?
+                saved_exchange(mut root, project, home, "second")?
+                let notice = transition(mut root, mut ids, .Fork(3), home)?
+                assert notice.draft is .Some(draft) && draft.text == "second"
+                assert notice.current.agent_id == source.agent_id && notice.current.session_id != source.session_id
+                assert root.owners[0].runtime.session.history.len() == 3 && owner_idle(root.owners[0])
+                assert root.owners[0].runtime.writer == (id == 2)
+                let binding = tree_binding(root.tree, notice.current.session_id)?
+                assert binding.forked_from_session_id == .Some(source.session_id.clone()) && binding.has_history
+                let back = transition(mut root, mut ids, .Resume(source.session_id.clone()), home)?
+                assert back.current.session_id == source.session_id && root.owners[0].runtime.session.history.len() == 5
+                let before = at_owner(root)
+                let branch = transition(mut root, mut ids, .Branch(2), home)?
+                assert same_activation(branch.current, back.current)
+                assert root.owners[0].runtime.session.history.len() == 3 && (try switch_slot(root, before)).is_err()
+                let _ = transition(mut root, mut ids, .Resume(notice.current.session_id.clone()), home)?
+                assert root.owners[0].runtime.session.history.len() == 3 && owner_idle(root.owners[0])
+            }?
+        }
+    }
+}
+
+test "switch rejects obsolete control and pending decisions, and keeps the old binding on persistence failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-switch-fail") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let key = load_owner(mut root, mut ids, lineage_id(6))?
+            let target = at_owner(root)
+            root.control_epoch += 1
+            assert (try begin_switch(mut root, mut ids, target, .New)).is_err()
+            root.control_epoch = 1
+            root.owners[0].decision = .Some(key.clone())
+            assert (try begin_switch(mut root, mut ids, target, .New)).is_err()
+            root.owners[0].decision = .None
+            assert (try transition(mut root, mut ids, .Resume(lineage_id(2)), home)).is_err()
+            let old = root.tree.clone()
+            let job = begin_switch(mut root, mut ids, target, .New)?
+            let file = "${root.store.dir}/agents/${lineage_id(1)}.json"
+            write_private(file, "{}")?
+            let result = try run_switch(mut job, "instructions", home)
+            assert result.is_err() && (try finish_switch(mut root, move job, move result)).is_err()
+            assert root.store.blocked && root.owners[0].runtime.storage_error
+            assert root.tree == old && owner_slot(root, key)? == 0
+            assert std.sys.Fs.read_text(file)? == "{}"
+        }?
+    }
+}

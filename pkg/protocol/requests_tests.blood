@@ -1,0 +1,143 @@
+namespace protocol
+
+priv fn sample_agent() -> Agent {
+    Agent {
+        root_agent_id: "root", agent_id: "child", parent_agent_id: .Some("root"), current_session_id: "saved",
+        name: "reviewer", writer: false, closed: false, paused: false
+    }
+}
+
+priv fn fixture_snapshot() -> Snapshot {
+    Snapshot {
+        agent: sample_agent()
+        session_id: "saved"
+        runtime_id: "active"
+        event_seq: 7
+        revision: 11
+        cursor: .Some(PageCursor { revision: 11, item_id: 8 })
+        cwd: "/project"
+        control: sample_control()
+        queue: [QueueItem { text: "after", follow_up: true, sender_agent_id: .None }]
+        activity: .Waiting
+        run_id: .Some(4)
+        turn_id: .Some(3)
+        partial: "unfinished"
+        decisions: [sample_decision()]
+        storage: .Healthy
+        restored: false
+    }
+}
+
+test "fresh root has no prompt and private project environment stays out of subscriptions" {
+    let c = ready_connection()?
+    let project = Project { cwd: "/project", dev: 1, inode: 2, env: ["PRIVATE=not-shared"], dialect: .Blood, confirmed_project: true }
+    let start: Method = .SessionStart(Start { project: project.clone() })
+    let wire = encode_request(4, start)?
+    assert c.receive(wire)?.method == start
+    assert rejected(mut c, wire.replace(r#""project":"#, r#""text":"auto","project":"#)).error == .InvalidParams
+    let snapshot: Reply = .Snapshot(fixture_snapshot())
+    let reply = encode_response(4, snapshot)?
+    assert !reply.contains("PRIVATE") && !reply.contains("not-shared")
+    let subscription = Subscription { session_id: "saved", runtime_id: "active" }
+    let reconnect: Method = .SessionReconnect(subscription.clone())
+    assert c.receive(encode_request(4, reconnect)?)?.method == reconnect
+    assert decode_response(reply, 4, reconnect)? == snapshot
+    subscription.runtime_id = "earlier"
+    assert (try decode_response(reply, 4, .SessionReconnect(subscription.clone()))) is .Err(.RuntimeGone)
+    subscription.session_id = "old"
+    subscription.runtime_id = "active"
+    assert (try decode_response(reply, 4, .SessionReconnect(move subscription))) is .Err(.RuntimeGone)
+    let watch: Method = .SessionResume(Resume { session_id: "saved", observe: true, project: .None })
+    assert decode_response(reply, 4, watch)? == snapshot
+    let switch = Resume { session_id: "saved", observe: true, project: .Some(move project), switch: .Some(sample_command()) }
+    assert (try encode_request(4, .SessionResume(move switch))) is .Err(.InvalidParams)
+}
+
+test "session read pins history revision and chunks survive the typed envelope" {
+    let rows = [SerializedRow { item_id: 8, data: std.text.repeat("hi🌏", 64) }]
+    let c = ready_connection()?
+    let cursor = fixture_snapshot().cursor
+    let method: Method = .SessionRead(Read { session_id: "saved", cursor })
+    assert c.receive(encode_request(7, method)?)?.method == method
+    let history = page(rows, 11, cursor, 7, 230)?
+    let reply: Reply = .Page(history.clone())
+    assert history.next.is_some()
+    let raw = encode_response(7, reply)?
+    assert raw.len() <= 230 && decode_response(raw, 7, method)? == reply
+    let preview: Method = .SessionRead(Read { session_id: "saved", preview: true, cursor })
+    assert c.receive(encode_request(7, preview)?)?.method == preview
+    assert decode_response(raw, 7, preview)? == reply
+    let stale: Method = .SessionRead(Read { session_id: "saved", cursor: history.next })
+    assert (try decode_response(raw, 7, stale)) is .Err(.StaleCursor)
+    history.revision += 1
+    assert (try decode_response(encode_response(7, .Page(move history))?, 7, method)) is .Err(.StaleCursor)
+}
+
+test "agent control recovery and storage methods are typed and require negotiated capabilities" {
+    let enabled = ready_connection()?
+    let disabled = Connection.new("dev", "d", [])
+    let _ = disabled.receive(encode_request(1, handshake())?)?
+    let subscription = Subscription { session_id: "saved", runtime_id: "active" }
+    let named = Named { command: sample_command(), name: "reviewer" }
+    let claim = Claim { root_agent_id: "root", subscription: subscription.clone() }
+    let release = Release { root_agent_id: "root", control_epoch: 8 }
+    release.check_grant(15, sample_control())?
+    assert (try release.check_grant(22, sample_control())) is .Err(.NotController)
+    let grant = encode_response(33, .Control(sample_control()))?
+    assert decode_response(grant, 33, .ControlClaim(claim.clone()))? == .Control(sample_control())
+    let wrong = Release { root_agent_id: "other", control_epoch: 8 }
+    assert (try decode_response(grant, 33, .ControlRelease(move wrong))) is .Err(.InvalidResponse)
+    let methods: Vec<Method> = [
+        .AgentList, .AgentSpawn(named.clone()), .AgentRename(move named), .AgentClose(sample_command()),
+        .SessionList, .SessionLoadedList, .SessionUnsubscribe(move subscription),
+        .ControlClaim(move claim), .ControlRelease(move release),
+        .CommandStatus(CommandLookup { root_agent_id: "root", command_id: sample_command().command_id.clone() }),
+        .StorageRecheck(sample_command()), .StorageExport(sample_command()),
+        .StorageAbandon(Abandon { command: sample_command(), confirmed: true }),
+        .RecoveryReview(Review { root_agent_id: "root" }),
+        .RecoveryResolve(Resolve { root_agent_id: "root", review_id: "review", confirmed: true })
+    ]
+    for method in methods {
+        let raw = encode_request(44, method)?
+        assert enabled.receive(raw)?.method == method
+        assert rejected(mut disabled, raw).error == .CapabilityRequired
+    }
+    let unsafe = Abandon { command: sample_command(), confirmed: false }
+    assert (try encode_request(8, .StorageAbandon(move unsafe))) is .Err(.InvalidParams)
+    let bad = Resolve { root_agent_id: "root", review_id: "", confirmed: true }
+    assert (try encode_request(8, .RecoveryResolve(move bad))) is .Err(.InvalidParams)
+}
+
+test "typed model login MCP and project actions do not provide a command escape" {
+    let c = ready_connection()?
+    let actions: Vec<Action> = [
+        .Model { provider: "provider", model: "model", effort: .Some(.High) },
+        .Login("provider"), .LoginCallback { login_id: "login", code: "private" }, .Logout("provider"),
+        .Mcp { name: "local", action: .Enable }, .Trust(false),
+        .Settings { approval: .Some(.Auto), compaction_threshold: .Some(75) }, .Reload
+    ]
+    for action in actions {
+        let method: Method = .SessionAction(SessionAction { command: sample_command(), action: action.clone() })
+        let wire = encode_request(8, method)?
+        assert c.receive(wire)?.method == method
+        assert rejected(mut c, wire.replace("session/action", "terminal/command")).error == .UnknownMethod
+    }
+    let wire = encode_request(9, .SessionAction(SessionAction { command: sample_command(), action: .Reload }))?
+    assert rejected(mut c, wire.replace("reload", "shell")).error == .InvalidParams
+    assert rejected(mut c, wire.replace(r#""type":"reload""#, r#""type":"reload","shell":"ignored""#)).error == .InvalidParams
+}
+
+test "16 MiB encoded boundary includes envelope and escapes before dispatch" {
+    let c = ready_connection()?
+    let small = encode_request(1, .RunStart(Submit { command: sample_command(), text: "x" }))?
+    let size = LIMIT - small.len() + 1
+    let exactly = encode_request(1, .RunStart(Submit { command: sample_command(), text: std.text.repeat("a", size) }))?
+    assert exactly.len() == LIMIT
+    assert c.receive(exactly)?.method is .RunStart(p) && p.text.len() == size
+    exactly.push(" ")
+    assert rejected(mut c, exactly).error == .TooLarge
+    assert (try decode_notification(exactly)) is .Err(.TooLarge)
+    assert (try decode_response(exactly, 1, .Ping)) is .Err(.TooLarge)
+    let escaped = Submit { command: sample_command(), text: std.text.repeat("\n", size / 2 + 1) }
+    assert (try encode_request(1, .RunStart(move escaped))) is .Err(.TooLarge)
+}

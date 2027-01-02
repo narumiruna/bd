@@ -1,0 +1,84 @@
+namespace coding_agent
+
+priv fn address_pair(root: RootRegistry) -> protocol.Submit {
+    protocol.Submit {
+        command: test_command(root, 1), text: "shared"
+        recipients: [protocol.Recipient { agent_id: lineage_id(5), session_id: lineage_id(6) }]
+    }
+}
+
+test "one admission holds two owners until both commits succeed and never dispatches twice" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-submit-pair") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let parent = load_owner(mut root, mut ids, lineage_id(2))?
+            let child = load_owner(mut root, mut ids, lineage_id(6))?
+            let submit = address_pair(root)
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let .Save(job) = begin_submission(mut root, 10, submit, home)? else { assert false; return }
+            assert begin_submission(mut root, 10, submit, home)? is .Reply(receipt) && receipt.outcome is .Pending
+            assert !enqueue_input(mut root.owners[1], child, .Prompt { text: "later", follow: true })
+            assert !enqueue_input(mut root.owners[0], parent, .Prompt { text: "later", follow: true })
+            assert (try reserve_delivery(mut root, parent.agent_id, root.tree.agents[2].handle)) is .Err(.StorageBusy)
+            write_submission(mut job)?
+            for owner in mut root.owners {
+                assert owner.runtime.events.is_empty() && advance_owner(mut owner, project, 1) is .Wait
+            }
+            let receipt = finish_submission(mut root, move job, .Ok(()))?
+            assert receipt.outcome is .Accepted { run_id: .Some(1) }
+            release_client(mut root, 10)
+            for owner in mut root.owners {
+                let .Dispatch(batch) = advance_owner(mut owner, project, 2) else { assert false; return }
+                assert batch.key.run_id == 1 && batch.key.turn_id == 1 && owner.runtime.journal.saved == 2
+                assert batch.read_only == (batch.key.agent_id == child.agent_id)
+                assert advance_owner(mut owner, project, 3) is .Wait
+                assert receipt_status_for_test(owner, home)?
+            }
+            assert receipt_status(root, submit.command.command_id)? == receipt
+        }?
+    }
+}
+
+priv fn receipt_status_for_test(owner: SessionOwner, home: str) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let text = std.sys.Fs.read_text("$home/.bd/sessions/${owner.runtime.journal.name}") ?? fail .StorageUnavailable
+    let entries = decode_journal(text)?
+    entries.len() == 2 && entries[1] is .Message { content: "shared", .. }
+}
+
+test "partial persistence holds every recipient and rejects forged or missing recipients before staging" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-partial-pair") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let _ = load_owner(mut root, mut ids, lineage_id(2))?
+            let submit = address_pair(root)
+            assert begin_submission(mut root, 10, submit, home)? is .Reply(absent) && absent.outcome is .Rejected { error: .RuntimeGone }
+            let _ = load_owner(mut root, mut ids, lineage_id(6))?
+            let forged = submit.clone()
+            forged.command = test_command(root, 2)
+            forged.recipients[0].session_id = lineage_id(2)
+            assert begin_submission(mut root, 10, forged, home)? is .Reply(wrong) && wrong.outcome is .Rejected { error: .StaleBinding }
+            assert owner_idle(root.owners[0]) && owner_idle(root.owners[1]) && !std.sys.Fs.exists("${root.store.dir}/sessions")?
+            submit.command = test_command(root, 3)
+            let .Save(job) = begin_submission(mut root, 10, submit, home)? else { assert false; return }
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let path = "${root.store.dir}/sessions/${lineage_id(6)}.jsonl"
+            std.sys.Fs.create_dir_mode("${root.store.dir}/sessions", 0o700)?
+            write_private(path, "conflict")?
+            let status = try write_submission(mut job)
+            assert status.is_err() && std.sys.Fs.read_text(path)? == "conflict"
+            let failed = finish_submission(mut root, move job, status)?
+            assert failed.outcome is .Rejected { error: .StorageError }
+            assert receipt_status_for_test(root.owners[0], home)?
+            for owner in mut root.owners {
+                assert owner.runtime.storage_error && owner.unsaved.is_some()
+                assert advance_owner(mut owner, project, 1) is .Wait && !owner_idle(owner)
+                assert owner.runtime.events.len() == 1 && owner.runtime.events[0].kind is .StorageFailed
+            }
+            assert begin_submission(mut root, 10, submit, home)? is .Reply(result) && result == failed
+        }?
+    }
+}

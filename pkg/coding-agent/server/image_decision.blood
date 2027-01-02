@@ -1,0 +1,70 @@
+namespace coding_agent
+
+priv fn image_decision_reason(owner: SessionOwner, ctx: ExecutionContext) -> Option<str> needs { std.sys.Fs } {
+    let r = owner.runtime
+    let .Some(pending) = r.image else { return .None }
+    let review = pending.review
+    if pending.approved || !runtime_image_current(r, pending) || r.stopping.is_some() || r.flight.is_some() ||
+        owner.closing || owner.unsaved.is_some() || owner.waiting_for.is_some() || r.storage_error || r.journal.failed ||
+        r.commit.is_some() || !r.staged.is_empty() || r.journal.saved != r.session.history.len() ||
+        !ctx.settings.codex_imagegen || ctx.settings.approval != r.approval || ctx.config_path != review.access.config ||
+        (try validate_context(ctx)).is_err() || !media_current(ctx.dir, ctx.config_path, review.access.binding) { return .None }
+    let args = ai.validate_call([imagegen_tool()], pending.call) ?? return .None
+    let paths = std.json.decode<Vec<str>>(args.get_view("referenced_image_paths")?) ?? return .None
+    if args.get_view("prompt") != .Some(review.prompt) || args.get_view("path") != .Some(review.path) ||
+        paths != review.references || (args.get_view("transparent_background") == .Some("true")) != review.transparent ||
+        !review.files.images.is_empty() || !catalog_visible(review.prompt) || !catalog_visible(review.path) { return .None }
+    let out = std.bytes.Bytes.new()
+    let quote = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+    out.push_str("Send to OpenAI Codex? This may use account quota and incur charges.\nUpload prompt: ")
+    std.json.push_str_with(mut out, review.prompt, quote)
+    for path in review.references {
+        if !catalog_visible(path) { return .None }
+        out.push_str("\nUpload file: ")
+        std.json.push_str_with(mut out, path, quote)
+    }
+    out.push_str("\nTransparent: ${review.transparent}\nSave to: ")
+    std.json.push_str_with(mut out, review.path, quote)
+    let reason = out.to_str() ?? return .None
+    if !catalog_visible(reason) { return .None }
+    .Some(move reason)
+}
+
+priv fn open_image_decision(mut owner: SessionOwner, ctx: ExecutionContext) -> bool needs { std.sys.Fs } {
+    let .Some(pending) = owner.runtime.image else { return false }
+    if pending.approved || owner.decision.is_some() || owner.runtime.storage_error || owner.runtime.stopping.is_some() { return false }
+    if image_decision_reason(owner, ctx) is .Some(reason) {
+        let key = owner.runtime.key.clone()
+        if (try ask_decision(mut owner, key, move reason, [.Deny, .Allow])).is_ok() { return false }
+    }
+    runtime_image_result(mut owner.runtime, message_error(IMAGE_DISABLED))
+    true
+}
+
+priv fn image_policy_current(root: RootRegistry, i: u64, ctx: ExecutionContext) -> bool needs { std.sys.Fs } {
+    let owner = root.owners[i]
+    let .Some(question) = owner.question else { return false }
+    let r = owner.runtime
+    let record = tree_record(root.tree, r.key.agent_id) ?? return false
+    record_can_write(record, r.writer) && !record.paused && record.current_session_id == r.key.session_id &&
+        ctx.id == root.store.project && ctx.dir == root.store.dir && ctx.config_path == root.store.config_path &&
+        image_decision_reason(owner, ctx) is .Some(reason) && question.reason == reason
+}
+
+priv fn respond_image_decision(mut root: RootRegistry, client: u64, answer: protocol.Respond, ctx: ExecutionContext)
+    -> protocol.Receipt needs { std.sys.Fs } fails { protocol.Error } {
+    let request = protocol.Method.DecisionRespond(answer.clone())
+    let .Execute { owner, id } = admit_command(mut root, client, request)? else {
+        return receipt_status(root, answer.command.command_id)?
+    }
+    let current = image_policy_current(root, owner, ctx)
+    let (receipt, accepted) = finish_decision(mut root, owner, id, answer, current)?
+    if accepted is .Some(.Allow) {
+        let .Some(pending) = root.owners[owner].runtime.image.take() else { fail .Internal }
+        pending.approved = true
+        root.owners[owner].runtime.image = .Some(move pending)
+    } else if accepted.is_some() {
+        runtime_image_result(mut root.owners[owner].runtime, message_error("Image request cancelled. Do not retry."))
+    }
+    move receipt
+}

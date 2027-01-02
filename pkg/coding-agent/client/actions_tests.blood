@@ -1,0 +1,58 @@
+namespace coding_agent
+
+test "the terminal accepts typed settings and model selections only" {
+    assert terminal_action("/reload")? == .Reload
+    assert terminal_action("/model openai gpt-5.4 high")? is .Model { effort: .Some(.High), .. }
+    assert terminal_action("/model llama.cpp local")? is .Model { effort: .None, .. }
+    assert terminal_action("/settings approval auto")? == .Settings { approval: .Some(.Auto), compaction_threshold: .None }
+    assert terminal_action("/settings threshold 0")? == .Settings { approval: .None, compaction_threshold: .Some(0) }
+    assert terminal_action("/trust deny")? == .Trust { trusted: false }
+    assert terminal_action("/mcp reconnect local")? is .Mcp { name: "local", action: .Reconnect }
+    for input in ["/model openai", "/model x y z", "/reload now", "/settings approval bogus", "/settings threshold 101",
+        "/trust", "/mcp login secret", "/allow 1", "/login", "/recover abandon", "/hello"] {
+        assert (try terminal_action(input)) is .Err(.InvalidParams)
+    }
+}
+
+test "a terminal approval needs a full visible review and an answer for this exact controller and decision" {
+    let state = ConversationView { client_id: 1 }
+    let snapshot = streaming_fixture()
+    let d = protocol.Decision {
+        decision_id: 2, run_id: 5, operation_id: 27, reason: "Cost warning\nUpload prompt: a test\nSave to: file"
+        allowed: [.Deny, .Allow]
+    }
+    snapshot.decisions = [d.clone()]
+    snapshot.activity = .Waiting
+    assert review_lines(snapshot, 10, 7).is_empty()
+    let lines = review_lines(snapshot, 80, 10)
+    assert lines == ["Cost warning", "Upload prompt: a test", "Save to: file"]
+    view_snapshot(mut state, move snapshot)?
+    view_select(mut state, "s")?
+    let sub = view_reconnect(state, "s")?
+    assert (try terminal_decision(state, sub, "/allow rt:3:2", false)) is .Err(.StaleDecision)
+    assert terminal_decision(state, sub, "/deny rt:3:2", false)? is .DecisionRespond(p) && p.answer == .Deny
+    assert terminal_decision(state, sub, "/allow rt:3:2", true)? is .DecisionRespond(p) && p.answer == .Allow &&
+        p.decision_id == 2 && p.run_id == 5 && p.operation_id == 27 && p.command.command_id.counter == 1
+    view_control(mut state, protocol.Control { root_agent_id: "root", controller: .None, control_epoch: 4 })?
+    assert (try terminal_decision(state, sub, "/allow rt:4:2", true)) is .Err(.NotController)
+    view_control(mut state, protocol.Control { root_agent_id: "root", controller: .Some(1), control_epoch: 5 })?
+    for text in ["/allow rt:3:2", "/allow rt:5:1", "/allow elsewhere:5:2", "/allow", "yes"] {
+        assert (try terminal_decision(state, sub, text, true)) is .Err(.StaleDecision)
+    }
+    assert state.sessions[0].counter == 0 && state.sessions[0].snapshot.decisions == [d]
+}
+
+test "storage abandonment requires an explicit runtime match and an existing failure" {
+    let state = ConversationView { client_id: 1 }
+    let s = view_fixture()
+    view_snapshot(mut state, s.clone())?
+    view_select(mut state, "s")?
+    let command = next_command(state, view_reconnect(state, "s")?)?
+    assert (try terminal_storage(s, command.clone(), "/recover abandon rt")) is .Err(.InvalidParams)
+    s.storage = .StorageError
+    assert terminal_storage(s, command.clone(), "/recover recheck")? is .StorageRecheck(_)
+    assert terminal_storage(s, command.clone(), "/recover export")? is .StorageExport(_)
+    assert (try terminal_storage(s, command.clone(), "/recover abandon")) is .Err(.InvalidParams)
+    assert (try terminal_storage(s, command.clone(), "/recover abandon other")) is .Err(.InvalidParams)
+    assert terminal_storage(s, move command, "/recover abandon rt")? is .StorageAbandon(p) && p.confirmed
+}

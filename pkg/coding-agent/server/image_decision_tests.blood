@@ -1,0 +1,278 @@
+namespace coding_agent
+
+priv fn image_decision_fixture(body: |mut RootRegistry, mut std.uuid.Sequence, ExecutionContext| -> () fails E)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError, std.sys.IoError, protocol.Error, E } {
+    std.r#test.with_temp_dir_in("/tmp", "bd-image-decision") { home =>
+        let project = fixture_project(home)?
+        let host = start_agent_host(home, lineage_id(10))?
+        defer close_agent_host(move host)
+        save_login(host.dir, key_settings(), fake_key())?
+        save_login(host.dir, account_settings(), rotated_account(), .None, false)?
+        let _ = save_preference(host.dir, .CodexImagegen(true))?
+        let key = open_root(mut host, project, .Start, true)?
+        let contexts = host.contexts.view_linear()
+        let frames: Vec<DeliveryFrame> = []
+        let _ = subscribe(mut host.registry.roots[0], subscription_key(key), Subscriber { client: 10, eligible: true },
+            contexts[0].cwd, 1, mut frames)?
+        body(mut host.registry.roots[0], mut host.registry.ids, contexts[0])?
+        assert !std.sys.Fs.exists("$home/out.png")?
+    }?
+}
+
+priv fn image_check_fixture(mut root: RootRegistry, ctx: ExecutionContext, move calls: Vec<ai.Call>) -> Batch
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    assert runtime_submit(mut root.owners[0].runtime, "test", false)
+    let model = peer_dispatch(mut root, ctx, 0)?
+    assert model.jobs[0] is .Model { tools, .. } && (tools.any { t => t.name == "codex_imagegen" })
+    answer(mut root.owners[0].runtime, ctx.project, move model, ai.Completion { text: "", calls, usage: .None })
+    let batch = peer_dispatch(mut root, ctx, 0)?
+    assert batch.jobs.len() == 1 && !batch.read_only && batch.jobs[0] is .CheckImage { access, .. } &&
+        access.binding == .Some(identity(rotated_account())) && access.binding != ctx.binding && access.config == ctx.config_path
+    move batch
+}
+
+priv fn image_request_fixture(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, move batch: Batch)
+    -> Option<protocol.Decision> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc }
+    fails { StorageError, protocol.Error } {
+    let .CheckImage { call, access } = batch.jobs[0] else { fail StorageError.StorageUnavailable }
+    let gate = login_gate()
+    defer std.sync.Channel.release(move gate)
+    let reply = inspect_image_call(ctx.project, ctx.dir, access, call, gate)
+    assert reply is .ReviewImage(review) && review.files.images.is_empty()
+    return_item(mut root.owners[0].runtime, batch, move reply)
+    join_group(mut root.owners[0].runtime, ctx.project, move batch)
+    let pool = session_workers()
+    defer release_workers(move pool)
+    let frames: Vec<DeliveryFrame> = []
+    let again = drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+    assert root.owners[0].lane.is_none() && root.owners[0].runtime.flight.is_none()
+    let question = root.owners[0].question.clone()
+    assert again == question.is_none()
+    for frame in frames {
+        let .Ok(data) = frame.data else { fail protocol.Error.Internal }
+        assert !data.contains("sk-FAKE") && !data.contains("AFTER") && !data.contains("NEW") && !data.contains(ctx.dir)
+    }
+    if question is .Some(d) {
+        assert frame_event(frames.pop() ?? fail protocol.Error.Internal)? is .DecisionRequested(event) && event.decision == d
+    }
+    move question
+}
+
+test "Codex Imagegen waits through disconnect and dispatches the exact reviewed job only once after a fresh grant" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        image_decision_fixture { mut root, mut ids, ctx =>
+            let batch = image_check_fixture(mut root, ctx, [picture_call()])?
+            let key = batch.key.clone()
+            let question = image_request_fixture(mut root, mut ids, ctx, move batch)? ?? fail protocol.Error.Internal
+            assert question.operation_id == key.operation_id && question.run_id == key.run_id
+            assert question.allowed == [.Deny, .Allow] && question.reason.contains("OpenAI Codex") && question.reason.contains("charges")
+            assert question.reason.contains("Upload prompt: \"draw a tree\"") && question.reason.contains("Save to: \"out.png\"")
+            assert question.reason.contains("Transparent: true")
+            let late = decision_response(root, question, 1)
+            client_left(mut root, 10)
+            assert root.controller.is_none() && plan_unload(mut root, 0, SESSION_TIMEOUT).is_none()
+            assert advance_owner(mut root.owners[0], ctx.project, SESSION_TIMEOUT) is .Wait
+            assert runtime_advance(mut root.owners[0].runtime, ctx.project, SESSION_TIMEOUT) is .Wait
+            assert root.owners[0].runtime.image is .Some(pending) && !pending.approved
+            let frames: Vec<DeliveryFrame> = []
+            let target = subscription_key(key)
+            let view = subscribe(mut root, target, Subscriber { client: 11 }, ctx.cwd, 2, mut frames)?
+            assert view.control.controller.is_none() && view.activity == .Waiting && view.decisions == [question.clone()]
+            assert (try respond_image_decision(mut root, 11, late, ctx)) is .Err(.NotController)
+            let claim = protocol.Claim { root_agent_id: key.agent_id.clone(), subscription: target, confirmed_project: true }
+            let _ = claim_tree(mut root, 11, claim, 3)?
+            assert (try respond_image_decision(mut root, 11, late, ctx)) is .Err(.StaleEpoch)
+            let response = decision_response(root, question, 1)
+            let method = protocol.Method.DecisionRespond(response.clone())
+            let receipt = live_command(mut root, mut ids, ctx, 11, method, mut frames)?
+            assert receipt.outcome == .Accepted { run_id: .Some(key.run_id) }
+            assert live_command(mut root, mut ids, ctx, 11, method, mut frames)? == receipt
+            let duplicate = decision_response(root, question, 2)
+            assert respond_image_decision(mut root, 11, duplicate, ctx)?.outcome == .Rejected { error: .StaleDecision }
+            let pool = session_workers()
+            defer release_workers(move pool)
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            let lanes = pool.lanes.view_linear()
+            let .Ok(job) = lanes[0].start.try_recv() else { fail protocol.Error.Internal }
+            assert job.key.operation_id > key.operation_id && job.jobs.len() == 1 && !job.read_only
+            assert job.jobs[0] is .GenerateImage(review) && review.access.binding == .Some(identity(rotated_account())) &&
+                review.path == "out.png" && review.prompt == "draw a tree" && review.transparent && review.references.is_empty()
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)? && lanes[0].start.try_recv().is_err()
+            return_item(mut root.owners[0].runtime, job, .Tool(ToolResult { output: "fixture result" }))
+            join_group(mut root.owners[0].runtime, ctx.project, move job)
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            assert root.owners[0].runtime.image.is_none() && root.owners[0].lane.is_none()
+            assert root.owners[0].runtime.session.history[3] is .Output { call_id: "draw1", output: "fixture result", .. }
+            let report = peer_dispatch(mut root, ctx, 0)?
+            let next = picture_call()
+            next.call_id = "draw2"
+            answer(mut root.owners[0].runtime, ctx.project, move report, ai.Completion { text: "", calls: [next], usage: .None })
+            let second = peer_dispatch(mut root, ctx, 0)?
+            let fresh = image_request_fixture(mut root, mut ids, ctx, move second)? ?? fail protocol.Error.Internal
+            assert fresh.decision_id != question.decision_id && fresh.operation_id != question.operation_id
+            assert live_command(mut root, mut ids, ctx, 11, method, mut frames)? == receipt
+            assert root.owners[0].question == .Some(fresh) && advance_owner(mut root.owners[0], ctx.project, 4) is .Wait
+        }?
+    }
+}
+
+test "Codex Imagegen rejects mismatched decisions and a denial skips following actions without dispatch" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        image_decision_fixture { mut root, mut ids, ctx =>
+            let second = ai.Call { name: "write", call_id: "second", arguments: "{}" }
+            let batch = image_check_fixture(mut root, ctx, [picture_call(), second])?
+            let question = image_request_fixture(mut root, mut ids, ctx, move batch)? ?? fail protocol.Error.Internal
+            for n in 1..=4 {
+                let wrong = decision_response(root, question, n)
+                match n {
+                    1 => wrong.decision_id += 1
+                    2 => wrong.operation_id += 1
+                    3 => wrong.answer = .Cancel
+                    _ => wrong.run_id += 1
+                }
+                let error: protocol.Error = if n == 4 { .StaleRun } else { .StaleDecision }
+                assert respond_image_decision(mut root, 10, wrong, ctx)?.outcome == .Rejected { error }
+                assert advance_owner(mut root.owners[0], ctx.project, n) is .Wait
+            }
+            let deny = decision_response(root, question, 5)
+            deny.answer = .Deny
+            let receipt = respond_image_decision(mut root, 10, deny, ctx)?
+            assert receipt.outcome == .Accepted { run_id: .Some(question.run_id) }
+            assert respond_image_decision(mut root, 10, deny, ctx)? == receipt
+            deny.answer = .Allow
+            assert (try respond_image_decision(mut root, 10, deny, ctx)) is .Err(.CommandConflict)
+            let report = peer_dispatch(mut root, ctx, 0)?
+            assert report.jobs[0] is .Model { input, .. } && input[4] is .Output { call_id: "draw1", output, .. } &&
+                output.contains("Image request cancelled") && input[5] is .Output { call_id: "second", output: skipped, .. } &&
+                skipped == agent.SKIP_FAILED
+            assert root.owners[0].runtime.image.is_none() && root.owners[0].question.is_none()
+        }?
+    }
+}
+
+test "Codex Imagegen checks stored and runtime roles, account and settings before approval and cancels on interrupt" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        image_decision_fixture { mut root, mut ids, ctx =>
+            let batch = image_check_fixture(mut root, ctx, [picture_call()])?
+            let question = image_request_fixture(mut root, mut ids, ctx, move batch)? ?? fail protocol.Error.Internal
+            for n in 1..=4 {
+                root.owners[0].runtime.writer = n != 1
+                root.tree.agents[0].writer = n != 2
+                if n == 3 { remove_login(ctx.dir, .OpenAICodex, identity(rotated_account()))? }
+                if n == 4 {
+                    save_login(ctx.dir, account_settings(), rotated_account(), .None, false)?
+                    let _ = save_preference(ctx.dir, .CodexImagegen(false))?
+                }
+                let response = decision_response(root, question, n)
+                assert respond_image_decision(mut root, 10, response, ctx)?.outcome == .Rejected { error: .StaleDecision }
+                assert root.owners[0].runtime.image is .Some(pending) && !pending.approved
+            }
+            let stop = protocol.Method.RunInterrupt(protocol.RunTarget { command: test_command(root, 5), run_id: question.run_id })
+            let frames: Vec<DeliveryFrame> = []
+            assert live_command(mut root, mut ids, ctx, 10, stop, mut frames)?.outcome == .Accepted { run_id: .Some(question.run_id) }
+            flush_root(mut root, mut frames)
+            assert frame_event(frames.pop()?)? is .DecisionResolved(d) && d.answer == .Cancel && d.decision_id == question.decision_id
+            let late = decision_response(root, question, 6)
+            assert respond_image_decision(mut root, 10, late, ctx)?.outcome == .Rejected { error: .StaleDecision }
+            let .Commit(key) = advance_owner(mut root.owners[0], ctx.project, 4) else { assert false; return }
+            let saved = run_save(prepare_save(mut root, key, ctx.cwd)?)
+            assert finish_save(mut root, move saved)
+            assert owner_idle(root.owners[0]) && root.owners[0].runtime.image.is_none()
+            assert root.owners[0].runtime.session.history[3] is .Output { output, .. } && output == agent.INTERRUPTED
+        }?
+    }
+}
+
+test "Codex Imagegen cannot inherit a new account for a tool the model was not offered" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        image_decision_fixture { mut root, mut _ids, ctx =>
+            root.owners[0].runtime.writer = false
+            refresh_offers(mut root.owners[0].runtime, ctx)?
+            assert !(runtime_tools(mut root.owners[0].runtime).any { tool => tool.name == "codex_imagegen" })
+            root.owners[0].runtime.writer = true
+            remove_login(ctx.dir, .OpenAICodex, identity(rotated_account()))?
+            refresh_offers(mut root.owners[0].runtime, ctx)?
+            assert runtime_submit(mut root.owners[0].runtime, "test", false)
+            let model = peer_dispatch(mut root, ctx, 0)?
+            assert model.jobs[0] is .Model { tools, .. } && !(tools.any { tool => tool.name == "codex_imagegen" })
+            save_login(ctx.dir, account_settings(), rotated_account(), .None, false)?
+            answer(mut root.owners[0].runtime, ctx.project, move model, ai.Completion { text: "", calls: [picture_call()], usage: .None })
+            refresh_offers(mut root.owners[0].runtime, ctx)?
+            let batch = peer_dispatch(mut root, ctx, 0)?
+            let .CheckImage { call, access } = batch.jobs[0] else { assert false; return }
+            assert access.binding.is_none()
+            let gate = login_gate()
+            defer std.sync.Channel.release(move gate)
+            let reply = inspect_image_call(ctx.project, ctx.dir, access, call, gate)
+            assert reply is .Tool(result) && result.status == .Error && result.output.contains(IMAGE_DISABLED)
+            return_item(mut root.owners[0].runtime, batch, move reply)
+            join_group(mut root.owners[0].runtime, ctx.project, move batch)
+            assert peer_dispatch(mut root, ctx, 0)?.jobs[0] is .Model { .. }
+            assert root.owners[0].question.is_none() && root.owners[0].runtime.image.is_none()
+        }?
+    }
+}
+
+test "Codex Imagegen discards a checked reply when the run is interrupted before the lane rejoins" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        image_decision_fixture { mut root, mut ids, ctx =>
+            let batch = image_check_fixture(mut root, ctx, [picture_call()])?
+            let .CheckImage { call, access } = batch.jobs[0] else { assert false; return }
+            let gate = login_gate()
+            defer std.sync.Channel.release(move gate)
+            let reply = inspect_image_call(ctx.project, ctx.dir, access, call, gate)
+            assert reply is .ReviewImage(_)
+            return_item(mut root.owners[0].runtime, batch, move reply)
+            assert runtime_interrupt(mut root.owners[0].runtime, batch.key.runtime_id, batch.key.run_id)
+            join_group(mut root.owners[0].runtime, ctx.project, move batch, true)
+            let pool = session_workers()
+            defer release_workers(move pool)
+            let frames: Vec<DeliveryFrame> = []
+            for _ in 0..2 {
+                if owner_idle(root.owners[0]) { break }
+                assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            }
+            assert owner_idle(root.owners[0]) && root.owners[0].runtime.image.is_none() && root.owners[0].next_question == 0
+            assert root.owners[0].runtime.session.history[3] is .Output { output, .. } && output == agent.INTERRUPTED
+        }?
+    }
+}
+
+test "Codex Imagegen discards approval on interruption or loss of the bound account before dispatch" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        for stop in [false, true] {
+            image_decision_fixture { mut root, mut ids, ctx =>
+                let batch = image_check_fixture(mut root, ctx, [picture_call()])?
+                let question = image_request_fixture(mut root, mut ids, ctx, move batch)? ?? fail protocol.Error.Internal
+                let response = decision_response(root, question, 1)
+                let receipt = respond_image_decision(mut root, 10, response, ctx)?
+                assert receipt.outcome == .Accepted { run_id: .Some(question.run_id) }
+                if stop {
+                    assert runtime_interrupt(mut root.owners[0].runtime, response.command.command_id.runtime_id, question.run_id)
+                } else { remove_login(ctx.dir, .OpenAICodex, identity(rotated_account()))? }
+                let pool = session_workers()
+                defer release_workers(move pool)
+                let frames: Vec<DeliveryFrame> = []
+                assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert owner_idle(root.owners[0]) && root.owners[0].runtime.image.is_none()
+                assert root.owners[0].runtime.session.history[3] is .Output { output, .. } && output == agent.INTERRUPTED
+                assert respond_image_decision(mut root, 10, response, ctx)? == receipt
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)? && root.owners[0].lane.is_none()
+            }?
+        }
+    }
+}
+
+test "Codex Imagegen refuses a secret-bearing review instead of offering blind approval" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        image_decision_fixture { mut root, mut ids, ctx =>
+            let call = picture_call()
+            call.arguments = call.arguments.replace("draw a tree", "first line\\nsk-FAKE")
+            let batch = image_check_fixture(mut root, ctx, [call])?
+            assert image_request_fixture(mut root, mut ids, ctx, move batch)?.is_none()
+            assert root.owners[0].runtime.image.is_none() && root.owners[0].next_question == 0
+            let report = peer_dispatch(mut root, ctx, 0)?
+            assert report.jobs[0] is .Model { input, .. } && input[3] is .Output { output, .. } && output.contains(IMAGE_DISABLED)
+        }?
+    }
+}

@@ -1,0 +1,145 @@
+namespace coding_agent
+
+priv fn history_line(mut out: str, line: str) {
+    out.push(std.text.escape_term_hazards(line))
+    out.push("\n")
+}
+
+priv fn activity_name(activity: protocol.Activity) -> str {
+    match activity {
+        .Idle => "idle", .Running => "running", .Waiting => "waiting", .Cancelling => "cancelling"
+    }
+}
+
+priv fn history_session_line(mut out: str, kind: str, session: protocol.Session) {
+    let activity = activity_name(session.activity)
+    let residency = match session.residency {
+        .Unloaded => "unloaded", .Loading => "loading", .Loaded => "loaded", .Unloading => "unloading"
+    }
+    let storage = match session.storage {
+        .Healthy => "healthy", .StorageError => "storage_error (warning)", .ReviewRequired => "review_required (warning)"
+    }
+    let cwd = if session.cwd.is_empty() { "(unknown)" } else { session.cwd }
+    let status = "activity=$activity  residency=$residency  subscribers=${session.subscribers}  storage=$storage"
+    history_line(mut out, "    $kind ${session.session_id}  $status  cwd=$cwd")
+}
+
+priv fn history_listing(agents: [protocol.Agent], sessions: [protocol.Session]) -> str {
+    let roots = Map.new<str, Vec<u64>>()
+    for i in 0..agents.len() { roots.push_entry(agents[i].root_agent_id.clone(), i) }
+    let owned = Map.new<str, Vec<u64>>()
+    for i in 0..sessions.len() { owned.push_entry(sessions[i].agent_id.clone(), i) }
+    let out = ""
+    roots.for_each { root, members =>
+        history_line(mut out, "root $root")
+        for i in members {
+            let a: view protocol.Agent = agents[i]
+            let state = if a.closed { " closed" } else if a.paused { " paused" } else { "" }
+            history_line(mut out, "  agent ${a.agent_id} (${a.name})$state")
+            let current_shown = false
+            for j in owned.take_or_default(a.agent_id) {
+                let kind = if sessions[j].session_id == a.current_session_id {
+                    current_shown = true
+                    "current"
+                } else { "saved" }
+                history_session_line(mut out, kind, sessions[j])
+            }
+            if !current_shown { history_line(mut out, "    current ${a.current_session_id} (details unavailable)") }
+        }
+    }
+    owned.for_each { id, rows =>
+        if id.is_empty() { out.push("legacy (no agent metadata)\n") }
+        else { history_line(mut out, "agent $id (root unavailable)") }
+        for i in rows { history_session_line(mut out, "saved", sessions[i]) }
+    }
+    if out.is_empty() { return "No sessions.\n" }
+    move out
+}
+
+priv fn list_daemon_history(mut client: DaemonClient) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio }
+    fails { std.sys.IoError, protocol.Error } {
+    let .Agents(agents) = daemon_rpc(mut client, .AgentList)? else { fail .InvalidResponse }
+    let .Sessions(sessions) = daemon_rpc(mut client, .SessionList)? else { fail .InvalidResponse }
+    std.sys.Stdio.write_out(history_listing(agents.agents, sessions.sessions))?
+}
+
+priv struct HistoryPages {
+    cursor: Option<protocol.PageCursor> = .None
+    total_bytes: u64 = 0
+    seen: Set<u64> = Set.new()
+}
+
+priv fn advance_history_page(mut pages: HistoryPages, page: protocol.Page) fails { protocol.Error } {
+    if page.rows.is_empty() && page.next.is_some() { fail .InvalidResponse }
+    for i in 0..page.rows.len() {
+        let row: view protocol.PageRow = page.rows[i]
+        if row.offset == 0 {
+            if !pages.seen.insert(row.item_id) { fail .InvalidResponse }
+        } else if i != 0 || pages.cursor.is_none() || row.total_bytes != pages.total_bytes { fail .InvalidResponse }
+        if row.data.is_empty() { fail .InvalidResponse }
+        let end = row.offset + row.data.len()
+        let last = i + 1 == page.rows.len()
+        if end != row.total_bytes {
+            let next = protocol.PageCursor { revision: page.revision, item_id: row.item_id, offset: end }
+            if !last || page.next != .Some(next) { fail .InvalidResponse }
+            pages.total_bytes = row.total_bytes
+        } else if last && page.next is .Some(next) && (next.offset != 0 || pages.seen.contains(next.item_id)) {
+            fail .InvalidResponse
+        }
+    }
+    pages.cursor = page.next
+}
+
+priv fn watch_daemon_history(mut client: DaemonClient, id: str) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio }
+    fails { std.sys.IoError, protocol.Error } {
+    let pages = HistoryPages {}
+    loop {
+        let read = protocol.Read { session_id: id.clone(), cursor: pages.cursor }
+        let .Page(page) = daemon_rpc(mut client, .SessionRead(move read))? else { fail .InvalidResponse }
+        advance_history_page(mut pages, page)?
+        for row in page.rows {
+            let text = std.text.escape_term_hazards(row.data)
+            if row.offset + row.data.len() == row.total_bytes { text.push("\n") }
+            std.sys.Stdio.write_out(text)?
+        }
+        if pages.cursor.is_none() { return }
+    }
+}
+
+priv fn daemon_history(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let list = args.len() == 1 && args[0] == "ls"
+    if !list && !(args.len() == 2 && args[0] == "watch" && valid_session_id(args[1])) {
+        std.sys.Stdio.eprintln("Usage: bd ls\n       bd watch ID")
+        return 2
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if !std.path.is_abs(home) { std.sys.Stdio.eprintln("Set HOME to an absolute path to use ~/.bd."); return 1 }
+    try {
+        let .Some(client) = daemon_client(std.sys.Fs.resolve(home)?, true)? else {
+            std.sys.Stdio.eprintln("bd daemon is not running.")
+            return 1
+        }
+        defer close_daemon_client(move client)
+        let hello = initialize_daemon_client(mut client, ["history"], ["session"])?
+        if list { list_daemon_history(mut client)? }
+        else if hello.capabilities.contains("session") { observe_history(mut client, hello.client_id, args[1])? }
+        else { watch_daemon_history(mut client, args[1])? }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bd ${args[0]}: ${std.text.escape_term_hazards(path)}: ${kind.message()}")
+            1
+        }
+        protocol.Error.IncompatibleVersion | protocol.Error.CapabilityRequired => {
+            std.sys.Stdio.eprintln("The daemon does not support this history protocol. Check 'bd daemon status' and run 'bd daemon restart' when safe.")
+            1
+        }
+        protocol.Error.NotFound if !list => { std.sys.Stdio.eprintln("bd watch: session not found."); 1 }
+        protocol.Error.StaleCursor | protocol.Error.StaleRevision if !list => {
+            std.sys.Stdio.eprintln("bd watch: stale history cursor. Run 'bd watch ID' again to read the new revision.")
+            1
+        }
+        e => { std.sys.Stdio.eprintln("bd ${args[0]}: $e"); 1 }
+    }
+}

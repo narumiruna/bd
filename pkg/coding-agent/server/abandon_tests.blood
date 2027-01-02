@@ -1,0 +1,43 @@
+namespace coding_agent
+
+test "abandon requires a confirmed matching guard and no unrelated activity; the file stays blocked for review" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-abandon") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let key = load_owner(mut root, mut ids, lineage_id(2))?
+            let sibling = load_owner(mut root, mut ids, lineage_id(6))?
+            attach_owner(mut root, key, 10)?
+            let frames: Vec<DeliveryFrame> = []
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.InvalidParams)
+            let request = protocol.Submit { command: test_command(root, 1), text: "not yet accepted" }
+            let .Save(job) = begin_submission(mut root, 10, request, home)? else { assert false; return }
+            let dir = root.store.dir.clone()
+            let path = "$dir/sessions/${key.session_id}.jsonl"
+            std.sys.Fs.create_dir_mode("$dir/sessions", 0o700)?
+            write_private(path, "ambiguous")?
+            let status = try write_submission(mut job)
+            assert status.is_err()
+            let failed = finish_submission(mut root, move job, status)?
+            assert failed.outcome is .Rejected { error: .StorageError }
+            let cmd = test_command(root, 2)
+            let unconfirmed = protocol.Method.StorageAbandon(protocol.Abandon { command: cmd, confirmed: false })
+            assert (try admit_command(mut root, 10, unconfirmed)) is .Err(.InvalidParams)
+            assert enqueue_input(mut root.owners[1], sibling, .Prompt { text: "other", follow: false })
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.Busy)
+            let _ = root.owners[1].mailbox.pop_front()
+            let original = root.store.guard.take()
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            root.store.guard = original
+            assert !root.abandoned && root.owners[0].unsaved.is_some()
+            assert abandon_storage(mut root, 0, mut frames)? is .Accepted { .. }
+            assert root.abandoned && root.store.blocked
+            let last = frames[frames.len() - 1].data.clone().ok() ?? fail protocol.Error.InvalidResponse
+            assert protocol.decode_notification(last)? is .StorageChanged(change) && change.storage == .ReviewRequired
+            let guards = scan_guards(dir, dir)?
+            assert guards.len() == 1 && review_only(guards, root.store.project, "", "")
+            assert inspect_recovery(dir, dir, guards[0])?.review_id.is_empty()
+            assert std.sys.Fs.read_text(path)? == "ambiguous"
+        }?
+    }
+}

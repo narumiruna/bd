@@ -1,0 +1,232 @@
+namespace coding_agent
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct AgentTree {
+    version: u64 = 1
+    root_agent_id: str
+    agents: Vec<AgentRecord>
+    sessions: Vec<SessionBinding>
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct AgentRecord {
+    agent_id: str
+    parent_agent_id: Option<str>
+    handle: u64
+    name: str
+    writer: bool
+    by_tool: bool = false
+    closed: bool = false
+    paused: bool = false
+    current_session_id: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct SessionBinding {
+    session_id: str
+    agent_id: str
+    forked_from_session_id: Option<str> = .None
+    legacy: bool = false
+    has_history: bool = false
+}
+
+priv fn reserve_lineage_id(mut ids: std.uuid.Sequence) -> str needs { std.sys.Clock, std.sys.Random } fails { StorageError } {
+    (ids.next() ?? fail .StorageUnavailable).text()
+}
+
+priv fn valid_lineage_id(id: str) -> bool {
+    let uuid = std.Uuid.parse(id) ?? return false
+    uuid.version() == 7 && (uuid.lo >> 62) == 2 && uuid.text() == id
+}
+
+priv fn tree_validate(tree: AgentTree) fails { StorageError } {
+    if tree.version != 1 || tree.agents.is_empty() || tree.sessions.is_empty() { fail .StorageUnavailable }
+    let agents = Map.new<str, u64>()
+    let names = Set.new<str>()
+    let handle: u64 = 0
+    for i in 0..tree.agents.len() {
+        let record = tree.agents[i]
+        if !valid_lineage_id(record.agent_id) || agents.contains(record.agent_id) || record.handle <= handle ||
+            !valid_agent_name(record.name) { fail .StorageUnavailable }
+        handle = record.handle
+        let key = std.text.lower(record.name)
+        if record.agent_id == tree.root_agent_id {
+            if record.parent_agent_id.is_some() || record.name != "root" || record.closed || record.by_tool { fail .StorageUnavailable }
+        } else {
+            let parent_id = record.parent_agent_id ?? fail .StorageUnavailable
+            let parent = tree.agents[agents.get(parent_id) ?? fail .StorageUnavailable]
+            if key == "root" || (!record.closed && parent.closed) || (record.writer && (!parent.writer || record.by_tool)) ||
+                (record.by_tool && !parent.writer) { fail .StorageUnavailable }
+        }
+        if !record.closed && (!names.insert(move key) || names.len() > AGENT_LIMIT) { fail .StorageUnavailable }
+        agents.insert(record.agent_id.clone(), i)
+    }
+    let owners = Map.new<str, str>()
+    let origin = tree.sessions[0].forked_from_session_id
+    for i in 0..tree.sessions.len() {
+        let binding = tree.sessions[i]
+        if !agents.contains(binding.agent_id) || agents.contains(binding.session_id) || owners.contains(binding.session_id) ||
+            origin == .Some(binding.session_id.clone()) { fail .StorageUnavailable }
+        if i == 0 && binding.agent_id != tree.root_agent_id { fail .StorageUnavailable }
+        if binding.legacy {
+            if i != 0 || !binding.has_history || binding.forked_from_session_id.is_some() || !valid_session_id(binding.session_id) {
+                fail .StorageUnavailable
+            }
+        } else if !valid_lineage_id(binding.session_id) { fail .StorageUnavailable }
+        if binding.forked_from_session_id is .Some(source) {
+            if i == 0 {
+                if !valid_session_id(source) || agents.contains(source) { fail .StorageUnavailable }
+            } else if owners.get_view(source) != .Some(binding.agent_id) { fail .StorageUnavailable }
+        } else if i != 0 && binding.agent_id == tree.root_agent_id { fail .StorageUnavailable }
+        owners.insert(binding.session_id.clone(), binding.agent_id.clone())
+    }
+    for record in tree.agents {
+        if owners.get_view(record.current_session_id) != .Some(record.agent_id) { fail .StorageUnavailable }
+    }
+}
+
+priv fn initial_agent_tree(agent_id: str, session_id: str, writer: bool, legacy: bool, forked_from_session_id: Option<str>)
+    -> AgentTree fails { StorageError } {
+    let id = std.Uuid.parse(agent_id) ?? fail .StorageUnavailable
+    let root = AgentRecord {
+        agent_id: agent_id.clone(), parent_agent_id: .None, name: "root", writer
+        handle: ((id.lo & 0xffff_ffff) << 20) + 1, current_session_id: session_id.clone()
+    }
+    let binding = SessionBinding {
+        session_id: session_id.clone(), agent_id: agent_id.clone(), legacy, has_history: legacy
+        forked_from_session_id: forked_from_session_id.clone()
+    }
+    let tree = AgentTree { root_agent_id: agent_id.clone(), agents: [move root], sessions: [move binding] }
+    tree_validate(tree)?
+    move tree
+}
+
+priv fn new_agent_tree(agent_id: str, session_id: str, writer: bool, forked_from_session_id: Option<str> = .None)
+    -> AgentTree fails { StorageError } {
+    initial_agent_tree(agent_id, session_id, writer, false, forked_from_session_id)?
+}
+
+priv fn legacy_agent_tree(agent_id: str, session_id: str, writer: bool) -> AgentTree fails { StorageError } {
+    initial_agent_tree(agent_id, session_id, writer, true, .None)?
+}
+
+priv fn tree_index(tree: AgentTree, agent_id: str) -> u64 fails { StorageError } {
+    for i in 0..tree.agents.len() {
+        if tree.agents[i].agent_id == agent_id { return i }
+    }
+    fail .StorageUnavailable
+}
+
+priv fn tree_open_index(tree: AgentTree, agent_id: str) -> u64 fails { StorageError } {
+    let i = tree_index(tree, agent_id)?
+    if tree.agents[i].closed { fail .StorageUnavailable }
+    i
+}
+
+priv fn tree_record(tree: AgentTree, agent_id: str) -> AgentRecord fails { StorageError } {
+    tree.agents[tree_index(tree, agent_id)?].clone()
+}
+
+priv fn tree_binding(tree: AgentTree, session_id: str) -> SessionBinding fails { StorageError } {
+    for binding in tree.sessions {
+        if binding.session_id == session_id { return binding.clone() }
+    }
+    fail .StorageUnavailable
+}
+
+priv fn tree_check_owner(tree: AgentTree, session_id: str, root_agent_id: Option<str>, agent_id: Option<str>) fails { StorageError } {
+    tree_validate(tree)?
+    let binding = tree_binding(tree, session_id)?
+    if binding.legacy {
+        if root_agent_id.is_some() || agent_id.is_some() { fail .StorageUnavailable }
+    } else if root_agent_id != .Some(tree.root_agent_id.clone()) || agent_id != .Some(binding.agent_id.clone()) {
+        fail .StorageUnavailable
+    }
+}
+
+priv fn record_can_write(record: AgentRecord, allow_write: bool) -> bool {
+    !record.closed && record.writer && allow_write
+}
+
+priv fn tree_spawn(mut tree: AgentTree, parent_agent_id: str, by_tool: bool, agent_id: str, session_id: str,
+    name: str, allow_write: bool = true) fails { StorageError } {
+    let parent = tree_open_index(tree, parent_agent_id)?
+    let writer = record_can_write(tree.agents[parent], allow_write)
+    if by_tool && !writer { fail .StorageUnavailable }
+    let last = tree.agents[tree.agents.len() - 1].handle
+    if last == std.u64.MAX { fail .StorageUnavailable }
+    tree.agents.push(AgentRecord {
+        agent_id: agent_id.clone(), parent_agent_id: .Some(parent_agent_id.clone()), name: name.clone(), handle: last + 1
+        writer: !by_tool && writer, by_tool, current_session_id: session_id.clone()
+    })
+    tree.sessions.push(SessionBinding { session_id: session_id.clone(), agent_id: agent_id.clone() })
+    errdefer {
+        let _ = try tree.sessions.pop()
+        let _ = try tree.agents.pop()
+    }
+    tree_validate(tree)?
+}
+
+priv fn tree_rename(mut tree: AgentTree, agent_id: str, name: str) fails { StorageError } {
+    if agent_id == tree.root_agent_id { fail .StorageUnavailable }
+    let i = tree_open_index(tree, agent_id)?
+    let old = std.mem.replace(mut tree.agents[i].name, name.clone())
+    errdefer { tree.agents[i].name = old }
+    tree_validate(tree)?
+}
+
+priv fn tree_close(mut tree: AgentTree, agent_id: str) fails { StorageError } {
+    if agent_id == tree.root_agent_id { fail .StorageUnavailable }
+    let i = tree_open_index(tree, agent_id)?
+    tree.agents[i].closed = true
+    errdefer { tree.agents[i].closed = false }
+    tree_validate(tree)?
+}
+
+priv fn tree_bind_new(mut tree: AgentTree, agent_id: str, session_id: str, fork: bool) fails { StorageError } {
+    let i = tree_open_index(tree, agent_id)?
+    if !fork && agent_id == tree.root_agent_id { fail .StorageUnavailable }
+    let old = std.mem.replace(mut tree.agents[i].current_session_id, session_id.clone())
+    tree.sessions.push(SessionBinding {
+        session_id: session_id.clone(), agent_id: agent_id.clone(), forked_from_session_id: if fork { .Some(old.clone()) } else { .None }
+    })
+    errdefer {
+        let _ = try tree.sessions.pop()
+        tree.agents[i].current_session_id = old
+    }
+    tree_validate(tree)?
+}
+
+priv fn tree_resume(mut tree: AgentTree, agent_id: str, session_id: str) fails { StorageError } {
+    tree_validate(tree)?
+    let i = tree_open_index(tree, agent_id)?
+    if tree_binding(tree, session_id)?.agent_id != agent_id { fail .StorageUnavailable }
+    tree.agents[i].current_session_id = session_id.clone()
+}
+
+priv fn tree_recipient(tree: AgentTree, sender_agent_id: str, target: AgentRecord) -> AgentRecord fails { StorageError } {
+    let _ = tree_open_index(tree, sender_agent_id)?
+    if target.agent_id == sender_agent_id || target.closed || target.paused { fail .StorageUnavailable }
+    target.clone()
+}
+
+priv fn tree_route_name(tree: AgentTree, sender_agent_id: str, name: str) -> AgentRecord fails { StorageError } {
+    let key = std.text.lower(name.strip_prefix("@") ?? name)
+    if key == "root" || name == "/root" {
+        return tree_recipient(tree, sender_agent_id, tree.agents[tree_index(tree, tree.root_agent_id)?])?
+    }
+    for target in tree.agents {
+        if !target.closed && std.text.lower(target.name) == key { return tree_recipient(tree, sender_agent_id, target)? }
+    }
+    fail .StorageUnavailable
+}
+
+priv fn tree_route_handle(tree: AgentTree, sender_agent_id: str, handle: u64) -> AgentRecord fails { StorageError } {
+    for target in tree.agents {
+        if target.handle == handle { return tree_recipient(tree, sender_agent_id, target)? }
+    }
+    fail .StorageUnavailable
+}

@@ -1,0 +1,200 @@
+namespace coding_agent
+
+priv const CONTEXT_SERVER: str = r#"
+use strict;
+use JSON::PP;
+$| = 1;
+open my $file, '<', 'marker' or die;
+my $label = <$file>;
+die unless keys(%ENV) == 1 && $ENV{LABEL} eq $label;
+while (my $line = <STDIN>) {
+    my $req = decode_json($line);
+    my $result = $req->{method} eq 'server/discover'
+        ? {supportedVersions=>['2026-07-28'], capabilities=>{tools=>{}}}
+        : {tools=>[{name=>$label, inputSchema=>{type=>'object'}}]};
+    print encode_json({jsonrpc=>'2.0', id=>$req->{id}, result=>$result}), "\n";
+}
+"#
+
+priv fn context_project(path: str, label: str) -> std.sys.FileId needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$path/.bd")?
+    std.sys.Fs.make_dir_all("$path/.git")?
+    std.sys.Fs.make_dir_all("$path/repo-$label/objects")?
+    std.sys.Fs.make_dir_all("$path/repo-$label/refs")?
+    std.sys.write_text("$path/repo-$label/HEAD", "ref: refs/heads/$label\n")?
+    std.sys.write_text("$path/marker", label)?
+    std.sys.write_text("$path/fixture.pl", CONTEXT_SERVER)?
+    std.sys.write_text("$path/.bd/mcp.json", r#"{"mcpServers":{"local":{"command":"/usr/bin/perl","args":["fixture.pl"],"env":{"LABEL":"${PROJECT}"}}}}"#)?
+    fixture("$path/.agents/skills/local", "description: Local project", "guide-$label")?
+    std.sys.Fs.lstat(path)?.file_id() ?? fail std.sys.io(.Invalid, path)
+}
+
+priv fn context_call(lane: Lane, move request: ai.Call, read_only: bool = false) -> Reply {
+    let batch = Batch { jobs: [.Tool { call: move request, approval: .Yolo }], grants: [], read_only, codemode: .Some(.Script) }
+    assert lane.start.try_send(move batch).is_ok()
+    assert lane.finish.try_send(true).is_ok()
+    assert lane.joined.recv_timeout(10_000_000_000).is_ok()
+    let .Ok(item) = lane.replies.try_recv() else { assert false; return .Storage(.StorageUnavailable) }
+    move item.reply
+}
+
+priv fn exercise_context(ctx: ExecutionContext, label: str, lane: Lane, gate: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine } {
+    assert (try validate_context(ctx)).is_ok()
+    assert context_branch(ctx) == label
+    assert ctx.skills.expand("local", "", ctx.dir) is .Ok(body) && body.contains("guide-$label")
+    let links = ctx.links.view_linear()
+    assert links.len() == 1
+    assert links[0].server.config.env == ["LABEL=$label"]
+    assert (try link_refresh(links[0], ctx.dir, ctx.config_path, std.sys.Clock.now() + 5_000_000_000)).is_ok()
+    let report = links[0].report.with { mut current => current.clone() }
+    assert report.catalog.tools.len() == 1 && report.catalog.tools[0].tool.name == label
+    scope {
+        let worker = fork { run_context_lane(ctx, lane, gate) }
+        defer worker.cancel()
+        let cmd = r#"{"command":"test -z \"$HOME\" && printf '%s:%s:' \"$PROJECT\" \"$(<marker)\" && pwd -P"}"#
+        let expected = "$label:$label:${ctx.cwd}"
+        assert context_call(lane, call("bash", cmd)) is .Tool(result) && result.status == .Ok && result.output == "Exit status: 0\n$expected\n"
+        assert context_call(lane, call("bash", cmd), true) is .Tool(blocked) && blocked.status == .Error
+        let code = r#"let result = await tools.bash({command:"printf '%s:%s:' $PROJECT $(<marker); pwd -P"})
+let other = await Tools.bash({command:"printf '%s:%s' $PROJECT $(<marker)"})
+return [result.output.trim(),other.trim()]"#
+        assert context_call(lane, example_guest(code, "blood-script")) is .Tool(script) && script.status == .Ok &&
+            script_body(script) == std.json.encode<Vec<str>>([expected.clone(), "Exit status: 0\n$label:$label"])
+        let path = ctx.skills.items[0].location
+        assert context_call(lane, call("read", "{\"path\":${std.json.encode(path)}}"), true) is .Tool(read) && read.output.contains("guide-$label")
+    }
+}
+
+test "two concurrent roots isolate Bash, Git, both CodeMode Bash APIs, MCP and skills" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let before = std.sys.Fs.resolve(".")?
+        let project = std.sys.Env.var("PROJECT")
+        let first = context_project("$home/first", "alpha")?
+        let second = context_project("$home/second", "beta")?
+        let dir = open_dir(home)?
+        save_project_decision(dir, home, true)?
+        let a = open_context(home, "$home/first", first, std.sys.EnvMap.from([("PROJECT", "alpha"), ("GIT_DIR", "repo-alpha"), ("OTHER", "private-a")])?)?
+        defer close_context(move a)
+        let b = open_context(home, "$home/second", second, std.sys.EnvMap.from([("PROJECT", "beta"), ("GIT_DIR", "repo-beta"), ("OTHER", "private-b")])?)?
+        defer close_context(move b)
+        assert a.script.root.id.is_some() && b.script.root.id.is_some() && a.script.root.id != b.script.root.id
+        assert std.json.encode(a.env) == "\"<REDACTED>\""
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        scope {
+            let left = fork { exercise_context(a, "alpha", slots[0], gate) }
+            let right = fork { exercise_context(b, "beta", slots[1], gate) }
+            left.join_ok()
+            right.join_ok()
+        }
+        assert std.sys.Fs.resolve(".")? == before && std.sys.Env.var("PROJECT") == project
+    }
+}
+
+test "a replaced project cannot redirect an existing root or impersonate the initiating directory" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let cwd = "$home/project"
+        let id = context_project(cwd, "original")?
+        let env = std.sys.EnvMap.from([("PROJECT", "original"), ("GIT_DIR", "repo-original")])?
+        let options = ProjectOptions { trust_override: .Some(true) }
+        let ctx = open_context(home, cwd, id, env, options)?
+        defer close_context(move ctx)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        let lane: view Lane = slots[0]
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        scope {
+            let worker = fork { run_context_lane(ctx, lane, gate) }
+            defer worker.cancel()
+            std.sys.Fs.rename(cwd, "$home/moved")?
+            let _ = context_project(cwd, "replacement")?
+            assert (try validate_context(ctx)) is .Err(.ConfigChanged) && context_branch(ctx).is_empty()
+            assert ctx.skills.expand("local", "", ctx.dir).is_err()
+            assert context_call(lane, call("bash", r#"{"command":"echo redirected > marker"}"#)) is .Storage(.ConfigChanged)
+            let links = ctx.links.view_linear()
+            assert (try link_refresh(links[0], ctx.dir, ctx.config_path, std.sys.Clock.now() + 5_000_000_000)) is .Err(.InvalidConfig)
+            assert std.sys.Fs.read_text("$cwd/marker")? == "replacement" && std.sys.Fs.read_text("$home/moved/marker")? == "original"
+            let stale = open_context(home, cwd, id, env, options) catch { StorageError.ConfigChanged => return, _ => ? }
+            close_context(move stale)
+            assert false
+        }
+    }
+}
+
+test "context policy and login changes stop dependent work without altering the frozen context" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let path = "$home/project"
+        let id = context_project(path, "initial")?
+        let dir = open_dir(home)?
+        save_login(dir, key_settings(), fake_key())?
+        save_project_decision(dir, path, true)?
+        let env = std.sys.EnvMap.from([("PROJECT", "initial")])?
+        let ctx = open_context(home, path, id, env)?
+        defer close_context(move ctx)
+        assert ctx.trusted && ctx.binding == .Some(identity(fake_key()))
+        let batch = Batch { jobs: [], grants: [], read_only: false, codemode: .Some(.Blood) }
+        assert (try prepare_context_batch(ctx, mut batch)) is .Err(.ConfigChanged)
+        save_project_decision(dir, path, false)?
+        assert (try validate_context(ctx)) is .Err(.ConfigChanged)
+        let links = ctx.links.view_linear()
+        assert (try link_refresh(links[0], ctx.dir, ctx.config_path, std.sys.Clock.now() + 5_000_000_000)) is .Err(.InvalidConfig)
+        let denied = open_context(home, path, id, env)?
+        defer close_context(move denied)
+        assert denied.skills.items.is_empty() && denied.links.view_linear().is_empty()
+        assert ctx.trusted && !denied.trusted && ctx.skills.items.len() == 1
+        save_project_decision(dir, path, true)?
+        let _ = save_preference(dir, .Approval(.Auto))?
+        assert (try validate_context(ctx)) is .Err(.ApprovalChanged)
+        let _ = save_preference(dir, .Approval(.Yolo))?
+        validate_context(ctx)?
+        save_login(dir, key_settings(), .ApiKey { key: "sk-dummy-rotated" })?
+        assert (try validate_context(ctx)) is .Err(.LoginChanged)
+        std.sys.Fs.rename(dir, "$home/retired")?
+        let _ = open_dir(home)?
+        assert (try validate_context(ctx)) is .Err(.ConfigChanged)
+    }
+}
+
+test "context rejects ambiguous environment data and an empty client environment never inherits" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let path = "$home/project"
+        let id = context_project(path, "empty")?
+        let duplicates = std.sys.EnvMap.from([("PROJECT", "first"), ("PROJECT", "last")])?
+        assert (try tool_environment(duplicates)) is .Err(.InvalidSettings)
+        let broken = std.sys.EnvMap.set_bytes(std.sys.EnvMap.empty(), "BAD", [255])?
+        assert (try tool_environment(broken)) is .Err(.InvalidSettings)
+        let ctx = open_context(home, path, id, std.sys.EnvMap.empty(), ProjectOptions { trust_override: .Some(true), no_mcp: true })?
+        defer close_context(move ctx)
+        assert ctx.links.view_linear().is_empty() && !ctx.skills.items.is_empty()
+        watch_context_mcp(ctx)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        scope {
+            let worker = fork { run_context_lane(ctx, slots[0], gate) }
+            defer worker.cancel()
+            let cmd = r#"{"command":"test -z \"$HOME$PROJECT\" && printf clean"}"#
+            assert context_call(slots[0], call("bash", cmd)) is .Tool(result) && result.output == "Exit status: 0\nclean"
+        }
+    }
+}

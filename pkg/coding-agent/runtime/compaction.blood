@@ -1,0 +1,119 @@
+namespace coding_agent
+
+priv struct Compaction {
+    epoch: u64 = 0
+    serial: u64 = 0
+    active: Option<Ticket> = .None
+    queued: Option<Snapshot> = .None
+    waiting: bool = false
+    trace: Option<Trace> = .None
+    wait_trace: Option<Trace> = .None
+    failures: u64 = 0
+    retry_at: u64 = 0
+    now: u64 = 0
+    sent_generation: u64 = 0
+    measured_at: u64 = 0
+    measured: u64 = 0
+    percent: u64 = 0
+    proposal: Option<LocalCheckpoint> = .None
+}
+
+@derive(Copy)
+priv struct CompactCapacity {
+    safe: bool
+    summarize: bool
+}
+
+priv enum CompactGate { Send, Wait, Blocked(str) }
+
+priv struct CompactResult {
+    manual: bool
+    committed: bool
+    outcome: Outcome
+    usage: Option<ai.Usage>
+    response_model: Option<ai.ResponseModel>
+}
+
+priv fn reset_compaction(mut c: Compaction) {
+    c = Compaction { epoch: c.epoch + 1 }
+}
+
+priv fn measure_context(mut c: Compaction, session: agent.Session, usage: Option<ai.Usage>) {
+    if c.sent_generation != session.generation() { return }
+    c.measured_at = session.history.len()
+    c.measured = if usage is .Some(u) { std.num.min(u.input_tokens, 10_000_000) } else { 0 }
+}
+
+priv fn compact_tokens(c: Compaction, session: agent.Session, overhead: u64 = 0) -> u64 {
+    if c.measured == 0 { return session.estimate_context() + overhead }
+    c.measured + agent.estimate(session.history[c.measured_at..session.history.len()])
+}
+
+priv fn compact_capacity(mut c: Compaction, session: agent.Session, model: ai.Model, committed: u64,
+    tokens: u64, threshold: u64, fits: bool) -> CompactCapacity {
+    let window = model.context_window
+    c.percent = committed * 100 / window
+    let safe = fits && tokens + reply_reserve(model) <= window
+    let summarize = fits && threshold > 0 && session.history.len() > compact_start(session) &&
+        c.failures < 3 && c.now >= c.retry_at && !c.waiting && c.active.is_none() &&
+        (!safe || tokens * 100 >= window * threshold)
+    CompactCapacity { safe, summarize }
+}
+
+priv fn compact_gate(mut c: Compaction, session: agent.Session, safe: bool, threshold: u64) -> CompactGate {
+    if safe {
+        c.waiting = false
+        c.sent_generation = session.generation()
+        return .Send
+    }
+    if c.active.is_some() {
+        c.waiting = true
+        return .Wait
+    }
+    if threshold == 0 { return .Blocked("automatic compaction is disabled") }
+    if c.failures >= 3 { return .Blocked("compaction failed three times; retries exhausted") }
+    if c.now < c.retry_at { return .Blocked("compaction failed and is in backoff") }
+    if c.waiting { return .Blocked("the remaining context is still too large after compaction") }
+    .Blocked("the complete snapshot exceeds the token limit")
+}
+
+priv fn prepare_summary(mut c: Compaction, session: agent.Session, key: WorkKey, binding: Option<[u8; 32]>,
+    model: ai.Model, move frozen: Vec<ai.Item>, tokens: u64, manual: bool, effort: Option<ai.Effort>,
+    move tools: Vec<ai.Tool>, owner: u64 = 0, disclosure: Option<McpDisclosure> = .None,
+    credential: Option<ai.Credential> = .None) -> bool fails { ai.Error } {
+    if c.active.is_some() { return false }
+    let end = frozen.len()
+    frozen.push(.Message(ai.Message { role: .Developer, content: handoff_prompt() }))
+    ai.check_fit(model, frozen, tools, effort, .Disabled, credential)?
+    let reserve = std.num.min(8192, model.context_window / 8)
+    if tokens + agent.estimate(frozen[end..frozen.len()]) + reserve > model.context_window { return false }
+    c.serial += 1
+    let ticket = Ticket { key: key.clone(), owner, epoch: c.epoch, generation: session.generation(), manual,
+        id: c.serial, boundary: session.history.len(), binding }
+    c.active = .Some(ticket.clone())
+    c.queued = .Some(Snapshot { ticket, model: model.clone(), input: move frozen, effort, tools, disclosure: disclosure.clone() })
+    true
+}
+
+priv fn apply_summary(mut c: Compaction, mut session: agent.Session, key: WorkKey, binding: Option<[u8; 32]>,
+    move result: Summary, now: u64) -> Option<CompactResult> {
+    let t = result.ticket
+    if !(c.active is .Some(active) && active == t) || t.key != key || t.epoch != c.epoch ||
+        t.binding != binding || t.generation != session.generation() { return .None }
+    c.active = .None
+    c.queued = .None
+    c.now = now
+    let usage: Option<ai.Usage> = if result.response is .Some(reply) { reply.usage } else { .None }
+    let response_model: Option<ai.ResponseModel> = if result.response is .Some(reply) { .Some(reply.response_model.clone()) } else { .None }
+    let committed = move result.response is .Some(reply) && session.commit(t.generation, t.boundary, move reply)
+    if committed {
+        c.measured = 0
+        c.failures = 0
+        c.retry_at = 0
+    } else if !t.manual {
+        c.failures += 1
+        c.retry_at = now + c.failures * 30_000_000_000
+    }
+    let outcome: Outcome = if committed { .Ok } else { result.failure }
+    .Some(CompactResult { manual: t.manual, committed, outcome, usage, response_model })
+}

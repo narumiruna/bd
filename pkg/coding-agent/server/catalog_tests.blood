@@ -1,0 +1,211 @@
+namespace coding_agent
+
+priv const CATALOG_LEGACY: str = "q3J9Xk_2mN8vL0aBcD-eFg"
+
+priv fn catalog_fixture(dir: str, journal: Journal, records: [SessionEntry]) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let (_, text) = history_fixture(journal.clone(), records)?
+    let staged = stage_journal_tail(journal, text.clone())?
+    commit_journal(dir, dir, mut staged)?
+    move text
+}
+
+priv fn catalog_page(dir: str, session_id: str, cursor: Option<protocol.PageCursor> = .None) -> protocol.Page
+    needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
+    let method = protocol.Method.SessionRead(protocol.Read { session_id: session_id.clone(), cursor })
+    let .Page(page) = catalog_reply(dir, dir, [], 1, method)? else { fail .InvalidResponse }
+    move page
+}
+
+test "catalog lists empty bindings, previous sessions and unowned legacy journals without activating or switching" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-catalog-list") { home =>
+            let store = temp_store(home)?
+            let dir = store.dir.clone()
+            for method in [protocol.Method.SessionList, .SessionLoadedList] {
+                assert catalog_reply(dir, dir, [], 1, method)? is .Sessions(s) && s.sessions.is_empty()
+            }
+            assert std.sys.Fs.list(dir)?.is_empty()
+            let tree = nested_lineage()?
+            tree.agents[2].paused = true
+            tree.sessions[2].has_history = true
+            tree_bind_new(mut tree, lineage_id(5), lineage_id(7), true)?
+            write_agent_tree(dir, dir, .None, tree)?
+            let text = catalog_fixture(dir, history_journal(6, 1, 5), [.Message { role: .User, content: "hello", images: [] }])?
+            let legacy = Journal { name: "$CATALOG_LEGACY.jsonl" }
+            let _ = catalog_fixture(dir, legacy, [.Message { role: .User, content: "old", images: [] }])?
+            let guard = tree_guard(store, tree)
+            guard.sessions = [lineage_id(2)]
+            let config = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move config)
+            let anchor = "${directory_path(config)?}/."
+            let .Agents(a) = catalog_reply(anchor, dir, [guard.clone()], 1, .AgentList)? else { fail protocol.Error.InvalidResponse }
+            assert a.agents.len() == 3 && a.agents[0].root_agent_id == lineage_id(1)
+            let child = a.agents[2]
+            assert child.parent_agent_id == .Some(lineage_id(3)) && child.current_session_id == lineage_id(7)
+            assert child.agent_id == lineage_id(5) && child.paused && child.by_tool && !child.writer
+            let .Sessions(list) = catalog_reply(anchor, dir, [guard.clone()], 1, .SessionList)? else { fail protocol.Error.InvalidResponse }
+            assert list.sessions.len() == 5
+            for session in list.sessions {
+                assert session.residency == .Unloaded && session.activity == .Idle && session.subscribers == 0
+                if session.session_id == CATALOG_LEGACY {
+                    assert session.agent_id.is_empty() && session.storage == .Healthy && session.cwd == "/old"
+                } else { assert session.storage == .ReviewRequired }
+            }
+            let saved = list.sessions[2]
+            assert saved.session_id == lineage_id(6) && saved.agent_id == child.agent_id && saved.cwd == "/old"
+            assert list.sessions[3].forked_from_session_id == .Some(saved.session_id.clone())
+            assert catalog_page(dir, lineage_id(7))?.rows.is_empty()
+            let method = protocol.Method.SessionRead(protocol.Read { session_id: saved.session_id.clone() })
+            let .Page(page) = catalog_reply(anchor, dir, [guard], 1, method)? else { fail protocol.Error.InvalidResponse }
+            assert page.revision == saved.revision && page.rows.len() == 1 && page.rows[0].data == "user: hello"
+            assert read_agent_tree(dir, dir, tree.root_agent_id)? == tree
+            assert std.sys.Fs.read_text("$dir/sessions/${saved.session_id}.jsonl")? == text
+            assert std.sys.Fs.list(dir)?.len() == 2 && std.sys.Fs.list("$dir/sessions")?.len() == 2
+        }?
+    }
+}
+
+test "catalog replays only active display rows, including interrupted calls but not private data or queued work" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-catalog-display") { home =>
+            let dir = open_dir(home)?
+            let journal = Journal { name: "$CATALOG_LEGACY.jsonl" }
+            let text = catalog_fixture(dir, journal, [
+                .Message { role: .User, content: "hello", images: ["data:image/png;base64,AA=="] }
+                .Message { role: .Assistant, content: "other branch", images: [] }
+                .Branch { parent: 1 }
+                .Call { call_id: "a", name: "read", arguments: "secret argument" }
+                .Call { call_id: "b", name: "bash", arguments: "never execute" }
+                .ImageOutput { call_id: "a", output: "hidden", image: "data:image/png;base64,AA==" }
+                .Output { call_id: "b", output: "hidden", status: .Some(.Error) }
+                .Message { role: .Assistant, content: "report", images: [] }
+                .Message { role: .User, content: "expanded", skill_command: .Some("/skill:check"), images: [] }
+                .Message { role: .User, content: "edit\n\n$SHELL_DATA\nhidden", attachment_at: .Some(4), images: [] }
+                .Message { role: .Assistant, content: "sk-not-a-real-key", images: [] }
+                .Call { call_id: "c", name: "edit", arguments: "{}" }
+                .Queued { content: "pending", follow: true }
+            ])?
+            let page = catalog_page(dir, CATALOG_LEGACY)?
+            assert [r.data.clone() for r in page.rows] == [
+                "user: hello", "read: ok", "bash: error", "assistant: report", "user: /skill:check", "user: edit", "[redacted]",
+                "edit: ${agent.INTERRUPTED}"
+            ]
+            assert page.next.is_none() && !std.sys.Fs.exists("$dir/agents")?
+            assert std.sys.Fs.read_text("$dir/sessions/${journal.name}")? == text && std.sys.Fs.list(dir)?.len() == 1
+        }?
+    }
+}
+
+test "catalog rechecks the journal bytes, file identity and UTF-8 cursor on every read" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-catalog-cursor") { home =>
+            let dir = open_dir(home)?
+            let journal = Journal { name: "$CATALOG_LEGACY.jsonl" }
+            let text = catalog_fixture(dir, journal, [.Message { role: .User, content: "🌏 hello", images: [] }])?
+            let first = catalog_page(dir, CATALOG_LEGACY)?
+            let cursor = protocol.PageCursor { revision: first.revision, item_id: first.rows[0].item_id, offset: 10 }
+            let last = catalog_page(dir, CATALOG_LEGACY, .Some(cursor))?
+            assert last.rows[0].data == " hello" && last.rows[0].total_bytes == 16 && last.rows[0].offset == 10
+            assert (try catalog_page(dir, CATALOG_LEGACY, .Some(protocol.PageCursor { offset: 7, ..cursor }))) is .Err(.StaleCursor)
+            let path = "$dir/sessions/${journal.name}"
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            assert (try catalog_page(dir, CATALOG_LEGACY)) is .Err(.Busy)
+            std.sys.Fs.lock(fd, .Unlock)?
+            let _ = std.sys.Fs.write_at(fd, 0, text.replace("hello", "other"))?
+            assert (try catalog_page(dir, CATALOG_LEGACY, .Some(cursor))) is .Err(.StaleCursor)
+            write_private(path, text)?
+            assert (try catalog_page(dir, CATALOG_LEGACY, .Some(cursor))) is .Err(.StaleCursor)
+            std.sys.Fs.remove(path)?
+            assert (try catalog_page(dir, CATALOG_LEGACY, .Some(cursor))) is .Err(.StaleCursor)
+            assert (try catalog_page(dir, CATALOG_LEGACY)) is .Err(.NotFound)
+            assert (try catalog_page(dir, "../escape")) is .Err(.InvalidParams)
+        }?
+    }
+}
+
+test "catalog chunks an oversized display row within the JSON-RPC limit and resumes at the pinned byte offset" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-catalog-chunks") { home =>
+            let dir = open_dir(home)?
+            let journal = Journal { name: "$CATALOG_LEGACY.jsonl" }
+            let content = std.text.repeat("a", protocol.LIMIT)
+            let _ = catalog_fixture(dir, journal, [.Message { role: .User, content: content.clone(), images: [] }])?
+            let first = catalog_page(dir, CATALOG_LEGACY)?
+            let .Some(next) = first.next else { fail protocol.Error.InvalidResponse }
+            assert first.rows.len() == 1 && first.rows[0].data.starts_with("user: ")
+            assert first.rows[0].total_bytes == content.len() + 6 && next.offset == first.rows[0].data.len()
+            assert protocol.encode_response(1, .Page(first.clone()))?.len() <= protocol.LIMIT
+            let last = catalog_page(dir, CATALOG_LEGACY, .Some(next))?
+            assert last.next.is_none() && last.rows.len() == 1 && last.revision == first.revision
+            assert last.rows[0].offset == next.offset && last.rows[0].item_id == first.rows[0].item_id
+            assert first.rows[0].data[6..] == content[..next.offset - 6] && last.rows[0].data == content[next.offset - 6..]
+        }?
+    }
+}
+
+test "catalog rejects missing metadata, false empty bindings, conflicting owners and damaged raw history" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-catalog-owner") { home =>
+            let dir = open_dir(home)?
+            let session = lineage_id(4)
+            let path = "$dir/sessions/$session.jsonl"
+            let text = catalog_fixture(dir, history_journal(4), [.Message { role: .User, content: "private", images: [] }])?
+            assert (try catalog_reply(dir, dir, [], 1, .SessionList)) is .Err(.StorageError)
+            assert (try catalog_page(dir, session)) is .Err(.StorageError)
+            let tree = nested_lineage()?
+            write_agent_tree(dir, dir, .None, tree)?
+            assert (try catalog_page(dir, session)) is .Err(.StorageError)
+            let old = tree.clone()
+            tree.sessions[1].has_history = true
+            write_agent_tree(dir, dir, .Some(old), tree)?
+            assert catalog_page(dir, session)?.rows[0].data == "user: private"
+            for bad in [text.replace(lineage_id(3), lineage_id(5)), text[..text.len() - 1].clone(), "$text{\n",
+                "$text${journal_record(.Output { call_id: "orphan", output: "bad" })}"] {
+                write_private(path, bad)?
+                assert (try catalog_page(dir, session)) is .Err(.StorageError)
+                let .Sessions(s) = catalog_reply(dir, dir, [], 1, .SessionList)? else { fail protocol.Error.InvalidResponse }
+                assert s.sessions[1].storage == .StorageError && s.sessions[1].cwd.is_empty() && s.sessions[1].revision == 0
+                assert std.sys.Fs.read_text(path)? == bad
+            }
+            std.sys.Fs.remove(path)?
+            assert (try catalog_page(dir, session)) is .Err(.StorageError)
+            write_private(path, text)?
+            write_agent_tree(dir, dir, .None, new_agent_tree(lineage_id(7), session, true)?)?
+            assert (try catalog_reply(dir, dir, [], 1, .AgentList)) is .Err(.StorageError)
+            assert (try catalog_page(dir, session)) is .Err(.StorageError)
+        }?
+    }
+}
+
+test "catalog refuses redirected, shared, wrongly permissioned and oversized files" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-catalog-files") { home =>
+            let dir = open_dir(home)?
+            let journal = Journal { name: "$CATALOG_LEGACY.jsonl" }
+            let text = catalog_fixture(dir, journal, [.Message { role: .User, content: "hello", images: [] }])?
+            let path = "$dir/sessions/${journal.name}"
+            std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$dir/alias"))?
+            assert (try catalog_page(dir, CATALOG_LEGACY)) is .Err(.StorageError)
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.symlink("$dir/alias", path)?
+            assert (try catalog_page(dir, CATALOG_LEGACY)) is .Err(.StorageError)
+            std.sys.Fs.remove(path)?
+            let readonly = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o400)?
+            defer std.sys.Fs.close_quiet(move readonly)
+            std.sys.Fs.write_all(readonly, text)?
+            assert (try catalog_page(dir, CATALOG_LEGACY)) is .Err(.StorageError)
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.rename("$dir/alias", path)?
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, SESSION_LIMIT + 1)?
+            assert (try catalog_page(dir, CATALOG_LEGACY)) is .Err(.StorageError)
+            std.sys.Fs.rename("$dir/sessions", "$dir/old")?
+            std.sys.Fs.symlink("$dir/old", "$dir/sessions")?
+            assert (try catalog_reply(dir, dir, [], 1, .SessionList)) is .Err(.StorageError)
+        }?
+    }
+}

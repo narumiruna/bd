@@ -1,0 +1,118 @@
+namespace coding_agent
+
+test "resume, CLI copy of a live branch, and interactive fork use pinned journal positions after queues and branches" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-client")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let project = live_project(fixture_project(home)?)
+        project.confirmed_project = true
+        let dir = open_dir(home)?
+        let original = Journal { name: "$CATALOG_LEGACY.jsonl" }
+        let before = catalog_fixture(dir, original, [
+            .Message { role: .User, content: "first", images: [] }
+            .Message { role: .Assistant, content: "reply", images: [] }
+            .Message { role: .User, content: "wrong branch", images: [] }
+            .Message { role: .Assistant, content: "old answer", images: [] }
+            .Branch { parent: 2 }
+            .Queued { content: "intended", follow: true }
+            .Message { role: .User, content: "intended", images: [] }
+            .Message { role: .Assistant, content: "new answer", images: [] }
+        ])?
+        let cold = catalog_page(dir, CATALOG_LEGACY)?
+        assert cold.rows.len() == 4 && cold.rows[2].item_id == 7 && cold.rows[2].data == "user: intended"
+        let ready = std.sync.WaitFlag.new()
+        provide { std.tasks.PoolTasks, codemode.host.ScriptEngine, BlockedModel, DurableInput } {
+            scope {
+                let server = fork { live_server(home, dir, ready) }
+                errdefer server.cancel()
+                assert ready.wait_timeout(DAEMON_RPC_NS)
+                let (client, view) = live_client(dir)?
+                defer close_daemon_client(move client)
+                let opts = Options { resume: .Some(CATALOG_LEGACY.clone()) }
+                let target = open_conversation(mut client, mut view, opts, project)?
+                assert target.session_id == CATALOG_LEGACY && view.sessions[0].history.len() == cold.rows.len()
+                for j in 0..cold.rows.len() {
+                    assert view.sessions[0].history[j].item_id == cold.rows[j].item_id && view.sessions[0].history[j].data == cold.rows[j].data
+                }
+                let source = view.sessions[0].snapshot.clone()
+                assert source.restored && source.control.controller == .Some(view.client_id)
+                view_draft(mut view, target.session_id, "original draft")?
+                let (copy, second) = live_client(dir)?
+                defer close_daemon_client(move copy)
+                let stale = protocol.History { session_id: target.session_id.clone(), revision: source.revision + 1 }
+                let obsolete = protocol.Method.SessionStart(protocol.Start { project: project.clone(), fork: .Some(move stale) })
+                assert switch_rejection(mut copy, mut second, obsolete)? == .StaleRevision
+                let fork = Options { resume: opts.resume.clone(), fork_session: true }
+                let independent = open_conversation(mut copy, mut second, fork, project)?
+                assert independent.session_id != target.session_id && second.sessions[0].snapshot.agent.agent_id != source.agent.agent_id
+                let copied = std.sys.Fs.read_text("$dir/sessions/${independent.session_id}.jsonl")?
+                assert copied.contains("wrong branch") && copied.contains("intended") && !copied.contains("queued")
+                let row = view.sessions[0].history[2].item_id
+                let command = next_command(view, target)?
+                let request = protocol.Method.SessionFork(protocol.Position { command, item_id: row })
+                let receipt = issue_command(mut client, mut view, request)?
+                let chosen = follow_switch(mut client, mut view, receipt)?
+                let i = view_slot(view, chosen.session_id)?
+                assert chosen.session_id != target.session_id && chosen.session_id != independent.session_id
+                assert view.sessions[i].snapshot.agent.agent_id == source.agent.agent_id && view.sessions[i].draft == "intended"
+                assert view.sessions[0].draft == "original draft" && view.sessions[0].status == .Retired
+                assert view.sessions[i].snapshot.run_id.is_none() && view.sessions[i].history.len() == 2
+                assert next_command(view, chosen)?.command_id.counter == 1 && view.uncertain.is_none()
+                let path = "$dir/sessions/${chosen.session_id}.jsonl"
+                assert decode_journal(std.sys.Fs.read_text(path)?)?.len() == 3
+                assert !std.sys.Fs.read_text(path)?.contains("intended") && std.sys.Fs.read_text("$dir/sessions/${original.name}")? == before
+                assert conversation_rpc(mut client, mut view, .DaemonShutdown)? is .DaemonShutdown(stop) && stop.stopping
+                assert server.join_ok()
+            }
+        }
+        assert scan_guards(dir, dir)?.is_empty()
+    }
+}
+
+test "a blocked startup prompt is never sent and cannot become a steering message" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-no-send")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let project = live_project(fixture_project(home)?)
+        let dir = open_dir(home)?
+        let ready = std.sync.WaitFlag.new()
+        provide { std.tasks.PoolTasks, codemode.host.ScriptEngine, BlockedModel, DurableInput } {
+            scope {
+                let server = fork { live_server(home, dir, ready) }
+                errdefer server.cancel()
+                assert ready.wait_timeout(DAEMON_RPC_NS)
+                let (client, view) = live_client(dir)?
+                defer close_daemon_client(move client)
+                let opts = Options { prompt: "must not be sent" }
+                let result: Option<protocol.Subscription> = try open_conversation(mut client, mut view, opts, project)
+                assert result.is_none() && view.sessions.len() == 1 && client.next_id == 3
+                let id = view.sessions[0].snapshot.session_id.clone()
+                let target = view_reconnect(view, id)?
+                assert next_command(view, target)?.command_id.counter == 1 && view.uncertain.is_none()
+                let submit = view_start(view, target, true, 1, "only this")?
+                let result = issue_command(mut client, mut view, submit)?
+                assert result.outcome is .Accepted { run_id: .Some(1) }
+                let _ = conversation_rpc(mut client, mut view, .SessionReconnect(target.clone()))?
+                assert next_command(view, target)?.command_id.counter == 2
+                let (other, watching) = live_client(dir)?
+                defer close_daemon_client(move other)
+                let resume = Options { resume: .Some(id.clone()), prompt: "must not steer" }
+                let attempt: Option<protocol.Subscription> = try open_conversation(mut other, mut watching, resume, project)
+                assert attempt.is_none() && watching.sessions.len() == 1 && watching.sessions[0].snapshot.run_id == .Some(1)
+                assert watching.sessions[0].snapshot.queue.is_empty() && watching.uncertain.is_none()
+                let path = "$dir/sessions/$id.jsonl"
+                let text = std.sys.Fs.read_text(path)?
+                assert text.contains("only this") && !text.contains("must not")
+                assert interrupt_selected(mut client, mut view, target, 1)?.outcome is .Accepted { .. }
+                let (monitor, _) = live_client(dir)?
+                defer close_daemon_client(move monitor)
+                wait_loaded(mut monitor, id, 2, .Idle)?
+                assert daemon_rpc(mut monitor, .DaemonShutdown)? is .DaemonShutdown(stop) && stop.stopping
+                assert server.join_ok()
+            }
+        }
+        assert scan_guards(dir, dir)?.is_empty()
+    }
+}

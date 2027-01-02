@@ -1,0 +1,169 @@
+namespace coding_agent
+
+priv fn await_worker(stop: std.tasks.CancelToken, lane: Lane, mut r: SessionRuntime, project: std.os.Fd, cancel: bool = false)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let progressed = poll_lane(lane, mut r)
+        if r.flight is .Some(f) && f.returned.is_some() { break }
+        match runtime_advance(mut r, project, 0) {
+            .Join { key, cancel: requested } => {
+                assert requested == cancel && r.flight is .Some(f) && f.key == key
+                assert finish_lane(lane, requested)
+            }
+            .Wait => {}
+            _ => { assert false; return }
+        }
+        assert std.sys.Clock.now() < deadline
+        if !progressed { assert !stop.wait_timeout(1_000_000) }
+    }
+    assert !poll_lane(lane, mut r)
+}
+
+test "server lanes discover local MCP but execute only dispatched jobs and cancel independently" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine, ProviderWork } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let cwd = "$home/project"
+        let id = context_project(cwd, "local")?
+        let env = std.sys.EnvMap.from([("PROJECT", "local")])?
+        let ctx = open_context(home, cwd, id, env, ProjectOptions { trust_override: .Some(true) })?
+        defer close_context(move ctx)
+        let pool = session_workers()
+        defer release_workers(move pool)
+        let slots = pool.lanes.view_linear()
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        let wake = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move wake)
+        scope {
+            let workers = fork { serve_lanes(ctx, slots, gate, pool.summaries, pool.results, wake) }
+            defer workers.cancel()
+            let stop = std.tasks.scope_token()
+            let blocked = offline_session("blocked")?
+            assert runtime_submit(mut blocked, "not signed in", false)
+            let model = next_batch(mut blocked, ctx.project)?
+            let writer = offline_session("writer")?
+            assert runtime_submit(mut writer, "update marker", false)
+            let request = next_batch(mut writer, ctx.project)?
+            let calls: Vec<ai.Call> = [
+                ai.Call { call_id: "one", name: "read", arguments: r#"{"path":"marker"}"# }
+                ai.Call { call_id: "two", name: "read", arguments: r#"{"path":"marker"}"# }
+                ai.Call { call_id: "edit", name: "edit", arguments: r#"{"path":"marker","old_text":"local","new_text":"updated"}"# }
+            ]
+            answer(mut writer, ctx.project, move request, ai.Completion { text: "", calls, usage: .None })
+            let reads = next_batch(mut writer, ctx.project)?
+            let links = ctx.links.view_linear()
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            while !links[0].report.with(|mut report| report.refreshed) {
+                assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
+            }
+            assert links[0].report.with(|mut report| report.catalog.tools.len() == 1)
+            let last: view Lane = slots[AGENT_LIMIT - 1]
+            assert !poll_lane(slots[0], mut blocked) && !poll_lane(last, mut writer) && pool.results.len() == 0
+            assert gate.try_recv() is .Ok(true)
+            assert dispatch_lane(slots[0], move model)
+            assert reads.jobs.len() == 2 && dispatch_lane(last, move reads)
+            await_worker(stop, last, mut writer, ctx.project)
+            let edit = next_batch(mut writer, ctx.project)?
+            assert writer.session.history[5] is .Output { call_id: "one", output: "local", .. }
+            assert writer.session.history[6] is .Output { call_id: "two", output: "local", .. }
+            assert std.sys.Fs.read_text("$cwd/marker")? == "local"
+            assert runtime_interrupt(mut blocked, "blocked", 1)
+            await_worker(stop, slots[0], mut blocked, ctx.project, true)
+            confirm_next(mut blocked, ctx.project)
+            assert blocked.paused && !blocked.running && gate.try_send(true).is_ok()
+            assert dispatch_lane(last, move edit)
+            await_worker(stop, last, mut writer, ctx.project)
+            confirm_next(mut writer, ctx.project)
+            assert std.sys.Fs.read_text("$cwd/marker")? == "updated"
+            let report = next_batch(mut writer, ctx.project)?
+            assert gate.try_recv() is .Ok(true) && dispatch_lane(last, move report)
+            while last.start.len() != 0 {
+                assert std.sys.Clock.now() < deadline && !stop.wait_timeout(1_000_000)
+            }
+            assert !poll_lane(last, mut writer)
+        }
+    }
+}
+
+test "server lane previews follow the flight key and a cancelled join drains all late data before reuse" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-worker") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let lanes = new_lanes()
+            defer release_lanes(move lanes)
+            let slots = lanes.view_linear()
+            let lane: view Lane = slots[0]
+            let r = offline_session()?
+            assert runtime_submit(mut r, "first", false)
+            let batch = next_batch(mut r, project)?
+            assert dispatch_lane(lane, batch.clone()) && !dispatch_lane(lane, batch.clone())
+            assert runtime_submit(mut r, "steer", false)
+            confirm_next(mut r, project)
+            buffer_text(lane.pending, "partial")
+            assert poll_lane(lane, mut r) && r.streaming == "partial"
+            assert r.events[r.events.len() - 1].key == batch.key && batch.key != r.key
+            assert runtime_interrupt(mut r, "active", 1)
+            assert runtime_advance(mut r, project, 0) is .Join { cancel: true, .. }
+            assert finish_lane(lane, true) && !finish_lane(lane, false)
+            assert lane.finish.try_recv() is .Ok(false)
+            let late = Finished { key: batch.key.clone(), index: 0, reply: .Storage(.LoginRequired), duration_ms: 0 }
+            assert lane.replies.try_send(late.clone()).is_ok()
+            assert lane.events.try_send(.Finish { run: "old", id: "inner", status: .Ok, truncated: false }).is_ok()
+            buffer_text(lane.pending, "late")
+            let .Ok(started) = lane.start.try_recv() else { assert false; return }
+            assert lane.joined.try_send(move started).is_ok()
+            assert poll_lane(lane, mut r) && !poll_lane(lane, mut r) && r.streaming.is_empty()
+            confirm_next(mut r, project)
+            assert runtime_submit(mut r, "second", false)
+            let second = next_batch(mut r, project)?
+            assert dispatch_lane(lane, move second)
+            assert lane.replies.try_send(move late).is_ok() && lane.joined.try_send(move batch).is_ok()
+            buffer_text(lane.pending, "current")
+            assert poll_lane(lane, mut r) && r.streaming == "current"
+            assert r.flight is .Some(f) && f.done.is_empty() && f.returned.is_none()
+            assert runtime_advance(mut r, project, 0) is .Wait
+        }?
+    }
+}
+
+test "server summary results retain their tickets and wake the owner even after a failed offline request" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine, ProviderWork } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = offer_context(tmp.path(), true)?
+        defer close_context(move ctx)
+        let pool = session_workers()
+        defer release_workers(move pool)
+        let slots = pool.lanes.view_linear()
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        let wake = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move wake)
+        scope {
+            let workers = fork { serve_lanes(ctx, slots, gate, pool.summaries, pool.results, wake) }
+            defer workers.cancel()
+            let (session, model, key) = compact_fixture()?
+            let compact = Compaction {}
+            assert prepare_summary(mut compact, session, key, ctx.binding, model, session.context(), 500, false, .None, [])?
+            let .Some(snapshot) = compact.queued.take() else { assert false; return }
+            assert pool.results.try_recv().is_err() && wake.try_recv().is_err()
+            assert pool.summaries.try_send(snapshot.clone()).is_ok()
+            assert wake.recv_timeout(5_000_000_000) is .Ok(true)
+            let .Ok(first) = pool.results.try_recv() else { assert false; return }
+            assert first.ticket == snapshot.ticket && first.failure is .Provider(.TransportFailed)
+            let _ = save_preference(ctx.dir, .Approval(.Auto))?
+            assert wake.try_send(true).is_ok()
+            for id in 2..=3 {
+                snapshot.ticket.id = id
+                assert pool.summaries.try_send(snapshot.clone()).is_ok()
+                let .Ok(result) = pool.results.recv_timeout(5_000_000_000) else { assert false; return }
+                assert result.ticket == snapshot.ticket && result.failure is .StorageError
+            }
+        }
+    }
+}

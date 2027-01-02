@@ -1,0 +1,93 @@
+namespace coding_agent
+
+priv layer NoDispatch: ModelWork {
+    fn run(job: Job, key: WorkKey, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, gate: std.sync.Channel<bool>) -> Reply {
+        assert false
+        .Storage(.StorageBusy)
+    }
+}
+
+test "a second recipient sync failure blocks both over IPC; export and abandon do not authorize an ambiguous tail" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-held")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let project = live_project(fixture_project(home)?)
+        let dir = open_dir(home)?
+        let ready = std.sync.WaitFlag.new()
+        let marker = "$home/pause"
+        provide { std.tasks.PoolTasks, codemode.host.ScriptEngine, ReactorBarrier, NoDispatch, PausedSubmission(marker) } {
+            scope {
+                let server = fork { live_server(home, dir, ready) }
+                errdefer { ReactorSyncGate.release(); server.cancel() }
+                assert ready.wait_timeout(DAEMON_RPC_NS)
+                let (client, state) = live_client(dir)?
+                defer close_daemon_client(move client)
+                let (observer, watching) = live_client(dir)?
+                defer close_daemon_client(move observer)
+                let first = open_conversation(mut client, mut state, Options {}, project)?
+                let command = next_command(state, first)?
+                let root_id = command.root_agent_id.clone()
+                let spawn = protocol.Method.AgentSpawn(protocol.Named { command, name: "Bob" })
+                let created = issue_command(mut client, mut state, spawn)?
+                let .Spawned { agent_id, session_id } = created.outcome else { fail protocol.Error.InvalidResponse }
+                let second = open_conversation(mut client, mut state, Options { resume: .Some(session_id.clone()) }, project)?
+                view_select(mut state, first.session_id)?
+                let group = protocol.Method.RunStart(protocol.Submit {
+                    command: next_command(state, first)?, text: "held for both"
+                    recipients: [protocol.Recipient { agent_id: agent_id.clone(), session_id: session_id.clone() }]
+                })
+                let a = "$dir/sessions/${first.session_id}.jsonl"
+                let b = "$dir/sessions/$session_id.jsonl"
+                std.sys.write_text(marker, b)?
+                let id = send_daemon_request(mut client, group, std.sync.wait_clock_ns() + DAEMON_RPC_NS)?
+                assert ReactorSyncGate.entered()
+                let origin = std.sys.Fs.read_text(a)?
+                let pending = std.sys.Fs.read_text(b)?
+                assert decode_journal(origin)?.len() == 2 && decode_journal(pending)?.len() == 2
+                assert daemon_rpc(mut observer, .DaemonShutdown)? is .DaemonShutdown(stop) && !stop.stopping
+                ReactorSyncGate.release()
+                let reply = conversation_reply(mut client, mut state, group, id, std.sync.wait_clock_ns() + DAEMON_RPC_NS)?
+                assert reply is .Receipt(r) && r.outcome is .Rejected { error: .StorageError }
+                assert conversation_rpc(mut client, mut state, group)? == reply
+                let scope = group.command() ?? fail protocol.Error.InvalidRequest
+                state.uncertain = .Some(protocol.CommandLookup { root_agent_id: scope.root_agent_id, command_id: scope.command_id })
+                assert check_receipt_status(mut client, mut state)?.outcome is .Rejected { error: .StorageError }
+                for target in [first.clone(), second.clone()] {
+                    let current = conversation_rpc(mut client, mut state, .SessionReconnect(target.clone()))?
+                    assert current is .Snapshot(s) && s.storage == .StorageError && s.cursor.is_none() && s.run_id.is_none()
+                }
+                let .Sessions(list) = daemon_rpc(mut observer, .SessionList)? else { fail protocol.Error.InvalidResponse }
+                assert list.sessions.len() == 2 && !(list.sessions.any { s => s.storage != .StorageError })
+                let damaged = "${pending}truncated"
+                std.sys.write_text(b, damaged)?
+                std.sys.Fs.remove(marker)?
+                view_select(mut state, second.session_id)?
+                let check = protocol.Method.StorageRecheck(next_command(state, second)?)
+                assert issue_command(mut client, mut state, check)?.outcome is .Rejected { error: .StorageError }
+                let export = protocol.Method.StorageExport(next_command(state, second)?)
+                let out = issue_command(mut client, mut state, export)?
+                let .Exported { path } = out.outcome else { fail protocol.Error.InvalidResponse }
+                assert read_private(path)? == .Some(pending.clone())
+                assert conversation_rpc(mut client, mut state, export)? == .Receipt(out.clone())
+                assert daemon_rpc(mut observer, .DaemonShutdown)? is .DaemonShutdown(stop) && !stop.stopping &&
+                    stop.blockers.contains(first.session_id) && stop.blockers.contains(second.session_id)
+                let abandon = protocol.Method.StorageAbandon(protocol.Abandon { command: next_command(state, second)?, confirmed: true })
+                assert issue_command(mut client, mut state, abandon)?.outcome is .Accepted { .. }
+                let again = protocol.Method.SessionStart(protocol.Start { project })
+                assert switch_rejection(mut observer, mut watching, again)? == .RecoveryRequired
+                let until = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+                while std.sync.wait_clock_ns() < until {
+                    if daemon_rpc(mut observer, .DaemonStatus)? is .DaemonStatus(info) && info.loaded == 0 { break }
+                }
+                let review = protocol.Method.RecoveryReview(protocol.Review { root_agent_id: root_id.clone() })
+                assert daemon_rpc(mut observer, review)? is .Recovery(p) && p.review_id.is_empty()
+                assert daemon_rpc(mut observer, .DaemonShutdown)? is .DaemonShutdown(stop) && stop.stopping
+                let guards = scan_guards(dir, dir)?
+                assert guards.len() == 1 && guards[0].root_agent_id == root_id
+                assert std.sys.Fs.read_text(a)? == origin && std.sys.Fs.read_text(b)? == damaged
+                assert server.join_ok()
+            }
+        }
+    }
+}

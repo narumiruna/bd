@@ -1,0 +1,141 @@
+namespace protocol
+
+@derive(Eq)
+pub struct Request { pub id: u64, pub method: Method }
+
+@derive(Eq)
+pub enum Method {
+    Initialize(Initialize)
+    Ping
+    DaemonStatus
+    DaemonShutdown
+    AgentList
+    AgentSpawn(Named)
+    AgentRename(Named)
+    AgentClose(Command)
+    SessionStart(Start)
+    SessionNew(Command)
+    SessionList
+    SessionLoadedList
+    SessionRead(Read)
+    SessionResume(Resume)
+    SessionReconnect(Subscription)
+    SessionUnsubscribe(Subscription)
+    SessionBranch(Position)
+    SessionFork(Position)
+    SessionAction(SessionAction)
+    ControlClaim(Claim)
+    ControlRelease(Release)
+    DecisionRespond(Respond)
+    CommandStatus(CommandLookup)
+    RunStart(Submit)
+    RunSteer(Input)
+    RunEnqueue(Input)
+    RunWithdraw(RunTarget)
+    RunInterrupt(RunTarget)
+    StorageRecheck(Command)
+    StorageExport(Command)
+    StorageAbandon(Abandon)
+    RecoveryReview(Review)
+    RecoveryResolve(Resolve)
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Empty {}
+
+pub fn encode_request(id: u64, method: Method) -> str fails { Error } {
+    let key = request_id(id)?
+    validate_method(method)?
+    match method {
+        .Initialize(p) => call(key, "initialize", p)?,
+        .Ping => no_params(key, "ping")?,
+        .DaemonStatus => no_params(key, "daemon/status")?,
+        .DaemonShutdown => no_params(key, "daemon/shutdown")?,
+        .AgentList => no_params(key, "agent/list")?,
+        .AgentSpawn(p) => call(key, "agent/spawn", p)?,
+        .AgentRename(p) => call(key, "agent/rename", p)?,
+        .AgentClose(p) => call(key, "agent/close", p)?,
+        .SessionStart(p) => call(key, "session/start", p)?,
+        .SessionNew(p) => call(key, "session/new", p)?,
+        .SessionList => no_params(key, "session/list")?,
+        .SessionLoadedList => no_params(key, "session/loaded/list")?,
+        .SessionRead(p) => call(key, "session/read", p)?,
+        .SessionResume(p) => call(key, "session/resume", p)?,
+        .SessionReconnect(p) => call(key, "session/reconnect", p)?,
+        .SessionUnsubscribe(p) => call(key, "session/unsubscribe", p)?,
+        .SessionBranch(p) => call(key, "session/branch", p)?,
+        .SessionFork(p) => call(key, "session/fork", p)?,
+        .SessionAction(p) => call(key, "session/action", p)?,
+        .ControlClaim(p) => call(key, "control/claim", p)?,
+        .ControlRelease(p) => call(key, "control/release", p)?,
+        .DecisionRespond(p) => call(key, "decision/respond", p)?,
+        .CommandStatus(p) => call(key, "command/status", p)?,
+        .RunStart(p) => call(key, "run/start", p)?,
+        .RunSteer(p) => call(key, "run/steer", p)?,
+        .RunEnqueue(p) => call(key, "run/enqueue", p)?,
+        .RunWithdraw(p) => call(key, "run/withdraw", p)?,
+        .RunInterrupt(p) => call(key, "run/interrupt", p)?,
+        .StorageRecheck(p) => call(key, "storage/recheck", p)?,
+        .StorageExport(p) => call(key, "storage/export", p)?,
+        .StorageAbandon(p) => call(key, "storage/abandon", p)?,
+        .RecoveryReview(p) => call(key, "recovery/review", p)?,
+        .RecoveryResolve(p) => call(key, "recovery/resolve", p)?
+    }
+}
+
+priv fn gated<T: std.Json>(c: Connection, v: jsonrpc.RequestView, scope: str) -> T fails { Error } {
+    require_scope(c, scope)?
+    params<T>(v)?
+}
+
+priv fn empty(v: jsonrpc.RequestView, move method: Method) -> Method fails { Error } {
+    if v.has_params { let _ = params<Empty>(v)? }
+    move method
+}
+
+priv fn decode_method(mut c: Connection, v: jsonrpc.RequestView) -> Method fails { Error } {
+    let name = v.method_str() ?? fail .InvalidRequest
+    let method: Method = match name {
+        "initialize" => {
+            let hello = params<Initialize>(v)?
+            negotiate(mut c, hello)?
+            .Initialize(move hello)
+        },
+        "ping" => empty(v, .Ping)?,
+        "daemon/status" => empty(v, .DaemonStatus)?,
+        "daemon/shutdown" => empty(v, .DaemonShutdown)?,
+        "agent/list" => { require_history(c, "agent")?; empty(v, .AgentList)? },
+        "agent/spawn" => .AgentSpawn(gated<Named>(c, v, "agent")?),
+        "agent/rename" => .AgentRename(gated<Named>(c, v, "agent")?),
+        "agent/close" => .AgentClose(gated<Command>(c, v, "agent")?),
+        "session/start" => .SessionStart(gated<Start>(c, v, "session")?),
+        "session/new" => .SessionNew(gated<Command>(c, v, "session")?),
+        "session/list" => { require_history(c, "session")?; empty(v, .SessionList)? },
+        "session/loaded/list" => { require_history(c, "session")?; empty(v, .SessionLoadedList)? },
+        "session/read" => { require_history(c, "session")?; .SessionRead(params<Read>(v)?) },
+        "session/resume" => .SessionResume(gated<Resume>(c, v, "session")?),
+        "session/reconnect" => .SessionReconnect(gated<Subscription>(c, v, "session")?),
+        "session/unsubscribe" => .SessionUnsubscribe(gated<Subscription>(c, v, "session")?),
+        "session/branch" => .SessionBranch(gated<Position>(c, v, "session")?),
+        "session/fork" => .SessionFork(gated<Position>(c, v, "session")?),
+        "session/action" => .SessionAction(gated<SessionAction>(c, v, "action")?),
+        "control/claim" => .ControlClaim(gated<Claim>(c, v, "control")?),
+        "control/release" => .ControlRelease(gated<Release>(c, v, "control")?),
+        "decision/respond" => .DecisionRespond(gated<Respond>(c, v, "decision")?),
+        "command/status" => .CommandStatus(gated<CommandLookup>(c, v, "command")?),
+        "run/start" => .RunStart(gated<Submit>(c, v, "run")?),
+        "run/steer" => .RunSteer(gated<Input>(c, v, "run")?),
+        "run/enqueue" => .RunEnqueue(gated<Input>(c, v, "run")?),
+        "run/withdraw" => .RunWithdraw(gated<RunTarget>(c, v, "run")?),
+        "run/interrupt" => .RunInterrupt(gated<RunTarget>(c, v, "run")?),
+        "storage/recheck" => .StorageRecheck(gated<Command>(c, v, "storage")?),
+        "storage/export" => .StorageExport(gated<Command>(c, v, "storage")?),
+        "storage/abandon" => .StorageAbandon(gated<Abandon>(c, v, "storage")?),
+        "recovery/review" => .RecoveryReview(gated<Review>(c, v, "recovery")?),
+        "recovery/resolve" => .RecoveryResolve(gated<Resolve>(c, v, "recovery")?),
+        _ => fail .UnknownMethod
+    }
+    validate_method(method)?
+    move method
+}

@@ -1,0 +1,103 @@
+namespace coding_agent
+
+priv fn offline_model_reply(job: Job, key: WorkKey, pending: std.sync.Mutex<str>, hold: () -> bool) -> Reply {
+    let .Model { input, .. } = job else { return .Storage(.InvalidSettings) }
+    if key.run_id != 1 || input.len() != key.turn_id * 2 { return .Storage(.InvalidSettings) }
+    if key.turn_id == 1 {
+        if !hold() { return .Storage(.StorageBusy) }
+        let call = ai.Call { name: "read", call_id: "r", arguments: r#"{"path":"note"}"# }
+        return .Model(ai.Completion { text: "", calls: [call], usage: .None })
+    }
+    if key.turn_id == 2 && input[3] is .Output { call_id: "r", output: "old", .. } {
+        let call = ai.Call { name: "edit", call_id: "e", arguments: r#"{"path":"note","old_text":"old","new_text":"new"}"# }
+        return .Model(ai.Completion { text: "", calls: [call], usage: .None })
+    }
+    if key.turn_id != 3 || !(input[5] is .Output { call_id: "e", .. }) { return .Storage(.InvalidSettings) }
+    buffer_text(pending, "Updated.")
+    .Model(ai.Completion { text: "Updated.", usage: .None })
+}
+
+priv layer TerminalModel(managed: bool): ModelWork needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.os.Libc } {
+    fn run(job: Job, key: WorkKey, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, gate: std.sync.Channel<bool>) -> Reply {
+        let cwd = project_location(project)
+        let config = (std.sys.Fs.stat(dir) ?? return .Storage(.StorageUnavailable)).file_id()
+        if !fixture_home(cwd) || config.is_none() || (std.sys.Fs.lstat("$cwd/.bd") ?? return .Storage(.StorageUnavailable)).file_id() != config {
+            return .Storage(.StorageUnavailable)
+        }
+        std.sys.Stdio.write_out("turn ${key.turn_id}\n") ?? return .Storage(.StorageBusy)
+        if !managed && job is .Model { input, .. } && input.len() >= 2 &&
+            input[1] is .Message(m) && m.content == "check approval" {
+            if key.turn_id == 1 && input.len() == 2 {
+                let args = r#"{"prompt":"tree","path":"out.png","referenced_image_paths":[],"transparent_background":true}"#
+                let call = ai.Call { name: "codex_imagegen", call_id: "review", arguments: args }
+                return .Model(ai.Completion { text: "", calls: [call], usage: .None })
+            }
+            if key.turn_id == 2 && input.len() == 4 && input[3] is .Output { call_id: "review", output, .. } &&
+                output.contains("Image request cancelled") {
+                return .Model(ai.Completion { text: "No upload.", usage: .None })
+            }
+            return .Storage(.InvalidSettings)
+        }
+        if managed && key.turn_id == 1 && job is .Model { input, .. } && input.len() == 2 &&
+            input[1] is .Message(m) && m.content == "check process" {
+            let arguments = r#"{"command":"exec 3<>control 4<>observed; echo $PPID >&4; if read -t 30 reply <&3 && test x$reply = xprobe; then echo active >&4; read -t 30 reply <&3; fi"}"#
+            let call = ai.Call { name: "bash", call_id: "managed", arguments }
+            return .Model(ai.Completion { text: "", calls: [call], usage: .None })
+        }
+        offline_model_reply(job, key, pending) {
+            let fd = std.os.from_raw(0)
+            defer { let _ = std.os.into_raw(move fd) }
+            wait_client_io(fd, .Readable, .None) ?? return false
+            let gate_bytes = std.bytes.Bytes.new()
+            let n = std.sys.Stdio.read_in(mut gate_bytes) ?? return false
+            n == 1 && gate_bytes.view_of()[0] == 49
+        }
+    }
+}
+
+priv fn fixture_home(home: str) -> bool {
+    let path = home.strip_prefix("/private") ?? home
+    let name = path.strip_prefix("/tmp/bd-pty-") ?? return false
+    !name.is_empty() && !name.contains("/")
+}
+
+pub fn offline_terminal(args: Vec<str>, watch: std.sys.SignalWatcher) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+    std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine
+} {
+    let home = std.sys.Fs.resolve(std.sys.Env.var_non_empty("HOME") ?? return 2) ?? return 2
+    if !fixture_home(home) || (std.sys.Fs.read_text("$home/fixture") ?? return 2) != "offline" { return 2 }
+    if args.len() == 1 && args[0] is "serve" | "serve-managed" {
+        provide { TerminalModel(args[0] == "serve-managed") } { serve_local(home, "offline", watch, 3) ?? return 1 }
+        return 0
+    }
+    let client = DaemonClient { socket: connect_daemon_endpoint("$home/.bd") ?? return 1 }
+    defer close_daemon_client(move client)
+    let hello = initialize_daemon_client(mut client, protocol.capabilities()) ?? return 1
+    if hello.version != "offline" { return 1 }
+    if args.len() == 2 && args[0] == "watch" {
+        observe_history(mut client, hello.client_id, args[1]) ?? return 1
+        return 0
+    }
+    if args.len() == 1 && args[0] == "ls" {
+        let reply = daemon_rpc(mut client, .SessionLoadedList) ?? return 1
+        let .Sessions(list) = reply else { return 1 }
+        for s in list.sessions {
+            std.sys.Stdio.write_out("${s.session_id} ${activity_name(s.activity)} ${s.subscribers}\n") ?? return 1
+        }
+        return 0
+    }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return 2 }
+    let opts = options(args) ?? return 2
+    if !opts.no_mcp || opts.trust_override != .Some(false) || opts.dialect != .Script { return 2 }
+    let project = client_project(opts) ?? return 1
+    if project.cwd != home { return 2 }
+    let state = ConversationView { client_id: hello.client_id }
+    let target = open_conversation(mut client, mut state, opts, project) ?? return 1
+    let terminal = tui.Terminal.open(std.os.from_raw(0)) ?? return 1
+    let result: Option<()> = try run_terminal_client(mut terminal, mut client, mut state, project, move target)
+    tui.Terminal.close(move terminal)
+    if result.is_none() { return 1 }
+    std.sys.Stdio.write_out(detach_text(state)) ?? return 1
+    0
+}

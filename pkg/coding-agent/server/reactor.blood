@@ -1,0 +1,208 @@
+namespace coding_agent
+
+priv const REACTOR_CLIENTS: u64 = 16
+priv const REACTOR_FRAMES: u64 = 256
+priv const REACTOR_BYTES: u64 = protocol.LIMIT + 1
+priv const REACTOR_READ: u64 = 4096
+priv const REACTOR_WRITE: u64 = 64 * 1024
+
+@derive(Eq)
+priv enum ReactorEvent {
+    Connected(u64)
+    Received { client: u64, object: str }
+    Disconnected(u64)
+    Signals
+    CompletionReady
+    Timer
+}
+
+priv struct ReactorClient {
+    id: u64
+    source: std.sync.WaitSource
+    reader: protocol.FrameReader = protocol.FrameReader.new()
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    output: std.VecDeque<str> = std.VecDeque.new()
+    bytes: u64 = 0
+    offset: u64 = 0
+    writable: bool = false
+    closing: bool = false
+}
+
+priv linear struct Reactor<T> {
+    slot: std.sync.IoSlot
+    listener: std.sync.WaitSource
+    signals: std.sync.WaitSource
+    completions: std.sync.ChanSource<T>
+    clients: Vec<ReactorClient> = []
+    sockets: Vec<std.os.Fd>
+    next_client: u64 = 1
+}
+
+priv fn new_reactor<T: std.Portable>(endpoint: DaemonEndpoint, signals: std.sys.SignalWatcher, completions: std.sync.Channel<T>)
+    -> Reactor<T> needs { std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    let slot = std.sync.IoSlot.new()
+    errdefer { let _ = try std.sync.IoSlot.close(move slot) }
+    let read = std.sys.Interest.of(.Readable)
+    let listener = slot.io(endpoint.listener.borrow(), read)?
+    let signal_fd = std.sys.Signals.poll_fd(signals) ?? fail std.sys.io(.Invalid, "daemon signal watcher")
+    let watch = slot.io(signal_fd, read)?
+    let work = completions.with_receiver { rx => slot.chan(rx) }
+    Reactor<T> {
+        slot: move slot, listener, signals: watch, completions: move work, sockets: Vec.new_linear<std.os.Fd>()
+    }
+}
+
+priv fn close_reactor<T: std.Portable>(move reactor: Reactor<T>) needs { std.sys.Poll, std.sys.Net } {
+    let Reactor { slot, completions, sockets, .. } = move reactor
+    let _ = slot.remove_chan(move completions)
+    std.sync.IoSlot.close(move slot) ?? ()
+    for fd in move sockets { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn reactor_completion<T: std.Portable>(mut reactor: Reactor<T>) -> Option<T> {
+    reactor.slot.chan_recv(reactor.completions).ok()
+}
+
+priv fn reactor_worker<J: std.Portable + std.Storable, T: std.Portable>(jobs: std.sync.Channel<J>, completions: std.sync.Channel<T>,
+    perform: |move J| -> T from {}) {
+    while (try jobs.recv()) is .Ok(job) {
+        if completions.send(perform(move job)).is_err() { break }
+    }
+}
+
+priv fn reactor_send<T: std.Portable>(mut reactor: Reactor<T>, client: u64, move object: str) {
+    for peer in mut reactor.clients {
+        if peer.id != client || peer.closing { continue }
+        if object.len() > protocol.LIMIT || peer.bytes + object.len() + 1 > REACTOR_BYTES ||
+            peer.output.len() >= REACTOR_FRAMES || object.is_empty() || object.contains("\n") {
+            peer.closing = true
+            return
+        }
+        peer.bytes += object.len() + 1
+        peer.output.push_back(move object)
+        return
+    }
+}
+
+priv fn reactor_pending<T: std.Portable>(reactor: Reactor<T>) -> bool {
+    for peer in reactor.clients {
+        if !peer.output.is_empty() && !peer.closing { return true }
+    }
+    false
+}
+
+priv fn reactor_disconnect<T: std.Portable>(mut reactor: Reactor<T>, client: u64) {
+    for peer in mut reactor.clients {
+        if peer.id == client { peer.closing = true; return }
+    }
+}
+
+priv fn reactor_prune<T: std.Portable>(mut reactor: Reactor<T>, mut events: Vec<ReactorEvent>)
+    needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < reactor.clients.len() {
+        if !reactor.clients[i].closing { i += 1; continue }
+        let _ = reactor.slot.remove(reactor.clients[i].source)?
+        let peer = reactor.clients.swap_remove(i) ?? fail std.sys.io(.Invalid, "daemon client")
+        let fd = reactor.sockets.swap_remove(i) ?? fail std.sys.io(.Invalid, "daemon socket")
+        events.push(.Disconnected(peer.id))
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn reactor_accept<T: std.Portable>(mut reactor: Reactor<T>, endpoint: DaemonEndpoint, mut events: Vec<ReactorEvent>)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = accept_daemon_client(endpoint) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        e => {
+            check_daemon_endpoint(endpoint)?
+            if e.kind == .Denied || e.kind == .Other(std.os.ECONNABORTED) || e.kind == .Other(std.os.ECONNRESET) { return }
+            fail e
+        }
+    }
+    if reactor.clients.len() == REACTOR_CLIENTS {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let source = reactor.slot.io(fd.borrow(), std.sys.Interest.of(.Readable))?
+    let id = reactor.next_client
+    reactor.next_client += 1
+    reactor.clients.push(ReactorClient { id, source })
+    reactor.sockets.push_linear(move fd)
+    events.push(.Connected(id))
+}
+
+priv fn reactor_interest(mut slot: std.sync.IoSlot, fd: std.os.Fd, mut peer: ReactorClient) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let pending = !peer.output.is_empty()
+    if pending == peer.writable { return }
+    let read = std.sys.Interest.of(.Readable)
+    let _ = slot.remove(peer.source)?
+    peer.source = slot.io(fd.borrow(), if pending { read.with(.Writable) } else { read })?
+    peer.writable = pending
+}
+
+priv fn reactor_read(fd: std.os.Fd, mut peer: ReactorClient, mut events: Vec<ReactorEvent>) -> bool needs { std.sys.Net } {
+    peer.buffer.clear()
+    let n = std.sys.Net.recv_upto(fd, mut peer.buffer, REACTOR_READ) catch { e => return e.kind == .WouldBlock }
+    if n == 0 {
+        peer.reader.finish() ?? ()
+        return false
+    }
+    let frames = peer.reader.feed(peer.buffer.view_of()) ?? return false
+    for frame in move frames { events.push(.Received { client: peer.id, object: move frame }) }
+    true
+}
+
+priv fn reactor_write(fd: std.os.Fd, mut peer: ReactorClient) -> bool needs { std.sys.Net } {
+    let .Some(object) = peer.output.front() else { return true }
+    let bytes: [u8] = object
+    let end = std.num.min(bytes.len(), peer.offset + REACTOR_WRITE)
+    let lf = if end == bytes.len() { "\n" } else { "" }
+    let n = std.sys.Net.send_vectored2(fd, bytes[peer.offset..end], lf) catch { e => return e.kind == .WouldBlock }
+    if n == 0 { return false }
+    peer.offset += n
+    if peer.offset == bytes.len() + 1 {
+        peer.bytes -= peer.offset
+        peer.offset = 0
+        let _ = peer.output.pop_front()
+    }
+    true
+}
+
+priv fn reactor_service(sockets: [std.os.Fd], mut clients: Vec<ReactorClient>, ready: Vec<std.sync.WaitSource>,
+    mut events: Vec<ReactorEvent>) needs { std.sys.Net } {
+    let i: u64 = 0
+    for peer in mut clients {
+        if ready.contains(peer.source) {
+            if !reactor_read(sockets[i], mut peer, mut events) || !reactor_write(sockets[i], mut peer) { peer.closing = true }
+        }
+        i += 1
+    }
+}
+
+priv fn reactor_poll<T: std.Portable>(mut reactor: Reactor<T>, endpoint: DaemonEndpoint, deadline: Option<u64>)
+    -> Vec<ReactorEvent> needs { std.sys.Poll, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError, std.tasks.Cancelled } {
+    let events: Vec<ReactorEvent> = []
+    reactor_prune(mut reactor, mut events)?
+    let sources: Vec<std.sync.WaitSource> = [reactor.signals, reactor.completions.source(), reactor.listener]
+    let index: u64 = 0
+    for peer in mut reactor.clients {
+        reactor_interest(mut reactor.slot, reactor.sockets[index], mut peer)?
+        sources.push(peer.source)
+        index += 1
+    }
+    let wait: Option<u64> = if events.is_empty() { deadline } else { .Some(0) }
+    let winner = std.sync.wait_any(mut reactor.slot, sources, wait)?
+    let ready: Vec<std.sync.WaitSource> = []
+    let _ = reactor.slot.turn(mut ready)?
+    if winner is .Some(i) { ready.push(sources[i.to_u64()]) }
+    if ready.contains(reactor.signals) { events.push(.Signals) }
+    if deadline is .Some(at) && std.sync.wait_clock_ns() >= at { events.push(.Timer) }
+    if ready.contains(reactor.completions.source()) { events.push(.CompletionReady) }
+    reactor_service(reactor.sockets.view_linear(), mut reactor.clients, ready, mut events)
+    reactor_prune(mut reactor, mut events)?
+    if ready.contains(reactor.listener) { reactor_accept(mut reactor, endpoint, mut events)? }
+    move events
+}

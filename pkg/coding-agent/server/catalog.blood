@@ -1,0 +1,209 @@
+namespace coding_agent
+
+priv fn catalog_visible(text: str) -> bool {
+    !skill_credentials(text) && !text.contains(";base64,") && !text.contains("Bearer ")
+}
+
+priv fn catalog_rows(move playback: Playback, positions: [u64]) -> Vec<protocol.SerializedRow> fails { StorageError } {
+    let recovery = move playback.recovery
+    catalog_history_rows(playback.session.history, recovery.received, recovery.attachments, recovery.skill_commands, move recovery.results, positions)?
+}
+
+priv fn catalog_history_rows(history: [ai.Item], received: Set<u64>, attachments: Map<u64, u64>,
+    skill_commands: Map<u64, str>, move results: std.VecDeque<ResultInfo>, positions: [u64]) -> Vec<protocol.SerializedRow> fails { StorageError } {
+    let rows: Vec<protocol.SerializedRow> = []
+    let pending = std.VecDeque.new<u64>()
+    for i in 0..history.len() {
+        let item_id = i
+        let data = match history[i] {
+            .Message(msg) => {
+                if msg.role == .Developer { continue }
+                if msg.role == .User {
+                    let prompt = display_prompt(msg.content, skill_commands.lookup(i), attachments.lookup(i))
+                    "user: $prompt"
+                } else if received.contains(i) {
+                    let letter = decode_letter(msg.content)?
+                    "peer ${letter.sender}: ${letter.message}"
+                } else { "assistant: ${msg.content}" }
+            }
+            .Call(_) => { pending.push_back(i); continue }
+            .Output { output, .. } | .ImageOutput { output, .. } => {
+                item_id = pending.pop_front() ?? fail .StorageUnavailable
+                let .Call(call) = history[item_id] else { fail .StorageUnavailable }
+                let name = if valid_agent_name(call.name) { call.name.clone() } else { "tool" }
+                let result = if results.front() is .Some(info) && info.at == i {
+                    let status = info.status
+                    let _ = results.pop_front()
+                    match status {
+                        .Ok => "ok"
+                        .Error => "error"
+                        .Skipped => "skipped"
+                        .Interrupted => agent.INTERRUPTED.clone()
+                    }
+                } else if output == agent.INTERRUPTED { agent.INTERRUPTED.clone() }
+                else if output.starts_with("Error:") { "error" }
+                else if output.starts_with("Skipped:") || output.starts_with("Skipped by model:") { "skipped" }
+                else { "completed" }
+                "$name: $result"
+            }
+        }
+        if !catalog_visible(data) { data = "[redacted]" }
+        if !positions.is_empty() { item_id = positions.get(item_id) ?? fail .StorageUnavailable }
+        rows.push(protocol.SerializedRow { item_id, data })
+    }
+    move rows
+}
+
+priv fn catalog_names(dir: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let path = "$dir/sessions"
+    if (try std.sys.Fs.lstat(path)) is .Err(e) && e.kind == .NotFound { return [] }
+    let folder = lock_dir(path, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move folder)
+    journal_owner(folder)?
+    let anchor = "${directory_path(folder)?}/."
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(anchor) ?? fail .StorageUnavailable
+    for entry in entries {
+        let session_id = entry.name.strip_suffix(".jsonl") ?? continue
+        if !valid_session_id(session_id) { fail .StorageUnavailable }
+        names.push(session_id.clone())
+    }
+    check_config_path(anchor, path)?
+    names.sort()
+    move names
+}
+
+priv fn catalog_journal(dir: str, config_path: str, session_id: str) -> (str, std.sys.FileId)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let folder = lock_dir("$dir/sessions", .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move folder)
+    journal_owner(folder)?
+    let path = "${directory_path(folder)?}/$session_id.jsonl"
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .SharedNonBlocking) ?? fail .StorageBusy
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    let file = stat.file_id() ?? fail .StorageUnavailable
+    let journal = Journal { file: .Some(file) }
+    let size = check_journal_target(dir, config_path, folder, path, fd, journal)?
+    if size == 0 || size > SESSION_LIMIT { fail .StorageUnavailable }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, size) ?? fail .StorageUnavailable
+    if bytes.len() != size || check_journal_target(dir, config_path, folder, path, fd, journal)? != size ||
+        (std.sys.Fs.stat_fd(fd) ?? fail .ConfigChanged) != stat { fail .ConfigChanged }
+    let text = bytes.to_str() ?? fail .StorageUnavailable
+    if !text.ends_with("\n") { fail .StorageUnavailable }
+    (move text, file)
+}
+
+priv struct CatalogHistory {
+    cwd: str = ""
+    revision: u64 = 0
+    rows: Vec<protocol.SerializedRow> = []
+}
+
+priv fn catalog_history(dir: str, config_path: str, tree: Option<view AgentTree>, binding: SessionBinding, saved: bool, read: bool)
+    -> CatalogHistory needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if binding.has_history != saved { fail .StorageUnavailable }
+    if !saved { return CatalogHistory {} }
+    let (text, file) = catalog_journal(dir, config_path, binding.session_id)?
+    let entries = decode_journal(text)?
+    let .Message { root_agent_id, agent_id, cwd, .. } = entries[0] else { fail .StorageUnavailable }
+    if tree is .Some(owner) { tree_check_owner(owner, binding.session_id, root_agent_id, agent_id)? }
+    else if root_agent_id.is_some() || agent_id.is_some() { fail .StorageUnavailable }
+    let project = if cwd is .Some(path) && std.path.is_abs(path) && catalog_visible(path) { path.clone() } else { "" }
+    let _ = tree_nodes(entries)?
+    let positions = if read { history_positions(entries) } else { [] }
+    let playback = replay_chat("", session_path(move entries))?
+    let revision = history_revision(file, std.hash.blake3(text), binding)
+    let rows = if read { catalog_rows(move playback, positions)? } else { [] }
+    CatalogHistory { cwd: project, revision, rows }
+}
+
+priv fn catalog_reply(dir: str, config_path: str, guards: [RecoveryGuard], id: u64, method: protocol.Method) -> protocol.Reply
+    needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
+    if method is .SessionLoadedList { return .Sessions(protocol.Sessions { sessions: [] }) }
+    if method is .SessionRead(read) {
+        if !valid_session_id(read.session_id) { fail .InvalidParams }
+        if read.preview { fail .StaleCursor }
+    } else if !(method is .SessionList | .AgentList) { fail .UnknownMethod }
+    let config = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) ?? fail .StorageError
+    defer std.sys.Fs.close_quiet(move config)
+    journal_owner(config) ?? fail .StorageError
+    let anchor = "${directory_path(config) ?? fail .StorageError}/."
+    check_config_path(anchor, config_path) ?? fail .StorageError
+    if (try std.sys.Fs.lstat("$anchor/agents")) is .Ok(stat) { check_dir(stat) ?? fail .StorageError }
+    let trees = list_agent_trees(anchor, config_path) catch {
+        StorageError.StorageBusy => fail .Busy
+        _ => fail .StorageError
+    }
+    trees.sort_by(|a, b| std.bytes.cmp(a.root_agent_id, b.root_agent_id))
+    let agents = Set.new<str>()
+    let owners = Map.new<str, u64>()
+    for i in 0..trees.len() {
+        for record in trees[i].agents {
+            if !agents.insert(record.agent_id.clone()) || owners.contains(record.agent_id) { fail .StorageError }
+        }
+        for binding in trees[i].sessions {
+            if agents.contains(binding.session_id) || owners.contains(binding.session_id) { fail .StorageError }
+            owners.insert(binding.session_id.clone(), i)
+        }
+    }
+    if method is .AgentList {
+        let result: Vec<protocol.Agent> = []
+        for tree in trees {
+            for record in tree.agents {
+                result.push(published_agent(tree, record))
+            }
+        }
+        return .Agents(protocol.Agents { agents: result })
+    }
+    let names = owners.keys_view().to_vec()
+    let saved = Set.new<str>()
+    for name in move (catalog_names(anchor) ?? fail .StorageError) {
+        if agents.contains(name) { fail .StorageError }
+        if !owners.contains(name) { names.push(name.clone()) }
+        let _ = saved.insert(move name)
+    }
+    if method is .SessionRead(read) {
+        if !owners.contains(read.session_id) && !saved.contains(read.session_id) {
+            if read.cursor.is_some() { fail .StaleCursor }
+            fail .NotFound
+        }
+        names = [read.session_id.clone()]
+    }
+    let sessions: Vec<protocol.Session> = []
+    for session_id in names {
+        let tree: Option<view AgentTree> = if owners.lookup(session_id) is .Some(i) { trees.get_view(i) } else { .None }
+        let binding = if tree is .Some(owner) { tree_binding(owner, session_id) ?? fail .StorageError }
+            else { SessionBinding { session_id: session_id.clone(), agent_id: "", has_history: true, legacy: true } }
+        let storage = protocol.Storage.Healthy
+        for guard in guards {
+            if guard.sessions.contains(session_id) || (tree is .Some(owner) && guard.root_agent_id == owner.root_agent_id) {
+                storage = .ReviewRequired
+                break
+            }
+        }
+        let history = catalog_history(anchor, config_path, tree, binding, saved.contains(session_id), method is .SessionRead(_)) catch {
+            StorageError.StorageBusy => fail .Busy
+            _ => {
+                if tree.is_none() || method is .SessionRead(_) { fail .StorageError }
+                storage = .StorageError
+                CatalogHistory {}
+            }
+        }
+        if method is .SessionRead(read) {
+            let page = protocol.page(history.rows, history.revision, read.cursor, id) catch {
+                protocol.PageError.StaleCursor => fail .StaleCursor
+                protocol.PageError.TooLarge => fail .TooLarge
+            }
+            return .Page(move page)
+        }
+        sessions.push(protocol.Session {
+            session_id: session_id.clone(), agent_id: binding.agent_id, revision: history.revision
+            forked_from_session_id: binding.forked_from_session_id, cwd: history.cwd, residency: .Unloaded
+            activity: .Idle, subscribers: 0, storage
+        })
+    }
+    check_config_path(anchor, config_path) ?? fail .StorageError
+    .Sessions(protocol.Sessions { sessions })
+}

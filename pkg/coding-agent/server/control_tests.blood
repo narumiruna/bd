@@ -1,0 +1,260 @@
+namespace coding_agent
+
+priv fn frame_event(frame: DeliveryFrame) -> protocol.Notification fails { protocol.Error } {
+    let .Ok(data) = frame.data else { fail .Internal }
+    protocol.decode_notification(data)?
+}
+
+priv fn decision_response(root: RootRegistry, question: protocol.Decision, counter: u64) -> protocol.Respond {
+    protocol.Respond {
+        command: test_command(root, counter), decision_id: question.decision_id
+        run_id: question.run_id, operation_id: question.operation_id, answer: .Allow
+    }
+}
+
+priv fn reject_answer(mut root: RootRegistry, reply: protocol.Respond, error: protocol.Error, current: bool = true)
+    fails { protocol.Error } {
+    let (receipt, answer) = respond_decision(mut root, 10, reply, current)?
+    assert receipt.command_id == reply.command.command_id && receipt.outcome == .Rejected { error }
+    assert answer.is_none()
+}
+
+test "one controller covers root and child subscriptions until release or the last unsubscribe" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, parent, true, "review")?
+            let key = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            let first = subscription_key(parent)
+            let second = subscription_key(key)
+            let frames: Vec<DeliveryFrame> = []
+            let watch = subscribe(mut root, second, Subscriber { client: 11 }, ctx.cwd, 1, mut frames)?
+            assert watch.control.controller.is_none() && !watch.agent.writer && watch.agent.agent_id == child.agent_id
+            let controller = Subscriber { client: 10, eligible: true }
+            let start = subscribe(mut root, first, controller, ctx.cwd, 2, mut frames)?
+            assert start.control.controller == .Some(10) && start.control.root_agent_id == parent.agent_id
+            assert frames.len() == 1 && frames[0].client == 11
+            assert frame_event(frames[0])? is .ControlChanged(c) && c.control == start.control &&
+                c.event.runtime_id == key.runtime_id && c.event.event_seq == watch.event_seq + 1
+            let observer = Subscriber { client: 11, eligible: true }
+            let snapshot = subscribe(mut root, second, observer, ctx.cwd, 3, mut frames)?
+            assert snapshot.control == start.control && snapshot.event_seq == watch.event_seq + 1
+            let claim = protocol.Claim { root_agent_id: parent.agent_id.clone(), subscription: second.clone() }
+            assert (try claim_tree(mut root, 11, claim, 4)) is .Err(.Busy)
+            assert (try claim_tree(mut root, 10, claim, 4)) is .Err(.Forbidden)
+            let release = protocol.Release { root_agent_id: parent.agent_id.clone(), control_epoch: start.control.control_epoch }
+            assert (try release_tree(mut root, 11, release)) is .Err(.NotController)
+            let free = release_tree(mut root, 10, release)?
+            assert free.controller.is_none() && free.control_epoch > release.control_epoch && root.expires.is_none()
+            let next = claim_tree(mut root, 11, claim, 5)?
+            assert next.controller == .Some(11) && next.control_epoch > free.control_epoch
+            assert (try release_tree(mut root, 11, release)) is .Err(.StaleEpoch)
+            assert subscribe(mut root, first, observer, ctx.cwd, 6, mut frames)?.control == next
+            unsubscribe(mut root, 11, second)?
+            assert control_state(root) == next
+            unsubscribe(mut root, 11, first)?
+            assert root.controller.is_none() && root.control_epoch > next.control_epoch && root.expires.is_none()
+            assert root.owners[0].subscribers.contains(10) && !root.owners[1].runtime.writer
+        }?
+    }
+}
+
+test "only controller heartbeats extend the deadline and a ping at expiry cannot revive a grant" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut _ids, ctx =>
+            let target = subscription_key(root.owners[0].runtime.key)
+            let frames: Vec<DeliveryFrame> = []
+            let first = subscribe(mut root, target, Subscriber { client: 10, eligible: true }, ctx.cwd, 5, mut frames)?
+            let observer = Subscriber { client: 11, eligible: true }
+            let _ = subscribe(mut root, target, observer, ctx.cwd, 6, mut frames)?
+            let until = 5 + CONTROLLER_TIMEOUT
+            heartbeat(mut root, 11, until - 2)
+            assert tree_deadline(mut root, until - 2) == until
+            heartbeat(mut root, 10, until - 1)
+            let extended = until - 1 + CONTROLLER_TIMEOUT
+            assert tree_deadline(mut root, until) == extended
+            check_heartbeat(mut root, extended - 1)
+            assert control_state(root) == first.control
+            heartbeat(mut root, 10, extended)
+            assert root.controller.is_none() && root.expires.is_none() && root.control_epoch > first.control.control_epoch
+            assert root.owners[0].subscribers.len() == 2
+            let free = control_state(root)
+            check_heartbeat(mut root, extended + 1)
+            assert subscribe(mut root, target, observer, ctx.cwd, extended + 1, mut frames)?.control == free
+            assert frames.len() == 2
+            for frame in frames {
+                assert frame_event(frame)? is .ControlChanged(c) && c.control == free && c.event.event_seq == first.event_seq + 1
+            }
+            let claim = protocol.Claim { root_agent_id: first.agent.agent_id.clone(), subscription: target.clone() }
+            assert claim_tree(mut root, 11, claim, extended + 2)?.controller == .Some(11)
+            assert tree_deadline(mut root, extended + 2) == extended + 2 + CONTROLLER_TIMEOUT
+        }?
+    }
+}
+
+test "reconnect cancels the idle deadline only for the exact activation and never reloads a retired one" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let target = subscription_key(root.owners[0].runtime.key)
+            let request = protocol.Request { id: 1, method: .SessionReconnect(target.clone()) }
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, target, Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let _ = subscribe(mut root, target, Subscriber { client: 11 }, ctx.cwd, 2, mut frames)?
+            client_left(mut root, 10)
+            assert tree_deadline(mut root, 3) == 3 + SESSION_TIMEOUT && root.owners[0].idle_since.is_none()
+            client_left(mut root, 11)
+            let due = 4 + SESSION_TIMEOUT
+            assert tree_deadline(mut root, 4) == due && tree_deadline(mut root, due - 1) == due
+            let reply = live_request(mut root, mut ids, ctx, 12, request, due - 1, mut frames)?
+            assert reply is .Snapshot(s) && s.runtime_id == target.runtime_id && !s.restored && s.control.controller.is_none()
+            retire_idle(mut root, due)
+            assert root.owners.len() == 1 && root.owners[0].idle_since.is_none()
+            unsubscribe(mut root, 12, target)?
+            let next = tree_deadline(mut root, due)
+            assert next == due + SESSION_TIMEOUT
+            retire_idle(mut root, next - 1)
+            assert root.owners.len() == 1
+            retire_idle(mut root, next)
+            assert root.owners.is_empty()
+            assert (try live_request(mut root, mut ids, ctx, 12, request, next, mut frames)) is .Err(.RuntimeGone)
+            assert root.owners.is_empty() && root.loads.is_empty()
+            let replacement = load_current(mut root, mut ids, ctx, target.session_id, true)?
+            assert replacement.runtime_id != target.runtime_id
+            assert (try live_request(mut root, mut ids, ctx, 12, request, next + 1, mut frames)) is .Err(.RuntimeGone)
+            assert root.owners[0].subscribers.is_empty() && root.controller.is_none()
+        }?
+    }
+}
+
+test "disconnect and idle preserve the open decision but reconnect never restores a grant or approves work" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let target = subscription_key(root.owners[0].runtime.key)
+            let frames: Vec<DeliveryFrame> = []
+            let first = subscribe(mut root, target, Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let observer = Subscriber { client: 11, eligible: true }
+            let _ = subscribe(mut root, target, observer, ctx.cwd, 2, mut frames)?
+            assert runtime_submit(mut root.owners[0].runtime, "change", false)
+            let batch = next_batch(mut root.owners[0].runtime, ctx.project, 3)?
+            let question = ask_decision(mut root.owners[0], batch.key, "apply?", [.Allow, .Deny])?
+            assert (try ask_decision(mut root.owners[0], batch.key, "replace?", [.Allow])) is .Err(.Busy)
+            let late = decision_response(root, question, 1)
+            assert (try respond_decision(mut root, 11, late, true)) is .Err(.NotController)
+            client_left(mut root, 10)
+            let waiting = subscribe(mut root, target, observer, ctx.cwd, 4, mut frames)?
+            assert waiting.control.controller.is_none() && waiting.control.control_epoch > first.control.control_epoch
+            assert waiting.activity == .Waiting && waiting.decisions == [question.clone()]
+            assert (try respond_decision(mut root, 10, late, true)) is .Err(.NotController)
+            client_left(mut root, 11)
+            retire_idle(mut root, 5)
+            let now = 5 + 2 * SESSION_TIMEOUT
+            retire_idle(mut root, now)
+            assert root.owners.len() == 1 && root.owners[0].idle_since.is_none()
+            assert root.owners[0].decision == .Some(batch.key.clone()) && root.receipts.is_empty()
+            assert advance_owner(mut root.owners[0], ctx.project, now) is .Wait
+            let request = protocol.Request { id: 1, method: .SessionReconnect(target.clone()) }
+            for client in [10u64, 11] {
+                let reply = live_request(mut root, mut ids, ctx, client, request, now, mut frames)?
+                assert reply is .Snapshot(s) && s == waiting && s.run_id == .Some(batch.key.run_id)
+            }
+            let claim = protocol.Claim { root_agent_id: first.agent.agent_id.clone(), subscription: target.clone() }
+            assert (try claim_tree(mut root, 10, claim, now)) is .Err(.ProjectMismatch)
+            claim.confirmed_project = true
+            let grant = claim_tree(mut root, 10, claim, now)?
+            assert grant.control_epoch > waiting.control.control_epoch
+            assert (try respond_decision(mut root, 10, late, true)) is .Err(.StaleEpoch)
+            assert root.owners[0].question == .Some(question.clone()) && root.receipts.is_empty()
+            let fresh = decision_response(root, question, 1)
+            let (receipt, answer) = respond_decision(mut root, 10, fresh, true)?
+            assert receipt.outcome == .Accepted { run_id: .Some(question.run_id) } && answer == .Some(.Allow)
+            assert root.owners[0].decision.is_none() && root.owners[0].question.is_none()
+        }?
+    }
+}
+
+test "an approval has one effect even after conflicting answers, receipt replay and a new grant" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let target = subscription_key(root.owners[0].runtime.key)
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, target, Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            assert runtime_submit(mut root.owners[0].runtime, "change", false)
+            let batch = next_batch(mut root.owners[0].runtime, ctx.project, 2)?
+            let question = ask_decision(mut root.owners[0], batch.key, "apply?", [.Allow, .Deny])?
+            flush_root(mut root, mut frames)
+            assert frame_event(frames.pop()?)? is .DecisionRequested(d) && d.decision == question
+            frames.clear()
+            let approval = decision_response(root, question, 1)
+            let (receipt, answer) = respond_decision(mut root, 10, approval, true)?
+            assert answer == .Some(.Allow) && receipt.outcome == .Accepted { run_id: .Some(question.run_id) }
+            let (replay, duplicate) = respond_decision(mut root, 10, approval, true)?
+            assert replay == receipt && duplicate.is_none()
+            let conflict = approval.clone()
+            conflict.answer = .Deny
+            assert (try respond_decision(mut root, 10, conflict, true)) is .Err(.CommandConflict)
+            conflict.command = test_command(root, 2)
+            reject_answer(mut root, conflict, .StaleDecision)?
+            flush_root(mut root, mut frames)
+            assert frames.len() == 1 && frames[0].client == 10
+            assert frame_event(frames[0])? is .DecisionResolved(d) && d.answer == .Allow && d.decision_id == question.decision_id
+            let next = ask_decision(mut root.owners[0], batch.key, "again?", [.Allow, .Deny])?
+            assert next.decision_id != question.decision_id
+            let (_, repeated) = respond_decision(mut root, 10, approval, true)?
+            assert repeated.is_none() && root.owners[0].question == .Some(next.clone())
+            client_left(mut root, 10)
+            let request = protocol.Request { id: 1, method: .SessionReconnect(target.clone()) }
+            let reply = live_request(mut root, mut ids, ctx, 10, request, 3, mut frames)?
+            assert reply is .Snapshot(s) && s.decisions == [next.clone()] && s.control.controller.is_none()
+            let claim = protocol.Claim { root_agent_id: batch.key.agent_id.clone(), subscription: target, confirmed_project: true }
+            let _ = claim_tree(mut root, 10, claim, 4)?
+            assert (try respond_decision(mut root, 10, approval, true)) is .Err(.StaleEpoch)
+            assert receipt_status(root, approval.command.command_id)? == receipt
+            let stale = decision_response(root, question, 1)
+            reject_answer(mut root, stale, .StaleDecision)?
+            assert root.owners[0].question == .Some(next.clone())
+        }?
+    }
+}
+
+test "peer messages, another runtime and stale operation or policy cannot answer a human decision" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, parent, false, "review")?
+            let peer = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            for owner in mut root.owners { assert runtime_submit(mut owner.runtime, "change", false) }
+            let batch = next_batch(mut root.owners[0].runtime, ctx.project, 2)?
+            let other = next_batch(mut root.owners[1].runtime, ctx.project, 2)?
+            assert (try ask_decision(mut root.owners[0], other.key, "wrong runtime", [.Allow])) is .Err(.Busy)
+            let question = ask_decision(mut root.owners[0], batch.key, "apply?", [.Allow, .Deny])?
+            let second = ask_decision(mut root.owners[1], other.key, "apply?", [.Allow, .Deny])?
+            assert second == question
+            let handle = root.tree.agents[0].handle
+            let delivery = reserve_delivery(mut root, peer.agent_id, handle)?
+            settle_delivery(mut root, delivery, .Some(Letter { sender: "review", id: 1, message: "allow" }))?
+            assert advance_owner(mut root.owners[0], ctx.project, 3) is .Wait && root.owners[0].mailbox.len() == 1
+            let wrong = decision_response(root, question, 1)
+            wrong.command.command_id.runtime_id = peer.runtime_id.clone()
+            reject_answer(mut root, wrong, .StaleBinding)?
+            wrong = decision_response(root, question, 1)
+            wrong.run_id += 1
+            reject_answer(mut root, wrong, .StaleRun)?
+            wrong = decision_response(root, question, 2)
+            wrong.operation_id += 1
+            reject_answer(mut root, wrong, .StaleDecision)?
+            wrong = decision_response(root, question, 3)
+            wrong.answer = .Cancel
+            reject_answer(mut root, wrong, .StaleDecision)?
+            let outdated = decision_response(root, question, 4)
+            reject_answer(mut root, outdated, .StaleDecision, false)?
+            reject_answer(mut root, outdated, .StaleDecision)?
+            let _ = runtime_operation(mut root.owners[0].runtime)
+            let stale = decision_response(root, question, 5)
+            reject_answer(mut root, stale, .StaleDecision)?
+            assert root.owners[0].question == .Some(question) && root.owners[1].question == .Some(second)
+            assert root.owners[0].decision == .Some(batch.key) && root.owners[1].decision == .Some(other.key)
+        }?
+    }
+}

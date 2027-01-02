@@ -4,6 +4,7 @@ namespace coding_agent
 priv struct McpRevision {
     digest: str = ""
     policy: Option<bool> = .None
+    context: Option<McpProject> = .None
 }
 
 priv struct McpInput {
@@ -70,16 +71,20 @@ priv fn mcp_project(mut input: McpInput, personal: std.sys.FileId, cwd: str, pro
     input.project = .Some(bytes.to_str() ?? fail .InvalidSettings)
 }
 
-priv fn mcp_input(root: str, cwd: str, policy: Option<bool> = .None)
+priv fn mcp_input(root: str, cwd: str, policy: Option<bool> = .None, context: Option<McpProject> = .None)
     -> McpInput needs { std.sys.Fs } fails { StorageError } {
     if !std.path.is_abs(cwd) || std.path.normalize(cwd) != cwd { fail .ConfigChanged }
     let project = mcp_directory(cwd)?
     defer std.sys.Fs.close_quiet(move project)
     if project_location(project) != cwd { fail .ConfigChanged }
+    if context is .Some(pin) {
+        if (std.sys.Fs.stat_fd(project) ?? fail .ConfigChanged).file_id() != .Some(pin.id) ||
+            policy != .Some(context_trust(root, cwd, pin.trust_override, read_settings(root)?)?) { fail .ConfigChanged }
+    }
     let private_id = (std.sys.Fs.lstat("$root/.") ?? fail .StorageUnavailable).file_id() ?? fail .ConfigChanged
     let input = McpInput {
         location: mcp_location(project, cwd)?, personal: read_private("$root/mcp.json")?,
-        revision: McpRevision { policy }
+        revision: McpRevision { policy, context }
     }
     let trusted = policy
     if policy.is_none() && read_project_decision(root, cwd)? is .Some(saved) { trusted = .Some(saved.trusted) }
@@ -108,7 +113,7 @@ priv fn mcp_pin(path: str, cwd: str, revision: McpRevision) -> McpPin {
 
 priv fn mcp_pin_current(pin: McpPin, dir: str) -> bool needs { std.sys.Fs } {
     if (try check_config_path(dir, pin.path)).is_err() { return false }
-    let input = mcp_input(dir, pin.cwd, pin.revision.policy) ?? return false
+    let input = mcp_input(dir, pin.cwd, pin.revision.policy, pin.revision.context) ?? return false
     input.revision == pin.revision
 }
 
@@ -130,7 +135,7 @@ priv fn mcp_update(dir: str, cwd: str, server: McpServer, enabled: bool, exposur
     defer std.sys.Fs.close_quiet(move lock)
     let root = directory_path(lock)?
     let policy = server.revision.policy
-    let input = mcp_input(root, cwd, policy)?
+    let input = mcp_input(root, cwd, policy, server.revision.context)?
     if server.revision != input.revision || !mcp_server_name(server.name) { fail .ConfigChanged }
     let project = mcp_file(input.project)?
     if project.servers.contains(server.name) != server.project { fail .ConfigChanged }
@@ -147,19 +152,19 @@ priv fn mcp_update(dir: str, cwd: str, server: McpServer, enabled: bool, exposur
     let invalid = mcp_settings(input)?.servers.any { entry => !entry.problem.is_empty() }
     if invalid { fail .InvalidSettings }
     if !server.project {
-        if mcp_input(root, cwd, policy)?.revision != input.revision { fail .ConfigChanged }
+        if mcp_input(root, cwd, policy, server.revision.context)?.revision != input.revision { fail .ConfigChanged }
         write_private("$root/mcp.json", json)?
         return
     }
     let folder = mcp_directory("$cwd/.bd")?
     defer std.sys.Fs.close_quiet(move folder)
     if input.folder != mcp_digest("${input.location}:${mcp_directory_id(folder)?}") ||
-        mcp_input(root, cwd, policy)?.revision != input.revision { fail .ConfigChanged }
+        mcp_input(root, cwd, policy, server.revision.context)?.revision != input.revision { fail .ConfigChanged }
     write_private("${directory_path(folder)?}/mcp.json", json)?
     mcp_confirm_project_edit(root, cwd, input)?
 }
 
 priv fn mcp_confirm_project_edit(root: str, cwd: str, expected: McpInput) needs { std.sys.Fs } fails { StorageError } {
-    let next = mcp_input(root, cwd, expected.revision.policy)?
+    let next = mcp_input(root, cwd, expected.revision.policy, expected.revision.context)?
     if next.folder != expected.folder || next.project != expected.project || next.personal != expected.personal { fail .ConfigChanged }
 }

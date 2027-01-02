@@ -1,0 +1,102 @@
+namespace protocol
+
+pub struct Target {
+    pub runtime_id: str
+    pub agent_id: str
+    pub session_id: str
+    pub revision: u64
+    pub run_id: Option<u64>
+    pub busy: bool = false
+    pub decision: Option<Decision> = .None
+}
+
+pub fn Method.command(m: Method) -> Option<Command> {
+    match m {
+        .SessionResume(p) => p.switch.clone(),
+        .SessionNew(c) | .AgentClose(c) | .StorageRecheck(c) | .StorageExport(c) => .Some(c.clone()),
+        .AgentSpawn(p) | .AgentRename(p) => .Some(p.command.clone()),
+        .SessionBranch(p) | .SessionFork(p) => .Some(p.command.clone()),
+        .SessionAction(p) => .Some(p.command.clone()),
+        .DecisionRespond(p) => .Some(p.command.clone()),
+        .RunStart(p) => .Some(p.command.clone()),
+        .RunSteer(p) | .RunEnqueue(p) => .Some(p.command.clone()),
+        .RunWithdraw(p) | .RunInterrupt(p) => .Some(p.command.clone()),
+        .StorageAbandon(p) => .Some(p.command.clone()),
+        _ => .None
+    }
+}
+
+priv fn CommandId.valid(id: CommandId) -> bool {
+    !id.runtime_id.is_empty() && id.control_epoch != 0 && id.counter != 0
+}
+
+priv fn check_control(root: str, epoch: u64, client: u64, control: Control) fails { Error } {
+    if control.root_agent_id != root || control.controller != .Some(client) { fail .NotController }
+    if epoch == 0 || control.control_epoch != epoch { fail .StaleEpoch }
+}
+
+pub fn Release.check_grant(r: Release, client: u64, control: Control) fails { Error } {
+    check_control(r.root_agent_id, r.control_epoch, client, control)?
+}
+
+pub fn Command.check_grant(c: Command, client: u64, control: Control, runtime_id: str) fails { Error } {
+    check_control(c.root_agent_id, c.command_id.control_epoch, client, control)?
+    if c.command_id.runtime_id != runtime_id { fail .RuntimeGone }
+    if !c.command_id.valid() { fail .InvalidParams }
+}
+
+pub fn Method.check_target(m: Method, current: Target) fails { Error } {
+    let .Some(c) = m.command() else { fail .InvalidParams }
+    if c.command_id.runtime_id != current.runtime_id { fail .RuntimeGone }
+    if c.agent_id != current.agent_id || c.session_id != current.session_id { fail .StaleBinding }
+    if c.revision != current.revision { fail .StaleRevision }
+    match m {
+        .RunSteer(p) | .RunEnqueue(p) => {
+            if current.run_id != .Some(p.run_id) { fail .StaleRun }
+        },
+        .RunInterrupt(p) | .RunWithdraw(p) => {
+            if current.run_id != .Some(p.run_id) { fail .StaleRun }
+        },
+        .DecisionRespond(p) => {
+            if current.run_id != .Some(p.run_id) { fail .StaleRun }
+            let .Some(d) = current.decision else { fail .StaleDecision }
+            if d.decision_id != p.decision_id || d.run_id != p.run_id ||
+                d.operation_id != p.operation_id || !d.allowed.contains(p.answer) { fail .StaleDecision }
+        },
+        .RunStart(_) | .SessionNew(_) | .SessionResume(_) | .SessionBranch(_) | .SessionFork(_) | .AgentClose(_) => {
+            if current.run_id.is_some() || current.busy || current.decision.is_some() { fail .Busy }
+        },
+        _ => ()
+    }
+}
+
+priv fn Subscription.valid(s: Subscription) -> bool { !s.runtime_id.is_empty() && !s.session_id.is_empty() }
+
+priv fn validate_method(m: Method) fails { Error } {
+    if m.command() is .Some(c) && (!c.command_id.valid() || c.root_agent_id.is_empty() ||
+        c.agent_id.is_empty() || c.session_id.is_empty()) { fail .InvalidParams }
+    let valid = match m {
+        .AgentSpawn(p) | .AgentRename(p) => !p.name.is_empty(),
+        .SessionRead(p) => !p.session_id.is_empty() && (!p.preview || p.cursor.is_some()),
+        .SessionStart(p) => !p.project.cwd.is_empty() && !(p.fork is .Some(h) && h.session_id.is_empty()),
+        .SessionResume(p) => !p.session_id.is_empty() && !(p.observe && p.switch.is_some()),
+        .SessionReconnect(p) | .SessionUnsubscribe(p) => p.valid(),
+        .ControlClaim(p) => !p.root_agent_id.is_empty() && p.subscription.valid(),
+        .ControlRelease(p) => !p.root_agent_id.is_empty() && p.control_epoch != 0,
+        .CommandStatus(p) => !p.root_agent_id.is_empty() && p.command_id.valid(),
+        .DecisionRespond(p) => p.run_id != 0 && p.operation_id != 0 && p.decision_id != 0,
+        .RunStart(p) => {
+            for peer in p.recipients {
+                if peer.agent_id.is_empty() || peer.session_id.is_empty() { fail .InvalidParams }
+            }
+            !p.text.is_empty()
+        },
+        .RunSteer(p) | .RunEnqueue(p) => p.run_id != 0 && !p.text.is_empty(),
+        .RunWithdraw(p) | .RunInterrupt(p) => p.run_id != 0,
+        .StorageAbandon(p) => p.confirmed,
+        .RecoveryReview(p) => !p.root_agent_id.is_empty(),
+        .RecoveryResolve(p) => !p.root_agent_id.is_empty() && !p.review_id.is_empty() && p.confirmed,
+        _ => true
+    }
+    if !valid { fail .InvalidParams }
+}

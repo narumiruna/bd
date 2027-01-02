@@ -1,0 +1,87 @@
+namespace coding_agent
+
+priv const SESSION_TIMEOUT: u64 = 60_000_000_000
+
+priv struct UnloadTicket {
+    key: WorkKey
+    since: u64
+    serial: u64
+}
+
+priv fn idle_candidate(root: RootRegistry, i: u64) -> bool {
+    !root.store.blocked && root.saving.is_none() && root.owners[i].subscribers.is_empty() && owner_idle(root.owners[i])
+}
+
+priv fn plan_unload(mut root: RootRegistry, i: u64, now: u64) -> Option<UnloadTicket> {
+    if !idle_candidate(root, i) {
+        root.owners[i].idle_since = .None
+        return .None
+    }
+    if root.owners[i].idle_since.is_none() {
+        root.owners[i].idle_since = .Some(now)
+        root.owners[i].idle_serial += 1
+    }
+    .Some(UnloadTicket {
+        key: root.owners[i].runtime.key.clone(), since: root.owners[i].idle_since ?? now, serial: root.owners[i].idle_serial
+    })
+}
+
+priv fn begin_unload(mut root: RootRegistry, ticket: UnloadTicket, now: u64) -> bool {
+    let i = owner_slot(root, ticket.key) ?? return false
+    if !idle_candidate(root, i) || root.owners[i].runtime.key != ticket.key ||
+        root.owners[i].idle_serial != ticket.serial || root.owners[i].idle_since != .Some(ticket.since) ||
+        now < ticket.since || now - ticket.since < SESSION_TIMEOUT { return false }
+    root.owners[i].closing = true
+    true
+}
+
+priv fn finish_unload(mut root: RootRegistry, ticket: UnloadTicket) -> bool needs { std.sys.Fs } {
+    let i = owner_slot(root, ticket.key) ?? return false
+    if !root.owners[i].closing || root.owners[i].runtime.key != ticket.key || root.owners[i].idle_serial != ticket.serial ||
+        root.owners[i].idle_since != .Some(ticket.since) || root.saving.is_some() || root.store.blocked { return false }
+    let old = root.owners.swap_remove(i) ?? return false
+    script_clear(mut old.runtime.files)
+    true
+}
+
+priv fn tree_drained(root: RootRegistry) -> bool {
+    root.owners.is_empty() && root.loads.is_empty() && root.saving.is_none() && !root.store.blocked
+}
+
+priv fn attach_owner(mut root: RootRegistry, key: WorkKey, client: u64) fails { StorageError } {
+    let i = owner_slot(root, key)?
+    if root.owners[i].closing { fail .StorageBusy }
+    root.owners[i].idle_since = .None
+    let _ = root.owners[i].subscribers.insert(client)
+}
+
+priv fn release_controller(mut root: RootRegistry, client: u64) -> bool {
+    if root.controller != .Some(client) { return false }
+    root.controller = .None
+    root.expires = .None
+    root.control_epoch += 1
+    true
+}
+
+priv fn claim_controller(mut root: RootRegistry, client: u64) -> bool {
+    if root.controller.is_some() || !(root.owners.any { owner => owner.subscribers.contains(client) }) { return false }
+    root.control_epoch += 1
+    root.controller = .Some(client)
+    true
+}
+
+priv fn detach_owner(mut root: RootRegistry, key: WorkKey, client: u64) -> bool {
+    let i = owner_slot(root, key) ?? return false
+    if !root.owners[i].subscribers.remove(client) { return false }
+    if !(root.owners.any { owner => owner.subscribers.contains(client) }) {
+        let _ = root.verified.remove(client)
+        let _ = release_controller(mut root, client)
+    }
+    true
+}
+
+priv fn release_client(mut root: RootRegistry, client: u64) {
+    let _ = root.verified.remove(client)
+    for owner in mut root.owners { let _ = owner.subscribers.remove(client) }
+    let _ = release_controller(mut root, client)
+}

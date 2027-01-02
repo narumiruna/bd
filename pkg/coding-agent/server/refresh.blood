@@ -1,0 +1,134 @@
+namespace coding_agent
+
+priv fn refresh_action(method: protocol.Method) -> bool {
+    method is .SessionAction(p) && p.action is .Reload | .Trust { .. } | .Settings { .. } |
+        .Mcp { action: .Enable | .Disable | .Reconnect, .. }
+}
+
+priv fn refresh_permitted(root: RootRegistry, owner: u64, action: protocol.Action) fails { protocol.Error } {
+    if root.store.blocked { fail .StorageError }
+    if root.saving.is_some() || !root.loads.is_empty() { fail .Busy }
+    let from = root.owners[owner].runtime
+    if from.key.agent_id != root.tree.root_agent_id || !from.writer { fail .Forbidden }
+    for o in root.owners {
+        if !owner_idle(o) || o.runtime.stopping.is_some() || o.runtime.session.pending_call(0).is_some() ||
+            o.runtime.compact.waiting || o.runtime.image.is_some() { fail .Busy }
+    }
+    if action is .Settings { approval, compaction_threshold } {
+        if approval.is_none() && compaction_threshold.is_none() { fail .InvalidParams }
+        if compaction_threshold is .Some(n) && n > 100 { fail .InvalidParams }
+    }
+}
+
+priv fn begin_refresh(mut root: RootRegistry, call: TreeCall) -> Option<protocol.Receipt> fails { protocol.Error } {
+    let method = call.request.method
+    let .SessionAction(p) = method else { fail .InvalidParams }
+    let .Execute { owner, id } = admit_command(mut root, call.client, method)? else {
+        return .Some(receipt_status(root, p.command.command_id)?)
+    }
+    if (try refresh_permitted(root, owner, p.action)) is .Err(error) {
+        return .Some(settle_command(mut root, id, .Rejected { error })?)
+    }
+    .None
+}
+
+priv fn refresh_settings(ctx: ExecutionContext, approval: Option<protocol.Approval>, threshold: Option<u64>)
+    needs { std.sys.Fs } fails { StorageError } {
+    let lock = lock_dir(ctx.dir, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = "${directory_path(lock)?}/settings.json"
+    let previous = read_private(path)?
+    let next = decode_settings(previous)?
+    if next.approval != ctx.settings.approval || next.compaction_threshold != ctx.settings.compaction_threshold { fail .ConfigChanged }
+    if threshold is .Some(n) { next.compaction_threshold = n }
+    if approval is .Some(level) { next.approval = if level == .Auto { .Auto } else { .Yolo } }
+    write_preference_file(path, previous, std.json.encode(next))?
+}
+
+priv fn save_context_action(ctx: ExecutionContext, env: std.sys.EnvMap, action: protocol.Action)
+    needs { std.sys.Fs } fails { StorageError } {
+    check_project(ctx.project, ctx.cwd, ctx.id)?
+    check_config_path(ctx.dir, ctx.config_path)?
+    if action is .Reload { return }
+    validate_context(ctx)?
+    match action {
+        .Settings { approval, compaction_threshold } => refresh_settings(ctx, approval, compaction_threshold)?
+        .Trust { trusted } => {
+            if ctx.options.trust_override.is_some() { fail .ConfigChanged }
+            save_project_decision(ctx.dir, ctx.cwd, trusted)?
+        }
+        .Mcp { name, action: op } => {
+            if ctx.options.no_mcp { fail .McpChanged }
+            let i = ctx.mcp.servers.find_index { s => s.name == name } ?? fail .McpChanged
+            let server = ctx.mcp.servers[i]
+            if op == .Reconnect && server.enabled { return }
+            if !(op is .Enable | .Disable) { fail .McpChanged }
+            provide { std.sys.Env.Fixed(env.clone()) } { mcp_update(ctx.dir, ctx.cwd, server, op == .Enable, server.exposure)? }
+        }
+        _ => fail .InvalidSettings
+    }
+}
+
+priv fn replace_context(mut root: RootRegistry, home: str, mut old: ExecutionContext, action: protocol.Action)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc } fails { StorageError } {
+    let entries = old.env.expose().to_owned()
+    let env = project_environment(entries) ?? fail .InvalidSettings
+    save_context_action(old, env, action)?
+    let next = open_context(home, old.cwd, old.id, env, old.options)?
+    errdefer close_context(move next)
+    check_config_path(old.dir, old.config_path)?
+    if old.config_path != next.config_path || old.cwd != next.cwd || next.id != root.store.project { fail .ConfigChanged }
+    let offers: Vec<RuntimeOffers> = []
+    let waits: Vec<u64> = []
+    for o in root.owners {
+        let r = o.runtime
+        if saved_identity(next.dir, r.model.provider.id())? != r.binding { fail .LoginChanged }
+        let staged = SessionRuntime {
+            key: r.key.clone(), session: agent.Session.new(""), model: r.model.clone()
+            approval: next.settings.approval, writer: r.writer
+        }
+        initialize_offers(mut staged, next)
+        refresh_offers(mut staged, next)?
+        offers.push(move staged.offers)
+        waits.push(staged.mcp_wait_until)
+    }
+    validate_context(next)?
+    check_config_path(old.dir, old.config_path)?
+    std.mem.swap(mut next.script, mut old.script)
+    old.script.root.config = old.dir.clone()
+    next.script.root.config = next.dir.clone()
+    root.store.dir = next.dir.clone()
+    for i in 0..root.owners.len() {
+        let r = root.owners[i].runtime
+        let prompt = context_prompt(next, r.writer)
+        root.owners[i].runtime.session.history[0] = .Message(ai.Message { role: .Developer, content: prompt })
+        root.owners[i].runtime.files.root.config = next.dir.clone()
+        root.owners[i].runtime.offers = std.mem.replace(mut offers[i], RuntimeOffers {})
+        root.owners[i].runtime.mcp_wait_until = waits[i]
+        root.owners[i].runtime.approval = next.settings.approval
+        root.owners[i].runtime.threshold = next.settings.compaction_threshold
+        reset_compaction(mut root.owners[i].runtime.compact)
+        root.owners[i].runtime.revision += 1
+        let end = root.owners[i].runtime.session.history.len()
+        runtime_emit(mut root.owners[i].runtime, .History { end })
+    }
+    std.mem.swap(mut old, mut next)
+    close_context(move next)
+}
+
+priv fn finish_refresh(mut host: AgentHost, call: TreeCall, slot: u64) -> TreeReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc } fails { StorageError } {
+    let .SessionAction(p) = call.request.method else { fail .StorageUnavailable }
+    let ctx = host.contexts.pop_linear() ?? fail .StorageUnavailable
+    let outcome = match try replace_context(mut host.registry.roots[0], host.home, mut ctx, p.action) {
+        .Ok(()) => protocol.Outcome.Accepted { run_id: .None }
+        .Err(e) => protocol.Outcome.Rejected { error: live_error(e) }
+    }
+    host.contexts.push_linear(move ctx)
+    let receipt = settle_command(mut host.registry.roots[0], p.command.command_id, outcome) ?? fail .StorageUnavailable
+    let report = TreeReport { slot }
+    flush_root(mut host.registry.roots[0], mut report.frames)
+    report.route = .Some(tree_route(host.registry.roots[0], host.contexts.view_linear()[0]))
+    tree_reply(mut report, call, .Ok(.ActionResult(protocol.ActionResult { receipt, login: .None })))
+    move report
+}

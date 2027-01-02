@@ -1,8 +1,8 @@
 namespace coding_agent
 
-priv fn state_reply(position: ScriptPosition, value: str) -> Finished {
+priv fn state_reply(position: ScriptPosition, value: str, key: WorkKey = WorkKey {}) -> Finished {
     Finished {
-        index: 0, script: .Some(position.clone()), duration_ms: 1
+        key: key.clone(), index: 0, script: .Some(position.clone()), duration_ms: 1
         reply: .Tool(ToolResult { output: "visible" })
         delta: std.json.encode(ScriptDelta { version: 1, changes: [ScriptChange { key: "cursor", value: .Some(value.clone()) }] })
     }
@@ -47,7 +47,7 @@ test "a script delta belongs only to the original chat, branch position and pend
         assert replies.try_send(state_reply(position, "17")).is_ok()
         assert replies.try_send(state_reply(position, "18")).is_ok()
         let done: Map<u64, Finished> = Map.new()
-        collect_replies(replies, mut done)
+        collect_replies(replies, mut done, WorkKey {}, 1)
         let .Some(duplicate) = done.remove(0) else { assert false; return }
         assert script_publication(app.chat, duplicate, expected, false).is_err()
         assert app.chat.journal.state.values.is_empty()
@@ -76,13 +76,13 @@ test "switching tabs with two pending scripts preserves their independent commit
             start_job(mut app, slots, project, move job)?
         }
         let bob = app.chat.id
-        for id in [MAIN_ID, bob] {
+        for id in [ROOT_ID, bob] {
             focus_agent(mut app, id)
             let lane: view Lane = slots[app.chat.lane]
             let .Ok(batch) = lane.start.try_recv() else { assert false; return }
             let .Some(position) = batch.script else { assert false; return }
             assert position.chat == id && batch.initial.is_empty() && position.call == "guest"
-            assert lane.replies.try_send(state_reply(position, "$id")).is_ok()
+            assert lane.replies.try_send(state_reply(position, "$id", batch.key)).is_ok()
             assert lane.joined.try_send(move batch).is_ok()
             assert poll_job(mut app, lane, false)? && lane.finish.try_recv() is .Ok(true)
             assert app.chat.journal.state.values.is_empty()
@@ -93,6 +93,6 @@ test "switching tabs with two pending scripts preserves their independent commit
             assert !app.chat.transcript.contains("changes")
         }
         assert app.chat.journal.name != app.peers[0].journal.name
-        assert app.peers[0].journal.state.values.lookup("cursor") == .Some("$MAIN_ID")
+        assert app.peers[0].journal.state.values.lookup("cursor") == .Some("$ROOT_ID")
     }
 }

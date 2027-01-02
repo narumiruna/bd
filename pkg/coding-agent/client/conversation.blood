@@ -1,0 +1,45 @@
+namespace coding_agent
+
+priv fn conversation_rpc(mut client: DaemonClient, mut state: ConversationView, method: protocol.Method)
+    -> protocol.Reply needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let deadline = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+    let id = send_daemon_request(mut client, method, deadline)?
+    conversation_reply(mut client, mut state, method, id, deadline)?
+}
+
+priv fn conversation_reply(mut client: DaemonClient, mut state: ConversationView, method: protocol.Method, id: u64, deadline: u64)
+    -> protocol.Reply needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    loop {
+        let frames = receive_daemon_frames(mut client, deadline)?
+        let result: Option<Result<protocol.Reply, protocol.Error>> = .None
+        for frame in frames {
+            if (try protocol.decode_notification(frame)) is .Ok(n) {
+                let _ = view_notify(mut state, n)
+                continue
+            }
+            if result.is_some() { client.failed = true; fail .InvalidResponse }
+            let reply = try protocol.decode_response(frame, id, method)
+            if reply is .Ok(.Snapshot(snapshot)) { view_snapshot(mut state, snapshot.clone())? }
+            if reply is .Ok(.Control(control)) { view_control(mut state, control)? }
+            result = .Some(move reply)
+        }
+        if move result is .Some(response) {
+            match move response {
+                .Ok(reply) => return move reply
+                .Err(error) => {
+                    if error == .InvalidResponse { client.failed = true }
+                    fail error
+                }
+            }
+        }
+    }
+}
+
+priv fn conversation_history(mut client: DaemonClient, mut state: ConversationView, id: str, preview: bool)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    while view_read(state, id, preview) is .Some(pending) {
+        let method = protocol.Method.SessionRead(pending.read.clone())
+        let .Page(page) = conversation_rpc(mut client, mut state, method)? else { fail .InvalidResponse }
+        view_page(mut state, pending, page)?
+    }
+}

@@ -1,0 +1,95 @@
+namespace protocol
+
+priv fn page_wire(id: i64, value: Page) -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.new()
+    jsonrpc.encode_result_into(jsonrpc.Id.int(id), value, mut wire)
+    wire
+}
+
+test "history pages fit the exact JSON-RPC envelope including id cursor and separators" {
+    let rows = [
+        SerializedRow { item_id: 81, data: "one" },
+        SerializedRow { item_id: 15, data: "你\n\"" },
+        SerializedRow { item_id: 999, data: "three" }
+    ]
+    let expected = Page {
+        revision: 31
+        rows: [PageRow { item_id: 81, data: "one", total_bytes: 3 }, PageRow { item_id: 15, data: "你\n\"", total_bytes: 5 }]
+        next: .Some(PageCursor { revision: 31, item_id: 999 })
+    }
+    let bound = page_wire(9, expected).len()
+    let first = page(rows, 31, .None, 9, bound)?
+    assert first == expected
+    assert page(rows, 31, .None, 9, bound - 1)?.rows.len() == 1
+    assert page(rows, 31, .None, 10, bound)?.rows.len() == 1
+    let last = page(rows, 31, first.next, 10, bound)?
+    assert last.next.is_none() && last.rows.len() == 1
+    assert last.rows[0].item_id == 999 && last.rows[0].data == "three"
+}
+
+test "oversized preview chunks preserve escaped bytes and UTF-8 at the pinned revision" {
+    let rows = [SerializedRow { item_id: 70, data: std.text.repeat("🌏\t\n\\\"你", 500) }]
+    let cursor: Option<PageCursor> = .None
+    let restored = ""
+    let bound: u64 = 247
+    loop {
+        let part = page(rows, 15, cursor, 1, bound)?
+        let wire = page_wire(1, part)
+        assert wire.len() <= bound
+        let received = jsonrpc.parse_response_view(wire)?.decode_result<Page>()?
+        assert received.revision == 15 && received.rows.len() == 1
+        let row: view PageRow = received.rows[0]
+        assert row.item_id == 70 && row.offset == restored.len() && !row.data.is_empty()
+        assert row.total_bytes == rows[0].data.len()
+        restored.push(row.data)
+        cursor = received.next
+        if cursor.is_none() { break }
+        assert cursor == .Some(PageCursor { revision: 15, item_id: 70, offset: restored.len() })
+        assert (try page(rows, 16, cursor, 1, bound)) is .Err(.StaleCursor)
+    }
+    assert restored == rows[0].data
+}
+
+test "a single history item larger than 16 MiB is reconstructed with bounded replies" {
+    let rows = [SerializedRow { item_id: 42, data: std.text.repeat("a", LIMIT + 1) }, SerializedRow { item_id: 7, data: "tail" }]
+    let first = page(rows, 8, .None, 7, std.u64.MAX)?
+    assert first.rows.len() == 1 && first.next.is_some()
+    assert page_wire(7, first).len() == LIMIT
+    let last = page(rows, 8, first.next, 8)?
+    assert last.rows.len() == 2 && last.next.is_none()
+    assert last.rows[1] == PageRow { item_id: 7, data: "tail", total_bytes: 4 }
+    let split = first.rows[0].data.len()
+    assert first.rows[0].data == rows[0].data[..split]
+    assert last.rows[0].offset == split && last.rows[0].data == rows[0].data[split..]
+}
+
+test "page cursors reject retired revisions missing items and invalid byte offsets" {
+    let rows = [SerializedRow { item_id: 99, data: "🌏" }]
+    for c in [
+        PageCursor { revision: 1, item_id: 99 }, PageCursor { revision: 2, item_id: 0 },
+        PageCursor { revision: 2, item_id: 99, offset: 1 }, PageCursor { revision: 2, item_id: 99, offset: 4 },
+        PageCursor { revision: 2, item_id: 99, offset: std.u64.MAX }
+    ] {
+        assert (try page(rows, 2, .Some(c), 1)) is .Err(.StaleCursor)
+    }
+    assert (try std.json.decode<PageCursor>(r#"{"revision":1,"item_id":5,"index":0}"#)).is_err()
+    assert (try std.json.decode<PageRow>(r#"{"item_id":5,"data":"","total_bytes":0,"bad":0}"#)).is_err()
+    assert (try std.json.decode<Page>(r#"{"revision":1,"rows":[],"bad":1}"#)).is_err()
+}
+
+test "empty pages and tiny budgets never yield a non-advancing cursor" {
+    let empty = Page { revision: 0, rows: [], next: .None }
+    let bound = page_wire(0, empty).len()
+    assert page([], 0, .None, 0, bound)? == empty
+    assert (try page([], 0, .None, 0, bound - 1)) is .Err(.TooLarge)
+    assert (try page([], 0, .None, std.u64.MAX)) is .Err(.TooLarge)
+    let rows = [SerializedRow { item_id: 0, data: std.text.repeat("🌏", 100) }]
+    let one = Page {
+        revision: 0
+        rows: [PageRow { item_id: 0, data: "🌏", total_bytes: 400 }]
+        next: .Some(PageCursor { revision: 0, item_id: 0, offset: 4 })
+    }
+    let limit = page_wire(0, one).len()
+    assert page(rows, 0, .None, 0, limit)? == one
+    assert (try page(rows, 0, .None, 0, limit - 1)) is .Err(.TooLarge)
+}

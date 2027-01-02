@@ -1,0 +1,134 @@
+namespace protocol
+
+priv fn sample_command() -> Command {
+    Command {
+        root_agent_id: "root"
+        agent_id: "child"
+        session_id: "saved"
+        revision: 7
+        command_id: CommandId { runtime_id: "active", control_epoch: 8, counter: 1 }
+    }
+}
+
+priv fn sample_control() -> Control {
+    Control { root_agent_id: "root", controller: .Some(15), control_epoch: 8 }
+}
+
+priv fn sample_decision() -> Decision {
+    Decision { decision_id: 16, run_id: 4, operation_id: 9, reason: "confirm", allowed: [.Allow, .Deny] }
+}
+
+priv fn current_target() -> Target {
+    Target { runtime_id: "active", agent_id: "child", session_id: "saved", revision: 7, run_id: .None }
+}
+
+test "grant check is independent of mutable binding revision and activity checks" {
+    let c = ready_connection()?
+    let wire = r#"{"jsonrpc":"2.0","id":95,"method":"run/start","params":{"command":{"root_agent_id":"root","agent_id":"child","session_id":"saved","revision":7,"command_id":{"runtime_id":"active","control_epoch":8,"counter":1}},"text":"inspect"}}"#
+    let request = c.receive(wire)?
+    assert request.id == 95 && request.method.command() == .Some(sample_command())
+    let cmd = sample_command()
+    let grant = sample_control()
+    cmd.check_grant(15, grant, "active")?
+    assert (try cmd.check_grant(16, grant, "active")) is .Err(.NotController)
+    assert (try cmd.check_grant(15, grant, "reload")) is .Err(.RuntimeGone)
+    grant.control_epoch += 1
+    assert (try cmd.check_grant(15, grant, "active")) is .Err(.StaleEpoch)
+    grant.control_epoch = 8
+    grant.root_agent_id = "other"
+    assert (try cmd.check_grant(15, grant, "active")) is .Err(.NotController)
+    grant.controller = .None
+    grant.root_agent_id = "root"
+    assert (try cmd.check_grant(15, grant, "active")) is .Err(.NotController)
+    let target = current_target()
+    request.method.check_target(target)?
+    target.run_id = .Some(1)
+    assert (try request.method.check_target(target)) is .Err(.Busy)
+    cmd.check_grant(15, sample_control(), "active")?
+    let receipt: Reply = .Receipt(Receipt { command_id: cmd.command_id.clone(), outcome: .Accepted(.Some(1)) })
+    let retry = c.receive(wire.replace("95", "96"))?
+    assert retry.id == 96 && retry.method == request.method
+    assert decode_response(encode_response(96, receipt)?, 96, retry.method)? == receipt
+    for malformed in [wire.replace(r#""counter":1"#, r#""counter":0"#), wire.replace(r#""revision":7,"#, ""),
+        wire.replace(r#""control_epoch":8"#, r#""control_epoch":0"#), wire.replace("active", "")] {
+        assert rejected(mut c, malformed).error == .InvalidParams
+    }
+}
+
+test "switch and fork are never redirected to a replacement or pending delivery" {
+    let c = ready_connection()?
+    let command = sample_command()
+    let methods: Vec<Method> = [
+        .SessionNew(command.clone()),
+        .SessionResume(Resume { session_id: "older", project: .None, switch: .Some(command.clone()) }),
+        .SessionBranch(Position { command: command.clone(), item_id: 52 }),
+        .SessionFork(Position { command: command.clone(), item_id: 6 }),
+        .AgentClose(command.clone())
+    ]
+    for method in methods {
+        assert c.receive(encode_request(2, method)?)?.method == method
+        let target = current_target()
+        method.check_target(target)?
+        target.busy = true
+        assert (try method.check_target(target)) is .Err(.Busy)
+        target.busy = false
+        target.revision += 1
+        assert (try method.check_target(target)) is .Err(.StaleRevision)
+        target.revision = 7
+        target.agent_id = "replacement"
+        assert (try method.check_target(target)) is .Err(.StaleBinding)
+        target.agent_id = "child"
+        target.session_id = "new"
+        assert (try method.check_target(target)) is .Err(.StaleBinding)
+        target.session_id = "saved"
+        target.runtime_id = "reactivated"
+        assert (try method.check_target(target)) is .Err(.RuntimeGone)
+    }
+    let lookup: Method = .CommandStatus(CommandLookup { root_agent_id: "root", command_id: command.command_id.clone() })
+    assert lookup.command().is_none()
+    let receipt = Receipt { command_id: command.command_id.clone(), outcome: .Switched {
+        session_id: "new", runtime_id: "other", draft: .Some("not sent")
+    } }
+    let reply: Reply = .Receipt(receipt.clone())
+    assert decode_response(encode_response(41, reply)?, 41, lookup)? == reply
+    receipt.command_id.counter += 1
+    assert (try decode_response(encode_response(41, .Receipt(move receipt))?, 41, lookup)) is .Err(.InvalidResponse)
+    assert (try decode_response(encode_error(.Some(41), .OutcomeUnknown)?, 41, lookup)) is .Err(.OutcomeUnknown)
+}
+
+test "steering interrupt and decision target the exact Run operation and allowed answer" {
+    let c = ready_connection()?
+    let answer = Respond { command: sample_command(), decision_id: 16, run_id: 4, operation_id: 9, answer: .Allow }
+    let methods: Vec<Method> = [
+        .RunInterrupt(RunTarget { command: sample_command(), run_id: 4 }),
+        .RunWithdraw(RunTarget { command: sample_command(), run_id: 4 }),
+        .RunEnqueue(Input { command: sample_command(), run_id: 4, text: "after" }),
+        .RunSteer(Input { command: sample_command(), run_id: 4, text: "now" }),
+        .DecisionRespond(answer.clone())
+    ]
+    let target = current_target()
+    target.decision = .Some(sample_decision())
+    for method in methods {
+        assert c.receive(encode_request(4, method)?)?.method == method
+        target.run_id = .Some(4)
+        method.check_target(target)?
+        target.run_id = .Some(5)
+        assert (try method.check_target(target)) is .Err(.StaleRun)
+    }
+    target.run_id = .Some(4)
+    let method: Method = .DecisionRespond(answer.clone())
+    let decision = sample_decision()
+    decision.operation_id += 1
+    target.decision = .Some(decision.clone())
+    assert (try method.check_target(target)) is .Err(.StaleDecision)
+    decision = sample_decision()
+    decision.decision_id += 1
+    target.decision = .Some(decision.clone())
+    assert (try method.check_target(target)) is .Err(.StaleDecision)
+    decision = sample_decision()
+    decision.allowed = [.Deny]
+    target.decision = .Some(move decision)
+    assert (try method.check_target(target)) is .Err(.StaleDecision)
+    target.decision = .None
+    assert (try method.check_target(target)) is .Err(.StaleDecision)
+}

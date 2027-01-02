@@ -1,0 +1,161 @@
+namespace coding_agent
+
+priv fn tree_guard(store: TreeStore, tree: AgentTree) -> RecoveryGuard {
+    RecoveryGuard {
+        version: 1, root_agent_id: tree.root_agent_id.clone(), instance_id: store.instance_id.clone()
+        dev: store.project.dev, inode: store.project.low
+        agents: [a.agent_id.clone() for a in tree.agents]
+        sessions: [s.session_id.clone() for s in tree.sessions]
+    }
+}
+
+priv fn publish_tree(mut store: TreeStore, previous: Option<AgentTree>, tree: AgentTree)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    tree_validate(tree)?
+    let guard = tree_guard(store, tree)
+    publish_guard(mut store, move guard)?
+    errdefer { store.blocked = true }
+    if previous is .Some(old) && old == tree {
+        if read_agent_tree(store.dir, store.config_path, tree.root_agent_id)? != tree { fail .ConfigChanged }
+    } else { write_agent_tree(store.dir, store.config_path, previous, tree)? }
+}
+
+priv fn session_journal(tree: AgentTree, key: WorkKey) -> Journal fails { StorageError } {
+    let binding = tree_binding(tree, key.session_id)?
+    if binding.agent_id != key.agent_id { fail .StorageUnavailable }
+    Journal {
+        name: "${key.session_id}.jsonl"
+        root_agent_id: if binding.legacy { .None } else { .Some(tree.root_agent_id.clone()) }
+        agent_id: if binding.legacy { .None } else { .Some(key.agent_id.clone()) }
+    }
+}
+
+priv fn install_history(mut r: SessionRuntime, move playback: Playback, move journal: Journal) {
+    let recovery = move playback.recovery
+    r.session = move playback.session
+    r.commands = move recovery.skill_commands
+    for input in move recovery.inputs {
+        if !input.resolved { r.review.push(move input) }
+    }
+    if journal.file.is_some() { journal.saved = playback.saved }
+    journal.generation = r.session.generation()
+    journal.attachments = move recovery.attachments
+    journal.received = move recovery.received
+    journal.loaded = move recovery.loaded
+    journal.state = move recovery.state
+    journal.usage = move recovery.usage
+    journal.legacy = recovery.choice.is_none()
+    journal.choice = move recovery.choice
+    r.journal = move journal
+}
+
+priv fn playback_was_interrupted(r: SessionRuntime) -> bool {
+    r.session.history.len() > r.journal.saved && r.journal.saved > 0
+}
+
+priv fn read_session(store: TreeStore, tree: AgentTree, key: WorkKey, prompt: str, model: ai.Model,
+    approval: Approval, allow_write: bool) -> SessionRuntime needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if store.blocked || !valid_lineage_id(key.runtime_id) { fail .StorageUnavailable }
+    tree_validate(tree)?
+    let record = tree_record(tree, key.agent_id)?
+    if record.closed || key.session_id != record.current_session_id { fail .StorageUnavailable }
+    let journal = session_journal(tree, key)?
+    let r = SessionRuntime {
+        key: key.clone(), model: model.clone(), approval, writer: record_can_write(record, allow_write)
+        paused: record.paused, session: agent.Session.new(prompt)
+    }
+    let binding = tree_binding(tree, key.session_id)?
+    if !binding.has_history {
+        check_config_path(store.dir, store.config_path)?
+        if !((try std.sys.Fs.lstat("${store.dir}/sessions/${journal.name}")) is .Err(e) && e.kind == .NotFound) { fail .StorageUnavailable }
+        r.journal = move journal
+        return move r
+    }
+    let chat = saved_chat(store.dir, store.config_path, journal.name.clone())?
+    let folder = lock_dir("${store.dir}/sessions", .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move folder)
+    journal_owner(folder)?
+    let file = std.sys.Fs.open("${directory_path(folder)?}/${journal.name}", .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move file)
+    journal_owner(file)?
+    if (std.sys.Fs.stat_fd(file) ?? fail .ConfigChanged) != chat.stat { fail .ConfigChanged }
+    let text = read_journal(store.dir, store.config_path, chat)?
+    check_config_path("${directory_path(folder)?}/.", "${store.dir}/sessions")?
+    let entries = decode_journal(text)?
+    let .Message { root_agent_id, agent_id, .. } = entries[0] else { fail .StorageUnavailable }
+    tree_check_owner(tree, key.session_id, root_agent_id, agent_id)?
+    journal.file = chat.stat.file_id()
+    journal.directory = (std.sys.Fs.stat_fd(folder) ?? fail .ConfigChanged).file_id()
+    journal.bytes = chat.stat.len
+    bind_journal_prefix(mut journal, text)?
+    journal.records = entries.len()
+    journal.positions = history_positions(entries)
+    let playback = replay_chat(prompt, session_path(move entries))?
+    install_history(mut r, move playback, move journal)
+    if playback_was_interrupted(r) { r.paused = true }
+    move r
+}
+
+priv struct StoreJob {
+    key: WorkKey
+    store: TreeStore
+    previous: AgentTree
+    tree: AgentTree
+    staged: JournalCommit
+}
+
+priv struct StoreResult {
+    job: StoreJob
+    status: Result<(), StorageError>
+}
+
+priv fn prepare_save(mut root: RootRegistry, key: WorkKey, cwd: str) -> StoreJob fails { StorageError } {
+    if root.saving.is_some() || root.store.blocked { fail .StorageBusy }
+    let i = owner_slot(root, key)?
+    let r = root.owners[i].runtime
+    if !(r.commit is .Some(expected) && key == expected) { fail .StorageUnavailable }
+    errdefer { let _ = runtime_confirm(mut root.owners[i].runtime, key, false) }
+    tree_check_owner(root.tree, key.session_id, r.journal.root_agent_id, r.journal.agent_id)?
+    if r.journal.name != "${key.session_id}.jsonl" { fail .StorageUnavailable }
+    let (choice, paused) = if root.owners[i].pending_model is .Some(next) {
+        (next.choice.clone(), next.paused)
+    } else { (runtime_choice(r), r.paused) }
+    let update: Option<ModelChoice> = if r.journal.choice != .Some(choice.clone()) { .Some(move choice) } else { .None }
+    let staged = stage_journal(r.journal, r.session, r.commands, cwd, move update)?
+    let tree = root.tree.clone()
+    let at = tree_open_index(tree, key.agent_id)?
+    if tree.agents[at].current_session_id != key.session_id { fail .StorageUnavailable }
+    tree.agents[at].paused = paused
+    if staged.candidate.bytes > 0 {
+        for binding in mut tree.sessions { if binding.session_id == key.session_id { binding.has_history = true } }
+    }
+    root.saving = .Some(key.clone())
+    StoreJob { key: key.clone(), store: root.store.clone(), previous: root.tree.clone(), tree, staged }
+}
+
+priv fn write_save(mut job: StoreJob) needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    publish_tree(mut job.store, .Some(job.previous.clone()), job.tree)?
+    commit_journal(job.store.dir, job.store.config_path, mut job.staged)?
+}
+
+priv fn run_save(move job: StoreJob) -> StoreResult needs { std.sys.Fs, std.os.Libc } {
+    let status = try write_save(mut job)
+    StoreResult { job, status }
+}
+
+priv fn finish_save(mut root: RootRegistry, move result: StoreResult) -> bool {
+    let job = move result.job
+    if !(root.saving is .Some(key) && key == job.key) { return false }
+    let i = owner_slot(root, job.key) ?? return false
+    if !(root.owners[i].runtime.commit is .Some(pending) && pending == job.key) { return false }
+    root.saving = .None
+    if root.tree != job.previous { root.store.blocked = true }
+    else {
+        root.store = move job.store
+        if !root.store.blocked { root.tree = move job.tree }
+    }
+    let ok = result.status.is_ok() && !root.store.blocked
+    if ok { root.owners[i].runtime.journal = move job.staged.candidate }
+    else { root.owners[i].unsaved = .Some(move job.staged) }
+    runtime_confirm(mut root.owners[i].runtime, job.key, ok)
+}

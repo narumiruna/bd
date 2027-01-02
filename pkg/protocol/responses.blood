@@ -1,0 +1,146 @@
+namespace protocol
+
+@derive(Eq)
+pub enum Reply {
+    Initialized(Initialized)
+    Pong
+    DaemonStatus(DaemonStatus)
+    DaemonShutdown(Shutdown)
+    Agents(Agents)
+    Receipt(Receipt)
+    Snapshot(Snapshot)
+    Sessions(Sessions)
+    Page(Page)
+    Done
+    ActionResult(ActionResult)
+    Control(Control)
+    Recovery(Recovery)
+}
+
+pub fn encode_response(id: u64, reply: Reply) -> str fails { Error } {
+    let key = request_id(id)?
+    match reply {
+        .Initialized(p) => result(key, p)?,
+        .Pong => result(key, Empty {})?,
+        .DaemonStatus(p) => result(key, p)?,
+        .DaemonShutdown(p) => result(key, p)?,
+        .Agents(p) => result(key, p)?,
+        .Receipt(p) => result(key, p)?,
+        .Snapshot(p) => result(key, p)?,
+        .Sessions(p) => result(key, p)?,
+        .Page(p) => result(key, p)?,
+        .Done => result(key, Empty {})?,
+        .ActionResult(p) => result(key, p)?,
+        .Control(p) => result(key, p)?,
+        .Recovery(p) => result(key, p)?
+    }
+}
+
+priv fn check_receipt(method: Method, receipt: Receipt) fails { Error } {
+    let expected = match method {
+        .CommandStatus(p) => p.command_id.clone(),
+        _ => {
+            let .Some(c) = method.command() else { fail .InvalidResponse }
+            c.command_id.clone()
+        }
+    }
+    if receipt.command_id != expected { fail .InvalidResponse }
+}
+
+priv fn check_snapshot(method: Method, snapshot: Snapshot) fails { Error } {
+    if snapshot.session_id.is_empty() || snapshot.runtime_id.is_empty() ||
+        snapshot.session_id != snapshot.agent.current_session_id ||
+        snapshot.agent.root_agent_id.is_empty() || snapshot.agent.agent_id.is_empty() ||
+        (snapshot.cursor is .Some(c) && c.revision != snapshot.revision) ||
+        (snapshot.turn_id.is_some() && snapshot.run_id.is_none()) { fail .InvalidResponse }
+    check_grant_reply(snapshot.agent.root_agent_id, snapshot.control)?
+    if method is .SessionReconnect(p) && (p.runtime_id != snapshot.runtime_id || p.session_id != snapshot.session_id) {
+        fail .RuntimeGone
+    }
+    if method is .SessionResume(p) && p.session_id != snapshot.session_id { fail .InvalidResponse }
+}
+
+priv fn check_page(cursor: Option<PageCursor>, page: Page) fails { Error } {
+    if cursor is .Some(c) {
+        if c.revision != page.revision || page.rows.is_empty() || c.item_id != page.rows[0].item_id ||
+            c.offset != page.rows[0].offset { fail .StaleCursor }
+    }
+    if page.next is .Some(n) && n.revision != page.revision { fail .StaleCursor }
+    for row in page.rows {
+        if row.offset > row.total_bytes || row.data.len() > row.total_bytes - row.offset { fail .InvalidResponse }
+    }
+}
+
+priv fn check_grant_reply(root: str, control: Control) fails { Error } {
+    if root != control.root_agent_id || (control.controller.is_some() && control.control_epoch == 0) { fail .InvalidResponse }
+}
+
+priv fn control_reply(v: jsonrpc.ResponseView, root: str) -> Reply fails { Error } {
+    let control = decode<Control>(v)?
+    check_grant_reply(root, control)?
+    .Control(move control)
+}
+
+priv fn decode<T: std.Json>(v: jsonrpc.ResponseView) -> T fails { Error } {
+    v.decode_result<T>() ?? fail .InvalidResponse
+}
+
+pub fn decode_response(object: str, expected_id: u64, method: Method) -> Reply fails { Error } {
+    let v = reply_view(object, expected_id)?
+    match method {
+        .Initialize(p) => {
+            let hello = decode<Initialized>(v)?
+            check_hello(p, hello)?
+            .Initialized(move hello)
+        },
+        .Ping => { let _ = decode<Empty>(v)?; .Pong },
+        .DaemonStatus => {
+            let status = decode<DaemonStatus>(v)?
+            if status.version.is_empty() || status.instance_id.is_empty() { fail .InvalidResponse }
+            .DaemonStatus(move status)
+        },
+        .DaemonShutdown => {
+            let stop = decode<Shutdown>(v)?
+            if stop.stopping != stop.blockers.is_empty() { fail .InvalidResponse }
+            .DaemonShutdown(move stop)
+        },
+        .AgentList => .Agents(decode<Agents>(v)?),
+        .SessionList | .SessionLoadedList => .Sessions(decode<Sessions>(v)?),
+        .SessionRead(p) => {
+            let page = decode<Page>(v)?
+            check_page(p.cursor, page)?
+            .Page(move page)
+        },
+        .SessionResume(p) if p.switch.is_some() => {
+            let receipt = decode<Receipt>(v)?
+            check_receipt(method, receipt)?
+            .Receipt(move receipt)
+        },
+        .SessionStart(_) | .SessionResume(_) | .SessionReconnect(_) => {
+            let snapshot = decode<Snapshot>(v)?
+            check_snapshot(method, snapshot)?
+            .Snapshot(move snapshot)
+        },
+        .SessionUnsubscribe(_) | .RecoveryResolve(_) => { let _ = decode<Empty>(v)?; .Done },
+        .ControlClaim(p) => control_reply(v, p.root_agent_id)?,
+        .ControlRelease(p) => control_reply(v, p.root_agent_id)?,
+        .RecoveryReview(p) => {
+            let review = decode<Recovery>(v)?
+            if p.root_agent_id != review.root_agent_id { fail .InvalidResponse }
+            .Recovery(move review)
+        },
+        .SessionAction(_) => {
+            let action = decode<ActionResult>(v)?
+            check_receipt(method, action.receipt)?
+            .ActionResult(move action)
+        },
+        .AgentSpawn(_) | .AgentRename(_) | .AgentClose(_) | .SessionNew(_) | .SessionBranch(_) |
+        .SessionFork(_) | .DecisionRespond(_) | .CommandStatus(_) | .RunStart(_) | .RunSteer(_) |
+        .RunEnqueue(_) | .RunWithdraw(_) | .RunInterrupt(_) | .StorageRecheck(_) | .StorageExport(_) |
+        .StorageAbandon(_) => {
+            let receipt = decode<Receipt>(v)?
+            check_receipt(method, receipt)?
+            .Receipt(move receipt)
+        }
+    }
+}

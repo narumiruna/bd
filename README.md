@@ -40,9 +40,9 @@ bd
 
    > How do I run this project's tests? Show me the relevant files without changing them.
 
-**Optional MCP servers:** [Connect tools](docs/bd.md#mcp-servers) over stdio or Streamable HTTP. Use `bd mcp --help` for setup, `/mcp` to manage servers in `main`, or `bd --no-mcp` to skip connections. Direct and searchable tools do not need CodeMode.
+**Optional MCP servers:** [Connect tools](docs/bd.md#mcp-servers) over stdio or Streamable HTTP. Use `bd mcp --help` for setup, `/mcp` to manage servers in `root`, or `bd --no-mcp` to skip connections. Direct and searchable tools do not need CodeMode.
 
-**[CodeMode](docs/bd.md#codemode) is built in.** `main` and agents you add with `/agent new` can chain tool calls in one short `blood-script` program and return just the answer. For example, a script can read a filename from one file and check the next file for `TODO`. No extra installation is needed. **Bash still runs on the host with your permissions.**
+**[CodeMode](docs/bd.md#codemode) is built in.** `root` and agents you add with `/agent new` can chain tool calls in one short `blood-script` program and return just the answer. For example, a script can read a filename from one file and check the next file for `TODO`. No extra installation is needed. **Bash still runs on the host with your permissions.**
 
 **[Codex images and dictation](docs/bd.md#codex-images-and-dictation) are experimental.** Codex Imagegen is off by default. The dictation shortcut defaults to **F8** and requires FFmpeg. Both use `/login openai-codex` without switching chat models. [Authorization for live requests and public release is unconfirmed](docs/provider-login.md#codex-media-authorization).
 
@@ -53,10 +53,13 @@ bd
 | Add a provider without switching | Enter `/login anthropic`, for example. `/logout` removes one local login. |
 | Switch providers in a conversation | Use `/model openai/gpt-5.4-mini` after `/login openai`. The next request can share earlier messages and tool results with OpenAI. |
 | Cycle models or reasoning levels | Use **Ctrl+P** for the next model, **Alt+P** for the previous one and **Shift+Tab** for thinking. See [`/scoped-models` and `/thinking`](docs/bd.md#thinking-and-model-shortcuts). |
+| Inspect saved conversations | Run `bd ls`, then `bd watch ID` to print the saved branch without resuming it. |
+| Review a leftover recovery guard | Run `bd recover ROOT_AGENT_ID` and inspect the evidence before confirming. |
+| Check the [local daemon](docs/bd.md#manage-the-local-daemon) | Run `bd daemon status`. The daemon does not yet run interactive chats. |
 | Check usage | Enter [`/session`](docs/bd.md#session-usage) for tokens and estimated costs by model on the active branch. |
 | Change direction while `bd` works | Press **Enter** to send a correction after all tool calls in the current response finish. This does not cancel pending writes. Use **Esc** to stop. |
 | Queue a follow-up while `bd` works | Type the task and press **Alt+Enter** or **Ctrl+Q**. |
-| Work with [multiple agents](docs/bd.md#work-with-multiple-agents) | Type `/agent` to list agents. With teammates, click `▸ /agent commands` for the command list. Use `/agent new` for a random lowercase name or `/agent new Bob` to choose one. Both give the agent the same tools as `main`, including file edits and Bash. Ask `main` to start a read-only teammate. Use `@Bob` or `@all` to send a message. |
+| Work with [multiple agents](docs/bd.md#work-with-multiple-agents) | Type `/agent` to list agents. With teammates, click `▸ /agent commands` for the command list. Use `/agent new` for a random lowercase name or `/agent new Bob` to choose one. Both give the agent the same tools as `root`, including file edits and Bash. Ask `root` to start a read-only teammate. Use `@Bob` or `@all` to send a message. |
 | Use an [Agent Skill](docs/bd.md#agent-skills) | Type `/skill:` and press **Tab** to complete a name. |
 | Inspect tool calls and results | Click a completed tool block marked by a red line to expand or collapse just that result. Press **Ctrl+O** to toggle all tools, incoming agent messages and `/agent` command lists in the selected tab. |
 | Edit your pending messages | Press **Alt+↑** or **Alt+Q**. Select one with Enter, or press Delete to discard it. |

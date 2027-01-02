@@ -1,0 +1,52 @@
+namespace coding_agent
+
+priv fn serve_lanes(ctx: ExecutionContext, lanes: [Lane], gate: std.sync.Channel<bool>,
+    summaries: std.sync.Channel<Snapshot>, results: std.sync.Channel<Summary>, wake: std.sync.Channel<bool>)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, codemode.host.ScriptEngine, ModelWork } {
+    scope {
+        let discovery = fork { watch_context_mcp(ctx) }
+        defer discovery.cancel()
+        let workers = fork {
+            let _ = std.tasks.for_n_bounded(lanes.len(), AGENT_LIMIT) { i => run_managed_lane(ctx, lanes[i], gate) }
+        }
+        defer workers.cancel()
+        while (try summaries.recv()) is .Ok(snapshot) {
+            if std.tasks.scope_cancelled() { return }
+            let result = if (try validate_context(ctx)).is_ok() { summarize(ctx.dir, move snapshot, gate) }
+                else { Summary { ticket: move snapshot.ticket, response: .None, failure: .StorageError } }
+            if results.send(move result).is_err() { return }
+            let _ = wake.try_send(true)
+        }
+    }
+}
+
+priv fn dispatch_lane(lane: Lane, move batch: Batch) -> bool {
+    !batch.jobs.is_empty() && batch.jobs.len() <= GROUP_LIMIT && lane.start.try_send(move batch).is_ok()
+}
+
+priv fn poll_lane(lane: Lane, mut r: SessionRuntime) -> bool {
+    let joined = lane.joined.try_recv()
+    let progressed = false
+    while lane.events.try_recv().is_ok() { progressed = true }
+    while lane.replies.try_recv() is .Ok(item) {
+        let _ = runtime_collect(mut r, move item)
+        progressed = true
+    }
+    let delta = lane.pending.try_with { mut text => std.mem.take(mut text) } ?? ""
+    if !delta.is_empty() {
+        if r.flight is .Some(flight) {
+            let key = flight.key.clone()
+            let _ = runtime_preview(mut r, key, delta)
+        }
+        progressed = true
+    }
+    if move joined is .Ok(batch) {
+        let _ = runtime_joined(mut r, move batch)
+        progressed = true
+    }
+    progressed
+}
+
+priv fn finish_lane(lane: Lane, cancel: bool) -> bool {
+    lane.finish.try_send(!cancel).is_ok()
+}

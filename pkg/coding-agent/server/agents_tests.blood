@@ -1,0 +1,189 @@
+namespace coding_agent
+
+priv fn management_events(frames: [DeliveryFrame], client: u64) -> Vec<protocol.Notification> fails { protocol.Error } {
+    let events: Vec<protocol.Notification> = []
+    for frame in frames {
+        if frame.client == client { events.push(protocol.decode_notification(frame.data.clone()?)?) }
+    }
+    move events
+}
+
+test "rename commits only the name and publishes the effective role in every subscription sequence" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-agent-rename") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let child = load_owner(mut root, mut ids, lineage_id(4))?
+            let other = load_owner(mut root, mut ids, lineage_id(6))?
+            root.owners[0].runtime.writer = false
+            root.owners[0].runtime.paused = true
+            let frames: Vec<DeliveryFrame> = []
+            let a = subscribe(mut root, subscription_key(child), Subscriber { client: 10, eligible: true }, home, 1, mut frames)?
+            let b = subscribe(mut root, subscription_key(other), Subscriber { client: 11 }, home, 1, mut frames)?
+            let expected = root.tree.clone()
+            expected.agents[1].name = "Audit"
+            control_changed(mut root)
+            assert manage_agent(mut root, 0, .Some("Audit"), mut frames)? is .Accepted { run_id: .None }
+            assert root.tree == expected && read_agent_tree(root.store.dir, root.store.config_path, lineage_id(1))? == expected
+            assert root.owners[0].runtime.key == child && root.owners[1].runtime.key == other
+            assert !root.owners[0].runtime.writer && root.owners[0].runtime.paused && root.owners[0].runtime.revision == a.revision
+            assert root.controller == .Some(10) && root.control_epoch == 1 && !std.sys.Fs.exists("${root.store.dir}/sessions")?
+            let first = management_events(frames, 10)?
+            let second = management_events(frames, 11)?
+            check_subscription_sequence(a, first, root.owners[0])?
+            check_subscription_sequence(b, second, root.owners[1])?
+            for events in [first, second] {
+                assert events.len() == 2 && events[0] is .ControlChanged(_)
+                let .AgentChanged(p) = events[1] else { assert false; return }
+                assert p.agent.agent_id == child.agent_id && p.agent.name == "Audit" && !p.agent.closed && !p.agent.writer && p.agent.paused
+                assert p.previous_session_id == child.session_id && p.agent.current_session_id == child.session_id
+            }
+        }?
+    }
+}
+
+test "close flushes through retirement, preserves the saved conversation and local drafts, then releases last control" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-agent-close") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let child = load_owner(mut root, mut ids, lineage_id(6))?
+            let parent = load_owner(mut root, mut ids, lineage_id(4))?
+            let frames: Vec<DeliveryFrame> = []
+            let target = subscription_key(child)
+            let _ = subscribe(mut root, target, Subscriber { client: 10, eligible: true }, home, 1, mut frames)?
+            let observer = subscribe(mut root, target, Subscriber { client: 11, eligible: true }, home, 1, mut frames)?
+            let peer = subscribe(mut root, subscription_key(parent), Subscriber { client: 12 }, home, 1, mut frames)?
+            heartbeat(mut root, 10, 1)
+            let view = ConversationView { client_id: 11 }
+            view_snapshot(mut view, move observer)?
+            view_select(mut view, child.session_id)?
+            view_draft(mut view, child.session_id, "unsent")?
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            saved_exchange(mut root, project, home, "keep")?
+            let path = "${root.store.dir}/sessions/${child.session_id}.jsonl"
+            let history = std.sys.Fs.read_text(path)?
+            let request = protocol.Method.AgentClose(test_command(root, 1))
+            let .Execute { owner, id } = admit_command(mut root, 10, request)? else { assert false; return }
+            let outcome = manage_agent(mut root, owner, .None, mut frames)?
+            let receipt = settle_command(mut root, id, move outcome)?
+            assert receipt.outcome is .Accepted { run_id: .None } && receipt_status(root, id)? == receipt
+            assert root.controller.is_none() && root.control_epoch == 2 && root.expires.is_none() && root.verified.is_empty()
+            assert root.owners.len() == 1 && root.owners[0].runtime.key == parent && owner_idle(root.owners[0])
+            assert (try find_subscription(root, target)) is .Err(.RuntimeGone)
+            let project_id = root.store.project
+            assert (try reserve_load(mut root, mut ids, child.session_id, project_id)).is_err()
+            let tree = read_agent_tree(root.store.dir, root.store.config_path, lineage_id(1))?
+            assert tree == root.tree && tree.agents[2].closed && tree_binding(tree, child.session_id)?.has_history
+            assert (try tree_route_handle(tree, parent.agent_id, tree.agents[2].handle)).is_err()
+            assert std.sys.Fs.read_text(path)? == history
+            let events = management_events(frames, 11)?
+            assert events == management_events(frames, 10)? && events.len() > 1
+            assert events[events.len() - 2] is .RunCompleted(_)
+            let .AgentChanged(change) = events[events.len() - 1] else { assert false; return }
+            assert change.agent.closed && change.agent.agent_id == child.agent_id && change.previous_session_id == child.session_id
+            let remaining = management_events(frames, 12)?
+            check_subscription_sequence(peer, remaining, root.owners[0])?
+            assert remaining.len() == 2 && remaining[0] is .AgentChanged(p) && p.agent == change.agent
+            assert remaining[1] is .ControlChanged(c) && c.control == control_state(root)
+            for event in events { assert view_notify(mut view, event) != .Resnapshot }
+            assert view.sessions[0].status == .Retired && view.sessions[0].draft == "unsent" && view.selected == .Some(child.session_id.clone())
+            assert (try view_command(view, target, 2)) is .Err(.RuntimeGone)
+        }?
+    }
+}
+
+test "live agent commands require control, retain it across subscriptions and replay only the receipt" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let top = root.owners[0].runtime.key.clone()
+            let first = child_session(mut root, mut ids, top, false, "first")?
+            let second = child_session(mut root, mut ids, top, true, "second")?
+            evict_idle(mut root, 0)?
+            let child = load_current(mut root, mut ids, ctx, first.current_session_id, true)?
+            let peer = load_current(mut root, mut ids, ctx, second.current_session_id, true)?
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(child), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            attach_owner(mut root, peer, 10)?
+            let rename = protocol.Method.AgentRename(protocol.Named { command: test_command(root, 1), name: "audit" })
+            assert (try live_command(mut root, mut ids, ctx, 11, rename, mut frames)) is .Err(.NotController)
+            let renamed = live_command(mut root, mut ids, ctx, 10, rename, mut frames)?
+            assert renamed.outcome is .Accepted { run_id: .None } && root.tree.agents[1].name == "audit" && frames.len() == 2
+            let request = protocol.Method.AgentClose(test_command(root, 2))
+            let receipt = live_command(mut root, mut ids, ctx, 10, request, mut frames)?
+            assert receipt.outcome is .Accepted { run_id: .None }
+            assert live_command(mut root, mut ids, ctx, 10, request, mut frames)? == receipt
+            assert frames.len() == 4 && root.verified.contains(10) && root.controller == .Some(10) && root.control_epoch == 1
+            assert root.owners.len() == 1 && root.owners[0].runtime.key == peer && root.owners[0].subscribers.contains(10)
+            let last = protocol.Method.AgentClose(test_command(root, 1))
+            assert live_command(mut root, mut ids, ctx, 10, last, mut frames)?.outcome is .Accepted { run_id: .None }
+            assert tree_drained(root) && root.controller.is_none() && root.verified.is_empty() && frames.len() == 5
+        }?
+    }
+}
+
+test "agent management rejects roots, live descendants, invalid names, stale bindings and outstanding work" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-agent-policy") { home =>
+            let root = registered_root(home)?
+            let original = root.tree.clone()
+            let ids = std.uuid.Sequence {}
+            let top = load_owner(mut root, mut ids, lineage_id(2))?
+            let _ = load_owner(mut root, mut ids, lineage_id(4))?
+            let frames: Vec<DeliveryFrame> = []
+            assert (try manage_agent(mut root, 0, .None, mut frames)) is .Err(.Forbidden)
+            assert (try manage_agent(mut root, 0, .Some("other"), mut frames)) is .Err(.Forbidden)
+            assert (try manage_agent(mut root, 1, .None, mut frames)) is .Err(.Busy)
+            let key = load_owner(mut root, mut ids, lineage_id(6))?
+            attach_owner(mut root, key, 10)?
+            for invalid in ["ROOT", "Review", "all", "bad name", ""] {
+                assert (try manage_agent(mut root, 2, .Some(invalid.clone()), mut frames)) is .Err(.InvalidParams)
+            }
+            let actions: Vec<Option<str>> = [.Some("valid"), .None]
+            for name in actions {
+                root.owners[2].runtime.key.session_id = top.session_id.clone()
+                assert (try manage_agent(mut root, 2, name.clone(), mut frames)) is .Err(.StaleBinding)
+                root.owners[2].runtime.key = key.clone()
+                root.saving = .Some(top.clone())
+                assert (try manage_agent(mut root, 2, name.clone(), mut frames)) is .Err(.Busy)
+                root.saving = .None
+                let token = reserve_delivery(mut root, top.agent_id, original.agents[2].handle)?
+                assert (try manage_agent(mut root, 2, name.clone(), mut frames)) is .Err(.Busy)
+                settle_delivery(mut root, token, .Some(Letter { sender: "root", message: "pending", id: token.id }))?
+                assert (try manage_agent(mut root, 2, name.clone(), mut frames)) is .Err(.Busy)
+                assert root.owners[2].mailbox.pop_front() is .Some(.Peer(letter)) && letter.message == "pending"
+            }
+            assert runtime_submit(mut root.owners[2].runtime, "working", false)
+            assert (try manage_agent(mut root, 2, .Some("valid"), mut frames)) is .Err(.Busy)
+            assert (try manage_agent(mut root, 2, .None, mut frames)) is .Err(.Busy)
+            assert root.tree == original && read_agent_tree(root.store.dir, root.store.config_path, top.agent_id)? == original
+            assert !root.store.blocked && root.owners[2].subscribers.contains(10) && frames.is_empty()
+        }?
+    }
+}
+
+test "metadata conflict blocks the tree without publishing a rename or retiring any subscriber" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        for close in [false, true] {
+            std.r#test.with_temp_dir_in("/tmp", "bd-agent-conflict") { home =>
+                let root = registered_root(home)?
+                let original = root.tree.clone()
+                let ids = std.uuid.Sequence {}
+                let child = load_owner(mut root, mut ids, lineage_id(6))?
+                attach_owner(mut root, child, 10)?
+                let other = original.clone()
+                tree_rename(mut other, child.agent_id, "external")?
+                write_agent_tree(root.store.dir, root.store.config_path, .Some(original.clone()), other)?
+                let frames: Vec<DeliveryFrame> = []
+                let name: Option<str> = if close { .None } else { .Some("mine") }
+                assert (try manage_agent(mut root, 0, move name, mut frames)) is .Err(.StorageError)
+                assert root.store.blocked && root.tree == original && root.controller == .Some(10) && root.control_epoch == 1
+                assert root.owners[0].runtime.key == child && root.owners[0].subscribers.contains(10)
+                assert read_agent_tree(root.store.dir, root.store.config_path, lineage_id(1))? == other
+                flush_root(mut root, mut frames)
+                assert frames.len() == 1 && management_events(frames, 10)?[0] is .StorageChanged(p) && p.storage == .StorageError
+            }?
+        }
+    }
+}

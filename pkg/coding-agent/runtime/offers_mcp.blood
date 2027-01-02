@@ -1,0 +1,68 @@
+namespace coding_agent
+
+priv struct McpReports {
+    catalog: McpCatalog = McpCatalog {}
+    accounts: Vec<McpAccount> = []
+    versions: Map<str, u64> = Map.new()
+}
+
+priv fn mcp_direct(server: McpServer) -> bool {
+    if server.exposure == .Direct { return true }
+    for exposure in server.overrides.values_view() { if exposure == .Direct { return true } }
+    false
+}
+
+priv fn mcp_pending(settings: McpSettings, versions: Map<str, u64>) -> bool {
+    for server in settings.servers {
+        if server.enabled && server.problem.is_empty() && mcp_direct(server) && !versions.contains(server.name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mcp_reports(links: [McpLink], consume: bool, inspect: (str, McpReport) -> ()) -> McpReports {
+    let reports = McpReports {}
+    let names = Set.new<str>()
+    let collisions = Set.new<str>()
+    for i in 0..links.len() {
+        let report = links[i].report.with { mut item =>
+            if consume { item.refreshed = false }
+            item.clone()
+        }
+        if report.serial == 0 { continue }
+        let name = links[i].server.name
+        reports.versions.insert(name.clone(), report.menu_version)
+        inspect(name, report)
+        if !report.catalog.tools.is_empty() && mcp_oauth_server(links[i].server) {
+            reports.accounts.push(mcp_account(links[i].server, report.login_id))
+        }
+        for entry in move report.catalog.tools {
+            entry.generation = report.serial
+            if !names.insert(entry.name.clone()) { let _ = collisions.insert(entry.name.clone()) }
+            reports.catalog.tools.push(move entry)
+        }
+    }
+    if !collisions.is_empty() {
+        reports.catalog.tools.retain { entry => !collisions.contains(entry.name) }
+    }
+    move reports
+}
+
+priv fn mcp_script_summary(settings: McpSettings, catalog: McpCatalog, versions: Map<str, u64>,
+    failures: Map<str, str> = Map.new()) -> str {
+    let connecting: Vec<str> = []
+    for server in settings.servers {
+        if versions.contains(server.name) || failures.contains(server.name) || !mcp_may_publish(server) { continue }
+        if (catalog.tools.any { entry => entry.server == server.name }) { continue }
+        connecting.push("mcp__${mcp_component(server.name, MCP_SOURCE_COMPONENT_LIMIT)}")
+    }
+    mcp_summary(catalog, true, connecting)
+}
+
+priv fn add_mcp_summary(mut input: Vec<ai.Item>, summary: str) {
+    if !summary.is_empty() && !input.is_empty() && input[0] is .Message(m) {
+        let prompt = "${m.content}\n\n$summary"
+        input[0] = .Message(ai.Message { role: .Developer, content: move prompt })
+    }
+}

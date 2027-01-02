@@ -138,10 +138,13 @@ priv fn script_dispatch(run: u64, request: codemode.host.Call, approval: Approva
 }
 
 priv shareable service ScriptAccess {
+    fn bash_env() -> Option<Vec<str>>
     fn check(run: GuestRun, gate: std.sync.Mutex<ScriptGate>, call: ai.Call, now: u64) -> ToolStatus
 }
 
 priv layer CheckScriptAccess: ScriptAccess {
+    fn bash_env() -> Option<Vec<str>> { .None }
+
     fn check(run: GuestRun, gate: std.sync.Mutex<ScriptGate>, call: ai.Call, now: u64) -> ToolStatus {
         if std.tasks.scope_cancelled() || now >= run.deadline { return .Interrupted }
         gate.with { mut state =>
@@ -173,12 +176,15 @@ priv fn guest_project(mut run: GuestRun, call: ai.Call, project: std.os.Fd, dir:
     } else if permission == .Skipped {
         ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() }
     } else if lower && call.name == "bash" {
-        let (capture, inspectable) = script_bash(call, run.approval, project, run.files, run.deadline - now)
+        let (capture, inspectable) = script_bash(call, run.approval, project, run.files, run.deadline - now, ScriptAccess.bash_env())
         run.inspectable = inspectable
         move capture
     } else if run.dialect == .Script && script_file_tool(run.files, call, run.approval) is .Some(saved) {
         move saved
-    } else { run.approval.run(call, project, dir, run.deadline - now) }
+    } else {
+        let env: Option<Vec<str>> = if call.name == "bash" { ScriptAccess.bash_env() } else { .None }
+        run_tool(run.approval, call, project, dir, run.deadline - now, env)
+    }
     if result.status == .Error && std.tasks.scope_cancelled() { result = interrupted() }
     if lower && call.name != "bash" && result.status == .Ok {
         let value = script_read_value(mut result)
@@ -264,16 +270,14 @@ priv fn guest_result(move outcome: codemode.host.Outcome, failed: bool) -> ToolR
 
 priv fn run_codemode(call: ai.Call, approval: Approval, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>,
     config_path: str, selected: Option<codemode.host.Dialect>, snapshot: McpSnapshot, links: [McpLink], files: ScriptFiles, initial: str) -> (ToolResult, str)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, codemode.host.ScriptEngine } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, codemode.host.ScriptEngine, ScriptAccess } {
     let .Some(dialect) = selected else { return (message_error("CodeMode unavailable. Requires a writer and the selected runtime."), "") }
-    provide { CheckScriptAccess } {
-        if dialect == .Script { return evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files, initial) }
-        try {
-            with_timeout(std.time.nanos(codemode.host.TIMEOUT_NS)) {
-                evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files)
-            }
-        } catch { std.tasks.Timeout { .. } => (codemode_failure("timed out"), "") }
-    }
+    if dialect == .Script { return evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files, initial) }
+    try {
+        with_timeout(std.time.nanos(codemode.host.TIMEOUT_NS)) {
+            evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files)
+        }
+    } catch { std.tasks.Timeout { .. } => (codemode_failure("timed out"), "") }
 }
 
 priv fn script_execute(source: codemode.host.Source, call: ai.Call, approval: Approval, project: std.os.Fd, dir: str,

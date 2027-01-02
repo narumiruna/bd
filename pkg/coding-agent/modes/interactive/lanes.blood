@@ -1,6 +1,7 @@
 namespace coding_agent
 
 priv struct Flight {
+    key: WorkKey = WorkKey {}
     traces: Vec<Trace>
     done: Map<u64, Finished> = Map.new()
     retries: u64 = 0
@@ -8,9 +9,12 @@ priv struct Flight {
     retry: Option<Batch> = .None
 }
 
-priv fn send_batch(mut app: App, lane: Lane, move batch: Batch, traces: [Trace]) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn send_batch(mut app: App, lane: Lane, move batch: Batch, mut flight: Flight) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    app.dispatch_serial += 1
+    flight.key = WorkKey { operation_id: app.dispatch_serial }
+    batch.key = flight.key.clone()
     if lane.start.try_send(move batch).is_ok() { return true }
-    for trace in traces { log_event(mut app, .Finish { trace: trace.clone(), outcome: .Cancelled }) }
+    for trace in flight.traces { log_event(mut app, .Finish { trace: trace.clone(), outcome: .Cancelled }) }
     stop(mut app, "Cannot start worker.")
     false
 }
@@ -74,9 +78,10 @@ priv fn start_job(mut app: App, lanes: [Lane], project: std.os.Fd, move job: Job
         }
     }
     let batch = Batch { jobs, grants, script, initial, read_only: !app.chat.writer, codemode: dialect, offered, files: app.chat.files.clone() }
-    if !send_batch(mut app, lane, move batch, traces) { return }
+    let flight = Flight { traces }
+    if !send_batch(mut app, lane, move batch, mut flight) { return }
     if steering { let _ = next_step(mut app) }
-    app.chat.flight = .Some(Flight { traces })
+    app.chat.flight = .Some(move flight)
 }
 
 priv fn retry_later(mut app: App, mut flight: Flight, batch: Batch) -> bool needs { std.sys.Clock, std.sys.Fs } {
@@ -107,34 +112,35 @@ priv fn poll_job(mut app: App, lane: Lane, cancel: bool) -> bool needs { std.sys
             check_config(app)?
             app.chat.working = "Thinking · Retry ${flight.retries}/$MAX_RETRIES"
             flight.traces[0] = start_trace(mut app, .Model)
-            if !send_batch(mut app, lane, move batch, flight.traces) { return true }
+            if !send_batch(mut app, lane, move batch, mut flight) { return true }
         }
         app.chat.flight = .Some(move flight)
         return ready
     }
     let inner = !cancel && collect_inner(mut app, lane.events)
     let before = flight.done.len()
-    if !cancel || app.chat.active.is_some() { collect_replies(lane.replies, mut flight.done) }
-    let delta = lane.pending.with { mut text => std.mem.take(mut text) }
+    let count = flight.traces.len()
+    if !cancel || app.chat.active.is_some() { collect_replies(lane.replies, mut flight.done, flight.key, count) }
+    let delta = if cancel { "" } else { lane.pending.with { mut text => std.mem.take(mut text) } }
     if !delta.is_empty() && !(flight.done.get_view(0) is .Some(item) && item.reply is .Model(_)) {
         check_config(app)?
         preview_reply(mut app, delta)
     }
-    if !cancel && flight.done.len() < flight.traces.len() {
+    if !cancel && flight.done.len() < count {
         let changed = before != flight.done.len()
-        if changed { app.chat.working = "Tools · ${flight.done.len()} of ${flight.traces.len()} finished" }
+        if changed { app.chat.working = "Tools · ${flight.done.len()} of $count finished" }
         app.chat.flight = .Some(move flight)
         return inner || changed || !delta.is_empty()
     }
-    let _ = lane.finish.try_send(!cancel)
-    let joined = try lane.joined.recv()
+    if lane.finish.try_send(!cancel).is_err() { fail .StorageUnavailable }
+    let batch = lane.joined.recv() ?? fail .StorageUnavailable
+    if batch.key != flight.key || batch.jobs.len() != count { fail .StorageUnavailable }
     let _ = collect_inner(mut app, lane.events, true)
-    let .Ok(batch) = move joined else { fail .StorageUnavailable }
+    lane.pending.with { mut text => text.clear() }
     if cancel {
-        // Only results observed before cancellation count. Drop any later
-        // publication, including a stream fragment from the previous task.
         while lane.replies.try_recv() is .Ok(_) {}
-        lane.pending.with { mut text => text.clear() }
+    } else {
+        collect_replies(lane.replies, mut flight.done, flight.key, count)
     }
     check_config(app)?
     let _ = tick(mut app)
@@ -144,7 +150,6 @@ priv fn poll_job(mut app: App, lane: Lane, cancel: bool) -> bool needs { std.sys
         app.chat.flight = .Some(move flight)
         return true
     }
-    if !cancel && batch.script.is_some() { collect_replies(lane.replies, mut flight.done) }
     finish_jobs(mut app, move flight.traces, mut flight.done, flight.retries, batch.script, cancel)
     if app.chat.refresh_branch || (batch.jobs[0] is .Tool { call, .. } && call.name == "bash") {
         app.chat.refresh_branch = false

@@ -1,0 +1,287 @@
+namespace coding_agent
+
+priv fn subscription_snapshot(owner: SessionOwner) -> protocol.Snapshot {
+    let key = owner.runtime.key
+    let agent = protocol.Agent {
+        root_agent_id: "a", agent_id: key.agent_id.clone(), parent_agent_id: .None, current_session_id: key.session_id.clone()
+        name: "root", writer: true, closed: false, paused: owner.runtime.paused
+    }
+    let control = protocol.Control { root_agent_id: "a", controller: .Some(7), control_epoch: 1 }
+    capture_snapshot(owner, agent, control, "/project", false)
+}
+
+priv fn check_subscription_sequence(before: protocol.Snapshot, events: [protocol.Notification], owner: SessionOwner)
+    fails { protocol.Error } {
+    let seq = before.event_seq
+    for n in events {
+        seq += 1
+        let event = n.event()
+        assert event.event_seq == seq && event.agent_id == before.agent.agent_id
+        assert event.session_id == before.session_id && event.runtime_id == before.runtime_id
+        assert protocol.decode_notification(protocol.encode_notification(n)?)? == n
+    }
+    assert subscription_snapshot(owner).event_seq == seq
+    assert owner.runtime.events.is_empty() && owner.view.pending.is_empty()
+}
+
+test "subscription snapshot at S is immutable and subsequent delta and control events start at S plus one" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let owner = SessionOwner { runtime: offline_session()? }
+        assert publish_events(mut owner).is_empty()
+        let before = subscription_snapshot(owner)
+        assert before.event_seq == 0 && before.activity == .Idle && before.cursor.is_none()
+        assert runtime_submit(mut owner.runtime, "start", false)
+        let .Commit(key) = runtime_advance(mut owner.runtime, project, 0) else { fail NotFound {} }
+        assert publish_events(mut owner).is_empty() && subscription_snapshot(owner) == before
+        assert runtime_confirm(mut owner.runtime, key, true)
+        let batch = next_batch(mut owner.runtime, project)?
+        assert runtime_preview(mut owner.runtime, batch.key, "first")
+        let initial = publish_events(mut owner)
+        check_subscription_sequence(before, initial, owner)?
+        assert initial.len() == 4 && initial[0] is .RunStarted(_) && initial[1] is .SessionChanged(_)
+        assert initial[2] is .TurnStarted(_) && initial[3] is .MessageDelta(_)
+        let at = subscription_snapshot(owner)
+        assert at.run_id == .Some(1) && at.turn_id == .Some(1) && at.activity == .Running
+        assert at.revision == 1 && at.cursor is .Some(c) && c.item_id == 1 && c.revision == at.revision
+        let read = protocol.Read { session_id: "s", cursor: at.cursor }
+        assert published_page(owner, read, 1)?.rows[0].data == "user: start"
+        assert runtime_preview(mut owner.runtime, batch.key, " second")
+        queue_control_change(mut owner, protocol.Control { root_agent_id: "a", controller: .None, control_epoch: 2 })
+        assert runtime_preview(mut owner.runtime, batch.key, " third")
+        let events = publish_events(mut owner)
+        check_subscription_sequence(at, events, owner)?
+        assert events.len() == 3 && events[0] is .MessageDelta(d) && d.text == " second"
+        assert events[1] is .ControlChanged(c) && c.control.control_epoch == 2
+        assert events[2] is .MessageDelta(d) && d.text == " third"
+        assert at.partial == "first" && subscription_snapshot(owner).partial == "first second third"
+        assert published_page(owner, read, 1)?.revision == at.revision && publish_events(mut owner).is_empty()
+        let method = protocol.Method.SessionReconnect(protocol.Subscription { session_id: "s", runtime_id: "active" })
+        assert protocol.decode_response(protocol.encode_response(1, .Snapshot(at.clone()))?, 1, method)? is .Snapshot(s) && s == at
+        for n in 0..256 {
+            assert runtime_preview(mut owner.runtime, batch.key, "x")
+            let frame = publish_events(mut owner)
+            assert frame.len() == 1 && frame[0].event().event_seq == at.event_seq + 4 + n
+            assert owner.view.pending.is_empty() && owner.runtime.events.is_empty() && owner.view.preview.len() == 1
+        }
+    }
+}
+
+test "subscription retains committed queue, history, preview and open turn across pending and failed saves" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let owner = SessionOwner { runtime: offline_session()? }
+        assert runtime_submit(mut owner.runtime, "start", false)
+        let batch = next_batch(mut owner.runtime, project)?
+        assert runtime_preview(mut owner.runtime, batch.key, "draft")
+        let _ = publish_events(mut owner)
+        let before = subscription_snapshot(owner)
+        assert runtime_submit(mut owner.runtime, "queued", true)
+        let .Commit(queue) = runtime_advance(mut owner.runtime, project, 0) else { fail NotFound {} }
+        assert publish_events(mut owner).is_empty() && subscription_snapshot(owner) == before
+        assert runtime_confirm(mut owner.runtime, queue, true)
+        let events = publish_events(mut owner)
+        check_subscription_sequence(before, events, owner)?
+        assert events.len() == 1 && events[0] is .SessionChanged(s) && s.queue.len() == 1 && s.queue[0].follow_up
+        let submitted = subscription_snapshot(owner)
+        assert submitted.queue[0].text == "queued" && submitted.partial == "draft"
+        answer(mut owner.runtime, project, move batch, ai.Completion { text: "uncommitted", usage: .None })
+        let .Commit(result) = runtime_advance(mut owner.runtime, project, 0) else { fail NotFound {} }
+        assert owner.runtime.streaming.is_empty() && !owner.runtime.turn_open
+        assert publish_events(mut owner).is_empty() && subscription_snapshot(owner) == submitted
+        let read = protocol.Read { session_id: "s", cursor: submitted.cursor }
+        assert published_page(owner, read, 1)?.rows.len() == 1
+        assert runtime_confirm(mut owner.runtime, result, false)
+        let failure = publish_events(mut owner)
+        check_subscription_sequence(submitted, failure, owner)?
+        assert failure.len() == 1 && failure[0] is .StorageChanged(s) && s.storage == .StorageError
+        let after = subscription_snapshot(owner)
+        assert after.storage == .StorageError && after.queue == submitted.queue && after.revision == submitted.revision
+        assert after.run_id == .Some(1) && after.turn_id == .Some(1) && after.partial == "draft"
+        assert published_page(owner, read, 1)?.rows.len() == 1 && publish_events(mut owner).is_empty()
+    }
+}
+
+test "storage failure before admission publishes no run until confirmation and storage recovery" {
+    let owner = SessionOwner { runtime: offline_session()? }
+    owner.runtime.paused = true
+    let _ = publish_events(mut owner)
+    let before = subscription_snapshot(owner)
+    assert runtime_submit(mut owner.runtime, "private draft", false)
+    let key = runtime_operation(mut owner.runtime)
+    owner.runtime.commit = .Some(key.clone())
+    assert runtime_confirm(mut owner.runtime, key, false)
+    let events = publish_events(mut owner)
+    check_subscription_sequence(before, events, owner)?
+    assert events.len() == 1 && events[0] is .StorageChanged(s) && s.storage == .StorageError
+    let failed = subscription_snapshot(owner)
+    assert failed.agent.paused && failed.activity == .Idle && failed.run_id.is_none() && failed.cursor.is_none()
+    assert published_page(owner, protocol.Read { session_id: "s" }, 1)?.rows.is_empty()
+    owner.runtime.storage_error = false
+    owner.runtime.commit = .Some(key.clone())
+    assert runtime_confirm(mut owner.runtime, key, true)
+    let recovered = publish_events(mut owner)
+    check_subscription_sequence(failed, recovered, owner)?
+    assert recovered.len() == 3 && recovered[0] is .RunStarted(_) && recovered[1] is .SessionChanged(_)
+    assert recovered[2] is .StorageChanged(s) && s.storage == .Healthy
+    assert !subscription_snapshot(owner).agent.paused && subscription_snapshot(owner).run_id == .Some(1)
+}
+
+test "live history uses catalog display rows and rejects a stale revision, offset, session or activation" {
+    let owner = SessionOwner { runtime: offline_session()? }
+    let r = offline_session()?
+    r.session.history.push(.Message(ai.Message { role: .User, content: "expanded skill" }))
+    r.commands.insert(1, "/skill:help")
+    r.session.history.push(.Message(ai.Message { role: .User, content: "edit hidden attachment" }))
+    r.journal.attachments.insert(2, 4)
+    r.session.history.push(.Call(ai.Call { call_id: "call", name: "read", arguments: "private arguments" }))
+    r.session.history.push(.Output { call_id: "call", output: "private output" })
+    r.session.history.push(.Message(ai.Message { role: .Assistant, content: "sk-dummy-key" }))
+    r.revision = 8
+    owner.runtime = move r
+    assert publish_events(mut owner).is_empty()
+    let at = subscription_snapshot(owner)
+    let read = protocol.Read { session_id: "s", cursor: at.cursor }
+    let page = published_page(owner, read, 5)?
+    assert page.revision == 8 && page.rows.len() == 4
+    assert [row.item_id for row in page.rows] == [1, 2, 3, 5]
+    assert [row.data.clone() for row in page.rows] == ["user: /skill:help", "user: edit", "read: completed", "[redacted]"]
+    let bad = protocol.Read { session_id: "s", cursor: .Some(protocol.PageCursor { revision: 8, item_id: 1, offset: 4096 }) }
+    assert (try published_page(owner, bad, 5)) is .Err(.StaleCursor)
+    assert (try published_page(owner, protocol.Read { session_id: "other" }, 5)) is .Err(.StaleCursor)
+    owner.runtime.session = agent.Session.new("another branch")
+    owner.runtime.revision += 1
+    let branch = publish_events(mut owner)
+    assert branch.len() == 1 && branch[0] is .SessionChanged(s) && s.revision == 9
+    assert (try published_page(owner, read, 5)) is .Err(.StaleCursor)
+    owner.runtime = offline_session("next")?
+    assert (try published_page(owner, read, 5)) is .Err(.StaleCursor)
+    assert publish_events(mut owner).is_empty()
+    let fresh = subscription_snapshot(owner)
+    assert fresh.event_seq == 0 && fresh.runtime_id == "next" && fresh.cursor.is_none()
+}
+
+test "oversized live preview pages one full row at the event sequence without copying it into the snapshot" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let owner = SessionOwner { runtime: offline_session()? }
+        assert runtime_submit(mut owner.runtime, "start", false)
+        let batch = next_batch(mut owner.runtime, project)?
+        let _ = publish_events(mut owner)
+        let huge = std.text.repeat("\n", protocol.LIMIT / 2)
+        assert runtime_preview(mut owner.runtime, batch.key, huge)
+        let events = publish_events(mut owner)
+        let snapshot = subscription_snapshot(owner)
+        assert snapshot.partial.is_empty() && snapshot.preview_cursor is .Some(c) && c.revision == snapshot.event_seq
+        assert events.len() == 1 && events[0] is .SessionChanged(p) && p.preview_cursor == snapshot.preview_cursor
+        assert protocol.encode_response(5, .Snapshot(snapshot.clone()))?.len() < 4096
+        let read = protocol.Read { session_id: "s", preview: true, cursor: snapshot.preview_cursor }
+        let page = published_page(owner, read, 5)?
+        let .Some(next) = page.next else { fail NotFound {} }
+        assert page.revision == snapshot.event_seq && page.rows.len() == 1 && page.rows[0].total_bytes == huge.len()
+        assert next.item_id == page.rows[0].item_id && next.offset == page.rows[0].data.len()
+        let tail = protocol.Read { session_id: "s", preview: true, cursor: .Some(next) }
+        let end = published_page(owner, tail, 6)?
+        assert end.next.is_none() && end.rows.len() == 1 && end.rows[0].offset == next.offset
+        assert page.rows[0].data == huge[..next.offset] && end.rows[0].data == huge[next.offset..]
+        assert runtime_preview(mut owner.runtime, batch.key, "x")
+        assert publish_events(mut owner).len() == 1
+        assert (try published_page(owner, tail, 6)) is .Err(.StaleCursor)
+        assert published_page(owner, protocol.Read { session_id: "s", cursor: snapshot.cursor }, 7)?.revision == snapshot.revision
+    }
+}
+
+test "subscription projects explicit decisions and agent changes and redacts credential fragments" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let owner = SessionOwner { runtime: offline_session()? }
+        assert runtime_submit(mut owner.runtime, "start", false)
+        let batch = next_batch(mut owner.runtime, project)?
+        let _ = publish_events(mut owner)
+        let before = subscription_snapshot(owner)
+        assert runtime_preview(mut owner.runtime, batch.key, "Bea")
+        assert runtime_preview(mut owner.runtime, batch.key, "rer dummy")
+        assert runtime_preview(mut owner.runtime, batch.key, "-suffix")
+        let preview = publish_events(mut owner)
+        check_subscription_sequence(before, preview, owner)?
+        for n in preview { assert !protocol.encode_notification(n)?.contains("dummy") }
+        let hidden = subscription_snapshot(owner)
+        assert hidden.partial == "[redacted]"
+        let d = protocol.Decision {
+            decision_id: 3, operation_id: batch.key.operation_id, run_id: batch.key.run_id
+            reason: "sk-private", allowed: [.Allow, .Deny]
+        }
+        owner.question = .Some(d.clone())
+        queue_decision_request(mut owner, d)
+        let waiting = publish_events(mut owner)
+        check_subscription_sequence(hidden, waiting, owner)?
+        assert waiting.len() == 1 && waiting[0] is .DecisionRequested(p) && p.decision.reason == "[redacted]"
+        let open = subscription_snapshot(owner)
+        assert open.activity == .Waiting && open.decisions.len() == 1 && open.decisions[0].reason == "[redacted]"
+        owner.question = .None
+        queue_decision_resolution(mut owner, d, .Deny)
+        queue_agent_change(mut owner, before.agent, "s")
+        let closed = publish_events(mut owner)
+        check_subscription_sequence(open, closed, owner)?
+        assert closed.len() == 2 && closed[0] is .DecisionResolved(p) && p.decision_id == 3 && p.answer == .Deny
+        assert closed[1] is .AgentChanged(p) && p.previous_session_id == "s"
+        let after = subscription_snapshot(owner)
+        assert after.activity == .Running && after.decisions.is_empty()
+        let replacement = after.agent.clone()
+        replacement.current_session_id = "replacement"
+        let retired = retired_agent_change(owner.runtime.key, owner.view, replacement)
+        assert retired.event().event_seq == after.event_seq + 1 && retired.event().runtime_id == after.runtime_id
+        assert retired is .AgentChanged(p) && p.previous_session_id == "s" && p.agent.current_session_id == "replacement"
+    }
+}
+
+test "subscription preserves tool operation identity across a concurrent queue commit and publishes completion only after save" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let owner = SessionOwner { runtime: offline_session()? }
+        assert runtime_submit(mut owner.runtime, "start", false)
+        let batch = next_batch(mut owner.runtime, project)?
+        let _ = publish_events(mut owner)
+        let call = ai.Call { name: "read", call_id: "id", arguments: r#"{"path":"note"}"# }
+        answer(mut owner.runtime, project, move batch, ai.Completion { text: "", calls: [call], usage: .None })
+        let tool = next_batch(mut owner.runtime, project)?
+        let start = publish_events(mut owner)
+        assert start.len() == 2 && start[1] is .ToolStarted(t) && t.name == "read" && t.operation_id == tool.key.operation_id
+        let op = tool.key.operation_id
+        assert runtime_submit(mut owner.runtime, "follow", true)
+        confirm_next(mut owner.runtime, project)
+        let _ = publish_events(mut owner)
+        let before = subscription_snapshot(owner)
+        return_item(mut owner.runtime, tool, .Tool(ToolResult { output: "private" }))
+        join_group(mut owner.runtime, project, move tool)
+        let .Commit(key) = runtime_advance(mut owner.runtime, project, 0) else { fail NotFound {} }
+        assert publish_events(mut owner).is_empty() && subscription_snapshot(owner) == before
+        assert runtime_confirm(mut owner.runtime, key, true)
+        let done = publish_events(mut owner)
+        check_subscription_sequence(before, done, owner)?
+        assert done.len() == 3 && done[0] is .ToolCompleted(t) && !t.failed && t.call_id == "id" && t.operation_id == op
+        assert done[1] is .SessionChanged(_) && done[2] is .TurnCompleted(t) && t.turn_id == 1
+        assert runtime_interrupt(mut owner.runtime, "active", 1)
+        let cancelling = publish_events(mut owner)
+        assert cancelling.len() == 1 && cancelling[0] is .SessionChanged(s) && s.activity == .Cancelling
+        confirm_next(mut owner.runtime, project)
+        let stopped = publish_events(mut owner)
+        assert stopped[stopped.len() - 1] is .RunCompleted(c) && c.run_id == 1 && c.outcome == .Interrupted
+        assert subscription_snapshot(owner).activity == .Idle && subscription_snapshot(owner).run_id.is_none()
+    }
+}

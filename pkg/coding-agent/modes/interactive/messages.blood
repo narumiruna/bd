@@ -12,12 +12,7 @@ priv fn model_tools(app: App, model: ai.Model) -> (Vec<ai.Tool>, McpSnapshot) {
     let offered = base_tools(app, image_access(app).is_some())
     if !app.chat.writer || !mcp_enabled(app.mcp) { return (move offered, McpSnapshot {}) }
     let guest = app.codemode && app.mcp.extended
-    if guest {
-        for tool in mut offered {
-            if tool.name == "codemode" { tool.description.push(if app.dialect == .Script { MCP_SCRIPT_HELP } else { MCP_GUEST_HELP }) }
-        }
-    }
-    let snapshot = mcp_declare(mut offered, app.mcp.catalog, model, app.chat.journal.loaded, guest)
+    let snapshot = mcp_declare(mut offered, app.mcp.catalog, model, app.chat.journal.loaded, guest, app.dialect == .Script)
     (move offered, move snapshot)
 }
 
@@ -38,13 +33,7 @@ priv fn available_tools(app: App) -> Vec<ai.Tool> {
 priv fn agent_context(app: App, session: agent.Session) -> Vec<ai.Item> {
     let input = session.context()
     let writer = app.chat.writer
-    if writer && !input.is_empty() && input[0] is .Message(m) {
-        let summary = mcp_prompt_summary(app)
-        if !summary.is_empty() {
-            let prompt = "${m.content}\n\n$summary"
-            input[0] = .Message(ai.Message { role: .Developer, content: move prompt })
-        }
-    }
+    if writer { add_mcp_summary(mut input, mcp_prompt_summary(app)) }
     if app.peers.is_empty() { return input }
     let role = if writer { "Other agents may edit the same files. Only take actions authorized by the user." }
         else { "You are read-only." }
@@ -120,7 +109,7 @@ priv fn communicate(mut app: App, call: ai.Call) -> ToolResult {
     } else { "Queued #$id for ${target_names(targets, app.peers)}." }
     app.next_message += 1
     app.messages += count
-    if targets.contains(MAIN_ID) && app.chat.tab_turn.first_to_main.is_none() { app.chat.tab_turn.first_to_main = .Some(id) }
+    if targets.contains(ROOT_ID) && app.chat.tab_turn.first_to_main.is_none() { app.chat.tab_turn.first_to_main = .Some(id) }
     let letter = Letter { id, sender: app.chat.name.clone(), sender_id: .Some(app.chat.id), message: message.to_owned() }
     let content = "$PEER_PREFIX${std.json.encode(letter)}"
     for peer in mut app.peers {
@@ -153,7 +142,7 @@ priv fn peer_message(mut transcript: tui.Transcript, letter: Letter) {
 priv fn show_peer(mut app: App, index: u64, letter: Letter) {
     app.chat.startup_notices = false
     // Main can receive a letter after the sender has already started another turn.
-    if app.chat.id == MAIN_ID && letter.sender_id is .Some(id) && peer_index(app, id) is .Some(i) &&
+    if app.chat.id == ROOT_ID && letter.sender_id is .Some(id) && peer_index(app, id) is .Some(i) &&
         app.peers[i].tab_turn.first_to_main is .Some(first) && letter.id >= first {
         app.peers[i].tab_turn.outcome = .Delivered
     }
