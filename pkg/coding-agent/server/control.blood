@@ -15,7 +15,19 @@ priv fn notify_clients(clients: Set<u64>, notification: protocol.Notification, m
 
 priv fn flush_root(mut root: RootRegistry, mut frames: Vec<DeliveryFrame>) {
     for owner in mut root.owners {
-        for event in move publish_events(mut owner) { notify_clients(owner.subscribers, event, mut frames) }
+        let events = publish_events(mut owner)
+        let correct_pause = events.any { event =>
+            event is .RunCompleted(done) && (done.outcome != .Success) != owner.view.paused
+        }
+        for event in move events { notify_clients(owner.subscribers, event, mut frames) }
+        if correct_pause && (try tree_record(root.tree, owner.runtime.key.agent_id)) is .Ok(record) {
+            let agent = published_agent(root.tree, record)
+            agent.paused = owner.view.paused
+            agent.writer = owner.runtime.writer
+            let key = owner.runtime.key.clone()
+            let event = next_event(mut owner.view, key)
+            notify_clients(owner.subscribers, .AgentChanged(protocol.AgentChange { event, agent, previous_session_id: "" }), mut frames)
+        }
     }
 }
 

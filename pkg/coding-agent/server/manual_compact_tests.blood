@@ -117,6 +117,45 @@ test "rechecking a failed manual summary commit never resends or double meters a
     }
 }
 
+test "both subscribers keep the agent pause state after manual completion regardless of outcome" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let _ = ids
+            let target = subscription_key(root.owners[0].runtime.key)
+            let frames: Vec<DeliveryFrame> = []
+            for paused in [false, true] {
+                root.owners[0].runtime.paused = paused
+                for outcome in [RunOutcome.Success, .Interrupted, .Failed] {
+                    let states: Vec<ConversationView> = []
+                    for client in [10u64, 11] {
+                        let snap = subscribe(mut root, target, Subscriber { client, eligible: true }, ctx.cwd, 1, mut frames)?
+                        let state = ConversationView { client_id: client, extended: true }
+                        view_snapshot(mut state, move snap)?
+                        states.push(move state)
+                    }
+                    frames.clear()
+                    root.owners[0].runtime.key.run_id += 1
+                    root.owners[0].runtime.running = true
+                    root.owners[0].runtime.manual_run = true
+                    runtime_emit(mut root.owners[0].runtime, .RunStarted)
+                    flush_root(mut root, mut frames)
+                    runtime_end_manual(mut root.owners[0].runtime, outcome)
+                    flush_root(mut root, mut frames)
+                    for frame in frames {
+                        assert view_notify(mut states[frame.client - 10], frame_event(frame)?) == .Applied
+                    }
+                    for state in states {
+                        let chat = Chat {}
+                        client_tab_status(mut chat, state.sessions[0])
+                        assert chat.paused == paused && state.sessions[0].completion.is_some() && !chat.remote_active
+                    }
+                    assert root.owners[0].runtime.paused == paused
+                }
+            }
+        }?
+    }
+}
+
 test "manual runs detach safely, preserve failures, and never commit cancelled or stale responses" {
     provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
         for mode in ["cancel", "detached", "timeout", "bad summary", "invalidated", "blocked", "peer"] {
@@ -170,6 +209,7 @@ test "manual runs detach safely, preserve failures, and never commit cancelled o
                 } else { assert owner_idle(root.owners[0]) }
                 if mode != "detached" && mode != "peer" {
                     let expected: protocol.RunOutcome = if mode == "cancel" || mode == "blocked" { .Interrupted } else { .Failed }
+                    assert frame_event(frames.pop()?)? is .AgentChanged(change) && !change.agent.paused
                     assert frame_event(frames.pop()?)? is .RunCompleted(c) && c.run_id == 2 && c.outcome == expected
                 }
             }?

@@ -729,6 +729,28 @@ def local_recovery(shared):
         assert PROMPT in record['summary'] and 'recovery-output' not in record['summary']
 
 
+def fork_with_open_mcp(tty, journal):
+    tty.send('/agent new Bob\r')
+    child = header(tty, 'controller', name='Bob')
+    tty.send(b'\x1b1')
+    header(tty, 'controller', journal.stem)
+    with terminal(tty.root, '-r', journal.stem) as observer:
+        observer.chat_frame('Read only', 'Bob')
+        observer.send('/mcp\r')
+        observer.chat_frame('MCP servers · Read-only', 'docs  ·  connected')
+        tty.send('/fork\r')
+        tty.chat_frame('Fork session', '#1 user: ' + PROMPT)
+        tty.send('\r')
+        tty.chat_frame('❯ ' + PROMPT, timeout=TIMEOUT)
+        observer.send(b'\x1b')
+        observer.chat_frame('Session switched.', 'Ask bd to work', timeout=TIMEOUT)
+        observer.send(b'\x1b2')
+        header(observer, 'observer', child, name='Bob')
+        leave(observer, b'/detach\r')
+    tty.send(b'\x03')
+    tty.chat_frame('Ask bd to work')
+
+
 def streaming_reports(tty, router, journal):
     with terminal(tty.root, '-r', journal.stem) as observer:
         observer.chat_frame(PROMPT, REPLY, 'Read only')
@@ -816,6 +838,8 @@ def command_matrix(shared):
     if shared:
         with command_chat(shared, mcp=True, writes=True) as (tty, router, journal):
             streaming_reports(tty, router, journal)
+        with command_chat(shared, mcp=True, writes=True) as (tty, router, journal):
+            fork_with_open_mcp(tty, journal)
 
 
 def production_run(home, router):
