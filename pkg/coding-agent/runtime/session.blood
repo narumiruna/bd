@@ -153,6 +153,7 @@ priv fn runtime_confirm(mut r: SessionRuntime, key: WorkKey, success: bool) -> b
     r.commit = .None
     if !success {
         r.storage_error = true
+        if r.flight.is_some() && r.stopping.is_none() { r.stopping = .Some(.Failed) }
         runtime_emit(mut r, .StorageFailed)
         return true
     }
@@ -235,7 +236,8 @@ priv fn SessionRuntime.stop_run(mut r: SessionRuntime, outcome: RunOutcome) {
     r.running = false
 }
 
-priv fn runtime_advance(mut r: SessionRuntime, project: std.os.Fd, now: u64) -> RuntimeAction needs { std.sys.Fs } {
+priv fn runtime_advance(mut r: SessionRuntime, project: std.os.Fd, now: u64, review_required: bool = false)
+    -> RuntimeAction needs { std.sys.Fs } {
     if r.flight.take() is .Some(f) {
         let cancel = r.stopping.is_some() || r.storage_error
         if !f.joining && (cancel || f.done.len() == f.count) {
@@ -260,6 +262,7 @@ priv fn runtime_advance(mut r: SessionRuntime, project: std.os.Fd, now: u64) -> 
             if r.stopping.take() is .Some(outcome) { r.stop_run(outcome) }
             continue
         }
+        if review_required { return .Wait }
         if r.image is .Some(pending) {
             if !pending.approved { return .Wait }
             if !runtime_image_current(r, pending) {

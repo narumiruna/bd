@@ -109,11 +109,19 @@ priv fn route_request(mut state: DaemonState, registry: AgentRegistry, boxes: [T
     if review.is_some() { state.reviewing = move review }
 }
 
+priv fn sync_project_reviews(state: DaemonState, guards: [RecoveryGuard], boxes: [TreeInbox]) {
+    for i in 0..state.slots.len() {
+        let required = state.slots[i].route is .Some(route) && review_only(guards, route.project, route.root, "")
+        if boxes[i].review.swap(required, .AcqRel) != required { let _ = boxes[i].wake.try_send(true) }
+    }
+}
+
 priv fn handle_report(mut state: DaemonState, mut registry: AgentRegistry, mut reactor: Reactor<ServerResult>,
-    move result: ServerResult, mut pending: Set<u64>) fails { StorageError } {
+    move result: ServerResult, mut pending: Set<u64>, boxes: [TreeInbox]) fails { StorageError } {
     match move result {
         .Tree(report) => {
             if report.failure { fail .StorageUnavailable }
+            let sync = report.leftover.is_some() || report.retired || state.slots[report.slot].opening.is_some()
             if move report.leftover is .Some(guard) { registry.recovery.push(move guard) }
             let slot = report.slot
             if report.client is .Some(client) {
@@ -126,12 +134,14 @@ priv fn handle_report(mut state: DaemonState, mut registry: AgentRegistry, mut r
                 state.slots[slot].route = move report.route
                 state.slots[slot].opening = .None
             }
+            if sync { sync_project_reviews(state, registry.recovery, boxes) }
             for frame in move report.frames { deliver_frame(mut reactor, move frame) }
         }
         .Read(read) => {
             if read.review {
                 if read.resolved && state.reviewing is .Some(id) {
                     registry.recovery.retain { guard => guard.root_agent_id != id }
+                    sync_project_reviews(state, registry.recovery, boxes)
                 }
                 state.reviewing = .None
             }

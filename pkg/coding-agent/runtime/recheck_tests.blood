@@ -149,6 +149,61 @@ test "recheck of a tool output verifies file identity and exact bytes without re
     }
 }
 
+test "rechecking a failed enqueue cannot resume mutations after cancelling an in-flight Bash group" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for joined in [false, true] {
+            communication_fixture { mut root, mut ids, ctx =>
+                assert runtime_submit(mut root.owners[0].runtime, "start", false)
+                let model = peer_dispatch(mut root, ctx, 0)?
+                let calls: Vec<ai.Call> = [
+                    ai.Call { name: "bash", call_id: "b", arguments: r#"{"command":"echo test"}"# }
+                    ai.Call { name: "write", call_id: "w", arguments: r#"{"path":"note","content":"unsafe"}"# }
+                ]
+                answer(mut root.owners[0].runtime, ctx.project, move model, ai.Completion { text: "", calls, usage: .None })
+                let batch = peer_dispatch(mut root, ctx, 0)?
+                assert !batch.read_only && batch.jobs.len() == 1 && batch.jobs[0] is .Tool { call, .. } && call.name == "bash"
+                let frames: Vec<DeliveryFrame> = []
+                let _ = subscribe(mut root, subscription_key(batch.key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+                let input = protocol.Input { command: test_command(root, 1), run_id: batch.key.run_id, text: "later" }
+                let enqueue = protocol.Method.RunEnqueue(input)
+                let .Execute { owner, id } = admit_command(mut root, 10, enqueue)? else { assert false; return }
+                validate_context(ctx)?
+                let outcome = provide { JournalSyncFailure } { try save_input(mut root, owner, ctx, enqueue) }
+                let .Err(error) = outcome else { assert false; return }
+                let failed = settle_command(mut root, id, .Rejected { error })?
+                assert failed.outcome is .Rejected { error: .StorageError } && root.owners[0].runtime.storage_error
+                assert root.owners[0].unsaved.is_some() && root.owners[0].runtime.session.queued() == 1
+                if joined { join_group(mut root.owners[0].runtime, ctx.project, batch.clone(), true) }
+                let check = protocol.Method.StorageRecheck(test_command(root, 2))
+                let recovered = live_command(mut root, mut ids, ctx, 10, check, mut frames)?
+                assert recovered.outcome is .Accepted { run_id: .None } && !root.owners[0].runtime.storage_error
+                assert !runtime_collect(mut root.owners[0].runtime, Finished {
+                    key: batch.key.clone(), index: 0, duration_ms: 1, reply: .Tool(ToolResult { output: "late success" })
+                })
+                if !joined { join_group(mut root.owners[0].runtime, ctx.project, move batch, true) }
+                for _ in 0..2 {
+                    let saved = run_save(recheck_save(mut root, ctx.project, ctx.cwd)?)
+                    assert saved.status.is_ok() && finish_save(mut root, move saved)
+                }
+                assert live_command(mut root, mut ids, ctx, 10, enqueue, mut frames)? == failed
+                assert live_command(mut root, mut ids, ctx, 10, check, mut frames)? == recovered
+                assert advance_owner(mut root.owners[0], ctx.project, std.u64.MAX) is .Wait && owner_idle(root.owners[0])
+                let r = root.owners[0].runtime
+                assert r.paused && r.events[r.events.len() - 1].kind is .RunCompleted(.Failed)
+                assert !(r.events.any { event => event.kind is .ToolStarted("w") })
+                let restored = read_session(root.store, root.tree, r.key, "instructions", r.model, r.approval, true)?
+                assert restored.paused && !restored.session.busy() && restored.session.queued() == 0
+                assert restored.review.len() == 1 && restored.review[0].content == "later"
+                let history = restored.session.history
+                assert history.len() == 7 && restored.journal.saved == history.len()
+                assert history[4] is .Output { call_id: "b", output, .. } && output == agent.INTERRUPTED
+                assert history[5] is .Output { call_id: "w", output, .. } && output == agent.INTERRUPTED
+                assert history[6] is .Message(msg) && msg.content == agent.STOP_NOTICE
+            }?
+        }
+    }
+}
+
 test "ambiguous tail survives recheck and private exclusive export without publishing runtime secrets or clearing the guard" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-recheck-export") { home =>

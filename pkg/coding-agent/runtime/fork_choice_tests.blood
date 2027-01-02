@@ -15,6 +15,58 @@ priv fn copy_choice_history(text: str) -> HistoryChange fails { StorageError } {
     prepare_history(source, text, history_journal(9, 8, 8), .Copy, "now", "/here")?
 }
 
+test "blank legacy copies cannot lose a saved choice and submit through the startup login" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        let retired = ModelChoice { provider: "retired", model: key_settings().model }
+        let cases: Vec<(Option<ModelChoice>, Vec<SessionEntry>)> = [
+            (.Some(retired.clone()), [])
+            (.Some(ModelChoice {}), [])
+            (.None, [.Selection { choice: saved_model_choice(key_settings()) }])
+            (.None, [.Selection { choice: retired }, .Branch { parent: 3 }, .Branch { parent: 4 }])
+        ]
+        for (choice, records) in cases {
+            std.r#test.with_temp_dir_in("/tmp", "bd-blank-choice") { home =>
+                let project = fixture_project(home)?
+                let host = start_agent_host(home, lineage_id(10))?
+                defer close_agent_host(move host)
+                save_login(host.dir, key_settings(), fake_key())?
+                assert saved_identity(host.dir, key_settings().provider)?.is_some()
+                let text = fork_choice_source(choice.clone(), records, project.cwd)
+                assert copy_choice_history(text)?.staged.tail.is_empty()
+                let source = stage_journal_tail(Journal { name: "$CATALOG_LEGACY.jsonl" }, text.clone())?
+                commit_journal(host.dir, host.dir, mut source)?
+                assert (try open_root(mut host, project, .Copy(CATALOG_LEGACY.clone()), true)) is .Err(.StorageUnavailable)
+                assert host.registry.roots.is_empty() && host.contexts.len_linear() == 0 && host.registry.recovery.is_empty()
+                assert scan_guards(host.dir, host.dir)?.is_empty() && list_agent_trees(host.dir, host.dir)?.is_empty()
+                assert std.sys.Fs.list("${host.dir}/sessions")?.len() == 1
+                assert std.sys.Fs.read_text("${host.dir}/sessions/$CATALOG_LEGACY.jsonl")? == text
+            }?
+        }
+    }
+}
+
+test "a blank legacy copy ignores a selection outside the final path" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-blank-legacy") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            save_login(host.dir, key_settings(), fake_key())?
+            let text = fork_choice_source(.None, [
+                .Selection { choice: ModelChoice { provider: "retired" } }
+                .Branch { parent: 3 }
+            ], project.cwd)
+            let source = stage_journal_tail(Journal { name: "$CATALOG_LEGACY.jsonl" }, text)?
+            commit_journal(host.dir, host.dir, mut source)?
+            let key = open_root(mut host, project, .Copy(CATALOG_LEGACY.clone()), true)?
+            let root = host.registry.roots[0]
+            assert !tree_binding(root.tree, key.session_id)?.has_history
+            assert recovery_absent("${host.dir}/sessions/${key.session_id}.jsonl")?
+            assert root.owners[0].runtime.binding.is_some() && root.owners[0].runtime.journal.choice.is_none()
+        }?
+    }
+}
+
 test "a copy returning to a stopped prefix cannot submit with another branch's provider" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
         std.r#test.with_temp_dir_in("/tmp", "bd-fork-choice") { home =>

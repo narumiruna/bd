@@ -72,14 +72,14 @@ priv fn drive_tree(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: Exec
         }
         if owner_idle(root.owners[i]) { continue }
         let r = root.owners[i].runtime
-        if r.running && r.flight.is_none() && r.stopping.is_none() && !r.storage_error && r.commit.is_none() &&
+        if !root.review_required && r.running && r.flight.is_none() && r.stopping.is_none() && !r.storage_error && r.commit.is_none() &&
             r.staged.is_empty() && root.owners[i].decision.is_none() &&
             (try refresh_offers(mut root.owners[i].runtime, ctx)).is_err() {
             root.owners[i].runtime.stopping = .Some(.Failed)
         }
-        let action = advance_owner(mut root.owners[i], ctx.project, std.sys.Clock.now())
+        let action = advance_owner(mut root.owners[i], ctx.project, std.sys.Clock.now(), root.review_required)
         match move action {
-            .Wait => { if open_image_decision(mut root.owners[i], ctx) { again = true } }
+            .Wait => { if !root.review_required && open_image_decision(mut root.owners[i], ctx) { again = true } }
             .Commit(ticket) => {
                 if (try prepare_save(mut root, ticket, ctx.cwd)) is .Ok(job) {
                     if !finish_save(mut root, run_save(move job)) { fail .StorageUnavailable }
@@ -115,10 +115,10 @@ priv fn tree_deadline(mut root: RootRegistry, now: u64) -> u64 {
             deadline = std.num.min(deadline, ticket.since + SESSION_TIMEOUT)
         }
         let r = root.owners[i].runtime
-        if root.owners[i].lane.is_some() || (r.running && r.offers.waiting && r.mcp_wait_until > now) {
+        if root.owners[i].lane.is_some() || (!root.review_required && r.running && r.offers.waiting && r.mcp_wait_until > now) {
             deadline = std.num.min(deadline, now + 10_000_000)
         }
-        if r.retry.is_some() && !r.storage_error { deadline = std.num.min(deadline, r.retry_at) }
+        if !root.review_required && r.retry.is_some() && !r.storage_error { deadline = std.num.min(deadline, r.retry_at) }
     }
     deadline
 }
