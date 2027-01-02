@@ -224,6 +224,12 @@ In standalone mode, use `/trust` while idle to see the saved decision, where it 
 - Replace `--trust-project-skills` with `--approve --no-mcp` to load project skills **without any MCP servers**, including personal ones.
 - If a trust file is invalid or unsafe, `bd` reports the problem instead of treating it as a missing decision. Fix the file before relying on saved trust. `bd` never uses Pi's trust files.
 
+## Global instructions
+
+Put personal instructions in `~/.bd/APPEND_SYSTEM.md`. When `bd` loads skills, it appends this text to the built-in instructions for the main agent and read-only teammates, before the skill catalog. This works even without skills or project trust. Project copies are ignored.
+
+Use a regular UTF-8 file up to 64 KiB, with no links or group or other write permissions (`chmod 600 ~/.bd/APPEND_SYSTEM.md`). Missing or blank files have no effect. Keep secrets out: the instructions can reach the provider and the plaintext session journal.
+
 ## Agent Skills
 
 `bd` reads the same directory-based `SKILL.md` files as Pi from `.agents/skills/`. No Pi installation is required. For example, start `bd` in this checkout and choose **Trust (this session only)**. After signing in:
