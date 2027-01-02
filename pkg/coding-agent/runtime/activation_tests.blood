@@ -1,0 +1,88 @@
+namespace coding_agent
+
+test "an advancing fork source publishes no destination guard, journal or owner and does not block retry" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-stale-copy") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            let first = open_root(mut host, project, .Start, true)?
+            saved_exchange(mut host.registry.roots[0], host.contexts.view_linear()[0].project, project.cwd, "original")?
+            let intent = RootIntent.Copy(first.session_id.clone())
+            let plan = reserve_root(mut host, project, intent, true)?
+            let root = plan.tree.root_agent_id.clone()
+            let session = plan.session_id.clone()
+            saved_exchange(mut host.registry.roots[0], host.contexts.view_linear()[0].project, project.cwd, "advanced")?
+            assert (try activate_root(mut host, project, move plan, true)).is_err()
+            assert host.registry.recovery.is_empty() && host.registry.roots.len() == 1 && host.contexts.len() == 1
+            assert recovery_absent("${host.dir}/recovery/$root.json")?
+            assert recovery_absent("${host.dir}/agents/$root.json")?
+            assert recovery_absent("${host.dir}/sessions/$session.jsonl")?
+            assert scan_guards(host.dir, host.dir)?.len() == 1
+            let copied = open_root(mut host, project, intent, true)?
+            assert copied.session_id != session
+            assert host.registry.roots[1].owners[0].runtime.session.history.len() == 5
+            drain_host(mut host)?
+            assert scan_guards(host.dir, host.dir)?.is_empty()
+        }?
+    }
+}
+
+test "activation records an ownerless guard only when publication reached disk" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-rejected-root") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            let guard_lock = lock_dir("${host.dir}/recovery", .ExclusiveNonBlocking)?
+            let failed = try open_root(mut host, project, .Start, true)
+            std.sys.Fs.close_quiet(move guard_lock)
+            assert failed is .Err(.StorageBusy)
+            assert host.registry.recovery.is_empty() && scan_guards(host.dir, host.dir)?.is_empty()
+            let key = open_root(mut host, project, .Start, true)?
+            saved_exchange(mut host.registry.roots[0], host.contexts.view_linear()[0].project, project.cwd, "saved")?
+            drain_host(mut host)?
+            let plan = reserve_root(mut host, project, .Open(key.session_id.clone()), true)?
+            let lock = lock_dir("${host.dir}/agents", .ExclusiveNonBlocking)?
+            let result = try activate_root(mut host, project, move plan, true)
+            std.sys.Fs.close_quiet(move lock)
+            assert result.is_err() && host.registry.roots.is_empty()
+            assert host.registry.recovery.len() == 1 && scan_guards(host.dir, host.dir)? == host.registry.recovery
+            let review = inspect_recovery(host.dir, host.dir, host.registry.recovery[0])?
+            assert !review.review_id.is_empty() && review.root_agent_id == key.agent_id
+        }?
+    }
+}
+
+test "an unavailable saved choice keeps history paused until an explicit valid selection, even with a startup login" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        for choice in [ModelChoice { provider: "retired", model: "gpt-5.4" }, ModelChoice { provider: "openai", model: "removed" }] {
+            communication_fixture { mut root, mut ids, ctx =>
+                assert ctx.binding.is_some()
+                saved_exchange(mut root, ctx.project, ctx.cwd, "private")?
+                let key = root.owners[0].runtime.key.clone()
+                let journal = root.owners[0].runtime.journal.clone()
+                let staged = stage_journal_tail(journal, journal_record(.Selection { choice: choice.clone() }))?
+                evict_idle(mut root, 0)?
+                commit_journal(ctx.dir, ctx.config_path, mut staged)?
+                let active = load_current(mut root, mut ids, ctx, key.session_id, true)?
+                let r = root.owners[0].runtime
+                assert r.model_required && r.binding.is_none() && r.paused
+                assert r.session.history.len() == 3 && r.journal.choice == .Some(choice.clone())
+                let request = protocol.Submit { command: test_command(root, 1), text: "no automatic fallback" }
+                assert (try stage_submission(mut root, 0, request, ctx.cwd)) is .Err(.Forbidden)
+                assert !enqueue_input(mut root.owners[0], active, .Prompt { text: "no", follow: false })
+                assert !runtime_submit(mut root.owners[0].runtime, "no", false)
+                assert !runtime_peer(mut root.owners[0].runtime, Letter { id: 1, sender: "peer", message: "no" })
+                assert advance_owner(mut root.owners[0], ctx.project, 1) is .Wait
+                let _ = publish_events(mut root.owners[0])
+                assert root.owners[0].view.model.is_none()
+                let _ = model_action(mut root, 0, ctx, ctx.settings.provider.clone(), ctx.settings.model.clone(), .None)?
+                assert !root.owners[0].runtime.model_required && root.owners[0].runtime.binding == ctx.binding
+                assert runtime_submit(mut root.owners[0].runtime, "explicit", false)
+                let next = peer_dispatch(mut root, ctx, 0)?
+                assert next.jobs[0] is .Model { model, binding, .. } && model.id == ctx.settings.model && binding == ctx.binding
+            }?
+        }
+    }
+}

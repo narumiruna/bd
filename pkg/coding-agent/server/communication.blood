@@ -5,7 +5,7 @@ priv fn communication_batch(batch: Batch) -> bool {
 }
 
 priv fn communication_sender(root: RootRegistry, ctx: ExecutionContext, batch: Batch, call: ai.Call, approval: Approval)
-    -> AgentRecord needs { std.sys.Fs } fails { StorageError } {
+    -> (u64, AgentRecord) needs { std.sys.Fs } fails { StorageError } {
     let i = owner_slot(root, batch.key)?
     let owner = root.owners[i]
     let r = owner.runtime
@@ -22,7 +22,7 @@ priv fn communication_sender(root: RootRegistry, ctx: ExecutionContext, batch: B
     tree_check_owner(root.tree, batch.key.session_id, r.journal.root_agent_id, r.journal.agent_id)?
     validate_context(ctx)?
     let _ = bound_login(ctx.dir, r.model.provider, r.binding)?
-    move sender
+    (i, move sender)
 }
 
 priv fn communication_roster(root: RootRegistry, sender: AgentRecord) -> ToolResult {
@@ -76,7 +76,8 @@ priv fn cancel_peer(mut owner: SessionOwner) -> bool {
     cancelled
 }
 
-priv fn control_peers(mut root: RootRegistry, targets: [AgentRecord], close: bool) -> ToolResult needs { std.sys.Fs, std.os.Libc } {
+priv fn control_peers(mut root: RootRegistry, source: u64, targets: [AgentRecord], close: bool)
+    -> ToolResult needs { std.sys.Fs, std.os.Libc } {
     let slots: Vec<u64> = []
     for target in targets {
         if (root.loads.any { key => key.agent_id == target.agent_id }) { return message_error("${target.name} is loading.") }
@@ -106,8 +107,7 @@ priv fn control_peers(mut root: RootRegistry, targets: [AgentRecord], close: boo
     for target in targets {
         tree_close(mut tree, target.agent_id) ?? return message_error("Cannot close ${target.name}.")
     }
-    publish_tree(mut root.store, .Some(root.tree.clone()), tree) ?? return message_error("Could not save agent closures.")
-    root.tree = move tree
+    save_agent_update(mut root, source, move tree) ?? return message_error("Could not save agent closures.")
     slots.sort()
     while (try slots.pop()) is .Ok(slot) {
         if (try root.owners.swap_remove(slot)) is .Ok(owner) { script_clear(mut owner.runtime.files) }
@@ -178,7 +178,7 @@ priv fn queue_peer_message(mut root: RootRegistry, mut ids: std.uuid.Sequence, c
 
 priv fn communication_call(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, batch: Batch,
     call: ai.Call, approval: Approval) -> ToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
-    let sender = communication_sender(root, ctx, batch, call, approval) ?? return message_error("Inactive or stale agent operation.")
+    let (source, sender) = communication_sender(root, ctx, batch, call, approval) ?? return message_error("Inactive or stale agent operation.")
     let args = ai.validate_call(communication_tools(!batch.read_only), call) ?? return message_error("Invalid agent tool arguments.")
     if call.name == "agent_list" { return communication_roster(root, sender) }
     if root.saving.is_some() { return message_error("Agent tree is busy.") }
@@ -190,7 +190,7 @@ priv fn communication_call(mut root: RootRegistry, mut ids: std.uuid.Sequence, c
             .Ok(records) => move records
             .Err(reason) => return message_error(reason)
         }
-        if call.name != "agent_send" { return control_peers(mut root, targets, call.name == "agent_close") }
+        if call.name != "agent_send" { return control_peers(mut root, source, targets, call.name == "agent_close") }
     }
     let message = args.get_view("message") ?? return message_error("Message required.")
     if message.len() > 8192 || message.trim().is_empty() { return message_error("Use a nonempty message up to 8192 bytes.") }

@@ -42,6 +42,65 @@ test "abandon requires a confirmed matching guard and no unrelated activity; the
     }
 }
 
+test "a failed user spawn requires the exact published guard including the staged child and session" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let peer = child_session(mut root, mut ids, parent, false, "peer")?
+            let _ = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let other = root.tree.clone()
+            tree_rename(mut other, peer.agent_id, "external")?
+            write_agent_tree(ctx.dir, ctx.config_path, .Some(root.tree.clone()), other)?
+            let previous = tree_guard(root.store, root.tree)
+            let spawn = protocol.Method.AgentSpawn(protocol.Named { command: test_command(root, 1), name: "audit" })
+            let receipt = live_command(mut root, mut ids, ctx, 10, spawn, mut frames)?
+            assert receipt.outcome is .Rejected { error: .StorageError } && root.store.blocked
+            assert root.owners[0].runtime.storage_error && owner_idle(root.owners[1]) && root.tree.agents.len() == 2
+            let guards = scan_guards(ctx.dir, ctx.config_path)?
+            assert guards.len() == 1 && guards[0].agents.len() == 3 && guards[0].sessions.len() == 3
+            let path = "${ctx.dir}/recovery/${parent.agent_id}.json"
+            write_private(path, std.json.encode(previous))?
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            root.store.guard = .Some(previous)
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            assert !root.abandoned && frames.is_empty()
+            write_private(path, std.json.encode(guards[0]))?
+            root.store.guard = .Some(guards[0].clone())
+            let request = protocol.Abandon { command: test_command(root, 2), confirmed: true }
+            let accepted = live_command(mut root, mut ids, ctx, 10, .StorageAbandon(request), mut frames)?
+            assert accepted.outcome is .Accepted { .. } && root.abandoned && root.store.blocked
+            assert scan_guards(ctx.dir, ctx.config_path)? == guards
+        }?
+    }
+}
+
+test "a guard failure before spawn cannot abandon unrelated unsaved work" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-agent-guard") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let parent = load_owner(mut root, mut ids, lineage_id(2))?
+            let _ = load_owner(mut root, mut ids, lineage_id(6))?
+            let path = "${root.store.dir}/recovery/${parent.agent_id}.json"
+            let saved = std.sys.Fs.read_text(path)?
+            std.sys.Fs.remove(path)?
+            assert (try child_session(mut root, mut ids, parent, false, "audit")).is_err()
+            assert root.store.blocked && root.owners[0].runtime.storage_error && owner_idle(root.owners[1])
+            let frames: Vec<DeliveryFrame> = []
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            write_private(path, saved)?
+            root.owners[1].runtime.journal.unsaved.push(QueueEvent { at: 1, entry: .Discard {} })
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.Busy)
+            assert !root.abandoned && frames.is_empty()
+            root.owners[1].runtime.journal.unsaved.clear()
+            assert abandon_storage(mut root, 0, mut frames)? is .Accepted { .. }
+            assert std.sys.Fs.read_text(path)? == saved
+        }?
+    }
+}
+
 test "a drained peer group cannot abandon an unrelated storage failure" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-peer-abandon") { home =>

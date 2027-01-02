@@ -75,35 +75,45 @@ priv fn switch_history(mut job: SwitchJob, action: HistoryAction, prompt: str, c
     let text = read_journal(job.store.dir, job.store.config_path, source)?
     let dest = if action is .Branch(_) { job.source.clone() } else { session_journal(job.tree, job.key)? }
     let change = prepare_history(job.source, text, dest, action, prompt, cwd)?
-    job.staged = .Some(move change.staged)
+    if change.staged.candidate.bytes > 0 {
+        for s in mut job.tree.sessions { if s.session_id == job.key.session_id { s.has_history = true } }
+        change.staged.candidate.saved = change.playback.saved
+    }
+    tree_validate(job.tree)?
     let runtime = SessionRuntime {
         key: job.key.clone(), session: agent.Session.new(prompt), model: job.model.clone()
         writer: job.writer, approval: job.approval
     }
-    if job.staged.take() is .Some(staged) {
-        if staged.candidate.bytes > 0 {
-            for s in mut job.tree.sessions { if s.session_id == job.key.session_id { s.has_history = true } }
-        }
-        let guard = tree_guard(job.store, job.tree)
-        publish_guard(mut job.store, move guard)?
-        errdefer {
-            job.store.blocked = true
-            job.staged = .Some(move staged)
-        }
-        commit_journal(job.store.dir, job.store.config_path, mut staged)?
-        install_history(mut runtime, move change.playback, move staged.candidate)
-    } else { fail .StorageUnavailable }
+    let journal = std.mem.replace(mut change.staged.candidate, Journal {})
+    install_history(mut runtime, move change.playback, move journal)
+    job.staged = .Some(move change.staged)
     SwitchView { runtime, draft: change.draft }
 }
 
-priv fn run_switch(mut job: SwitchJob, prompt: str, cwd: str) -> SwitchView
+priv fn prepare_switch(mut job: SwitchJob, prompt: str, cwd: str) -> SwitchView
     needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
-    let view = match job.action {
+    match job.action {
         .New | .Resume(_) => SwitchView {
             runtime: read_session(job.store, job.tree, job.key, prompt, job.model, job.approval, job.writer)?
         }
         .Fork(at) => switch_history(mut job, .Fork(at), prompt, cwd)?
         .Branch(at) => switch_history(mut job, .Branch(at), prompt, cwd)?
+    }
+}
+
+priv fn publish_switch(mut job: SwitchJob, move view: SwitchView) -> SwitchView
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    errdefer {
+        script_clear(mut view.runtime.files)
+        job.store.blocked = true
+    }
+    if job.staged.take() is .Some(staged) {
+        staged.candidate = std.mem.replace(mut view.runtime.journal, Journal {})
+        let guard = tree_guard(job.store, job.tree)
+        publish_guard(mut job.store, move guard)?
+        errdefer { job.staged = .Some(move staged) }
+        commit_journal(job.store.dir, job.store.config_path, mut staged)?
+        view.runtime.journal = move staged.candidate
     }
     publish_tree(mut job.store, .Some(job.previous.clone()), job.tree)?
     move view
@@ -113,36 +123,35 @@ priv fn run_context_switch(mut job: SwitchJob, ctx: ExecutionContext) -> SwitchV
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Clock } fails { StorageError } {
     validate_context(ctx)?
     if ctx.dir != job.store.dir || job.store.project != ctx.id { fail .ConfigChanged }
-    let view = run_switch(mut job, context_prompt(ctx, job.writer), ctx.cwd)?
-    errdefer { job.store.blocked = true }
+    let view = prepare_switch(mut job, context_prompt(ctx, job.writer), ctx.cwd)?
     configure_session(mut view.runtime, ctx)?
-    move view
+    publish_switch(mut job, move view)?
 }
 
 priv fn finish_switch(mut root: RootRegistry, move job: SwitchJob, move result: Result<SwitchView, StorageError>)
     -> SwitchNotice needs { std.sys.Fs } fails { StorageError } {
-    if !(root.saving is .Some(key) && key == job.ticket) { fail .StorageUnavailable }
-    let i = owner_slot(root, job.ticket)?
-    if !root.owners[i].closing || root.owners[i].runtime.revision != job.revision || root.tree != job.previous {
+    let reserved = root.saving is .Some(key) && key == job.ticket
+    let slot = try owner_slot(root, job.ticket)
+    let valid = reserved && !root.store.blocked && root.tree == job.previous && slot is .Ok(i) &&
+        root.owners[i].closing && root.owners[i].runtime.revision == job.revision
+    if reserved {
+        root.saving = .None
+        root.store = move job.store
+        if slot is .Ok(i) { root.owners[i].closing = false }
+    }
+    if !valid || root.store.blocked || (result is .Ok(view) && view.runtime.key != job.key) {
         root.store.blocked = true
-        fail .ConfigChanged
-    }
-    root.saving = .None
-    root.owners[i].closing = false
-    root.store = move job.store
-    let view = match move result {
-        .Err(e) => {
-            if root.store.blocked {
-                root.owners[i].unsaved = move job.staged
-                root.owners[i].runtime.storage_error = true
-                runtime_emit(mut root.owners[i].runtime, .StorageFailed)
-            }
-            fail e
+        if move result is .Ok(view) { script_clear(mut view.runtime.files) }
+        if slot is .Ok(i) {
+            if reserved { root.owners[i].unsaved = move job.staged }
+            root.owners[i].runtime.storage_error = true
+            runtime_emit(mut root.owners[i].runtime, .StorageFailed)
         }
-        .Ok(ready) => move ready
+        fail .StorageUnavailable
     }
+    let i = slot?
+    let view = result?
     let current = view.runtime.key.clone()
-    if current != job.key || root.store.blocked { root.store.blocked = true; fail .ConfigChanged }
     let old = std.mem.replace(mut root.owners[i].runtime, move view.runtime)
     root.owners[i].runtime.paused = root.owners[i].runtime.paused || old.paused
     script_clear(mut old.files)

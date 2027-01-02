@@ -1,0 +1,28 @@
+namespace coding_agent
+
+test "stale settings fail only the active run while an outstanding delivery pins the stopped owner" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let key = root.owners[0].runtime.key.clone()
+            let sender = child_session(mut root, mut ids, key, false, "review")?
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(key), Subscriber { client: 10 }, ctx.cwd, 1, mut frames)?
+            let pool = session_workers()
+            defer release_workers(move pool)
+            assert runtime_submit(mut root.owners[0].runtime, "start", false)
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            let handle = root.tree.agents[0].handle
+            let delivery = reserve_delivery(mut root, sender.agent_id, handle)?
+            let _ = save_preference(ctx.dir, .CodexImagegen(!ctx.settings.codex_imagegen))?
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            assert frame_event(frames.pop()?)? is .RunCompleted(c) && c.run_id == 1 && c.outcome == .Failed
+            assert !root.owners[0].runtime.running && !owner_idle(root.owners[0])
+            let revision = root.owners[0].runtime.revision
+            frames.clear()
+            for _ in 0..2 { assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)? }
+            assert frames.is_empty() && root.owners[0].runtime.revision == revision
+            settle_delivery(mut root, delivery, .None)?
+            assert owner_idle(root.owners[0])
+        }?
+    }
+}

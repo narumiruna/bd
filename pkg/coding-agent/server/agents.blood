@@ -1,5 +1,24 @@
 namespace coding_agent
 
+priv struct FailedAgentUpdate {
+    owner: WorkKey
+    guard: RecoveryGuard
+}
+
+priv fn save_agent_update(mut root: RootRegistry, owner: u64, move tree: AgentTree)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if (try publish_tree(mut root.store, .Some(root.tree.clone()), tree)) is .Err(error) {
+        if !root.store.blocked { fail error }
+        let guard = tree_guard(root.store, tree)
+        if root.store.guard != .Some(guard.clone()) { guard = tree_guard(root.store, root.tree) }
+        root.failed_agent_update = .Some(FailedAgentUpdate { owner: root.owners[owner].runtime.key.clone(), guard })
+        root.owners[owner].runtime.storage_error = true
+        runtime_emit(mut root.owners[owner].runtime, .StorageFailed)
+        fail .StorageUnavailable
+    }
+    root.tree = move tree
+}
+
 priv fn manage_agent(mut root: RootRegistry, owner: u64, move name: Option<str>, mut frames: Vec<DeliveryFrame>)
     -> protocol.Outcome needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
     let target = root.owners.get_view(owner) ?? fail .RuntimeGone
@@ -16,16 +35,10 @@ priv fn manage_agent(mut root: RootRegistry, owner: u64, move name: Option<str>,
     let tree = root.tree.clone()
     if move name is .Some(next) { tree_rename(mut tree, key.agent_id, next) ?? fail .InvalidParams }
     else { tree_close(mut tree, key.agent_id) ?? fail .Busy }
-    if (try publish_tree(mut root.store, .Some(root.tree.clone()), tree)).is_err() {
-        if root.store.blocked {
-            for item in mut root.owners { item.runtime.storage_error = true }
-        }
-        fail .StorageError
-    }
-    root.tree = move tree
+    save_agent_update(mut root, owner, move tree) ?? fail .StorageError
     let agent = published_agent(root.tree, root.tree.agents[at])
-    agent.writer = agent.writer && r.writer
-    agent.paused = r.paused
+    agent.writer = agent.writer && root.owners[owner].runtime.writer
+    agent.paused = root.owners[owner].runtime.paused
     for item in mut root.owners { queue_agent_change(mut item, agent, key.session_id) }
     flush_root(mut root, mut frames)
     if agent.closed {

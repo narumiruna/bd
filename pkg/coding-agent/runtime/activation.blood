@@ -126,15 +126,19 @@ priv fn configure_session(mut runtime: SessionRuntime, ctx: ExecutionContext)
     validate_context(ctx)?
     runtime.revision = std.bytes.load_u64_le(std.hash.blake3(runtime.key.runtime_id), 0) >> 1
     runtime.effort = ctx.settings.thinking
-    if runtime.journal.choice is .Some(choice) && !choice.model.is_empty() {
+    runtime.model_required = false
+    if runtime.journal.choice is .Some(choice) {
         if (try ai.provider(choice.provider)) is .Ok(provider) && (try provider.model(choice.model)) is .Ok(model) {
             runtime.model = move model
             runtime.effort = choice.thinking
+        } else {
+            runtime.model_required = true
+            runtime.paused = true
         }
     }
     if runtime.effort is .Some(level) && !runtime.model.efforts.contains(level) { runtime.effort = .None }
     runtime.threshold = ctx.settings.compaction_threshold
-    runtime.binding = saved_identity(ctx.dir, runtime.model.provider.id())?
+    runtime.binding = if runtime.model_required { .None } else { saved_identity(ctx.dir, runtime.model.provider.id())? }
     prepare_runtime_files(mut runtime, ctx)?
     errdefer script_clear(mut runtime.files)
     refresh_offers(mut runtime, ctx)?
@@ -163,8 +167,7 @@ priv fn prepare_root(mut plan: RootPlan, ctx: ExecutionContext) needs { std.sys.
     if plan.store.project != ctx.id || plan.store.config_path != ctx.config_path { fail .ConfigChanged }
     plan.store.dir = ctx.dir.clone()
     let binding = tree_binding(plan.tree, plan.session_id)?
-    let guard = tree_guard(plan.store, plan.tree)
-    publish_guard(mut plan.store, move guard)?
+    let copy: Option<JournalCommit> = .None
     if plan.history is .Some(source) {
         let chat = saved_chat(ctx.dir, ctx.config_path, source.name.clone())?
         if chat.directory != source.directory || chat.stat.file_id() != source.file { fail .ConfigChanged }
@@ -175,9 +178,10 @@ priv fn prepare_root(mut plan: RootPlan, ctx: ExecutionContext) needs { std.sys.
             let dest = Journal { name: "${plan.session_id}.jsonl", root_agent_id: .Some(plan.tree.root_agent_id.clone()),
                 agent_id: .Some(binding.agent_id.clone()) }
             let change = prepare_history(source, text, dest, .Copy, context_prompt(ctx, plan.tree.agents[0].writer), ctx.cwd)?
-            commit_journal(ctx.dir, ctx.config_path, mut change.staged)?
             plan.tree.sessions[0].has_history = change.staged.candidate.bytes > 0
+            copy = .Some(move change.staged)
         }
     }
     publish_tree(mut plan.store, plan.previous, plan.tree)?
+    if move copy is .Some(staged) { commit_journal(ctx.dir, ctx.config_path, mut staged)? }
 }

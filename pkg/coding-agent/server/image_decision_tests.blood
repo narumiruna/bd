@@ -203,6 +203,12 @@ test "Codex Imagegen checks stored and runtime roles, account and settings befor
         image_decision_fixture { mut root, mut ids, ctx =>
             let batch = image_check_fixture(mut root, ctx, [picture_call()])?
             let question = image_request_fixture(mut root, mut ids, ctx, move batch)? ?? fail protocol.Error.Internal
+            let key = root.owners[0].runtime.key.clone()
+            let sender = child_session(mut root, mut ids, key, false, "review")?
+            let _ = load_current(mut root, mut ids, ctx, sender.current_session_id, false)?
+            let targets = [root.tree.agents[0].clone()]
+            let _ = queue_peer_message(mut root, mut ids, ctx, sender, targets, "pending", false)?
+            assert root.owners[0].mailbox.len() == 1 && root.owners[0].decision.is_some()
             for n in 1..=4 {
                 root.owners[0].runtime.writer = n != 1
                 root.tree.agents[0].writer = n != 2
@@ -222,10 +228,14 @@ test "Codex Imagegen checks stored and runtime roles, account and settings befor
             assert frame_event(frames.pop()?)? is .DecisionResolved(d) && d.answer == .Cancel && d.decision_id == question.decision_id
             let late = decision_response(root, question, 6)
             assert respond_image_decision(mut root, 10, late, ctx)?.outcome == .Rejected { error: .StaleDecision }
-            let .Commit(key) = advance_owner(mut root.owners[0], ctx.project, 4) else { assert false; return }
-            let saved = run_save(prepare_save(mut root, key, ctx.cwd)?)
-            assert finish_save(mut root, move saved)
-            assert owner_idle(root.owners[0]) && root.owners[0].runtime.image.is_none()
+            let stop_revision = root.owners[0].runtime.revision
+            let pool = session_workers()
+            defer release_workers(move pool)
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            assert owner_idle(root.owners[0]) && root.owners[0].runtime.image.is_none() && root.tree.agents[0].paused
+            assert frame_event(frames.pop()?)? is .RunCompleted(c) && c.run_id == question.run_id && c.outcome == .Interrupted
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            assert root.owners[0].runtime.revision == stop_revision + 1
             assert root.owners[0].runtime.session.history[3] is .Output { output, .. } && output == agent.INTERRUPTED
         }?
     }

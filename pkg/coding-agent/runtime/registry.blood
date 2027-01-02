@@ -40,6 +40,7 @@ priv struct RootRegistry {
     receipts: Vec<CommandScope> = []
     next_delivery: u64 = 0
     messages: u64 = 0
+    failed_agent_update: Option<FailedAgentUpdate> = .None
     abandoned: bool = false
 }
 
@@ -125,7 +126,7 @@ priv fn owner_idle(owner: SessionOwner) -> bool {
 
 priv fn enqueue_input(mut owner: SessionOwner, key: WorkKey, move input: SessionInput) -> bool {
     if owner.closing || owner.waiting_for.is_some() || owner.runtime.storage_error || owner.runtime.stopping.is_some() ||
-        !same_activation(owner.runtime.key, key) || owner.mailbox.len() + owner.runtime.session.queued() + owner.deliveries.len() >= 64 { return false }
+        owner.runtime.model_required || !same_activation(owner.runtime.key, key) || owner.mailbox.len() + owner.runtime.session.queued() + owner.deliveries.len() >= 64 { return false }
     match input {
         .Prompt { text, .. } => if text.trim().is_empty() { return false }
         .Peer(letter) => if owner.runtime.paused || !valid_agent_name(letter.sender) || letter.message.len() > 8192 ||
@@ -145,7 +146,14 @@ priv fn advance_owner(mut owner: SessionOwner, project: std.os.Fd, now: u64) -> 
             .Peer(letter) => { let _ = runtime_peer(mut owner.runtime, letter) }
         }
     }
-    runtime_advance(mut owner.runtime, project, now)
+    let action = runtime_advance(mut owner.runtime, project, now)
+    if owner.runtime.paused && !owner.runtime.running {
+        for _ in 0..owner.mailbox.len() {
+            let .Some(input) = owner.mailbox.pop_front() else { break }
+            if input is .Prompt { .. } { owner.mailbox.push_back(move input) }
+        }
+    }
+    move action
 }
 
 priv struct Delivery {

@@ -81,9 +81,18 @@ priv fn activate_root(mut host: AgentHost, project: ProjectRequest, move plan: R
     errdefer close_context(move ctx)
     if ctx.cwd != project.cwd { fail .ConfigChanged }
     let _ = settings_provider(ctx.settings)?.model(ctx.settings.model) ?? fail .InvalidSettings
-    let guard = tree_guard(plan.store, plan.tree)
+    prepare_root(mut plan, ctx) catch {
+        error => {
+            if plan.store.guard.is_some() || plan.store.blocked {
+                let guard = tree_guard(plan.store, plan.tree)
+                let path = "${ctx.dir}/recovery/${guard.root_agent_id}.json"
+                if !(recovery_absent(path) ?? false) { host.registry.recovery.push(move guard) }
+            }
+            fail error
+        }
+    }
+    let guard = plan.store.guard.clone() ?? fail .StorageUnavailable
     errdefer { host.registry.recovery.push(move guard) }
-    prepare_root(mut plan, ctx)?
     let root = RootRegistry { tree: move plan.tree, store: move plan.store }
     let key = load_current(mut root, mut host.registry.ids, ctx, plan.session_id, writer)?
     register_tree(mut host.registry, move root)?
@@ -108,8 +117,7 @@ priv fn child_session(mut root: RootRegistry, mut ids: std.uuid.Sequence, parent
     let child = reserve_lineage_id(mut ids)?
     let session = reserve_lineage_id(mut ids)?
     tree_spawn(mut tree, parent.agent_id, by_tool, child, session, name, root.owners[i].runtime.writer)?
-    publish_tree(mut root.store, .Some(root.tree.clone()), tree)?
-    root.tree = move tree
+    save_agent_update(mut root, i, move tree)?
     tree_record(root.tree, child)?
 }
 

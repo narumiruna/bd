@@ -243,6 +243,49 @@ test "peer cancellation targets the active run without pausing it and close reti
     }
 }
 
+test "worker spawn and close conflicts hold only the sender through join and confirmed abandonment" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for spawn in [false, true] {
+            communication_fixture { mut root, mut ids, ctx =>
+                let parent = root.owners[0].runtime.key.clone()
+                let peer = child_session(mut root, mut ids, parent, false, "peer")?
+                let _ = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+                let call = if spawn { spawn_call("audit", "inspect") } else { agent_control("agent_close", [peer.handle]) }
+                let batch = peer_request(mut root, ctx, 0, move call)?
+                let original = root.tree.clone()
+                let other = original.clone()
+                tree_rename(mut other, peer.agent_id, "external")?
+                write_agent_tree(ctx.dir, ctx.config_path, .Some(original.clone()), other)?
+                let pending = reserve_delivery(mut root, peer.agent_id, original.agents[0].handle)?
+                let pool = session_workers()
+                defer release_workers(move pool)
+                let frames: Vec<DeliveryFrame> = []
+                let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+                dispatch_group(mut root, mut ids, ctx, pool.lanes.view_linear(), move batch)?
+                assert root.store.blocked && root.tree == original && root.messages == 0 && owner_idle(root.owners[1])
+                assert root.owners[0].runtime.storage_error && root.owners[0].lane.is_none()
+                assert root.owners[0].runtime.flight is .Some(f) && f.returned.is_some() &&
+                    f.done.get_view(0) is .Some(done) && done.reply is .Tool(t) && t.status == .Error
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert root.owners[0].view.storage == .StorageError && root.owners[1].view.storage == .Healthy
+                assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.Busy)
+                settle_delivery(mut root, pending, .None)?
+                let guards = scan_guards(ctx.dir, ctx.config_path)?
+                assert guards.len() == 1 && root.store.guard == .Some(guards[0].clone())
+                let count: u64 = if spawn { 3 } else { 2 }
+                assert guards[0].agents.len() == count && guards[0].sessions.len() == count
+                let request = protocol.Abandon { command: test_command(root, 1), confirmed: false }
+                assert (try live_command(mut root, mut ids, ctx, 10, .StorageAbandon(request.clone()), mut frames)) is .Err(.InvalidParams)
+                assert !root.abandoned
+                request.confirmed = true
+                let receipt = live_command(mut root, mut ids, ctx, 10, .StorageAbandon(request), mut frames)?
+                assert receipt.outcome is .Accepted { .. } && root.abandoned && root.store.blocked
+                assert scan_guards(ctx.dir, ctx.config_path)? == guards && read_agent_tree(ctx.dir, ctx.config_path, parent.agent_id)? == other
+            }?
+        }
+    }
+}
+
 test "a partial peer commit holds the sender and wakeups until confirmed abandon after drain" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
         communication_fixture { mut root, mut ids, ctx =>

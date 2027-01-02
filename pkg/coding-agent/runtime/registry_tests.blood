@@ -86,6 +86,30 @@ test "a delivery pins its owner and a queued letter or prompt keeps a session sw
     }
 }
 
+test "a user stop discards pending peer letters but preserves mailbox prompts in order" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let owner = SessionOwner { runtime: offline_session()? }
+        assert runtime_submit(mut owner.runtime, "start", false)
+        confirm_next(mut owner.runtime, project)
+        let key = owner.runtime.key.clone()
+        for id in 1..=2 {
+            assert enqueue_input(mut owner, key, .Peer(Letter { sender: "review", id, message: "pending" }))
+            assert enqueue_input(mut owner, key, .Prompt { text: "later $id", follow: id == 2 })
+        }
+        assert runtime_interrupt(mut owner.runtime, key.runtime_id, key.run_id)
+        let .Commit(commit) = advance_owner(mut owner, project, 1) else { assert false; return }
+        assert runtime_confirm(mut owner.runtime, commit, true)
+        assert owner.runtime.paused && !owner.runtime.running && owner.mailbox.len() == 2
+        assert owner.mailbox.pop_front() is .Some(.Prompt { text: "later 1", follow: false })
+        assert owner.mailbox.pop_front() is .Some(.Prompt { text: "later 2", follow: true })
+        assert owner_idle(owner)
+    }
+}
+
 test "journal and guard must be durable before a child sees accepted or can start a worker" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-ordered-save") { home =>
