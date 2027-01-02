@@ -26,7 +26,8 @@ priv fn client_setup(mut terminal: tui.Terminal, mut client: DaemonClient, mut s
         for physical in keys {
             let key = bound_key(app, physical)
             if key is .Eof || (key is .CtrlD && app.chat.editor.text.is_empty() && app.chat.screen == .Chat) { return false }
-            client_key(mut app, key)
+            client_chat_key(mut app, mut terminal, mut client, mut state, key)?
+            if app.lifecycle is .Quit { return false }
             if app.remote_submit.take().is_some() {
                 let text = terminal_command(app.chat.editor).trim()
                 client_clear(mut app)
@@ -57,6 +58,17 @@ priv fn client_setup(mut terminal: tui.Terminal, mut client: DaemonClient, mut s
             break
         }
     }
+}
+
+priv fn client_edit(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.ProcSys, EditorSignals,
+        std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let _ = external_editor(mut app, mut terminal) {
+        if !client.failed {
+            let ping: Option<()> = try conversation_heartbeat(mut client, mut state)
+            if ping.is_none() { client.failed = true }
+        }
+    }?
 }
 
 priv fn client_chat(mut client: DaemonClient, mut state: ConversationView, home: str, opts: Options) needs {
@@ -94,14 +106,7 @@ priv fn client_chat(mut client: DaemonClient, mut state: ConversationView, home:
     run_terminal_client(mut app, mut terminal, mut client, mut state, project, move target) { mut ui, mut tty, mut connection, mut view_state, current, action =>
         match action {
             .Account => client_account(mut ui, mut tty, mut connection, mut view_state, current)?
-            .Editor => {
-                let _ = external_editor(mut ui, mut tty) {
-                    if !connection.failed {
-                        let ping: Option<()> = try conversation_heartbeat(mut connection, mut view_state)
-                        if ping.is_none() { connection.failed = true }
-                    }
-                }?
-            }
+            .Editor => client_edit(mut ui, mut tty, mut connection, mut view_state)?
         }
     }?
 }

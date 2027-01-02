@@ -388,6 +388,21 @@ def production_run(home, router):
             setup.send(b'\x1b')
             setup.chat_frame('llama.cpp · smoke', timeout=TIMEOUT)
             leave(setup, b'\x04')
+        with terminal(home) as fresh:
+            fresh.chat_frame('llama.cpp · smoke', 'Ask bd to work', timeout=TIMEOUT)
+            assert not select.select([router], [], [], 0)[0]
+            fresh.send('/model\r')
+            respond('/models', {'data': [{'id': 'second', 'status': {'value': 'loaded'}}]})
+            respond('/props', {})
+            fresh.chat_frame('Type to filter', 'second', timeout=TIMEOUT)
+            fresh.send(b'\x1b')
+            fresh.chat_frame('Ask bd to work', timeout=TIMEOUT)
+            fresh.send(b'draft\x0c')
+            fresh.chat_frame('Type to filter', 'second', timeout=TIMEOUT)
+            assert not select.select([router], [], [], 0)[0]
+            fresh.send(b'\x1b')
+            fresh.chat_frame('❯ draft', timeout=TIMEOUT)
+            leave(fresh, b'\x03\x04')
         with terminal(home, '-p', 'check background') as first:
             session = header(first, 'controller', activity='running')
             assert select.select([router], [], [], TIMEOUT)[0]
@@ -400,6 +415,18 @@ def production_run(home, router):
             resumed.chat_frame('last line', 'Ask bd to work', timeout=TIMEOUT)
             resumed.send(b'\x1b[5~')
             resumed.chat_frame('◆ Agent root', 'first line', timeout=TIMEOUT)
+            resumed.send(b'\x0c')
+            respond('/models', {'data': []})
+            respond('/props', {})
+            resumed.chat_frame('Check the router and retry /model.', timeout=TIMEOUT)
+            resumed.send('/settings\r')
+            resumed.chat_frame('Auto compact', 'Approval', timeout=TIMEOUT)
+            resumed.send('\r')
+            respond('/models', {'data': [{'id': 'third', 'status': {'value': 'loaded'}}]})
+            respond('/props', {})
+            resumed.chat_frame('Type to filter', 'third', timeout=TIMEOUT)
+            resumed.send(b'\x1b')
+            resumed.chat_frame('Ask bd to work', timeout=TIMEOUT)
             leave(resumed, b'\x04')
         with terminal(home, '--fork', session) as forked:
             assert header(forked, 'controller') != session
@@ -575,6 +602,33 @@ def fork_and_restore(fixture, session):
         first.chat_frame('◆ Agent root', 'Updated.', timeout=TIMEOUT)
         header(first, 'controller', session)
         leave(first, b'\x04')
+
+
+def observer_input(fixture):
+    auth = fixture.root / 'auth.json'
+    auth.touch(mode=0o600)
+    auth.write_text('{"openai":{"type":"api_key","key":"sk-FAKE"}}')
+    with fixture.client() as owner:
+        root = header(owner, 'controller')
+        with fixture.client(root, binary=BD) as observer:
+            header(observer, 'observer', root)
+            observer.send(b'\x1b[Z')
+            observer.chat_frame('not_controller', timeout=TIMEOUT)
+            observer.send(b'\x1b[Zmore typing')
+            observer.chat_frame('❯ more typing', timeout=TIMEOUT)
+            observer.send(b'\x03')
+            observer.chat_frame('Ask bd to work')
+            owner.send('\\!literal\r')
+            fixture.turns(b'turn 1\n')
+            owner.chat_frame('Esc stop', timeout=TIMEOUT)
+            frame = observer.chat_frame('Steer the current task', 'Read only', timeout=TIMEOUT)
+            assert 'Esc stop' not in frame
+            owner.send(b'\x1b')
+            header(owner, 'controller', root)
+            owner.send(b'\x1b[A')
+            owner.chat_frame('❯ \\!literal', timeout=TIMEOUT)
+            leave(owner, b'\x03\x04')
+            leave(observer, b'\x04')
 
 
 def agent_catalog_failure(fixture):
@@ -893,6 +947,7 @@ if __name__ == '__main__':
         assert path.read_bytes() == journal
         assert fixture.note.read_bytes() == b'new'
         with fixture.serve():
+            observer_input(fixture)
             agent_catalog_failure(fixture)
             edited_recall(fixture)
         with fixture.serve():

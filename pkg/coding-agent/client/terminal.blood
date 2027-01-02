@@ -170,10 +170,11 @@ priv fn terminal_submit(mut client: DaemonClient, mut state: ConversationView, p
 @derive(Copy)
 priv enum LocalInput { Account, Editor }
 
+@inline
 priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
     project: protocol.Project, move target: protocol.Subscription,
     local: |mut App, mut tui.Terminal, mut DaemonClient, mut ConversationView, protocol.Subscription, LocalInput| -> () fails E)
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Process, std.tasks.Tasks }
     fails { std.sys.IoError, protocol.Error, StorageError, E } {
     let cwd = std.sys.Fs.open(".", .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move cwd)
@@ -212,11 +213,12 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
                 continue
             }
             if key is .Escape && input_focus(app) is .Chat && app.chat.remote_active {
-                if control && state.sessions[i].snapshot.run_id is .Some(id) {
+                if app.remote_interrupt && state.sessions[i].snapshot.run_id is .Some(id) {
                     terminal_interrupt(mut client, mut state, target, id, mut app.chat.notice)?
                 }
                 break
             }
+            let edit = !review && key is .External && app.chat.screen == .Chat
             if review {
                 app.chat.notice = ""
                 if key is .Enter {
@@ -225,22 +227,24 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
                 }
                 else if key is .Interrupt { client_clear(mut app) }
                 else { app.chat.editor.apply(key) }
-            } else if key is .External && app.chat.screen == .Chat {
+            } else if edit {
                 if chat_busy(app.chat) || peers_busy(app) { app.chat.notice = BUSY_COMMAND.clone(); continue }
-                local(mut app, mut terminal, mut client, mut state, target, .Editor)?
-                break
-            } else { client_key(mut app, key) }
-            if app.remote_submit.is_none() && app.remote_command.is_empty() { continue }
-            if app.remote_submit.is_some() && !literal_input(app) && account_input(terminal_command(app.chat.editor).trim()) {
+            } else {
+                client_chat_key(mut app, mut terminal, mut client, mut state, key)?
+                if app.lifecycle is .Quit { return }
+            }
+            if edit || (app.remote_submit.is_some() && !literal_input(app) && account_input(terminal_command(app.chat.editor).trim())) {
                 app.remote_submit = .None
-                local(mut app, mut terminal, mut client, mut state, target, .Account)?
+                local(mut app, mut terminal, mut client, mut state, target, if edit { .Editor } else { .Account })?
                 break
             }
+            if app.remote_submit.is_none() && app.remote_command.is_empty() { continue }
             let shortcut = app.remote_submit.is_none() && (key is .Shortcut(_) | .AltDigit(_) | .Click { .. })
             target = client_send(mut app, mut client, mut state, project, target, review, visible && !resized) catch {
                 std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
                 error => {
                     if client.failed { fail error }
+                    if shortcut && key is .Shortcut(_) && state.uncertain.is_none() { pending = keys.slice(index + 1, keys.len()) }
                     app.chat.notice = if state.uncertain.is_some() { "Command outcome unknown. Do not resend." }
                         else { "Request rejected: ${std.json.encode(error)}" }
                     break

@@ -1,5 +1,44 @@
 namespace coding_agent
 
+priv fn client_load_catalog(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView) -> bool
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, StorageError, protocol.Error } {
+    let binding = saved_identity(app.dir, "llama.cpp") ?? return true
+    if binding.is_none() || (binding == app.local_binding && !app.local_models.is_empty()) { return true }
+    app.local_models.clear()
+    app.local_binding = .None
+    let credential = bound_login(app.dir, .LlamaCpp, binding) ?? return true
+    let job = Job.Router(.Local { credential, action: .List })
+    app.chat.notice = "Loading llama.cpp models · Esc cancel"
+    let reply = client_provider_exchange(mut terminal, mut client, mut state, mut app, job)?
+    app.chat.notice = ""
+    let .Some(result) = move reply else { return false }
+    if result is .Router(.Ok(.Catalog(catalog))) && (saved_identity(app.dir, "llama.cpp") ?? .None) == binding {
+        app.local_models = move catalog.models
+        app.local_binding = binding
+    }
+    true
+}
+
+priv fn client_chat_key(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView, key: tui.Key)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
+        std.sys.Random, std.os.Libc } fails { std.sys.IoError, StorageError, protocol.Error } {
+    let picker = (app.chat.screen == .Chat && key is .Shortcut("select_model") | .Shortcut("cycle_model") | .Shortcut("cycle_model_back")) ||
+        (app.chat.screen == .Settings && key is .Enter && app.options.rows.get_cloned(app.menu.index) == .Some(0))
+    if picker && !chat_busy(app.chat) && !client_load_catalog(mut app, mut terminal, mut client, mut state)? { return }
+    client_key(mut app, key)
+    if app.remote_submit.is_none() || literal_input(app) || chat_busy(app.chat) { return }
+    let text = terminal_command(app.chat.editor)
+    if !text.starts_with("/") { return }
+    let end = command_end(text)
+    if std.text.lower(text[..end]) != "/model" { return }
+    let arg = text[end..].trim()
+    if command_end(arg) == arg.len() && !skill_credentials(arg) && !client_load_catalog(mut app, mut terminal, mut client, mut state)? {
+        app.remote_submit = .None
+        client_clear(mut app)
+    }
+}
+
 priv fn client_model_command(mut app: App, choice: ModelChoice) {
     if !safe_choice_id(choice.model) || choice.model.contains(" ") {
         app.chat.notice = "Model unavailable. Use /model to select another."
