@@ -403,6 +403,15 @@ def production_run(home, router):
             fresh.send(b'\x1b')
             fresh.chat_frame('❯ draft', timeout=TIMEOUT)
             leave(fresh, b'\x03\x04')
+        with terminal(home) as exact:
+            exact.chat_frame('Ask bd to work', timeout=TIMEOUT)
+            exact.send('/model llama.cpp/second\r')
+            exact.chat_frame('Loading llama.cpp models', timeout=TIMEOUT)
+            exact.send('next draft')
+            respond('/models', {'data': [{'id': 'second', 'status': {'value': 'loaded'}}]})
+            respond('/props', {})
+            exact.chat_frame('llama.cpp · second', '❯ next draft', timeout=TIMEOUT)
+            leave(exact, b'\x03\x04')
         with terminal(home) as cycling:
             cycling.chat_frame('Ask bd to work', timeout=TIMEOUT)
             cycling.send(b'first \x10middle ')
