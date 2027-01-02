@@ -1,0 +1,66 @@
+namespace coding_agent
+
+test "a worker completion must match the entire operation and a valid group member" {
+    let key = WorkKey { agent_id: "agent", session_id: "session", runtime_id: "activation", run_id: 5, turn_id: 2, operation_id: 7 }
+    let done: Map<u64, Finished> = Map.new()
+    let item = Finished { key: key.clone(), index: 1, duration_ms: 1, reply: .Tool(ToolResult { output: "second" }) }
+    for field in 0..7 {
+        let stale = item.clone()
+        if field == 0 { stale.key.agent_id = "other" }
+        else if field == 1 { stale.key.session_id = "other" }
+        else if field == 2 { stale.key.runtime_id = "retired" }
+        else if field == 3 { stale.key.run_id -= 1 }
+        else if field == 4 { stale.key.turn_id -= 1 }
+        else if field == 5 { stale.key.operation_id -= 1 }
+        else { stale.index = 2 }
+        assert !record_reply(mut done, key, 2, move stale)
+    }
+    assert done.is_empty()
+    assert record_reply(mut done, key, 2, move item)
+    let first = Finished { key: key.clone(), index: 0, duration_ms: 1, reply: .Tool(ToolResult { output: "first" }) }
+    assert record_reply(mut done, key, 2, first.clone())
+    first.index = 1
+    assert !record_reply(mut done, key, 2, move first)
+    assert done.len() == 2 && done.get_view(1) is .Some(saved) && saved.reply is .Tool(result) && result.output == "second"
+}
+
+test "the model, tool, MCP and CodeMode workers return their batch identity even on failure" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let root = home.path()
+        let project = std.sys.Fs.open(root, .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        let lane: view Lane = slots[0]
+        let links = mcp_links(McpSettings {}, root)
+        defer mcp_release(move links)
+        let jobs: Vec<Job> = [.Model {
+            model: ai.Provider.OpenAI.model("gpt-5.4")?, effort: .None, input: [], tools: []
+            binding: .None, approval: .Yolo, disclosure: .None
+        }]
+        for name in ["write", "mcp__offline__read", "codemode"] {
+            jobs.push(.Tool { call: ai.Call { call_id: "same", name: name.clone(), arguments: "{}" }, approval: .Yolo })
+        }
+        let key = WorkKey { agent_id: "a", session_id: "s", runtime_id: "r", run_id: 1, turn_id: 2 }
+        scope {
+            let worker = fork { run_lane(lane, project, root, root, gate, links.view_linear()) }
+            defer worker.cancel()
+            for job in move jobs {
+                key.operation_id += 1
+                let batch = Batch { key: key.clone(), jobs: [move job], grants: [], read_only: true }
+                assert lane.start.try_send(move batch).is_ok()
+                assert lane.finish.try_send(true).is_ok()
+                assert lane.joined.recv()?.key == key
+                let .Ok(reply) = lane.replies.try_recv() else { assert false; return }
+                assert reply.key == key && reply.index == 0
+                if key.operation_id == 1 { assert reply.reply is .Storage(_) }
+                else { assert reply.reply is .Tool(result) && result.status == .Error }
+            }
+        }
+    }
+}

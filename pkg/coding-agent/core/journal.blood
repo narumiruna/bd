@@ -44,11 +44,18 @@ priv struct Journal {
     attachments: Map<u64, u64> = Map.new()
     results: std.VecDeque<ResultInfo> = std.VecDeque.new()
     name: str = ""
+    root_agent_id: Option<str> = .None
+    agent_id: Option<str> = .None
+    directory: Option<std.sys.FileId> = .None
     file: Option<std.sys.FileId> = .None
+    prefix: Option<[u8; 32]> = .None
+    records: u64 = 0
+    positions: Vec<u64> = []
     saved: u64 = 0
     generation: u64 = 0
     bytes: u64 = 0
     failed: bool = false
+    deferred: bool = false
     unsaved: Vec<QueueEvent> = []
 }
 
@@ -103,6 +110,12 @@ priv enum SessionEntry {
         @std.Json(omit_empty)
         cwd: Option<str> = .None
         @std.Json(omit_empty)
+        root_agent_id: Option<str> = .None
+        @std.Json(omit_empty)
+        agent_id: Option<str> = .None
+        @std.Json(omit_empty)
+        session_id: Option<str> = .None
+        @std.Json(omit_empty)
         choice: Option<ModelChoice> = .None
         @std.Json(omit_empty)
         meter: Option<Meter> = .None
@@ -141,17 +154,43 @@ priv fn image_url(image: ai.Image) -> str {
     "data:${image.format.mime()};base64,${std.enc.base64_str(image.data, .Standard)}"
 }
 
+priv fn check_journal_name(name: str) fails { StorageError } {
+    let id = name.strip_suffix(".jsonl") ?? fail .StorageUnavailable
+    if !valid_session_id(id) { fail .StorageUnavailable }
+}
+
+priv fn reserve_journal(mut ids: std.uuid.Sequence, mut journal: Journal)
+    needs { std.sys.Clock, std.sys.Random } fails { StorageError } {
+    if journal.name.is_empty() && journal.file.is_none() {
+        let id = ids.next() ?? fail .StorageUnavailable
+        journal.name = "${id.text()}.jsonl"
+    }
+    check_journal_name(journal.name)?
+}
+
+priv fn lock_journal_append(fd: std.os.Fd) needs { std.sys.Fs } fails { StorageError } {
+    let delay = 1_000_000u64
+    while (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(e) {
+        if e.kind != .WouldBlock { fail .StorageUnavailable }
+        std.sys.Fs.lock(fd, .SharedNonBlocking) ?? fail .StorageUnavailable
+        std.sys.Fs.lock(fd, .Unlock) ?? fail .StorageUnavailable
+        if delay > 64_000_000 || std.tasks.scope_cancelled() { fail .StorageBusy }
+        let _ = std.sync.WaitFlag.new().wait_cancel(.Some(delay))
+        delay *= 2
+    }
+}
+
 priv fn journal_writer(config_dir: str, config_path: str, mut ids: std.uuid.Sequence, mut journal: Journal) -> std.os.Fd
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
     if journal.failed { fail .StorageUnavailable }
-    errdefer { journal.failed = true }
+    journal.deferred = false
+    errdefer { journal.failed = !journal.deferred }
     check_config_path(config_dir, config_path)?
     let root = "$config_dir/sessions"
     if journal.file.is_none() {
         if (try std.sys.Fs.create_dir_mode(root, 0o700)) is .Err(e) && e.kind != .Exists { fail .StorageUnavailable }
-        let id = ids.next() ?? fail .StorageUnavailable
-        journal.name = "${id.text()}.jsonl"
     }
+    reserve_journal(mut ids, mut journal)?
     let dir = std.sys.Fs.open(root, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
     defer std.sys.Fs.close_quiet(move dir)
     check_dir(std.sys.Fs.stat_fd(dir) ?? fail .StorageUnavailable)?
@@ -165,14 +204,21 @@ priv fn journal_writer(config_dir: str, config_path: str, mut ids: std.uuid.Sequ
     let fd = private_append_fd(path, pin)?
     errdefer std.sys.Fs.close_quiet(move fd)
     // Two processes can resume the same chat. Never interleave their histories.
-    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail .StorageUnavailable
-    let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
-    if st.len != journal.bytes { fail .StorageUnavailable }
-    let id = st.file_id() ?? fail .UnsafePermissions
-    if journal.file is .Some(previous) {
-        if previous != id { fail .UnsafePermissions }
+    if journal.file.is_none() {
+        let id = (std.sys.Fs.stat_fd(pin) ?? fail .StorageUnavailable).file_id() ?? fail .UnsafePermissions
+        journal.file = .Some(id)
     }
-    journal.file = .Some(id)
+    lock_journal_append(fd) catch {
+        StorageError.StorageBusy => { journal.deferred = true; fail .StorageBusy }
+        e => fail e
+    }
+    check_config_path(config_dir, config_path)?
+    check_config_path("${directory_path(dir)?}/.", root)?
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    check_private(st)?
+    if st.len != journal.bytes || (std.sys.Fs.lstat(path) ?? fail .StorageUnavailable) != st { fail .StorageUnavailable }
+    let id = st.file_id() ?? fail .UnsafePermissions
+    if journal.file != .Some(id) { fail .UnsafePermissions }
     move fd
 }
 
@@ -209,6 +255,7 @@ priv fn session_entry(session: agent.Session, journal: Journal, skill_commands: 
     } else { .None }
     match session.history[index] {
         .Message(msg) => {
+            let first = index == 0 && msg.role == .Developer
             let images: Vec<str> = []
             for image in msg.images { images.push(image_url(image)) }
             .Message {
@@ -216,7 +263,12 @@ priv fn session_entry(session: agent.Session, journal: Journal, skill_commands: 
                 skill_command: skill_commands.lookup(index), attachment_at: journal.attachments.lookup(index)
                 peer: if journal.received.contains(index) { .Some(true) } else { .None }
                 literal: if session.literal_inputs.contains(index) { .Some(true) } else { .None }
-                cwd: if index == 0 && msg.role == .Developer && !cwd.is_empty() { .Some(cwd.clone()) } else { .None }
+                cwd: if first && !cwd.is_empty() { .Some(cwd.clone()) } else { .None }
+                root_agent_id: if first { journal.root_agent_id.clone() } else { .None }
+                agent_id: if first { journal.agent_id.clone() } else { .None }
+                session_id: if first && journal.agent_id.is_some() {
+                    .Some((journal.name.strip_suffix(".jsonl") ?? fail .StorageUnavailable).clone())
+                } else { .None }
             }
         }
         .Call(call) => .Call { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone(), meter }
@@ -259,22 +311,31 @@ priv fn journal_size(journal: Journal, record: str) -> u64 fails { StorageError 
     size
 }
 
-priv fn write_entry(fd: std.os.Fd, mut journal: Journal, entry: SessionEntry) needs { std.sys.Fs } fails { StorageError } {
+priv fn write_entry(mut journal: Journal, entry: SessionEntry, emit: str -> bool) fails { StorageError } {
     let record = journal_record(entry)
     let bytes = journal_size(journal, record)?
-    std.sys.Fs.write_all(fd, record) ?? fail .StorageUnavailable
+    if !emit(record) { fail .StorageUnavailable }
+    if history_record(entry) { journal.positions.push(journal.records) }
+    journal.records += 1
     journal.bytes = bytes
 }
 
 priv fn append_session(fd: std.os.Fd, mut journal: Journal, session: agent.Session, skill_commands: Map<u64, str>, cwd: str,
     move choice: Option<ModelChoice> = .None)
     needs { std.sys.Fs } fails { StorageError } {
+    append_records(mut journal, session, skill_commands, cwd, move choice) { record =>
+        (try std.sys.Fs.write_all(fd, record)).is_ok()
+    }?
+}
+
+priv fn append_records(mut journal: Journal, session: agent.Session, skill_commands: Map<u64, str>, cwd: str,
+    move choice: Option<ModelChoice>, emit: str -> bool) fails { StorageError } {
     if journal.failed { fail .StorageUnavailable }
     errdefer { journal.failed = true }
     let initial: Option<ModelChoice> = .None
     if move choice is .Some(active) {
         if journal.saved == 0 { initial = .Some(move active) }
-        else { write_entry(fd, mut journal, .Selection { choice: active })? }
+        else { write_entry(mut journal, .Selection { choice: active }, emit)? }
     }
     let events = std.mem.take(mut journal.unsaved)
     let i: u64 = 0
@@ -282,7 +343,7 @@ priv fn append_session(fd: std.os.Fd, mut journal: Journal, session: agent.Sessi
         let index = journal.saved
         if i < events.len() && events[i].at == index {
             if !(events[i].entry is .Queued { .. } | .Discard {}) { fail .StorageUnavailable }
-            write_entry(fd, mut journal, events[i].entry)?
+            write_entry(mut journal, events[i].entry, emit)?
             i += 1
             continue
         }
@@ -298,7 +359,7 @@ priv fn append_session(fd: std.os.Fd, mut journal: Journal, session: agent.Sessi
             if !script_apply(mut state, delta) { fail .StorageUnavailable }
             .Some(move state)
         } else { .None }
-        write_entry(fd, mut journal, entry)?
+        write_entry(mut journal, entry, emit)?
         if move next is .Some(state) { journal.state = move state }
         journal.saved += 1
     }
@@ -308,10 +369,10 @@ priv fn append_session(fd: std.os.Fd, mut journal: Journal, session: agent.Sessi
         let entry = SessionEntry.Checkpoint {
             version: 1, generation: cp.generation, boundary: cp.boundary, summary: cp.summary.clone(), usage: cp.usage, meter
         }
-        write_entry(fd, mut journal, entry)?
+        write_entry(mut journal, entry, emit)?
         journal.generation = cp.generation
     } else if journal.summary.take() is .Some(meter) {
-        write_entry(fd, mut journal, .Usage { meter })?
+        write_entry(mut journal, .Usage { meter }, emit)?
     }
 }
 
@@ -320,6 +381,7 @@ priv const SESSION_LIMIT: u64 = 64 * 1024 * 1024
 priv struct SavedChat {
     name: str
     stat: std.sys.Stat
+    directory: Option<std.sys.FileId> = .None
     title: str = ""
     cwd: str = ""
 }
@@ -335,10 +397,14 @@ priv fn saved_chat(config_dir: str, config_path: str, move name: str) -> SavedCh
     check_config_path(config_dir, config_path)?
     let dir = lock_dir("$config_dir/sessions", .SharedNonBlocking)?
     defer std.sys.Fs.close_quiet(move dir)
-    let st = std.sys.Fs.lstat("${directory_path(dir)?}/$name") ?? fail .StorageUnavailable
+    let folder = directory_path(dir)?
+    let entries = std.sys.Fs.list("$folder/.") ?? fail .StorageUnavailable
+    if !(entries.any { entry => entry.name == name }) { fail .StorageUnavailable }
+    let st = std.sys.Fs.lstat("$folder/$name") ?? fail .StorageUnavailable
     check_private(st)?
     if st.len == 0 || st.len > SESSION_LIMIT { fail .StorageUnavailable }
-    SavedChat { name, stat: st }
+    let directory = (std.sys.Fs.stat_fd(dir) ?? fail .StorageUnavailable).file_id()
+    SavedChat { name, stat: st, directory }
 }
 
 priv fn read_journal(config_dir: str, config_path: str, chat: SavedChat) -> str needs { std.sys.Fs } fails { StorageError } {
@@ -358,5 +424,5 @@ priv fn read_journal(config_dir: str, config_path: str, chat: SavedChat) -> str 
 }
 
 priv fn existing_journal(chat: SavedChat) -> Journal {
-    Journal { name: chat.name.clone(), file: chat.stat.file_id(), bytes: chat.stat.len }
+    Journal { name: chat.name.clone(), directory: chat.directory, file: chat.stat.file_id(), bytes: chat.stat.len }
 }

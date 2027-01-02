@@ -1,0 +1,76 @@
+namespace coding_agent
+
+priv fn open_method(mut client: DaemonClient, mut state: ConversationView, opts: Options, project: protocol.Project)
+    -> protocol.Method needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if !opts.prompt.is_empty() && project.confirmed_project { fail .ProjectMismatch }
+    if opts.resume is .Some(id) {
+        if !valid_session_id(id) { fail .InvalidParams }
+        if !opts.fork_session {
+            return .SessionResume(protocol.Resume { session_id: id.clone(), project: .Some(project.clone()) })
+        }
+        let .Sessions(list) = conversation_rpc(mut client, mut state, .SessionList)? else { fail .InvalidResponse }
+        let i = list.sessions.find_index { s => s.session_id == id } ?? fail .NotFound
+        let source = list.sessions[i]
+        if source.storage == .ReviewRequired { fail .RecoveryRequired }
+        if source.storage != .Healthy { fail .StorageError }
+        let history = protocol.History { session_id: id.clone(), revision: source.revision }
+        return .SessionStart(protocol.Start { project: project.clone(), fork: .Some(move history) })
+    }
+    if opts.fork_session { fail .InvalidParams }
+    .SessionStart(protocol.Start { project: project.clone() })
+}
+
+priv fn refresh_session(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let i = view_slot(state, target.session_id)?
+    if target != view_reconnect(state, target.session_id)? { fail .RuntimeGone }
+    let status = state.sessions[i].status
+    if status == .Disconnected || status == .OutOfSync {
+        let _ = conversation_rpc(mut client, mut state, .SessionReconnect(target.clone()))?
+    }
+    for preview in [false, true] {
+        conversation_history(mut client, mut state, target.session_id, preview) catch {
+            protocol.Error.StaleCursor => {
+                let _ = conversation_rpc(mut client, mut state, .SessionReconnect(target.clone()))?
+                conversation_history(mut client, mut state, target.session_id, false)?
+                conversation_history(mut client, mut state, target.session_id, true)?
+                break
+            }
+            e => fail e
+        }
+    }
+    if state.sessions[i].status != .Live { fail .StaleRevision }
+}
+
+priv fn open_conversation(mut client: DaemonClient, mut state: ConversationView, opts: Options, project: protocol.Project)
+    -> protocol.Subscription needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if state.uncertain.is_some() { fail .OutcomeUnknown }
+    let method = open_method(mut client, mut state, opts, project)?
+    let .Snapshot(snapshot) = conversation_rpc(mut client, mut state, method)? else { fail .InvalidResponse }
+    let target = view_reconnect(state, snapshot.session_id)?
+    view_select(mut state, snapshot.session_id)?
+    refresh_session(mut client, mut state, target)?
+    if !opts.prompt.is_empty() {
+        let cmd = next_command(state, target)?
+        let start = client_project_start(state, target, project, false, cmd.command_id.counter, opts.prompt)?
+        let reply = issue_command(mut client, mut state, start)?
+        if reply.outcome is .Rejected { error } { fail error }
+        if !(reply.outcome is .Accepted { run_id: .Some(_) }) { fail .OutcomeUnknown }
+    }
+    move target
+}
+
+priv fn follow_switch(mut client: DaemonClient, mut state: ConversationView, receipt: protocol.Receipt)
+    -> protocol.Subscription needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let .Switched { session_id, runtime_id, draft, literal } = receipt.outcome else { fail .InvalidParams }
+    let target = protocol.Subscription { session_id: session_id.clone(), runtime_id: runtime_id.clone() }
+    let _ = conversation_rpc(mut client, mut state, .SessionReconnect(target.clone()))?
+    refresh_session(mut client, mut state, target)?
+    view_select(mut state, session_id)?
+    if draft is .Some(text) {
+        let i = view_slot(state, session_id)?
+        if !state.sessions[i].draft.is_empty() { fail .Busy }
+        view_draft(mut state, session_id, text.clone(), literal)?
+    }
+    move target
+}

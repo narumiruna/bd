@@ -1,0 +1,193 @@
+namespace coding_agent
+
+priv fn history_journal(id: u64, root: u64 = 1, owner: u64 = 3) -> Journal {
+    Journal { name: "${lineage_id(id)}.jsonl", root_agent_id: .Some(lineage_id(root)), agent_id: .Some(lineage_id(owner)) }
+}
+
+priv fn history_fixture(move journal: Journal, records: [SessionEntry]) -> (Journal, str) fails { StorageError } {
+    let choice = ModelChoice { model: "initial" }
+    let first = session_entry(agent.Session.new("old instructions"), journal, Map.new(), "/old", 0, .None, .Some(choice))?
+    let text = journal_record(first)
+    for record in records { text.push(journal_record(record)) }
+    journal.file = .Some(std.sys.FileId { dev: 1, low: 2 })
+    journal.bytes = text.len()
+    bind_journal_prefix(mut journal, text)?
+    (move journal, move text)
+}
+
+test "history branch appends only a marker to the same owner and returns the selected user input as a draft" {
+    let (source, text) = history_fixture(history_journal(4), [
+        .Message { role: .User, content: "first", images: [] }
+        .Message { role: .Assistant, content: "reply", images: [] }
+        .Queued { content: "/exit", follow: true }
+        .Message { role: .User, content: "/exit", literal: .Some(true), images: [] }
+        .Message { role: .Assistant, content: "later", images: [] }
+    ])?
+    let change = prepare_history(source, text, source, .Branch(4), "now", "/project")?
+    assert change.draft is .Some(PromptDraft { text: "/exit", literal: true })
+    assert change.staged.tail == journal_record(.Branch { parent: 3 }) && change.staged.prefix == source.prefix
+    let candidate = change.staged.candidate
+    assert candidate.name == source.name && candidate.file == source.file && candidate.bytes == source.bytes + change.staged.tail.len()
+    assert candidate.agent_id == source.agent_id && candidate.root_agent_id == source.root_agent_id
+    assert change.playback.session.history.len() == 3 && change.playback.session.next() is .Idle
+    assert change.playback.recovery.inputs[0].resolved && change.playback.session.queued() == 0
+    let cold = replay_chat("now", session_path(decode_journal("$text${change.staged.tail}")?))?
+    assert cold.session.history.len() == 3 && cold.session.history[2] is .Message(m) && m.content == "reply"
+    let current = prepare_history(source, text, source, .Branch(5), "now", "")?
+    assert current.draft.is_none() && current.staged.tail.is_empty() && current.playback.saved == 5
+}
+
+test "interactive history fork selects only the prefix of an inactive branch with its model and checkpoint" {
+    let (source, text) = history_fixture(history_journal(4), [
+        .Message { role: .User, content: "shared", images: [] }
+        .Message { role: .Assistant, content: "common", images: [] }
+        .Message { role: .User, content: "other", images: [] }
+        .Branch { parent: 2 }
+        .Selection { choice: ModelChoice { model: "alternate" } }
+        .Message { role: .User, content: "kept", images: [], cwd: .Some("/old"), agent_id: .Some("stray") }
+        .Message { role: .Assistant, content: "selected", images: [] }
+        .Checkpoint { version: 1, generation: 1, boundary: 5, summary: "summary", usage: .None }
+        .Queued { content: "/skill:check", skill: .Some(true), follow: false }
+        .Message { role: .User, content: "expanded", skill_command: .Some("/skill:check"), images: [] }
+        .Message { role: .Assistant, content: "later", images: [] }
+        .Branch { parent: 3 }
+    ])?
+    let target = history_journal(5)
+    let fork = prepare_history(source, text, target, .Fork(10), "current", "/project")?
+    assert fork.draft is .Some(PromptDraft { text: "/skill:check", literal: false })
+    assert fork.staged.prefix.is_none() && fork.staged.candidate.name == target.name
+    assert fork.playback.session.history.len() == 5 && fork.playback.session.next() is .Idle
+    assert fork.playback.recovery.choice is .Some(ModelChoice { model: "alternate", .. })
+    assert fork.playback.recovery.inputs.is_empty() && fork.playback.session.generation() == 1
+    let tail = fork.staged.tail
+    for unwanted in ["/old", "stray", "other", "branch", "queued", "/skill:check", "expanded", "later"] { assert !tail.contains(unwanted) }
+    let entries = decode_journal(tail)?
+    assert entries[0] is .Message { role: .Developer, content: "current", cwd: .Some("/project"), root_agent_id, agent_id, session_id, .. } &&
+        root_agent_id == target.root_agent_id && agent_id == target.agent_id && session_id == .Some(lineage_id(5))
+    let cold = replay_chat("current", session_path(move entries))?
+    assert cold.session.checkpoint is .Some(cp) && cp.summary == "summary" && cold.session.history[4] is .Message(m) && m.content == "selected"
+}
+
+test "first prompt forks and queue-only copies have no journal until a real message is sent" {
+    let legacy = Journal { name: "q3J9Xk_2mN8vL0aBcD-eFg.jsonl" }
+    let (source, text) = history_fixture(legacy, [
+        .Message { role: .User, content: "edit\n\n$SHELL_DATA\nhidden", attachment_at: .Some(4), images: [] }
+    ])?
+    let branch = prepare_history(source, text, source, .Branch(1), "now", "")?
+    assert branch.staged.candidate.name == source.name && branch.staged.candidate.agent_id.is_none()
+    assert branch.staged.tail == journal_record(.Branch { parent: 0 })
+    let target = history_journal(9, 8, 8)
+    let fork = prepare_history(source, text, target, .Fork(1), "now", "")?
+    assert fork.draft is .Some(PromptDraft { text: "edit", literal: false }) && fork.staged.tail.is_empty()
+    assert fork.staged.candidate.saved == 0 && fork.playback.session.history.len() == 1 && fork.playback.session.next() is .Idle
+    let copy = prepare_history(source, text, target, .Copy, "now", "")?
+    assert copy.staged.tail.contains("hidden") && copy.staged.tail.contains(lineage_id(8))
+    let (queued, pending) = history_fixture(history_journal(4), [.Queued { content: "pending", follow: true }])?
+    let blank = prepare_history(queued, pending, target, .Copy, "now", "")?
+    assert blank.staged.tail.is_empty() && blank.staged.candidate.bytes == 0 && blank.playback.recovery.inputs.is_empty()
+    assert blank.playback.session.history.len() == 1 && blank.playback.session.next() is .Idle
+}
+
+test "independent history copy remaps branch parents across omitted queues and reopens either branch under the new root" {
+    let (source, text) = history_fixture(history_journal(4), [
+        .Message { role: .User, content: "shared", images: [], agent_id: .Some("stray") }
+        .Queued { content: "withdrawn", follow: true }
+        .Discard {}
+        .Message { role: .Assistant, content: "common", images: [] }
+        .Message { role: .User, content: "left", images: [] }
+        .Message { role: .Assistant, content: "answer A", images: [] }
+        .Branch { parent: 4 }
+        .Selection { choice: ModelChoice { model: "other" } }
+        .Queued { content: "right", follow: false }
+        .Message { role: .User, content: "right", images: [] }
+        .Message { role: .Assistant, content: "answer B", images: [] }
+        .Branch { parent: 6 }
+        .Queued { content: "pending", follow: false }
+    ])?
+    source.unsaved.push(QueueEvent { at: 5, entry: .Queued { content: "unsaved", follow: false } })
+    let target = history_journal(9, 8, 8)
+    let copy = prepare_history(source, text, target, .Copy, "now", "/here")?
+    assert copy.draft.is_none() && copy.staged.candidate.unsaved.is_empty() && source.unsaved.len() == 1
+    assert copy.playback.recovery.inputs.is_empty() && copy.playback.session.queued() == 0 && copy.playback.session.next() is .Idle
+    assert copy.playback.session.history.len() == 5 && copy.playback.session.history[4] is .Message(m) && m.content == "answer A"
+    assert copy.playback.recovery.choice is .Some(ModelChoice { model: "initial", .. })
+    let tail = copy.staged.tail
+    for unwanted in ["queued", "pending", "withdrawn", "unsaved", "stray", "old instructions", "/old", lineage_id(1), lineage_id(3)] {
+        assert !tail.contains(unwanted)
+    }
+    let entries = decode_journal(tail)?
+    assert entries[0] is .Message { role: .Developer, content: "now", cwd: .Some("/here"), root_agent_id, agent_id, session_id, .. } &&
+        root_agent_id == target.root_agent_id && agent_id == target.agent_id && session_id == .Some(lineage_id(9))
+    assert entries.len() == 10 && entries[5] is .Branch { parent: 2 } && entries[9] is .Branch { parent: 4 }
+    entries.push(.Branch { parent: 8 })
+    let alternate = replay_chat("now", session_path(move entries))?
+    assert alternate.session.history.len() == 5 && alternate.session.history[4] is .Message(m) && m.content == "answer B"
+    assert alternate.recovery.choice is .Some(ModelChoice { model: "other", .. })
+}
+
+test "history copy rebases leading stops per branch and replays unfinished calls as interrupted, never as pending work" {
+    let (source, text) = history_fixture(history_journal(4), [
+        .Queued { content: "never sent", follow: false }
+        .Message { role: .Developer, content: agent.STOP_NOTICE.clone(), images: [] }
+        .Message { role: .User, content: "first", images: [] }
+        .Checkpoint { version: 1, generation: 1, boundary: 3, summary: "first path", usage: .None }
+        .Branch { parent: 0 }
+        .Message { role: .User, content: "other", images: [] }
+        .Checkpoint { version: 1, generation: 1, boundary: 2, summary: "second path", usage: .None }
+        .Call { call_id: "a", name: "read", arguments: "{}" }
+        .Queued { content: "review", follow: true }
+    ])?
+    let copy = prepare_history(source, text, history_journal(9, 8, 8), .Copy, "now", "")?
+    let entries = decode_journal(copy.staged.tail)?
+    assert entries.len() == 7 && entries[2] is .Checkpoint { boundary: 2, .. } && entries[3] is .Branch { parent: 0 }
+    assert copy.playback.session.checkpoint is .Some(cp) && cp.boundary == 2 && cp.summary == "second path"
+    assert copy.playback.saved == 3 && copy.playback.session.history.len() == 5 && copy.playback.session.next() is .Idle
+    assert copy.playback.session.history[3] is .Output { call_id: "a", output, .. } && output == agent.INTERRUPTED
+    assert copy.playback.recovery.inputs.is_empty() && !copy.staged.tail.contains(agent.INTERRUPTED)
+}
+
+test "history validates the bound bytes, owner, destination, selectable rows and replay before staging" {
+    let (source, text) = history_fixture(history_journal(4), [
+        .Message { role: .User, content: "first", images: [] }
+        .Call { call_id: "a", name: "read", arguments: "{}" }
+        .Call { call_id: "b", name: "read", arguments: "{}" }
+        .Output { call_id: "a", output: "one" }
+        .Output { call_id: "b", output: "two" }
+        .Message { role: .Assistant, content: "done", images: [] }
+    ])?
+    let target = history_journal(5)
+    let root = history_journal(9, 8, 8)
+    for row in [0u64, 4, 7, std.u64.MAX] {
+        assert (try prepare_history(source, text, source, .Branch(row), "now", "")).is_err()
+    }
+    let selected = prepare_history(source, text, source, .Branch(5), "now", "")?
+    assert selected.draft.is_none() && selected.playback.saved == 6 && selected.playback.session.next() is .Idle
+    for row in [2u64, 3] {
+        let tool = prepare_history(source, text, source, .Branch(row), "now", "")?
+        assert tool.staged.tail == selected.staged.tail && tool.staged.candidate.positions == selected.staged.candidate.positions
+        assert tool.playback.saved == 6 && tool.playback.session.next() is .Idle
+    }
+    let (open, unfinished) = history_fixture(history_journal(4), [
+        .Message { role: .User, content: "first", images: [] }
+        .Call { call_id: "a", name: "read", arguments: "{}" }
+    ])?
+    assert (try prepare_history(open, unfinished, open, .Branch(2), "now", "")).is_err()
+    assert (try prepare_history(source, text, target, .Fork(6), "now", "")).is_err()
+    assert (try prepare_history(source, text, target, .Branch(1), "now", "")).is_err()
+    assert (try prepare_history(source, text, root, .Fork(1), "now", "")).is_err()
+    assert (try prepare_history(source, text, target, .Copy, "now", "")).is_err()
+    assert (try prepare_history(source, text, source, .Fork(1), "now", "")).is_err()
+    assert (try prepare_history(source, text.replace("first", "other"), root, .Copy, "now", "")).is_err()
+    assert (try prepare_history(source, "$text\n", root, .Copy, "now", "")).is_err()
+    let wrong = source.clone()
+    wrong.agent_id = .Some(lineage_id(7))
+    assert (try prepare_history(wrong, text, root, .Copy, "now", "")).is_err()
+    source.prefix = .None
+    assert (try prepare_history(source, text, root, .Copy, "now", "")).is_err()
+    let (bad, malformed) = history_fixture(history_journal(4), [
+        .Queued { content: "expected", follow: false }
+        .Message { role: .User, content: "unexpected", images: [] }
+    ])?
+    assert (try prepare_history(bad, malformed, root, .Copy, "now", "")).is_err()
+    assert (try prepare_history(bad, malformed, target, .Fork(2), "now", "")).is_err()
+}

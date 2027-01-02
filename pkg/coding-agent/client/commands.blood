@@ -1,0 +1,55 @@
+namespace coding_agent
+
+priv fn next_command(state: ConversationView, target: protocol.Subscription) -> protocol.Command fails { protocol.Error } {
+    if state.uncertain.is_some() { fail .OutcomeUnknown }
+    let i = view_slot(state, target.session_id)?
+    view_command(state, target, state.sessions[i].counter + 1)?
+}
+
+priv fn record_receipt(mut state: ConversationView, receipt: protocol.Receipt) fails { protocol.Error } {
+    let .Some(lookup) = state.uncertain else { fail .NotFound }
+    let id = receipt.command_id
+    if id != lookup.command_id { fail .InvalidResponse }
+    for session in mut state.sessions {
+        if session.snapshot.runtime_id != id.runtime_id || session.snapshot.control.control_epoch != id.control_epoch { continue }
+        session.counter = id.counter
+    }
+    if !(receipt.outcome is .Pending) { state.uncertain = .None }
+}
+
+priv fn check_receipt_status(mut client: DaemonClient, mut state: ConversationView) -> protocol.Receipt
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let .Some(lookup) = state.uncertain.clone() else { fail .NotFound }
+    let method = protocol.Method.CommandStatus(move lookup)
+    let .Receipt(receipt) = conversation_rpc(mut client, mut state, method)? else { fail .InvalidResponse }
+    record_receipt(mut state, receipt)?
+    move receipt
+}
+
+priv fn issue_command(mut client: DaemonClient, mut state: ConversationView, method: protocol.Method) -> protocol.Receipt
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let .Some(c) = method.command() else { fail .InvalidParams }
+    let target = protocol.Subscription { session_id: c.session_id.clone(), runtime_id: c.command_id.runtime_id.clone() }
+    if c != next_command(state, target)? { fail .StaleRevision }
+    let deadline = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+    let id = send_daemon_request(mut client, method, deadline)?
+    state.uncertain = .Some(protocol.CommandLookup { root_agent_id: c.root_agent_id.clone(), command_id: c.command_id.clone() })
+    let reply = conversation_reply(mut client, mut state, method, id, deadline) catch {
+        protocol.Error.Busy => { state.uncertain = .None; fail .Busy }
+        e => fail e
+    }
+    let receipt = match reply {
+        .Receipt(value) => value.clone()
+        .ActionResult(result) if result.login.is_none() => result.receipt.clone()
+        _ => fail .InvalidResponse
+    }
+    record_receipt(mut state, receipt)?
+    move receipt
+}
+
+priv fn interrupt_selected(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription, run_id: u64)
+    -> protocol.Receipt needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let command = next_command(state, target)?
+    if view_target(state, target.session_id)?.run_id != .Some(run_id) { fail .StaleRun }
+    issue_command(mut client, mut state, .RunInterrupt(protocol.RunTarget { command, run_id }))?
+}

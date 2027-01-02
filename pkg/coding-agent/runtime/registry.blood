@@ -1,0 +1,205 @@
+namespace coding_agent
+
+priv enum LoadAction { Load(WorkKey), Pending(WorkKey), Attach(WorkKey) }
+
+priv enum SessionInput {
+    Prompt { text: str, follow: bool }
+    Peer(Letter)
+}
+
+priv struct SessionOwner {
+    runtime: SessionRuntime
+    view: PublishedView = PublishedView {}
+    mailbox: std.VecDeque<SessionInput> = std.VecDeque.new()
+    deliveries: Set<u64> = Set.new()
+    subscribers: Set<u64> = Set.new()
+    decision: Option<WorkKey> = .None
+    question: Option<protocol.Decision> = .None
+    next_question: u64 = 0
+    lane: Option<u64> = .None
+    summaries: u64 = 0
+    unsaved: Option<JournalCommit> = .None
+    pending_model: Option<PendingModel> = .None
+    waiting_for: Option<protocol.CommandId> = .None
+    failed_peer_group: Option<u64> = .None
+    idle_since: Option<u64> = .None
+    idle_serial: u64 = 0
+    closing: bool = false
+}
+
+priv struct RootRegistry {
+    tree: AgentTree
+    store: TreeStore
+    saving: Option<WorkKey> = .None
+    loads: Vec<WorkKey> = []
+    owners: Vec<SessionOwner> = []
+    idle_sessions: Map<str, IdleSession> = Map.new()
+    controller: Option<u64> = .None
+    control_epoch: u64 = 0
+    expires: Option<u64> = .None
+    verified: Set<u64> = Set.new()
+    receipts: Vec<CommandScope> = []
+    next_delivery: u64 = 0
+    messages: u64 = 0
+    failed_agent_update: Option<FailedAgentUpdate> = .None
+    abandoned: bool = false
+    review_required: bool = false
+}
+
+priv struct AgentRegistry {
+    roots: Vec<RootRegistry> = []
+    recovery: Vec<RecoveryGuard> = []
+    ids: std.uuid.Sequence = std.uuid.Sequence {}
+}
+
+priv fn register_tree(mut registry: AgentRegistry, move root: RootRegistry) fails { StorageError } {
+    tree_validate(root.tree)?
+    for binding in root.tree.sessions {
+        if review_only(registry.recovery, root.store.project, root.tree.root_agent_id, binding.session_id) { fail .StorageUnavailable }
+        for existing in registry.roots {
+            if (try tree_binding(existing.tree, binding.session_id)).is_ok() ||
+                (try tree_index(existing.tree, binding.agent_id)).is_ok() { fail .StorageBusy }
+        }
+    }
+    registry.roots.push(move root)
+}
+
+priv fn same_activation(a: WorkKey, b: WorkKey) -> bool {
+    a.agent_id == b.agent_id && a.session_id == b.session_id && a.runtime_id == b.runtime_id
+}
+
+priv fn owner_slot(root: RootRegistry, key: WorkKey) -> u64 fails { StorageError } {
+    for i in 0..root.owners.len() {
+        if same_activation(root.owners[i].runtime.key, key) { return i }
+    }
+    fail .StorageUnavailable
+}
+
+priv fn reserve_load(mut root: RootRegistry, mut ids: std.uuid.Sequence, session_id: str, project: std.sys.FileId) -> LoadAction
+    needs { std.sys.Clock, std.sys.Random } fails { StorageError } {
+    if root.store.blocked || root.store.project != project { fail .ConfigChanged }
+    let binding = tree_binding(root.tree, session_id)?
+    let agent = tree_record(root.tree, binding.agent_id)?
+    if agent.closed || agent.current_session_id != session_id { fail .StorageUnavailable }
+    for owner in mut root.owners {
+        let key = owner.runtime.key
+        if key.agent_id != binding.agent_id { continue }
+        if key.session_id != session_id || owner.closing { fail .StorageBusy }
+        owner.idle_since = .None
+        return .Attach(key.clone())
+    }
+    for key in root.loads {
+        if key.agent_id != binding.agent_id { continue }
+        if key.session_id != session_id { fail .StorageBusy }
+        return .Pending(key.clone())
+    }
+    let key = WorkKey { agent_id: binding.agent_id, session_id: session_id.clone(), runtime_id: reserve_lineage_id(mut ids)? }
+    root.loads.push(key.clone())
+    .Load(move key)
+}
+
+priv fn release_load(mut root: RootRegistry, key: WorkKey) -> bool {
+    for i in 0..root.loads.len() {
+        if root.loads[i] == key { return (try root.loads.swap_remove(i)).is_ok() }
+    }
+    false
+}
+
+priv fn activate_session(mut root: RootRegistry, move runtime: SessionRuntime) fails { StorageError } {
+    if !release_load(mut root, runtime.key) { fail .StorageBusy }
+    let agent = tree_record(root.tree, runtime.key.agent_id)?
+    if root.store.blocked || agent.closed || agent.current_session_id != runtime.key.session_id ||
+        (runtime.writer && !agent.writer) || runtime.journal.name != "${runtime.key.session_id}.jsonl" { fail .StorageUnavailable }
+    tree_check_owner(root.tree, runtime.key.session_id, runtime.journal.root_agent_id, runtime.journal.agent_id)?
+    for other in root.owners {
+        if other.runtime.key.agent_id == agent.agent_id || other.runtime.key.session_id == runtime.key.session_id { fail .StorageBusy }
+    }
+    runtime.paused = runtime.paused || agent.paused
+    let _ = root.idle_sessions.remove(runtime.key.session_id)
+    root.owners.push(SessionOwner { runtime })
+}
+
+priv fn owner_idle(owner: SessionOwner) -> bool {
+    let r = owner.runtime
+    !owner.closing && owner.mailbox.is_empty() && owner.deliveries.is_empty() && owner.decision.is_none() && owner.question.is_none() && owner.lane.is_none() && owner.summaries == 0 &&
+        owner.unsaved.is_none() && owner.pending_model.is_none() && owner.waiting_for.is_none() && !r.running && !r.session.busy() && r.session.queued() == 0 &&
+        r.flight.is_none() && r.retry.is_none() && r.prepared.is_none() && r.compact.active.is_none() &&
+        r.summary.is_none() && r.commit.is_none() && r.staged.is_empty() && !r.storage_error && !r.journal.failed
+}
+
+priv fn enqueue_input(mut owner: SessionOwner, key: WorkKey, move input: SessionInput) -> bool {
+    if owner.closing || owner.waiting_for.is_some() || owner.runtime.storage_error || owner.runtime.stopping.is_some() ||
+        owner.runtime.model_required || !same_activation(owner.runtime.key, key) || owner.mailbox.len() + owner.runtime.session.queued() + owner.deliveries.len() >= 64 { return false }
+    match input {
+        .Prompt { text, .. } => if text.trim().is_empty() { return false }
+        .Peer(letter) => if owner.runtime.paused || !valid_agent_name(letter.sender) || letter.message.len() > 8192 ||
+            letter.message.trim().is_empty() { return false }
+    }
+    owner.idle_since = .None
+    owner.mailbox.push_back(move input)
+    true
+}
+
+priv fn advance_owner(mut owner: SessionOwner, project: std.os.Fd, now: u64, review: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
+    -> RuntimeAction needs { std.sys.Fs } {
+    if owner.closing || owner.waiting_for.is_some() || owner.decision.is_some() { return .Wait }
+    if !review.load(.Acquire) && owner.runtime.staged.is_empty() && owner.runtime.commit.is_none() && owner.runtime.stopping.is_none() &&
+        !owner.runtime.storage_error && owner.mailbox.pop_front() is .Some(input) {
+        match move input {
+            .Prompt { text, follow } => { let _ = runtime_submit(mut owner.runtime, move text, follow) }
+            .Peer(letter) => { let _ = runtime_peer(mut owner.runtime, letter) }
+        }
+    }
+    let action = runtime_advance(mut owner.runtime, project, now, review)
+    if owner.runtime.paused && !owner.runtime.running {
+        for _ in 0..owner.mailbox.len() {
+            let .Some(input) = owner.mailbox.pop_front() else { break }
+            if input is .Prompt { .. } { owner.mailbox.push_back(move input) }
+        }
+    }
+    move action
+}
+
+priv struct Delivery {
+    key: WorkKey
+    id: u64
+}
+
+priv fn reserve_delivery(mut root: RootRegistry, sender: str, handle: u64) -> Delivery fails { StorageError } {
+    if root.store.blocked { fail .StorageUnavailable }
+    let agent = tree_route_handle(root.tree, sender, handle)?
+    for owner in mut root.owners {
+        if owner.runtime.key.agent_id != agent.agent_id || owner.runtime.key.session_id != agent.current_session_id { continue }
+        if owner.waiting_for.is_some() || owner.runtime.paused || owner.runtime.stopping.is_some() || owner.runtime.storage_error || owner.closing ||
+            owner.mailbox.len() + owner.runtime.session.queued() + owner.deliveries.len() >= 64 { fail .StorageBusy }
+        root.next_delivery += 1
+        let _ = owner.deliveries.insert(root.next_delivery)
+        owner.idle_since = .None
+        return Delivery { key: owner.runtime.key.clone(), id: root.next_delivery }
+    }
+    fail .StorageUnavailable
+}
+
+priv fn settle_delivery(mut root: RootRegistry, delivery: Delivery, move letter: Option<Letter>) fails { StorageError } {
+    let i = owner_slot(root, delivery.key)?
+    if !root.owners[i].deliveries.remove(delivery.id) { fail .StorageUnavailable }
+    if move letter is .Some(msg) {
+        if root.store.blocked || !enqueue_input(mut root.owners[i], delivery.key, .Peer(move msg)) { fail .StorageBusy }
+    }
+}
+
+priv struct SwitchTarget {
+    key: WorkKey
+    revision: u64
+    client: u64
+    control_epoch: u64
+}
+
+priv fn switch_slot(root: RootRegistry, target: SwitchTarget) -> u64 fails { StorageError } {
+    let i = owner_slot(root, target.key)?
+    if root.store.blocked || root.saving.is_some() || root.controller != .Some(target.client) || root.control_epoch != target.control_epoch ||
+        root.owners[i].runtime.revision != target.revision || !owner_idle(root.owners[i]) { fail .StorageBusy }
+    let record = tree_record(root.tree, target.key.agent_id)?
+    if record.closed || record.current_session_id != target.key.session_id { fail .StorageUnavailable }
+    i
+}

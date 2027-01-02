@@ -1,0 +1,167 @@
+namespace coding_agent
+
+priv fn confirm_drain_abandon(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, mut frames: Vec<DeliveryFrame>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, SubmissionStore } fails { protocol.Error } {
+    let parent = root.owners[0].runtime.key
+    let child = root.owners[1].runtime.key
+    let command = protocol.Command {
+        root_agent_id: parent.agent_id.clone(), agent_id: child.agent_id.clone(), session_id: child.session_id.clone()
+        revision: root.owners[1].runtime.revision
+        command_id: protocol.CommandId { runtime_id: child.runtime_id.clone(), control_epoch: root.control_epoch, counter: 1 }
+    }
+    let request = protocol.Abandon { command, confirmed: false }
+    assert (try live_command(mut root, mut ids, ctx, 10, .StorageAbandon(request.clone()), mut frames)) is .Err(.InvalidParams)
+    assert !root.abandoned
+    request.confirmed = true
+    assert live_command(mut root, mut ids, ctx, 10, .StorageAbandon(request), mut frames)?.outcome is .Accepted { .. }
+    assert root.abandoned && root.store.blocked
+}
+
+test "blocked rename permits confirmed abandon only after a matching interrupted automatic summary fails cleanly" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for scenario in ["failed", "response", "stale", "queued", "running"] {
+            communication_fixture { mut root, mut ids, ctx =>
+                let parent = root.owners[0].runtime.key.clone()
+                let peer = child_session(mut root, mut ids, parent, false, "peer")?
+                let child = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+                let frames: Vec<DeliveryFrame> = []
+                let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+                attach_owner(mut root, child, 10)?
+                let pool = session_workers()
+                defer release_workers(move pool)
+                let start = protocol.Method.RunStart(protocol.Submit { command: test_command(root, 1), text: "first" })
+                assert live_command(mut root, mut ids, ctx, 10, start, mut frames)?.outcome is .Accepted { run_id: .Some(1) }
+                let model = root.owners[0].runtime.model
+                root.owners[0].runtime.compact.measured = model.context_window - reply_reserve(model) + 1
+                root.owners[0].runtime.compact.measured_at = 2
+                assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                let .Ok(snapshot) = pool.summaries.try_recv() else { fail protocol.Error.Internal }
+                assert !snapshot.ticket.manual && root.owners[0].runtime.compact.waiting && root.owners[0].summaries == 1
+                let path = "${ctx.dir}/sessions/${parent.session_id}.jsonl"
+                let saved = std.sys.Fs.read_text(path)?
+                if scenario == "queued" { assert runtime_submit(mut root.owners[0].runtime, "keep", true) }
+                let lock = lock_dir("${ctx.dir}/agents", .ExclusiveNonBlocking)?
+                let rename = try manage_agent(mut root, 1, .Some("audit"), mut frames)
+                std.sys.Fs.close_quiet(move lock)
+                assert rename is .Err(.StorageError) && root.store.blocked && root.owners[1].runtime.storage_error
+                if scenario != "running" {
+                    let stop = protocol.Method.RunInterrupt(protocol.RunTarget { command: test_command(root, 2), run_id: 1 })
+                    assert live_command(mut root, mut ids, ctx, 10, stop, mut frames)?.outcome is .Accepted { .. }
+                }
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert root.owners[0].runtime.compact.active == .Some(snapshot.ticket.clone()) && root.owners[0].runtime.compact.waiting
+                assert (try abandon_storage(mut root, 1, mut frames)) is .Err(.Busy)
+                let result = if scenario == "response" { compact_answer(snapshot.ticket, "keep") } else {
+                    Summary { ticket: snapshot.ticket.clone(), response: .None, failure: .Provider(.Timeout) }
+                }
+                if scenario == "stale" { result.ticket.id += 1 }
+                assert pool.results.try_send(move result).is_ok()
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                let owner = root.owners[0]
+                assert owner.summaries == 0 && owner.lane.is_none() && owner.runtime.flight.is_none()
+                assert std.sys.Fs.read_text(path)? == saved && owner.runtime.session.history.len() == 2
+                let lanes = pool.lanes.view_linear()
+                for i in 0..lanes.len() { assert lanes[i].start.try_recv().is_err() }
+                assert pool.summaries.try_recv().is_err()
+                if scenario == "failed" {
+                    assert owner_idle(owner) && !owner.runtime.compact.waiting && owner.view.activity == .Idle
+                    assert frame_event(frames.pop()?)? is .RunCompleted(c) && c.run_id == 1 && c.outcome == .Interrupted
+                    confirm_drain_abandon(mut root, mut ids, ctx, mut frames)?
+                } else {
+                    assert owner.runtime.running && owner.runtime.compact.waiting && owner.runtime.compact.active == .Some(snapshot.ticket.clone())
+                    if scenario == "response" { assert owner.runtime.summary is .Some(s) && s.response is .Some(reply) && reply.text == "keep" }
+                    if scenario == "queued" {
+                        assert owner.runtime.session.queued_input(0) is .Some(input) && input.text == "keep"
+                        assert owner.runtime.journal.unsaved.len() == 1 && !owner.runtime.staged.is_empty()
+                    }
+                    assert (try abandon_storage(mut root, 1, mut frames)) is .Err(.Busy) && !root.abandoned
+                }
+            }?
+        }
+    }
+}
+
+test "a completed run drains only its matching failed background summary without completing twice" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for scenario in ["before", "after", "response", "manual", "stale", "mailbox", "storage"] {
+            communication_fixture { mut root, mut ids, ctx =>
+                let parent = root.owners[0].runtime.key.clone()
+                let peer = child_session(mut root, mut ids, parent, false, "peer")?
+                let child = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+                let frames: Vec<DeliveryFrame> = []
+                let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+                attach_owner(mut root, child, 10)?
+                let pool = session_workers()
+                defer release_workers(move pool)
+                let start = protocol.Method.RunStart(protocol.Submit { command: test_command(root, 1), text: "first" })
+                assert live_command(mut root, mut ids, ctx, 10, start, mut frames)?.outcome is .Accepted { run_id: .Some(1) }
+                root.owners[0].runtime.threshold = 1
+                root.owners[0].runtime.compact.measured = root.owners[0].runtime.model.context_window / 3
+                root.owners[0].runtime.compact.measured_at = 2
+                assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                let lanes = pool.lanes.view_linear()
+                let lane: view Lane = lanes[root.owners[0].lane ?? fail protocol.Error.Internal]
+                let .Ok(batch) = lane.start.try_recv() else { fail protocol.Error.Internal }
+                assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                let .Ok(snapshot) = pool.summaries.try_recv() else { fail protocol.Error.Internal }
+                assert !snapshot.ticket.manual && !root.owners[0].runtime.compact.waiting && root.owners[0].summaries == 1
+                let reply = Reply.Model(ai.Completion { text: "saved", usage: .None })
+                assert lane.replies.try_send(Finished { key: batch.key.clone(), index: 0, reply, duration_ms: 1 }).is_ok()
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)? && lane.finish.try_recv() is .Ok(true)
+                assert lane.joined.try_send(move batch).is_ok()
+                assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert frame_event(frames.pop()?)? is .RunCompleted(c) && c.run_id == 1 && c.outcome == .Success
+                assert !root.owners[0].runtime.running && !owner_idle(root.owners[0])
+                frames.clear()
+                let path = "${ctx.dir}/sessions/${parent.session_id}.jsonl"
+                let saved = std.sys.Fs.read_text(path)?
+                let result = if scenario == "response" { compact_answer(snapshot.ticket, "keep") } else {
+                    Summary { ticket: snapshot.ticket.clone(), response: .None, failure: .Provider(.Timeout) }
+                }
+                if scenario == "stale" { result.ticket.id += 1 }
+                if scenario == "manual" {
+                    result.ticket.manual = true
+                    root.owners[0].runtime.compact.active = .Some(result.ticket.clone())
+                }
+                if scenario == "mailbox" { assert enqueue_input(mut root.owners[0], parent, .Prompt { text: "keep", follow: false }) }
+                if scenario == "storage" { root.owners[0].runtime.storage_error = true }
+                if scenario == "before" {
+                    assert pool.results.try_send(result.clone()).is_ok()
+                    consume_workers(mut root, pool)
+                    assert root.owners[0].runtime.summary.is_some()
+                }
+                let lock = lock_dir("${ctx.dir}/agents", .ExclusiveNonBlocking)?
+                let rename = try manage_agent(mut root, 1, .Some("audit"), mut frames)
+                std.sys.Fs.close_quiet(move lock)
+                assert rename is .Err(.StorageError) && root.store.blocked && root.owners[1].runtime.storage_error
+                let guards = scan_guards(ctx.dir, ctx.config_path)?
+                assert guards == [tree_guard(root.store, root.tree)]
+                assert (try abandon_storage(mut root, 1, mut frames)) is .Err(.Busy)
+                if scenario != "before" {
+                    assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                    assert root.owners[0].summaries == 1 && !owner_idle(root.owners[0])
+                    assert pool.results.try_send(move result).is_ok()
+                }
+                for _ in 0..2 { assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)? }
+                let owner = root.owners[0]
+                assert owner.summaries == 0 && owner.lane.is_none() && owner.runtime.flight.is_none()
+                assert std.sys.Fs.read_text(path)? == saved && owner.runtime.session.history.len() == 3
+                for frame in frames { assert !(frame_event(frame)? is .TurnCompleted(_) | .RunCompleted(_)) }
+                for i in 0..lanes.len() { assert lanes[i].start.try_recv().is_err() }
+                assert pool.summaries.try_recv().is_err()
+                if scenario == "before" || scenario == "after" {
+                    assert owner_idle(owner) && owner.view.activity == .Idle && owner.view.run_id.is_none()
+                    confirm_drain_abandon(mut root, mut ids, ctx, mut frames)?
+                } else {
+                    assert owner.runtime.compact.active.is_some() && !owner_idle(owner)
+                    if scenario == "response" { assert owner.runtime.summary is .Some(s) && s.response is .Some(reply) && reply.text == "keep" }
+                    if scenario == "mailbox" { assert owner.mailbox.len() == 1 }
+                    if scenario == "storage" { assert owner.runtime.storage_error }
+                    assert (try abandon_storage(mut root, 1, mut frames)) is .Err(.Busy) && !root.abandoned
+                }
+                assert scan_guards(ctx.dir, ctx.config_path)? == guards
+            }?
+        }
+    }
+}

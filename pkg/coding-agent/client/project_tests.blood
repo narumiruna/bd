@@ -1,0 +1,86 @@
+namespace coding_agent
+
+test "client project pins the directory independently of PWD and captures only the caller environment and flags" {
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let env = std.sys.EnvMap.from([("HOME", home.path()), ("PWD", "/not-the-project"), ("LABEL", "a=b"), ("EMPTY", "")])?
+        let opts = options(["--no-approve", "--no-mcp", "--codemode", "blood", "-p", "initial"]) ?? fail protocol.Error.InvalidParams
+        let first = provide { std.sys.Env.Fixed(move env) } { client_project(opts)? }
+        let second = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LABEL", "other")])?) } {
+            client_project(Options { trust_override: .Some(true) })?
+        }
+        let empty = client_project(Options {})?
+        let id = std.sys.Fs.lstat(".")?.file_id() ?? fail protocol.Error.ProjectMismatch
+        assert first.cwd == std.sys.Fs.resolve(".")? && first.dev == id.dev && first.inode == id.low
+        assert first.env == ["HOME=${home.path()}", "PWD=/not-the-project", "LABEL=a=b", "EMPTY="]
+        assert first.trust == .Some(false) && first.no_mcp && first.dialect == .Blood && !first.confirmed_project
+        assert second.env == ["LABEL=other"] && second.trust == .Some(true) && second.dialect == .Script
+        assert empty.env.is_empty() && empty.trust.is_none() && !empty.no_mcp && !empty.confirmed_project
+    }
+}
+
+test "client project rejects duplicate names and invalid UTF-8 instead of inheriting defaults" {
+    provide { std.sys.SystemFs } {
+        let duplicates = std.sys.EnvMap.from([("LABEL", "one"), ("LABEL", "two")])?
+        let invalid = std.sys.EnvMap.set_bytes(std.sys.EnvMap.empty(), "LABEL", [255])?
+        let fixtures = [duplicates, invalid]
+        for env in move fixtures {
+            provide { std.sys.Env.Fixed(move env) } {
+                assert (try client_project(Options {})) is .Err(.InvalidParams)
+            }
+        }
+    }
+}
+
+test "a renamed or replaced directory cannot pass the client project pin even when the snapshot label still matches" {
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let path = home.join("project")?
+        let old = home.join("old")?
+        std.sys.Fs.make_dir_all(path)?
+        let (cwd, id) = client_project_pin(path)?
+        let project = protocol.Project { cwd, dev: id.dev, inode: id.low, env: [] }
+        let snapshot = view_fixture()
+        snapshot.cwd = project.cwd.clone()
+        assert client_project_matches(project, snapshot, false, path)
+        std.sys.Fs.rename(path, old)?
+        assert !client_project_matches(project, snapshot, false, path)
+        assert !client_project_matches(project, snapshot, false, old)
+        std.sys.Fs.make_dir_all(path)?
+        assert !client_project_matches(project, snapshot, false, path)
+    }
+}
+
+test "client startup returns a separate run only for a verified idle controller and never redirects an initial prompt" {
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let opts = Options { prompt: "initial" }
+        let project = client_project(opts)?
+        let state = ConversationView { client_id: 1 }
+        let snapshot = view_fixture()
+        snapshot.cwd = project.cwd.clone()
+        view_snapshot(mut state, move snapshot)?
+        view_select(mut state, "s")?
+        view_draft(mut state, "s", "local")?
+        let target = view_reconnect(state, "s")?
+        let .RunStart(start) = client_project_start(state, target, project, false, 1, opts.prompt)? else { assert false; return }
+        assert start.text == opts.prompt && start.command == view_command(state, target, 1)?
+        assert (try client_project_start(state, target, project, true, 1, opts.prompt)) is .Err(.ProjectMismatch)
+        project.confirmed_project = true
+        assert (try client_project_start(state, target, project, false, 1, opts.prompt)) is .Err(.ProjectMismatch)
+        project.confirmed_project = false
+        let other = project.clone()
+        other.inode = 0
+        assert (try client_project_start(state, target, other, false, 1, opts.prompt)) is .Err(.ProjectMismatch)
+        state.sessions[0].snapshot.cwd = "/another-project"
+        assert (try client_project_start(state, target, project, false, 1, opts.prompt)) is .Err(.ProjectMismatch)
+        state.sessions[0].snapshot.cwd = project.cwd.clone()
+        state.sessions[0].snapshot.activity = .Running
+        assert (try client_project_start(state, target, project, false, 1, opts.prompt)) is .Err(.Busy)
+        state.sessions[0].snapshot.activity = .Idle
+        view_control(mut state, protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 4 })?
+        assert (try client_project_start(state, target, project, false, 1, opts.prompt)) is .Err(.NotController)
+        assert state.sessions[0].draft == "local" && state.sessions[0].snapshot.queue.is_empty()
+    }
+}

@@ -1,0 +1,137 @@
+namespace coding_agent
+
+priv fn test_command(root: RootRegistry, counter: u64) -> protocol.Command {
+    let key = root.owners[0].runtime.key
+    protocol.Command {
+        root_agent_id: root.tree.root_agent_id.clone(), agent_id: key.agent_id.clone(), session_id: key.session_id.clone()
+        revision: root.owners[0].runtime.revision
+        command_id: protocol.CommandId { runtime_id: key.runtime_id.clone(), control_epoch: root.control_epoch, counter }
+    }
+}
+
+test "identical retries across prompt commit and dispatch see a receipt, not a second run" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-run-once") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let key = load_owner(mut root, mut ids, lineage_id(2))?
+            let command = test_command(root, 1)
+            let request = protocol.Method.RunStart(protocol.Submit { command: command.clone(), text: "one" })
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            assert (try admit_command(mut root, 11, request)) is .Err(.NotController)
+            assert root.receipts.is_empty()
+            let .Execute { owner, id } = admit_command(mut root, 10, request)? else { assert false; return }
+            assert enqueue_input(mut root.owners[owner], key, .Prompt { text: "one", follow: false })
+            assert admit_command(mut root, 10, request)? is .Existing(pending) && pending.outcome is .Pending
+            let conflict = protocol.Method.RunStart(protocol.Submit { command: command.clone(), text: "two" })
+            assert (try admit_command(mut root, 10, conflict)) is .Err(.CommandConflict)
+            save_step(mut root, project, home)?
+            let receipt = settle_command(mut root, id, .Accepted { run_id: .Some(1) })?
+            assert advance_owner(mut root.owners[0], project, 1) is .Dispatch(_)
+            assert admit_command(mut root, 10, request)? is .Existing(repeated) && repeated == receipt
+            assert root.owners[0].runtime.session.history.len() == 2 && root.owners[0].runtime.session.queued() == 0
+            assert advance_owner(mut root.owners[0], project, 1) is .Wait
+            assert receipt_status(root, id)? == receipt
+            let status = std.sys.Fs.read_text("${root.store.dir}/sessions/${key.session_id}.jsonl")?
+            assert decode_journal(status)?.len() == 2
+            release_client(mut root, 10)
+            attach_owner(mut root, key, 11)?
+            assert claim_controller(mut root, 11)
+            assert (try admit_command(mut root, 11, request)) is .Err(.StaleEpoch)
+            assert receipt_status(root, id)? == receipt
+        }?
+    }
+}
+
+test "lost new and fork replies keep a receipt on the retired activation without replaying the switch" {
+    provide { std.sys.Host, std.os.Libc } {
+        for forked in [false, true] {
+            std.r#test.with_temp_dir("bd-switch-once") { home =>
+                let root = registered_root(home)?
+                let ids = std.uuid.Sequence {}
+                let _ = load_owner(mut root, mut ids, lineage_id(6))?
+                let project = std.sys.Fs.open(home, .Read)?
+                defer std.sys.Fs.close_quiet(move project)
+                saved_exchange(mut root, project, home, "prompt")?
+                let command = test_command(root, 1)
+                let request: protocol.Method = if forked {
+                    .SessionFork(protocol.Position { command, item_id: 1 })
+                } else { .SessionNew(command) }
+                let .Execute { id, .. } = admit_command(mut root, 10, request)? else { assert false; return }
+                let changed = transition(mut root, mut ids, if forked { .Fork(1) } else { .New }, home)?
+                let receipt = settle_command(mut root, id, .Switched {
+                    session_id: changed.current.session_id.clone(), runtime_id: changed.current.runtime_id.clone()
+                    draft: if changed.draft is .Some(draft) { .Some(draft.text.clone()) } else { .None }
+                })?
+                assert admit_command(mut root, 10, request)? is .Existing(old) && old == receipt
+                assert root.tree.sessions.len() == 4 && root.owners[0].runtime.key == changed.current
+                assert receipt_status(root, id)? == receipt
+            }?
+        }
+    }
+}
+
+test "oversized switched drafts reject before persisting a fork or branch and return a replayable receipt" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let key = root.owners[0].runtime.key.clone()
+            let content = std.text.repeat("\n", protocol.LIMIT / 2)
+            let text = catalog_fixture(ctx.dir, root.owners[0].runtime.journal, [
+                .Message { role: .User, content: "x$content", images: [] }
+                .Message { role: .Assistant, content: "done", images: [] }
+            ])?
+            let tree = root.tree.clone()
+            root.tree.sessions[0].has_history = true
+            write_agent_tree(ctx.dir, ctx.config_path, .Some(tree), root.tree)?
+            let chat = saved_chat(ctx.dir, ctx.config_path, root.owners[0].runtime.journal.name.clone())?
+            let journal = existing_journal(chat)
+            journal.agent_id = .Some(key.agent_id.clone())
+            journal.root_agent_id = .Some(root.tree.root_agent_id.clone())
+            bind_journal_prefix(mut journal, text)?
+            root.owners[0].runtime.journal = move journal
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let before = root.tree.clone()
+            for counter in [1u64, 2] {
+                let command = test_command(root, counter)
+                let pos = protocol.Position { command: command.clone(), item_id: 1 }
+                let method: protocol.Method = if counter == 1 { .SessionFork(move pos) } else { .SessionBranch(move pos) }
+                let receipt = live_command(mut root, mut ids, ctx, 10, method, mut frames)?
+                assert receipt.outcome is .Rejected { error: .TooLarge }
+                assert receipt_status(root, command.command_id)? == receipt
+                assert protocol.encode_response(std.i64.MAX.to_u64(), .Receipt(receipt))?.len() < 1024
+                assert root.tree == before && !root.store.blocked && owner_idle(root.owners[0])
+            }
+            assert read_agent_tree(ctx.dir, ctx.config_path, before.root_agent_id)? == before
+            assert std.sys.Fs.read_text("${ctx.dir}/sessions/${key.session_id}.jsonl")? == text
+        }?
+    }
+}
+
+test "cache rejected commands, preserve counter high water and never replay evicted or out-of-order input" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-receipt") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let _ = load_owner(mut root, mut ids, lineage_id(2))?
+            let gap = protocol.Method.SessionNew(test_command(root, 2))
+            assert (try admit_command(mut root, 10, gap)) is .Err(.CounterGap)
+            for i in 1..67 {
+                let command = test_command(root, i)
+                command.revision = 7
+                let request = protocol.Method.SessionNew(command)
+                assert admit_command(mut root, 10, request)? is .Existing(receipt) &&
+                    receipt.outcome is .Rejected { error: .StaleRevision }
+            }
+            assert root.receipts[0].records.len() == 64
+            root.owners[0].runtime.revision = 7
+            let stale = protocol.Method.SessionNew(test_command(root, 1))
+            let cached = protocol.Method.SessionNew(test_command(root, 66))
+            assert (try admit_command(mut root, 10, stale)) is .Err(.OutcomeUnknown)
+            assert admit_command(mut root, 10, cached)? is .Existing(receipt) &&
+                receipt.outcome is .Rejected { error: .StaleRevision }
+            assert root.receipts[0].high == 66
+        }?
+    }
+}

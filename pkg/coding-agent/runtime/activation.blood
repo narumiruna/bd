@@ -1,0 +1,220 @@
+namespace coding_agent
+
+priv enum RootIntent { Start, Open(str), Copy(str) }
+
+priv struct RootPlan {
+    store: TreeStore
+    previous: Option<AgentTree>
+    tree: AgentTree
+    session_id: str
+    history: Option<Journal> = .None
+    revision: u64 = 0
+}
+
+priv fn history_revision(file: std.sys.FileId, prefix: [u8; 32], binding: SessionBinding) -> u64 {
+    let hash = std.hash.Blake3.new()
+    hash.update("${file.dev}:${file.low}:${file.high}:${std.json.encode(binding)}")
+    hash.update(prefix)
+    std.bytes.load_u64_le(hash.finish(), 0)
+}
+
+priv fn saved_revision(journal: Journal, binding: SessionBinding) -> u64 fails { StorageError } {
+    if !binding.has_history { return 0 }
+    let file = journal.file ?? fail .StorageUnavailable
+    let prefix = journal.prefix ?? fail .StorageUnavailable
+    history_revision(file, prefix, binding)
+}
+
+priv fn check_legacy_claims(folder: std.os.Fd, id: str, file: std.sys.FileId, trees: [AgentTree])
+    needs { std.sys.Fs } fails { StorageError } {
+    let base = directory_path(folder)?
+    for tree in trees {
+        for binding in tree.sessions {
+            if binding.session_id == id { continue }
+            let other = std.sys.Fs.lstat("$base/${binding.session_id}.jsonl") catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue
+                _ => fail .StorageUnavailable
+            }
+            if other.file_id() == .Some(file) { fail .StorageUnavailable }
+        }
+    }
+}
+
+priv fn identify_source(store: TreeStore, id: str, cwd: str, confirmed: bool, trees: [AgentTree], owner: Option<view AgentTree>) -> Journal
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if !valid_session_id(id) { fail .StorageUnavailable }
+    let chat = saved_chat(store.dir, store.config_path, "$id.jsonl")?
+    let folder = lock_dir("${store.dir}/sessions", .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move folder)
+    journal_owner(folder)?
+    let file = std.sys.Fs.open("${directory_path(folder)?}/${chat.name}", .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move file)
+    journal_owner(file)?
+    if (std.sys.Fs.stat_fd(file) ?? fail .ConfigChanged) != chat.stat { fail .ConfigChanged }
+    let text = read_journal(store.dir, store.config_path, chat)?
+    let entries = decode_journal(text)?
+    check_history_header(owner, id, entries[0])?
+    let .Message { root_agent_id, agent_id, cwd: label, .. } = entries[0] else { fail .StorageUnavailable }
+    if !confirmed && label != .Some(cwd.clone()) { fail .ConfigChanged }
+    let journal = existing_journal(chat)
+    if root_agent_id.is_none() && agent_id.is_none() {
+        check_legacy_claims(folder, id, journal.file ?? fail .StorageUnavailable, trees)?
+    }
+    journal.root_agent_id = root_agent_id.clone()
+    journal.agent_id = agent_id.clone()
+    bind_journal_prefix(mut journal, text)?
+    let playback = replay_chat("", session_path(move entries))?
+    journal.choice = move playback.recovery.choice
+    move journal
+}
+
+priv fn lookup_tree(trees: [AgentTree], session_id: str) -> Option<AgentTree> fails { StorageError } {
+    let found: Option<AgentTree> = .None
+    for tree in trees {
+        if (try tree_binding(tree, session_id)).is_ok() {
+            if found.is_some() { fail .StorageUnavailable }
+            found = .Some(tree.clone())
+        }
+    }
+    if found is .Some(owned) {
+        for tree in trees {
+            if tree.root_agent_id == owned.root_agent_id { continue }
+            for a in owned.agents {
+                if (try tree_index(tree, a.agent_id)).is_ok() { fail .StorageUnavailable }
+            }
+            for b in owned.sessions {
+                if (try tree_binding(tree, b.session_id)).is_ok() { fail .StorageUnavailable }
+            }
+        }
+    }
+    move found
+}
+
+priv fn plan_root(mut registry: AgentRegistry, move store: TreeStore, intent: RootIntent, cwd: str, confirmed: bool,
+    allow_write: bool) -> RootPlan needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { StorageError } {
+    if store.blocked || review_only(registry.recovery, store.project, "", "") { fail .StorageUnavailable }
+    let new_id = reserve_lineage_id(mut registry.ids)?
+    let source: Option<Journal> = .None
+    let origin: Option<str> = .None
+    let revision = 0u64
+    if intent is .Open(id) | .Copy(id) {
+        if !valid_session_id(id) || review_only(registry.recovery, store.project, "", id) { fail .StorageUnavailable }
+        let trees = list_agent_trees(store.dir, store.config_path)?
+        let previous = lookup_tree(trees, id)?
+        if previous is .Some(tree) {
+            if review_only(registry.recovery, store.project, tree.root_agent_id, id) { fail .StorageUnavailable }
+            for active in registry.roots {
+                if active.tree.root_agent_id != tree.root_agent_id { continue }
+                if intent is .Open(_) || active.saving.is_some() || active.store.blocked { fail .StorageBusy }
+            }
+            let binding = tree_binding(tree, id)?
+            if !binding.has_history {
+                if !confirmed || intent is .Copy(_) { fail .ConfigChanged }
+            } else {
+                let journal = identify_source(store, id, cwd, confirmed, trees, .Some(tree))?
+                revision = saved_revision(journal, binding)?
+                source = .Some(move journal)
+            }
+            if intent is .Open(_) {
+                let next = tree.clone()
+                tree_resume(mut next, binding.agent_id, id)?
+                return RootPlan { store, previous, tree: next, session_id: id.clone(), history: source, revision }
+            }
+        } else {
+            let journal = identify_source(store, id, cwd, confirmed, trees, .None)?
+            revision = saved_revision(journal, SessionBinding { session_id: id.clone(), agent_id: "", has_history: true, legacy: true })?
+            if intent is .Open(_) {
+                let tree = legacy_agent_tree(new_id, id, allow_write)?
+                return RootPlan { store, previous: .None, tree, session_id: id.clone(), history: .Some(move journal), revision }
+            }
+            source = .Some(move journal)
+        }
+        origin = .Some(id.clone())
+    }
+    let session_id = reserve_lineage_id(mut registry.ids)?
+    let tree = new_agent_tree(new_id, session_id, allow_write, origin)?
+    RootPlan { store, previous: .None, tree, session_id, history: source, revision }
+}
+
+priv fn context_prompt(ctx: ExecutionContext, writer: bool) -> str {
+    if writer { ctx.skills.prompt(true) } else { ctx.skills.teammate_prompt() }
+}
+
+priv fn configure_session(mut runtime: SessionRuntime, ctx: ExecutionContext, idle: Option<view IdleSession> = .None)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { StorageError } {
+    validate_context(ctx)?
+    runtime.revision = std.bytes.load_u64_le(std.hash.blake3(runtime.key.runtime_id), 0) >> 1
+    runtime.effort = if idle is .Some(previous) { previous.effort } else { ctx.settings.thinking }
+    runtime.model_required = false
+    if runtime.journal.choice is .Some(choice) {
+        if (try ai.provider(choice.provider)) is .Ok(provider) && (try provider.model(choice.model)) is .Ok(model) {
+            runtime.model = move model
+            runtime.effort = choice.thinking
+        } else {
+            runtime.model_required = true
+            runtime.paused = true
+        }
+    }
+    if runtime.effort is .Some(level) && !runtime.model.efforts.contains(level) { runtime.effort = .None }
+    if runtime.journal.bytes == 0 && runtime.journal.choice is .Some(initial) && initial != runtime_choice(runtime) {
+        runtime.model_required = true
+        runtime.paused = true
+    }
+    runtime.threshold = ctx.settings.compaction_threshold
+    let binding: Option<[u8; 32]> = if runtime.model_required { .None } else { saved_identity(ctx.dir, runtime.model.provider.id())? }
+    if idle is .Some(previous) {
+        runtime.paused = runtime.paused || previous.paused
+        if previous.model_required || previous.binding.is_none() || previous.binding != binding ||
+            previous.model != runtime.model || previous.effort != runtime.effort { runtime.model_required = true }
+    }
+    runtime.binding = if runtime.model_required { .None } else { binding }
+    prepare_runtime_files(mut runtime, ctx)?
+    errdefer script_clear(mut runtime.files)
+    refresh_offers(mut runtime, ctx)?
+}
+
+priv fn load_current(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, id: str,
+    allow_write: bool) -> WorkKey needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError } {
+    validate_context(ctx)?
+    if ctx.dir != root.store.dir || ctx.config_path != root.store.config_path { fail .ConfigChanged }
+    let key = match reserve_load(mut root, mut ids, id, ctx.id)? {
+        .Attach(key) => return key.clone()
+        .Pending(_) => fail .StorageBusy
+        .Load(key) => key.clone()
+    }
+    errdefer { let _ = release_load(mut root, key) }
+    let idle = root.idle_sessions.get_view(id)
+    let can_write = record_can_write(tree_record(root.tree, key.agent_id)?, allow_write)
+    let (model, writer) = if idle is .Some(previous) {
+        (previous.model.clone(), can_write && previous.writer)
+    } else { (settings_provider(ctx.settings)?.model(ctx.settings.model) ?? fail .InvalidSettings, can_write) }
+    let runtime = read_session(root.store, root.tree, key, context_prompt(ctx, writer), model, ctx.settings.approval, writer)?
+    configure_session(mut runtime, ctx, idle)?
+    activate_session(mut root, move runtime)?
+    move key
+}
+
+priv fn prepare_root(mut plan: RootPlan, ctx: ExecutionContext) needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    validate_context(ctx)?
+    if plan.store.project != ctx.id || plan.store.config_path != ctx.config_path { fail .ConfigChanged }
+    plan.store.dir = ctx.dir.clone()
+    let binding = tree_binding(plan.tree, plan.session_id)?
+    let copy: Option<JournalCommit> = .None
+    if plan.history is .Some(source) {
+        let chat = saved_chat(ctx.dir, ctx.config_path, source.name.clone())?
+        if chat.directory != source.directory || chat.stat.file_id() != source.file { fail .ConfigChanged }
+        let text = read_journal(ctx.dir, ctx.config_path, chat)?
+        let saved = source.clone()
+        bind_journal_prefix(mut saved, text)?
+        if plan.previous.is_none() && !binding.legacy {
+            let dest = Journal { name: "${plan.session_id}.jsonl", root_agent_id: .Some(plan.tree.root_agent_id.clone()),
+                agent_id: .Some(binding.agent_id.clone()) }
+            let change = prepare_history(source, text, dest, .Copy, context_prompt(ctx, plan.tree.agents[0].writer), ctx.cwd)?
+            if change.staged.candidate.bytes == 0 && source.choice.is_some() { fail .StorageUnavailable }
+            plan.tree.sessions[0].has_history = change.staged.candidate.bytes > 0
+            copy = .Some(move change.staged)
+        }
+    }
+    publish_tree(mut plan.store, plan.previous, plan.tree)?
+    if move copy is .Some(staged) { commit_journal(ctx.dir, ctx.config_path, mut staged)? }
+}

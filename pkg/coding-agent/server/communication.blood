@@ -1,0 +1,237 @@
+namespace coding_agent
+
+priv fn communication_batch(batch: Batch) -> bool {
+    batch.jobs.any { job => job is .Tool { call, .. } && communication(call.name) }
+}
+
+priv fn communication_sender(root: RootRegistry, ctx: ExecutionContext, batch: Batch, call: ai.Call, approval: Approval)
+    -> (u64, AgentRecord) needs { std.sys.Fs } fails { StorageError } {
+    let i = owner_slot(root, batch.key)?
+    let owner = root.owners[i]
+    let r = owner.runtime
+    let sender = tree_record(root.tree, batch.key.agent_id)?
+    let .Some(flight) = r.flight else { fail .StorageUnavailable }
+    if root.store.blocked || owner.closing || owner.unsaved.is_some() || owner.waiting_for.is_some() || owner.decision.is_some() ||
+        batch.script.is_some() || batch.search.is_some() || batch.codemode.is_some() ||
+        r.key != batch.key || flight.key != batch.key || flight.model || flight.count != 1 || flight.joining || !flight.done.is_empty() ||
+        !r.running || !r.turn_open || r.paused || r.stopping.is_some() || r.storage_error || r.journal.failed ||
+        r.commit.is_some() || !r.staged.is_empty() || r.journal.saved != r.session.history.len() || r.session.pending_call(0) != .Some(call) ||
+        sender.closed || sender.paused || sender.current_session_id != batch.key.session_id || (r.writer && !sender.writer) ||
+        batch.read_only == r.writer || approval != r.approval || approval != ctx.settings.approval ||
+        ctx.id != root.store.project || ctx.dir != root.store.dir || ctx.config_path != root.store.config_path { fail .StorageUnavailable }
+    tree_check_owner(root.tree, batch.key.session_id, r.journal.root_agent_id, r.journal.agent_id)?
+    validate_context(ctx)?
+    let _ = bound_login(ctx.dir, r.model.provider, r.binding)?
+    (i, move sender)
+}
+
+priv fn communication_roster(root: RootRegistry, sender: AgentRecord) -> ToolResult {
+    let rows: Vec<AgentInfo> = []
+    for agent in root.tree.agents {
+        if agent.closed { continue }
+        let writer = agent.writer
+        let status = if agent.paused { "stopped" } else { "idle" }
+        for owner in root.owners {
+            if owner.runtime.key.agent_id != agent.agent_id { continue }
+            writer = record_can_write(agent, owner.runtime.writer)
+            if owner.runtime.paused || owner.runtime.storage_error { status = "stopped" }
+            else if !owner_idle(owner) { status = "working" }
+            break
+        }
+        rows.push(AgentInfo {
+            agent_id: agent.handle, name: agent.name.clone(), you: agent.agent_id == sender.agent_id
+            role: if writer { "writer" } else { "read-only" }, status
+        })
+    }
+    ToolResult { output: std.json.encode(rows) }
+}
+
+priv fn communication_targets(tree: AgentTree, sender: AgentRecord, handles: [u64], send: bool) -> Result<Vec<AgentRecord>, str> {
+    let targets: Vec<AgentRecord> = []
+    for handle in handles {
+        if handle == sender.handle { return .Err("Choose another agent.") }
+        if (targets.any { a => a.handle == handle }) { return .Err("Specify each agent ID only once.") }
+        let i = tree.agents.find_index { a => !a.closed && a.handle == handle } ?? return .Err("Unknown agent ID $handle. Use agent_list.")
+        let target = tree.agents[i]
+        if send && target.paused { return .Err("${target.name} stopped. Wait for the user to restart them.") }
+        if !send && target.agent_id == tree.root_agent_id { return .Err("Cannot cancel or close root.") }
+        targets.push(target.clone())
+    }
+    .Ok(move targets)
+}
+
+priv fn cancel_peer(mut owner: SessionOwner) -> bool {
+    let key = owner.runtime.key.clone()
+    let cancelled = runtime_interrupt(mut owner.runtime, key.runtime_id, key.run_id, true)
+    if cancelled { end_decision(mut owner, .Cancel) }
+    if owner.runtime.compact.active.is_some() {
+        reset_compaction(mut owner.runtime.compact)
+        owner.runtime.summary = .None
+        cancelled = true
+    }
+    for _ in 0..owner.mailbox.len() {
+        let .Some(input) = owner.mailbox.pop_front() else { break }
+        if input is .Peer(_) { cancelled = true } else { owner.mailbox.push_back(move input) }
+    }
+    cancelled
+}
+
+priv fn control_peers(mut root: RootRegistry, source: u64, targets: [AgentRecord], close: bool)
+    -> ToolResult needs { std.sys.Fs, std.os.Libc } {
+    let slots: Vec<u64> = []
+    for target in targets {
+        if (root.loads.any { key => key.agent_id == target.agent_id }) { return message_error("${target.name} is loading.") }
+        if close && (root.tree.agents.any { a => !a.closed && a.parent_agent_id == .Some(target.agent_id.clone()) }) {
+            return message_error("Cannot close ${target.name} while it has live children.")
+        }
+        for i in 0..root.owners.len() {
+            let owner = root.owners[i]
+            if owner.runtime.key.agent_id != target.agent_id { continue }
+            if owner.runtime.key.session_id != target.current_session_id || owner.closing || owner.runtime.storage_error ||
+                owner.waiting_for.is_some() || !owner.deliveries.is_empty() ||
+                (close && (!owner_idle(owner) || !owner.subscribers.is_empty())) { return message_error("${target.name} is busy.") }
+            slots.push(i)
+        }
+    }
+    if !close {
+        let cancelled: Vec<u64> = []
+        for i in slots {
+            if cancel_peer(mut root.owners[i]) {
+                let id = root.owners[i].runtime.key.agent_id
+                for target in targets { if target.agent_id == id { cancelled.push(target.handle) } }
+            }
+        }
+        return ToolResult { output: "Cancellation requested for agent IDs: ${std.json.encode(cancelled)}." }
+    }
+    let tree = root.tree.clone()
+    for target in targets {
+        tree_close(mut tree, target.agent_id) ?? return message_error("Cannot close ${target.name}.")
+    }
+    save_agent_update(mut root, source, move tree) ?? return message_error("Could not save agent closures.")
+    slots.sort()
+    while (try slots.pop()) is .Ok(slot) {
+        if (try root.owners.swap_remove(slot)) is .Ok(owner) { script_clear(mut owner.runtime.files) }
+    }
+    for target in targets {
+        let _ = root.idle_sessions.remove(target.current_session_id)
+        let agent = published_agent(root.tree, target)
+        agent.closed = true
+        for owner in mut root.owners { queue_agent_change(mut owner, agent, target.current_session_id) }
+    }
+    let handles = [target.handle for target in targets]
+    ToolResult { output: "Closed agent IDs: ${std.json.encode(handles)}." }
+}
+
+priv fn queue_peer_message(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, sender: AgentRecord,
+    targets: [AgentRecord], message: str, spawn: bool) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError } {
+    let source = root.owners.find_index { o => o.runtime.key.agent_id == sender.agent_id } ?? fail .StorageUnavailable
+    let deliveries: Vec<Delivery> = []
+    let waking: Vec<u64> = []
+    errdefer {
+        let group: Option<u64> = .None
+        if !waking.is_empty() && (root.store.blocked || targets.len() > 1) {
+            root.store.blocked = true
+            group = .Some(deliveries[0].id)
+            waking.push(source)
+        }
+        for n in 0..deliveries.len() { let _ = try settle_delivery(mut root, deliveries[n], .None) }
+        for n in 0..waking.len() {
+            let i = waking[n]
+            root.owners[i].failed_peer_group = group
+            if !root.owners[i].runtime.storage_error {
+                root.owners[i].runtime.storage_error = true
+                runtime_emit(mut root.owners[i].runtime, .StorageFailed)
+            }
+        }
+    }
+    for target in targets {
+        let key = load_current(mut root, mut ids, ctx, target.current_session_id, true)?
+        let i = owner_slot(root, key)?
+        if spawn {
+            root.owners[i].runtime.model = root.owners[source].runtime.model.clone()
+            root.owners[i].runtime.effort = root.owners[source].runtime.effort
+            root.owners[i].runtime.binding = root.owners[source].runtime.binding
+        }
+        let r = root.owners[i].runtime
+        if r.journal.failed || (!r.running && !owner_idle(root.owners[i])) { fail .StorageBusy }
+        let _ = bound_login(ctx.dir, r.model.provider, r.binding)?
+        deliveries.push(reserve_delivery(mut root, sender.agent_id, target.handle)?)
+    }
+    let id = deliveries[0].id
+    let letter = Letter { id, sender: sender.name.clone(), sender_id: .Some(sender.handle), message: message.clone() }
+    for token in deliveries {
+        let i = owner_slot(root, token.key)?
+        if root.owners[i].runtime.running { continue }
+        settle_delivery(mut root, token, .Some(letter.clone()))?
+        waking.push(i)
+        let .Commit(key) = advance_owner(mut root.owners[i], ctx.project, std.sys.Clock.now()) else { fail .StorageUnavailable }
+        let result = run_save(prepare_save(mut root, key, ctx.cwd)?)
+        if !finish_save(mut root, move result) || root.owners[i].runtime.storage_error { fail .StorageUnavailable }
+    }
+    for token in deliveries {
+        let i = owner_slot(root, token.key)?
+        if !waking.contains(i) { settle_delivery(mut root, token, .Some(letter.clone()))? }
+    }
+    root.messages += targets.len()
+    id
+}
+
+priv fn communication_call(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, batch: Batch,
+    call: ai.Call, approval: Approval) -> ToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
+    let (source, sender) = communication_sender(root, ctx, batch, call, approval) ?? return message_error("Inactive or stale agent operation.")
+    let args = ai.validate_call(communication_tools(!batch.read_only), call) ?? return message_error("Invalid agent tool arguments.")
+    if call.name == "agent_list" { return communication_roster(root, sender) }
+    if root.saving.is_some() { return message_error("Agent tree is busy.") }
+    let spawn = call.name == "agent_spawn"
+    let targets: Vec<AgentRecord> = []
+    if !spawn {
+        let handles = recipients(args) ?? return message_error("Specify one to eight agent IDs.")
+        targets = match communication_targets(root.tree, sender, handles, call.name == "agent_send") {
+            .Ok(records) => move records
+            .Err(reason) => return message_error(reason)
+        }
+        if call.name != "agent_send" { return control_peers(mut root, source, targets, call.name == "agent_close") }
+    }
+    let message = args.get_view("message") ?? return message_error("Message required.")
+    if message.len() > 8192 || message.trim().is_empty() { return message_error("Use a nonempty message up to 8192 bytes.") }
+    let count = if spawn { 1 } else { targets.len() }
+    if root.messages > MAX_MESSAGES - count || root.next_delivery > std.u64.MAX - count {
+        return message_error("Team message limit reached. Wait for user input before sending more messages.")
+    }
+    if spawn {
+        let name = args.get("name") ?? return message_error("Name required.")
+        let child = child_session(mut root, mut ids, batch.key, true, name) ??
+            return message_error("Cannot create agent. Check the name, permissions and $AGENT_LIMIT-agent limit.")
+        let agent = published_agent(root.tree, child)
+        for owner in mut root.owners { queue_agent_change(mut owner, agent, "") }
+        targets.push(move child)
+    }
+    let id = queue_peer_message(mut root, mut ids, ctx, sender, targets, message, spawn) catch {
+        e => {
+            let created = if spawn { "Agent #${targets[0].handle} was created. " } else { "" }
+            return message_error("${created}Could not confirm delivery. ${storage_message(e)}")
+        }
+    }
+    if spawn {
+        let receipt = SpawnReceipt { agent_id: targets[0].handle, name: targets[0].name.clone(), message_id: id }
+        return ToolResult { output: std.json.encode(receipt) }
+    }
+    let names = [target.name.clone() for target in targets]
+    ToolResult { output: "Queued #$id for ${std.text.join(names, ", ")}." }
+}
+
+priv fn run_communication(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, batch: Batch) -> Vec<Finished>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
+    let results: Vec<Finished> = []
+    for index in 0..batch.jobs.len() {
+        let start = std.sys.Clock.now()
+        let tool = if batch.jobs.len() == 1 && batch.jobs[index] is .Tool { call, approval } {
+            communication_call(mut root, mut ids, ctx, batch, call, approval)
+        } else { message_error("Invalid agent tool group.") }
+        results.push(Finished {
+            key: batch.key.clone(), index, reply: .Tool(move tool), duration_ms: (std.sys.Clock.now() - start) / 1_000_000
+        })
+    }
+    move results
+}

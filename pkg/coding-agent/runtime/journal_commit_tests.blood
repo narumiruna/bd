@@ -1,0 +1,265 @@
+namespace coding_agent
+
+priv layer JournalSyncFailure: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } { fail std.sys.io(.Denied, "") }
+    ..
+}
+
+priv layer JournalCloseFailure: std.sys.Fs needs { std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        fail std.sys.io(.Denied, "")
+    }
+    ..
+}
+
+priv layer JournalWriteFailure: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(.Denied, "") }
+    ..
+}
+
+test "journal staging preserves pending records and only binds the first developer message" {
+    let session = agent.Session.new("prompt")
+    let _ = session.submit("first", false)
+    let _ = session.submit_literal("queued", false)
+    let journal = Journal { name: "q3J9Xk_2mN8vL0aBcD-eFg.jsonl", root_agent_id: .Some("root"), agent_id: .Some("child") }
+    journal.unsaved.push(QueueEvent { at: session.history.len(), entry: .Queued { content: "queued", follow: false } })
+    assert session.next() is .Model
+    session.reply(ai.Completion { text: "", calls: [journal_guest("a")], usage: .None })
+    session.result("visible")
+    journal.results.push_back(ResultInfo { at: 4, status: .Ok, truncated: false, state: .Some(journal_delta(.Some("1"))) })
+    assert session.restore_checkpoint(agent.Checkpoint { generation: 1, boundary: 5, summary: "handoff" })
+    let choice = ModelChoice { model: "test" }
+    let staged = stage_journal(journal, session, Map.new(), "/project", .Some(choice.clone()))?
+    assert staged.candidate.bytes == staged.tail.len() && staged.candidate.saved == 5 && staged.candidate.generation == 1
+    assert staged.candidate.unsaved.is_empty() && staged.candidate.results.is_empty()
+    assert staged.candidate.state.values.lookup("cursor") == .Some("1") && staged.candidate.choice == .Some(choice.clone())
+    assert journal.saved == 0 && journal.bytes == 0 && journal.generation == 0 && journal.choice.is_none()
+    assert journal.unsaved.len() == 1 && !journal.results.is_empty() && journal.state.values.is_empty()
+    assert stage_journal_tail(journal, staged.tail.clone())?.tail == staged.tail
+    let foreign = journal.clone()
+    foreign.agent_id = .Some("other")
+    assert (try stage_journal_tail(foreign, staged.tail.clone())).is_err()
+    foreign = journal.clone()
+    foreign.name = "${lineage_id(2)}.jsonl"
+    assert (try stage_journal_tail(foreign, staged.tail.clone())).is_err()
+    let entries = decode_journal(staged.tail)?
+    assert entries[0] is .Message { session_id: .Some("q3J9Xk_2mN8vL0aBcD-eFg"), .. }
+    assert entries.len() == 7 && entries[0] is .Message { role: .Developer, root_agent_id: .Some("root"), agent_id: .Some("child"), .. }
+    assert entries[2] is .Queued { content: "queued", .. } && entries[3] is .Message { literal: .Some(true), .. }
+    assert entries[6] is .Checkpoint { generation: 1, .. }
+    for line in staged.tail.lines()[1..] { assert !line.contains("agent_id") && !line.contains("session_id") }
+    session.history.push(.Message(ai.Message { role: .Developer, content: "stop" }))
+    assert !journal_record(session_entry(session, journal, Map.new(), "/project", 5)?).contains("agent_id")
+    let legacy = journal_record(session_entry(session, Journal {}, Map.new(), "", 0)?)
+    let line = r#"{"type":"message","role":"developer","content":"prompt","images":[]}"#
+    assert legacy == "$line\n"
+    journal.results.push_back(ResultInfo { at: 4, status: .Ok, truncated: false })
+    assert (try stage_journal(journal, session, Map.new(), "")).is_err()
+    assert journal.saved == 0 && !journal.failed && journal.unsaved.len() == 1 && journal.state.values.is_empty()
+}
+
+test "a reserved journal publishes no blank file and rechecks file and parent sync without duplicate appends" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-commit") { home =>
+            let project = "$home/project"
+            std.sys.Fs.create_dir_mode(project, 0o700)?
+            let dir = open_dir(home)?
+            let pin = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move pin)
+            let anchor = "${directory_path(pin)?}/."
+            let ids = std.uuid.Sequence {}
+            let journal = Journal { root_agent_id: .Some(std.Uuid.v7()?.text()), agent_id: .Some(std.Uuid.v7()?.text()) }
+            reserve_journal(mut ids, mut journal)?
+            let name = journal.name.clone()
+            reserve_journal(mut ids, mut journal)?
+            assert journal.name == name && std.Uuid.parse(name.strip_suffix(".jsonl")?)?.version() == 7
+            let session = agent.Session.new("prompt")
+            let blank = stage_journal(journal, session, Map.new(), project)?
+            commit_journal(anchor, dir, mut blank)?
+            assert !std.sys.Fs.exists("$dir/sessions")?
+            let _ = session.submit("save 🐈", false)
+            let pending = stage_journal(journal, session, Map.new(), project)?
+            let path = "$dir/sessions/$name"
+            provide { JournalWriteFailure } { assert (try commit_journal(anchor, dir, mut pending)).is_err() }
+            assert std.sys.Fs.read_text(path)?.is_empty() && pending.candidate.file.is_some()
+            provide { JournalSyncFailure } {
+                assert (try commit_journal(anchor, dir, mut pending)) is .Err(.StorageUnavailable)
+            }
+            assert std.sys.Fs.read_text(path)? == pending.tail && pending.candidate.prefix.is_none()
+            assert journal.saved == 0 && journal.bytes == 0 && journal.file.is_none() && !journal.failed
+            provide { FailDirectorySync } {
+                assert (try commit_journal(anchor, dir, mut pending)) is .Err(.StorageUnavailable)
+            }
+            assert std.sys.Fs.read_text(path)? == pending.tail && pending.candidate.prefix.is_none()
+            provide { JournalCloseFailure } { assert (try commit_journal(anchor, dir, mut pending)).is_err() }
+            assert pending.candidate.prefix.is_none()
+            provide { JournalWriteFailure } { commit_journal(anchor, dir, mut pending)? }
+            let chat = saved_chat(anchor, dir, name.clone())?
+            assert pending.candidate.saved == 2 && pending.candidate.prefix == .Some(std.hash.blake3(pending.tail))
+            assert pending.candidate.file == chat.stat.file_id() && pending.candidate.directory == chat.directory
+            assert read_journal(anchor, dir, chat)? == pending.tail
+            let original = pending.tail.clone()
+            journal = move pending.candidate
+            session.reply(ai.Completion { text: "answer", calls: [], usage: .None })
+            let next = stage_journal(journal, session, Map.new(), project)?
+            provide { JournalWriteFailure } { assert (try commit_journal(anchor, dir, mut next)).is_err() }
+            assert std.sys.Fs.read_text(path)? == original
+            provide { JournalSyncFailure } { assert (try commit_journal(anchor, dir, mut next)).is_err() }
+            assert journal.saved == 2 && journal.bytes == original.len() && journal.prefix == .Some(std.hash.blake3(original))
+            provide { JournalWriteFailure } { commit_journal(anchor, dir, mut next)? }
+            let all = std.sys.Fs.read_text(path)?
+            assert all == "$original${next.tail}" && next.candidate.saved == 3 && next.candidate.prefix == .Some(std.hash.blake3(all))
+            let playback = replay_chat("prompt", session_path(decode_journal(all)?))?
+            assert playback.session.next() is .Idle
+        }?
+    }
+}
+
+test "a short write or any nonmatching journal tail remains untouched for review" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-partial") { home =>
+            let dir = open_dir(home)?
+            let journal = Journal { name: "${std.Uuid.v7()?.text()}.jsonl" }
+            let session = agent.Session.new("prompt")
+            let _ = session.submit("save", false)
+            let initial = stage_journal(journal, session, Map.new(), home)?
+            commit_journal(dir, dir, mut initial)?
+            journal = move initial.candidate
+            let path = "$dir/sessions/${journal.name}"
+            let staged = stage_journal_tail(journal, journal_record(.Branch { parent: 1 }))?
+            provide { JournalShortWrite } { assert (try commit_journal(dir, dir, mut staged)).is_err() }
+            let partial = std.sys.Fs.read_text(path)?
+            assert partial.len() > journal.bytes && partial.len() < staged.candidate.bytes
+            assert (try commit_journal(dir, dir, mut staged)).is_err() && std.sys.Fs.read_text(path)? == partial
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            for tail in [journal_record(.Branch { parent: 0 }), "${staged.tail}${staged.tail}"] {
+                let _ = std.sys.Fs.write_at(fd, journal.bytes, tail)?
+                assert (try commit_journal(dir, dir, mut staged)).is_err()
+                assert std.sys.Fs.read_text(path)? == "${initial.tail}$tail"
+            }
+            assert journal.saved == 2 && journal.bytes == initial.tail.len() && !journal.failed
+        }?
+    }
+}
+
+test "a legacy cold load verifies the entire committed prefix and rejects lock and identity changes" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-legacy-commit") { home =>
+            let dir = open_dir(home)?
+            let root = "$dir/sessions"
+            std.sys.Fs.create_dir_mode(root, 0o700)?
+            let name = "q3J9Xk_2mN8vL0aBcD-eFg.jsonl"
+            let path = "$root/$name"
+            let header = journal_record(.Message { role: .Developer, content: "old", images: [] })
+            let prompt = journal_record(.Message { role: .User, content: "input", images: [] })
+            write_private(path, "$header$prompt")?
+            let chat = saved_chat(dir, dir, name.clone())?
+            let journal = existing_journal(chat)
+            let text = read_journal(dir, dir, chat)?
+            let branch = journal_record(.Branch { parent: 1 })
+            assert (try stage_journal_tail(journal, branch.clone())).is_err()
+            bind_journal_prefix(mut journal, text)?
+            let staged = stage_journal_tail(journal, branch.clone())?
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            assert (try commit_journal(dir, dir, mut staged)).is_err()
+            std.sys.Fs.lock(fd, .Unlock)?
+            let changed = text.replace("input", "other")
+            let _ = std.sys.Fs.write_at(fd, 0, changed)?
+            assert (try bind_journal_prefix(mut journal, changed)).is_err()
+            assert (try commit_journal(dir, dir, mut staged)).is_err() && std.sys.Fs.read_text(path)? == changed
+            let _ = std.sys.Fs.write_at(fd, 0, text)?
+            commit_journal(dir, dir, mut staged)?
+            assert std.sys.Fs.read_text(path)? == "$text$branch" && staged.candidate.name == name
+            std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$root/alias"))?
+            assert (try commit_journal(dir, dir, mut staged)) is .Err(.UnsafePermissions)
+            std.sys.Fs.remove("$root/alias")?
+            std.sys.Fs.rename(root, "$dir/old")?
+            std.sys.Fs.create_dir_mode(root, 0o700)?
+            std.sys.Fs.rename("$dir/old/$name", path)?
+            assert (try commit_journal(dir, dir, mut staged)) is .Err(.ConfigChanged)
+            std.sys.Fs.rename(path, "$dir/old/$name")?
+            std.sys.Fs.remove(root)?
+            std.sys.Fs.rename("$dir/old", root)?
+            write_private(path, "$text$branch")?
+            assert (try commit_journal(dir, dir, mut staged)) is .Err(.ConfigChanged)
+            assert std.sys.Fs.read_text(path)? == "$text$branch"
+        }?
+    }
+}
+
+priv layer ReplaceJournalDirectory(root: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        std.sys.Fs.rename(root, "$root-old")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+    }
+    ..
+}
+
+test "a locked or replaced sessions directory cannot publish a new journal" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-parent") { home =>
+            let dir = open_dir(home)?
+            let root = "$dir/sessions"
+            std.sys.Fs.create_dir_mode(root, 0o700)?
+            let journal = Journal { name: "${std.Uuid.v7()?.text()}.jsonl" }
+            let session = agent.Session.new("prompt")
+            let _ = session.submit("save", false)
+            let staged = stage_journal(journal, session, Map.new(), home)?
+            let locked = lock_dir(root, .ExclusiveNonBlocking)?
+            defer std.sys.Fs.close_quiet(move locked)
+            assert (try commit_journal(dir, dir, mut staged)) is .Err(.StorageBusy)
+            assert std.sys.Fs.list(root)?.is_empty()
+            std.sys.Fs.lock(locked, .Unlock)?
+            provide { ReplaceJournalDirectory(root) } {
+                assert (try commit_journal(dir, dir, mut staged)) is .Err(.ConfigChanged)
+            }
+            assert (try commit_journal(dir, dir, mut staged)) is .Err(.ConfigChanged)
+            assert std.sys.Fs.list(root)?.is_empty() && journal.file.is_none() && journal.bytes == 0
+            assert std.sys.Fs.read_text("$root-old/${journal.name}")? == staged.tail
+        }?
+    }
+}
+
+test "journal reservation is exclusive, rejects invalid names and preflights the complete serialized size" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-reserved") { home =>
+            let dir = open_dir(home)?
+            let ids = std.uuid.Sequence {}
+            let journal = Journal {}
+            reserve_journal(mut ids, mut journal)?
+            let name = journal.name.clone()
+            let session = agent.Session.new("prompt")
+            let _ = session.submit("input", false)
+            let staged = stage_journal(journal, session, Map.new(), home)?
+            let fd = journal_writer(dir, dir, mut ids, mut journal)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert journal.name == name
+            std.sys.Fs.write_all(fd, staged.tail)?
+            std.sys.Fs.lock(fd, .Unlock)?
+            assert (try commit_journal(dir, dir, mut staged)).is_err() && staged.candidate.file.is_none()
+            assert std.sys.Fs.read_text("$dir/sessions/$name")? == staged.tail
+            for bad in ["../$name", "a.jsonl", "sessions/$name", "$name.jsonl"] {
+                let invalid = Journal { name: bad.clone() }
+                assert (try stage_journal(invalid, session, Map.new(), home)).is_err()
+                if (try journal_writer(dir, dir, mut ids, mut invalid)) is .Ok(open) {
+                    std.sys.Fs.close_quiet(move open)
+                    assert false
+                }
+            }
+            let record = journal_record(.Branch { parent: 0 })
+            journal.prefix = .Some(std.hash.blake3(staged.tail))
+            journal.saved = 1
+            journal.bytes = SESSION_LIMIT - record.len()
+            assert stage_journal_tail(journal, record.clone())?.candidate.bytes == SESSION_LIMIT
+            journal.bytes += 1
+            assert (try stage_journal_tail(journal, move record)).is_err() && !journal.failed
+            assert (try stage_journal(journal, session, Map.new(), home)).is_err()
+            assert std.sys.Fs.read_text("$dir/sessions/$name")? == staged.tail
+        }?
+    }
+}

@@ -1,0 +1,129 @@
+namespace coding_agent
+
+test "spawn stays failed after guard rename until confirmed abandon can sync the expanded guard for review" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let peer = child_session(mut root, mut ids, parent, false, "peer")?
+            let _ = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let original = root.tree.clone()
+            let previous = root.store.guard.clone()
+            let folder = "${ctx.dir}/recovery"
+            let directory = std.sys.Fs.stat(folder)?.file_id() ?? fail StorageError.StorageUnavailable
+            provide { FailRetainedSync(directory) } {
+                assert (try child_session(mut root, mut ids, parent, false, "audit")) is .Err(.StorageUnavailable)
+                assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            }
+            assert !root.abandoned && root.store.blocked && root.store.guard == previous && root.owners[0].runtime.storage_error
+            assert (try prepare_recheck(mut root, 0)).is_err()
+            let guards = scan_guards(ctx.dir, ctx.config_path)?
+            assert guards.len() == 1 && guards[0].agents.len() == 3 && guards[0].sessions.len() == 3
+            assert root.failed_agent_update is .Some(update) && update.guard == guards[0] && update.owner == parent
+            let path = "$folder/${parent.agent_id}.json"
+            let stat = std.sys.Fs.lstat(path)?
+            provide { FailRetainedSync(stat.file_id() ?? fail StorageError.StorageUnavailable) } {
+                assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            }
+            root.owners[1].runtime.journal.unsaved.push(QueueEvent { at: 1, entry: .Discard {} })
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.Busy)
+            root.owners[1].runtime.journal.unsaved.clear()
+            root.owners[0].runtime.key.runtime_id = lineage_id(99)
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            root.owners[0].runtime.key = parent.clone()
+            let instance = root.store.instance_id.clone()
+            root.store.instance_id = lineage_id(98)
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            root.store.instance_id = move instance
+            assert !root.abandoned && frames.is_empty() && root.store.guard == previous
+            let request = protocol.Abandon { command: test_command(root, 1), confirmed: true }
+            let receipt = live_command(mut root, mut ids, ctx, 10, .StorageAbandon(request), mut frames)?
+            assert receipt.outcome is .Accepted { .. } && root.abandoned && root.store.blocked
+            assert root.store.guard == .Some(guards[0].clone()) && root.store.guard_attempt.is_none()
+            assert root.tree == original && read_agent_tree(ctx.dir, ctx.config_path, parent.agent_id)? == original
+            assert std.sys.Fs.lstat(path)? == stat && scan_guards(ctx.dir, ctx.config_path)? == guards
+        }?
+    }
+}
+
+priv layer FailGuardCommitSync(directory: std.sys.FileId): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if std.sys.Fs.stat_follow_os(dir)?.file_id() == .Some(directory) { fail std.sys.io(.Denied, "") }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "only a guard commit that reached rename can require the attempted spawn IDs" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        for renamed in [false, true] {
+            std.r#test.with_temp_dir_in("/tmp", "bd-guard-commit") { home =>
+                let root = registered_root(home)?
+                let ids = std.uuid.Sequence {}
+                let parent = load_owner(mut root, mut ids, lineage_id(2))?
+                let folder = "${root.store.dir}/recovery"
+                let directory = std.sys.Fs.stat(folder)?.file_id() ?? fail StorageError.StorageUnavailable
+                let previous = root.store.guard.clone()
+                if renamed {
+                    provide { FailGuardCommitSync(directory) } {
+                        assert (try child_session(mut root, mut ids, parent, false, "audit")).is_err()
+                    }
+                } else {
+                    provide { JournalSyncFailure } {
+                        assert (try child_session(mut root, mut ids, parent, false, "audit")).is_err()
+                    }
+                }
+                assert root.store.blocked && root.store.guard == previous && root.store.guard_attempt.is_some() == renamed
+                let guards = scan_guards(root.store.dir, root.store.config_path)?
+                assert guards.len() == 1 && (previous != .Some(guards[0].clone())) == renamed
+                let frames: Vec<DeliveryFrame> = []
+                assert abandon_storage(mut root, 0, mut frames)? is .Accepted { .. }
+                assert root.store.guard == .Some(guards[0].clone()) && scan_guards(root.store.dir, root.store.config_path)? == guards
+            }?
+        }
+    }
+}
+
+priv layer ReplaceOnGuardSync(directory: std.sys.FileId, source: str, target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if std.sys.Fs.stat_fd(fd)?.file_id() == .Some(directory) { std.sys.Fs.rename(source, target)? }
+    }
+    ..
+}
+
+test "uncertain spawn never adopts a different recovery directory or a replacement with identical bytes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-guard-replaced") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let parent = load_owner(mut root, mut ids, lineage_id(2))?
+            let folder = "${root.store.dir}/recovery"
+            let directory = std.sys.Fs.stat(folder)?.file_id() ?? fail StorageError.StorageUnavailable
+            let previous = root.store.guard.clone()
+            provide { FailRetainedSync(directory) } {
+                assert (try child_session(mut root, mut ids, parent, false, "audit")).is_err()
+            }
+            let path = "$folder/${parent.agent_id}.json"
+            let bytes = std.sys.Fs.read_text(path)?
+            let frames: Vec<DeliveryFrame> = []
+            std.sys.Fs.rename(folder, "$home/original")?
+            std.sys.Fs.create_dir_mode(folder, 0o700)?
+            let saved = "$home/original/${parent.agent_id}.json"
+            std.sys.Fs.rename(saved, path)?
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            std.sys.Fs.rename(path, saved)?
+            std.sys.Fs.rename("$home/original", folder)?
+            let replacement = "$home/replacement"
+            write_private(replacement, bytes)?
+            let id = std.sys.Fs.lstat(replacement)?.file_id()
+            provide { ReplaceOnGuardSync(directory, replacement, path) } {
+                assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            }
+            assert std.sys.Fs.lstat(path)?.file_id() == id
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            assert !root.abandoned && root.store.guard == previous && frames.is_empty() && std.sys.Fs.read_text(path)? == bytes
+        }?
+    }
+}

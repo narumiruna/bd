@@ -1,0 +1,107 @@
+namespace protocol
+
+@derive(Copy, Eq, Show)
+pub enum PageError { StaleCursor, TooLarge }
+
+pub struct SerializedRow {
+    pub item_id: u64
+    pub data: str
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PageCursor {
+    pub revision: u64
+    pub item_id: u64
+    pub offset: u64 = 0
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PageRow {
+    pub item_id: u64
+    pub data: str
+    pub offset: u64 = 0
+    pub total_bytes: u64
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Page {
+    pub revision: u64
+    pub rows: Vec<PageRow>
+    pub next: Option<PageCursor>
+}
+
+priv fn page_start(rows: [SerializedRow], revision: u64, cursor: Option<PageCursor>) -> (u64, u64) fails { PageError } {
+    let .Some(c) = cursor else { return (0, 0) }
+    if c.revision != revision { fail .StaleCursor }
+    let index = rows.find_index { row => row.item_id == c.item_id } ?? fail .StaleCursor
+    let data: view str = rows[index].data
+    if c.offset != 0 && (c.offset >= data.len() || !data.is_char_boundary(c.offset)) { fail .StaleCursor }
+    (index, c.offset)
+}
+
+priv fn page_json_size<T: std.Json>(value: T) -> u64 {
+    let scratch: [u8; 1] = [0]
+    let size: u64 = 0
+    std.Json.to_json(value, mut scratch, mut size)
+    size
+}
+
+priv fn chunk_end(data: str, start: PageCursor, budget: u64) -> PageCursor fails { PageError } {
+    if start.offset == data.len() { fail .TooLarge }
+    let low = start.offset
+    let high = low + std.num.min(budget, data.len() - low - 1)
+    let best = start
+    let remaining = budget
+    while low < high {
+        let mid = low + (high - low + 1) / 2
+        let candidate = PageCursor { offset: data.floor_char_boundary(mid), ..start }
+        let cost = std.json.str_encoded_len(data[best.offset..candidate.offset]) - 2
+        if cost + page_json_size(candidate) <= remaining {
+            remaining -= cost
+            best = candidate
+            low = mid
+        } else {
+            high = mid - 1
+        }
+    }
+    if best.offset == start.offset { fail .TooLarge }
+    best
+}
+
+pub fn page(rows: [SerializedRow], revision: u64, cursor: Option<PageCursor>, id: u64, limit: u64 = LIMIT) -> Page fails { PageError } {
+    let (first, start) = page_start(rows, revision, cursor)?
+    let result = Page { revision, rows: [], next: .None }
+    let bound = std.num.min(limit, LIMIT)
+    let envelope = std.bytes.Bytes.new()
+    jsonrpc.encode_result_into(request_id(id) ?? fail .TooLarge, result, mut envelope)
+    if envelope.len() > bound { fail .TooLarge }
+    let remaining = bound - envelope.len() + page_json_size(result.next)
+    for index in first..rows.len() {
+        let item_id = rows[index].item_id
+        let data: view str = rows[index].data
+        let offset = if index == first { start } else { 0 }
+        let row = PageRow { item_id, data: "", offset, total_bytes: data.len() }
+        let next: Option<PageCursor> = if index + 1 < rows.len() {
+            .Some(PageCursor { revision, item_id: rows[index + 1].item_id })
+        } else { .None }
+        let header = page_json_size(row) + if result.rows.is_empty() { 0 } else { 1 }
+        let cost = if data.len() - offset > remaining { remaining + 1 } else { std.json.str_encoded_len(data[offset..]) - 2 }
+        if header + cost + page_json_size(next) > remaining {
+            if !result.rows.is_empty() { break }
+            if header >= remaining { fail .TooLarge }
+            let end = chunk_end(data, PageCursor { revision, item_id, offset }, remaining - header)?
+            row.data = data[offset..end.offset].clone()
+            result.rows.push(move row)
+            result.next = .Some(end)
+            break
+        }
+        remaining -= header + cost
+        row.data = data[offset..].clone()
+        result.rows.push(move row)
+        result.next = next
+    }
+    result
+}

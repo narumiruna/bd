@@ -1,0 +1,56 @@
+namespace coding_agent
+
+test "a recovered tool group blocks in-place branching until saved but permits an independent fork" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for partial in [false, true] {
+            std.r#test.with_temp_dir_in("/tmp", "bd-history-recovery") { home =>
+                let project = fixture_project(home)?
+                let store = temp_store(home)?
+                let dir = store.dir.clone()
+                save_login(dir, key_settings(), fake_key())?
+                let id = lineage_id(2)
+                let tree = new_agent_tree(lineage_id(1), id, true)?
+                tree.sessions[0].has_history = true
+                publish_tree(mut store, .None, tree)?
+                let journal = history_journal(2, 1, 1)
+                let text = journal_record(session_entry(agent.Session.new("instructions"), journal, Map.new(), project.cwd, 0)?)
+                text.push(journal_record(.Message { role: .User, content: "inspect", images: [] }))
+                text.push(journal_record(.Call { call_id: "a", name: "read", arguments: "{}" }))
+                if partial {
+                    text.push(journal_record(.Call { call_id: "b", name: "read", arguments: "{}" }))
+                    text.push(journal_record(.Output { call_id: "a", output: "first result" }))
+                    text.push(journal_record(.Queued { content: "unsent", follow: true }))
+                }
+                let staged = stage_journal_tail(journal, text.clone())?
+                commit_journal(dir, dir, mut staged)?
+                let guard = scan_guards(dir, dir)?[0].clone()
+                resolve_recovery(dir, dir, guard, confirm_review(inspect_recovery(dir, dir, guard)?))?
+                let host = start_agent_host(home, lineage_id(10))?
+                defer close_agent_host(move host)
+                let key = open_root(mut host, project, .Open(id.clone()), true)?
+                let root = host.registry.roots.pop()?
+                let ctx = host.contexts.view_linear()[0]
+                attach_owner(mut root, key, 10)?
+                assert claim_controller(mut root, 10) && playback_was_interrupted(root.owners[0].runtime)
+                let frames: Vec<DeliveryFrame> = []
+                let branch = protocol.Method.SessionBranch(protocol.Position { command: test_command(root, 1), item_id: 1 })
+                let receipt = live_command(mut root, mut host.registry.ids, ctx, 10, branch, mut frames)?
+                assert receipt.outcome is .Rejected { error: .StorageError }
+                assert !root.store.blocked && owner_idle(root.owners[0]) && playback_was_interrupted(root.owners[0].runtime)
+                let path = "$dir/sessions/$id.jsonl"
+                assert std.sys.Fs.read_text(path)? == text && read_agent_tree(dir, dir, tree.root_agent_id)? == tree
+                let page = catalog_page(dir, id)?
+                assert page.rows[page.rows.len() - 1].data == "read: ${agent.INTERRUPTED}"
+                let current = scan_guards(dir, dir)?[0].clone()
+                assert !inspect_recovery(dir, dir, current)?.review_id.is_empty()
+                if !partial { saved_exchange(mut root, ctx.project, ctx.cwd, "continue")? }
+                let pos = protocol.Position { command: test_command(root, 2), item_id: 1 }
+                let next: protocol.Method = if partial { .SessionFork(pos) } else { .SessionBranch(pos) }
+                let switched = live_command(mut root, mut host.registry.ids, ctx, 10, next, mut frames)?
+                assert switched.outcome is .Switched { session_id, draft: .Some("inspect"), .. } && (session_id != id) == partial
+                if partial { assert std.sys.Fs.read_text(path)? == text }
+                else { assert catalog_page(dir, id)?.rows.is_empty() }
+            }?
+        }
+    }
+}

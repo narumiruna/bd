@@ -1,0 +1,119 @@
+namespace coding_agent
+
+priv struct PendingModel {
+    model: ai.Model
+    choice: ModelChoice
+    binding: [u8; 32]
+    paused: bool
+}
+
+priv fn action_effort(effort: protocol.Effort) -> ai.Effort {
+    match effort {
+        .Off => .Off
+        .Minimal => .Minimal
+        .Low => .Low
+        .Medium => .Medium
+        .High => .High
+        .Xhigh => .Xhigh
+        .Max => .Max
+    }
+}
+
+priv fn published_model(r: SessionRuntime) -> protocol.ActiveModel {
+    let effort: Option<protocol.Effort> = match r.effort {
+        .None => .None
+        .Some(.Off) => .Some(.Off)
+        .Some(.Minimal) => .Some(.Minimal)
+        .Some(.Low) => .Some(.Low)
+        .Some(.Medium) => .Some(.Medium)
+        .Some(.High) => .Some(.High)
+        .Some(.Xhigh) => .Some(.Xhigh)
+        .Some(.Max) => .Some(.Max)
+    }
+    protocol.ActiveModel {
+        provider: r.model.provider.id(), model: published_text(r.model.id), effort
+        approval: if r.approval == .Auto { .Auto } else { .Yolo }
+        compaction_threshold: r.threshold
+    }
+}
+
+priv fn finish_model_action(mut owner: SessionOwner) {
+    let .Some(next) = owner.pending_model.take() else { return }
+    owner.runtime.model_required = false
+    owner.runtime.model = move next.model
+    owner.runtime.effort = next.choice.thinking
+    owner.runtime.binding = .Some(next.binding)
+    owner.runtime.paused = next.paused
+    reset_compaction(mut owner.runtime.compact)
+    let tools = runtime_tools(mut owner.runtime)
+    let r = owner.runtime
+    let tokens = compact_tokens(r.compact, r.session, ai.tool_tokens(tools) + r.offers.summary.len() / 3)
+    owner.runtime.compact.percent = tokens * 100 / r.model.context_window
+}
+
+priv fn model_action(mut root: RootRegistry, owner: u64, ctx: ExecutionContext, move provider: str, move model: str,
+    effort: Option<protocol.Effort>) -> protocol.Outcome needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
+    let current = root.owners.get_view(owner) ?? fail .RuntimeGone
+    let r = current.runtime
+    if root.store.blocked || r.storage_error || r.journal.failed { fail .StorageError }
+    if root.saving.is_some() || !owner_idle(current) || r.stopping.is_some() || r.image.is_some() ||
+        r.session.pending_call(0).is_some() || r.compact.waiting || !r.journal.unsaved.is_empty() ||
+        (root.loads.any { load => load.agent_id == r.key.agent_id }) { fail .Busy }
+    if ctx.dir != root.store.dir || ctx.config_path != root.store.config_path || ctx.id != root.store.project ||
+        ctx.settings.approval != r.approval { fail .ProjectMismatch }
+    let at = tree_open_index(root.tree, r.key.agent_id) ?? fail .StaleBinding
+    if root.tree.agents[at].current_session_id != r.key.session_id { fail .StaleBinding }
+    tree_check_owner(root.tree, r.key.session_id, r.journal.root_agent_id, r.journal.agent_id) ?? fail .StorageError
+    let source = tree_binding(root.tree, r.key.session_id) ?? fail .StaleBinding
+    if source.has_history != r.journal.file.is_some() || r.journal.name != "${r.key.session_id}.jsonl" { fail .StorageError }
+    let target = ai.provider(provider) ?? fail .InvalidParams
+    let selected = target.model(model) ?? fail .InvalidParams
+    let thinking = effort.map { move level => action_effort(level) }
+    if !catalog_visible(model) || (!source.has_history && !safe_choice_id(model)) ||
+        (thinking is .Some(level) && !selected.efforts.contains(level)) ||
+        (!selected.images && (r.session.history.any { item => item.has_images() })) { fail .InvalidParams }
+    let saved = saved_identity(ctx.dir, provider) catch { e => fail live_error(e) }
+    let .Some(binding) = saved else { fail .Forbidden }
+    if (!r.model_required && target == r.model.provider && saved != r.binding) || (provider == ctx.settings.provider && saved != ctx.binding) {
+        fail .ProjectMismatch
+    }
+    let choice = ModelChoice { provider, model, thinking }
+    let durable = if source.has_history { r.journal.choice.clone() } else { source.selected_choice.clone() }
+    if !r.model_required && selected == r.model && thinking == r.effort && durable == .Some(choice.clone()) {
+        return .Accepted { run_id: .None }
+    }
+    let paused = r.paused || (r.session.history.len() > 1 && target != r.model.provider)
+    let end = r.session.history.len()
+    if !source.has_history {
+        if root.failed_agent_update.is_some() || (root.owners.any { o => o.runtime.storage_error || o.runtime.journal.failed ||
+            o.unsaved.is_some() || !o.runtime.journal.unsaved.is_empty() }) { fail .Busy }
+        let tree = root.tree.clone()
+        tree.agents[at].paused = paused
+        for session in mut tree.sessions {
+            if session.session_id == source.session_id { session.selected_choice = .Some(choice.clone()) }
+        }
+        let lock = lock_dir(ctx.dir, .SharedNonBlocking) catch { e => fail live_error(e) }
+        defer std.sys.Fs.close_quiet(move lock)
+        let _ = bound_login(ctx.dir, target, saved) catch { e => fail live_error(e) }
+        save_agent_update(mut root, owner, move tree) ?? fail .StorageError
+        root.owners[owner].runtime.journal.choice = .Some(choice.clone())
+    }
+    root.owners[owner].idle_since = .None
+    root.owners[owner].pending_model = .Some(PendingModel { model: selected, choice, binding, paused })
+    if source.has_history {
+        let key = runtime_operation(mut root.owners[owner].runtime)
+        root.owners[owner].runtime.commit = .Some(key.clone())
+        runtime_stage(mut root.owners[owner].runtime, .History { end })
+        let job = prepare_save(mut root, key, ctx.cwd) ?? fail .StorageError
+        let result = run_save(move job)
+        if result.status.is_ok() {
+            result.status = try { let _ = bound_login(ctx.dir, target, saved)? }
+        }
+        if !finish_save(mut root, move result) || root.owners[owner].runtime.storage_error { fail .StorageError }
+    } else {
+        root.owners[owner].runtime.revision += 1
+        runtime_emit(mut root.owners[owner].runtime, .History { end })
+    }
+    finish_model_action(mut root.owners[owner])
+    .Accepted { run_id: .None }
+}

@@ -1,0 +1,277 @@
+namespace coding_agent
+
+priv fn recheck_save(mut root: RootRegistry, project: std.os.Fd, home: str) -> StoreJob
+    needs { std.sys.Fs } fails { StorageError } {
+    let .Commit(key) = advance_owner(mut root.owners[0], project, 0) else { fail .StorageUnavailable }
+    prepare_save(mut root, key, home)?
+}
+
+test "recheck from either recipient holds the whole submission through repeated failures and releases it once" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recheck-group") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let parent = load_owner(mut root, mut ids, lineage_id(2))?
+            let child = load_owner(mut root, mut ids, lineage_id(6))?
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            bind_input_pair(mut root)?
+            let submit = address_pair(root)
+            let .Save(job) = begin_submission(mut root, 10, submit, home)? else { assert false; return }
+            let dir = "${root.store.dir}/sessions"
+            let first = "$dir/${parent.session_id}.jsonl"
+            let second = "$dir/${child.session_id}.jsonl"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            write_private(second, "unrelated")?
+            let status = try write_submission(mut job)
+            let failed = finish_submission(mut root, move job, status)?
+            assert failed.outcome is .Rejected { error: .StorageError }
+            let saved = std.sys.Fs.read_text(first)?
+            let retry = prepare_recheck(mut root, 0)?
+            assert retry.inputs.len() == 2 && retry.inputs[0].journal.tail == saved
+            assert (try prepare_recheck(mut root, 1)) is .Err(.StorageBusy)
+            assert (try prepare_export(mut root, 0)) is .Err(.StorageBusy)
+            let result = run_recheck(move retry)
+            assert (try finish_recheck(mut root, move result)).is_err() && root.saving.is_none()
+            assert std.sys.Fs.read_text(second)? == "unrelated" && std.sys.Fs.read_text(first)? == saved
+            std.sys.Fs.remove(second)?
+            let retry = prepare_recheck(mut root, 1)?
+            let result = provide { JournalSyncFailure } { run_recheck(move retry) }
+            assert (try finish_recheck(mut root, move result)).is_err()
+            let written = std.sys.Fs.read_text(second)?
+            assert root.owners[1].unsaved is .Some(pending) && pending.tail == written && pending.candidate.file.is_some()
+            let retry = prepare_recheck(mut root, 0)?
+            let result = provide { JournalWriteFailure } { run_recheck(move retry) }
+            assert result.status.is_ok()
+            for owner in mut root.owners {
+                assert owner.runtime.storage_error && owner.unsaved.is_some() && owner.waiting_for == .Some(submit.command.command_id.clone())
+                assert owner.runtime.revision == 0 && owner.runtime.journal.saved == 0 && owner.runtime.staged.len() == 2
+                assert advance_owner(mut owner, project, 0) is .Wait && !owner_idle(owner)
+            }
+            let stale = root.clone()
+            stale.owners[1].runtime.key.runtime_id = lineage_id(99)
+            assert (try finish_recheck(mut stale, result.clone())).is_err()
+            for owner in stale.owners { assert owner.runtime.storage_error && owner.unsaved.is_some() }
+            assert runtime_interrupt(mut root.owners[1].runtime, child.runtime_id, 1)
+            finish_recheck(mut root, result.clone())?
+            assert (try finish_recheck(mut root, move result)).is_err() && (try prepare_recheck(mut root, 0)).is_err()
+            assert std.sys.Fs.read_text(first)? == saved && std.sys.Fs.read_text(second)? == written
+            assert receipt_status(root, submit.command.command_id)? == failed
+            for owner in root.owners {
+                assert !owner.runtime.storage_error && owner.unsaved.is_none() && owner.waiting_for.is_none()
+                assert owner.runtime.revision == 1 && owner.runtime.journal.saved == 2 && owner.runtime.flight.is_none()
+                assert owner.runtime.events.len() == 3 && owner.runtime.events[2].kind is .Accepted
+            }
+            assert advance_owner(mut root.owners[0], project, 0) is .Dispatch(batch) && batch.jobs[0] is .Model { .. }
+            assert advance_owner(mut root.owners[0], project, 1) is .Wait
+            assert advance_owner(mut root.owners[1], project, 0) is .Commit(_)
+            assert root.owners[1].runtime.paused && root.owners[1].runtime.flight.is_none()
+        }?
+    }
+}
+
+test "recheck appends to a pinned empty journal only under its original guard" {
+    provide { std.sys.Host, std.os.Libc } {
+        for changed in [false, true] {
+            std.r#test.with_temp_dir("bd-recheck-guard") { home =>
+                let root = registered_root(home)?
+                let ids = std.uuid.Sequence {}
+                let key = load_owner(mut root, mut ids, lineage_id(2))?
+                let project = std.sys.Fs.open(home, .Read)?
+                defer std.sys.Fs.close_quiet(move project)
+                assert runtime_submit(mut root.owners[0].runtime, "waiting", false)
+                let job = recheck_save(mut root, project, home)?
+                publish_tree(mut job.store, .Some(job.previous.clone()), job.tree)?
+                let status = provide { JournalWriteFailure } { try commit_journal(job.store.dir, job.store.config_path, mut job.staged) }
+                let tail = job.staged.tail.clone()
+                assert status.is_err() && finish_save(mut root, StoreResult { job, status })
+                let path = "${root.store.dir}/sessions/${key.session_id}.jsonl"
+                assert std.sys.Fs.read_text(path)?.is_empty()
+                let retry = prepare_recheck(mut root, 0)?
+                if changed { write_private("${root.store.dir}/recovery/${root.tree.root_agent_id}.json", "{}")? }
+                let result = run_recheck(move retry)
+                assert (try finish_recheck(mut root, move result)).is_err() == changed
+                assert root.store.blocked == changed && root.owners[0].runtime.storage_error == changed
+                if changed {
+                    assert std.sys.Fs.read_text(path)?.is_empty() && root.owners[0].unsaved is .Some(pending) && pending.tail == tail
+                } else { assert std.sys.Fs.read_text(path)? == tail && root.owners[0].runtime.revision == 1 }
+            }?
+        }
+    }
+}
+
+test "recheck of a tool output verifies file identity and exact bytes without replaying a tool" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recheck-tool") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let key = load_owner(mut root, mut ids, lineage_id(2))?
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            assert runtime_submit(mut root.owners[0].runtime, "inspect", false)
+            let saved = run_save(recheck_save(mut root, project, home)?)
+            assert saved.status.is_ok() && finish_save(mut root, move saved)
+            let .Dispatch(request) = advance_owner(mut root.owners[0], project, 0) else { assert false; return }
+            let call = ai.Call { name: "read", call_id: "one", arguments: r#"{"path":"note"}"# }
+            answer(mut root.owners[0].runtime, project, move request, ai.Completion { text: "", calls: [call], usage: .None })
+            let saved = run_save(recheck_save(mut root, project, home)?)
+            assert saved.status.is_ok() && finish_save(mut root, move saved)
+            let .Dispatch(tool) = advance_owner(mut root.owners[0], project, 0) else { assert false; return }
+            return_item(mut root.owners[0].runtime, tool, .Tool(ToolResult { output: "observed once" }))
+            join_group(mut root.owners[0].runtime, project, move tool)
+            let job = recheck_save(mut root, project, home)?
+            let saved = provide { JournalSyncFailure } { run_save(move job) }
+            assert saved.status.is_err() && finish_save(mut root, move saved)
+            let path = "${root.store.dir}/sessions/${key.session_id}.jsonl"
+            let expected = std.sys.Fs.read_text(path)?
+            assert expected.contains("observed once") && root.owners[0].runtime.journal.saved == 3
+            std.sys.Fs.rename(path, "$home/original")?
+            write_private(path, expected)?
+            let failed = run_recheck(prepare_recheck(mut root, 0)?)
+            assert (try finish_recheck(mut root, move failed)) is .Err(.ConfigChanged)
+            assert root.owners[0].unsaved.is_some() && advance_owner(mut root.owners[0], project, 0) is .Wait
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.rename("$home/original", path)?
+            let job = prepare_recheck(mut root, 0)?
+            let result = provide { JournalWriteFailure } { run_recheck(move job) }
+            finish_recheck(mut root, move result)?
+            assert root.owners[0].runtime.journal.saved == 4 && root.owners[0].runtime.flight.is_none()
+            assert std.sys.Fs.read_text(path)? == expected
+            let .Dispatch(next) = advance_owner(mut root.owners[0], project, 0) else { assert false; return }
+            assert next.jobs[0] is .Model { input, .. } && input[3] is .Output { output: "observed once", .. }
+            let started: u64 = 0
+            let completed: u64 = 0
+            for event in root.owners[0].runtime.events {
+                if event.kind is .ToolStarted(_) { started += 1 }
+                if event.kind is .ToolCompleted { .. } { completed += 1 }
+            }
+            assert started == 1 && completed == 1
+        }?
+    }
+}
+
+test "rechecking a failed enqueue cannot resume mutations after cancelling an in-flight Bash group" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for joined in [false, true] {
+            communication_fixture { mut root, mut ids, ctx =>
+                assert runtime_submit(mut root.owners[0].runtime, "start", false)
+                let model = peer_dispatch(mut root, ctx, 0)?
+                let calls: Vec<ai.Call> = [
+                    ai.Call { name: "bash", call_id: "b", arguments: r#"{"command":"echo test"}"# }
+                    ai.Call { name: "write", call_id: "w", arguments: r#"{"path":"note","content":"unsafe"}"# }
+                ]
+                answer(mut root.owners[0].runtime, ctx.project, move model, ai.Completion { text: "", calls, usage: .None })
+                let batch = peer_dispatch(mut root, ctx, 0)?
+                assert !batch.read_only && batch.jobs.len() == 1 && batch.jobs[0] is .Tool { call, .. } && call.name == "bash"
+                let frames: Vec<DeliveryFrame> = []
+                let _ = subscribe(mut root, subscription_key(batch.key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+                let input = protocol.Input { command: test_command(root, 1), run_id: batch.key.run_id, text: "later" }
+                let enqueue = protocol.Method.RunEnqueue(input)
+                let .Execute { owner, id } = admit_command(mut root, 10, enqueue)? else { assert false; return }
+                validate_context(ctx)?
+                let outcome = provide { JournalSyncFailure } { try save_input(mut root, owner, ctx, enqueue) }
+                let .Err(error) = outcome else { assert false; return }
+                let failed = settle_command(mut root, id, .Rejected { error })?
+                assert failed.outcome is .Rejected { error: .StorageError } && root.owners[0].runtime.storage_error
+                assert root.owners[0].unsaved.is_some() && root.owners[0].runtime.session.queued() == 1
+                if joined { join_group(mut root.owners[0].runtime, ctx.project, batch.clone(), true) }
+                let check = protocol.Method.StorageRecheck(test_command(root, 2))
+                let recovered = live_command(mut root, mut ids, ctx, 10, check, mut frames)?
+                assert recovered.outcome is .Accepted { run_id: .None } && !root.owners[0].runtime.storage_error
+                assert !runtime_collect(mut root.owners[0].runtime, Finished {
+                    key: batch.key.clone(), index: 0, duration_ms: 1, reply: .Tool(ToolResult { output: "late success" })
+                })
+                if !joined { join_group(mut root.owners[0].runtime, ctx.project, move batch, true) }
+                for _ in 0..2 {
+                    let saved = run_save(recheck_save(mut root, ctx.project, ctx.cwd)?)
+                    assert saved.status.is_ok() && finish_save(mut root, move saved)
+                }
+                assert live_command(mut root, mut ids, ctx, 10, enqueue, mut frames)? == failed
+                assert live_command(mut root, mut ids, ctx, 10, check, mut frames)? == recovered
+                assert advance_owner(mut root.owners[0], ctx.project, std.u64.MAX) is .Wait && owner_idle(root.owners[0])
+                let r = root.owners[0].runtime
+                assert r.paused && r.events[r.events.len() - 1].kind is .RunCompleted(.Failed)
+                assert !(r.events.any { event => event.kind is .ToolStarted("w") })
+                let restored = read_session(root.store, root.tree, r.key, "instructions", r.model, r.approval, true)?
+                assert restored.paused && !restored.session.busy() && restored.session.queued() == 0
+                assert restored.review.len() == 1 && restored.review[0].content == "later"
+                let history = restored.session.history
+                assert history.len() == 7 && restored.journal.saved == history.len()
+                assert history[4] is .Output { call_id: "b", output, .. } && output == agent.INTERRUPTED
+                assert history[5] is .Output { call_id: "w", output, .. } && output == agent.INTERRUPTED
+                assert history[6] is .Message(msg) && msg.content == agent.STOP_NOTICE
+            }?
+        }
+    }
+}
+
+test "ambiguous tail survives recheck and private exclusive export without publishing runtime secrets or clearing the guard" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recheck-export") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let key = load_owner(mut root, mut ids, lineage_id(2))?
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            assert (try prepare_export(mut root, 0)).is_err()
+            assert runtime_submit(mut root.owners[0].runtime, "proof", false)
+            let job = recheck_save(mut root, project, home)?
+            publish_tree(mut job.store, .Some(job.previous.clone()), job.tree)?
+            let status = provide { JournalShortWrite } { try commit_journal(job.store.dir, job.store.config_path, mut job.staged) }
+            let expected = job.staged.tail.clone()
+            assert status.is_err() && finish_save(mut root, StoreResult { job, status })
+            let path = "${root.store.dir}/sessions/${key.session_id}.jsonl"
+            let partial = std.sys.Fs.read_text(path)?
+            assert !partial.is_empty() && partial.len() < expected.len()
+            let result = run_recheck(prepare_recheck(mut root, 0)?)
+            assert (try finish_recheck(mut root, move result)).is_err() && root.owners[0].runtime.storage_error
+            root.owners[0].runtime.streaming = "sensitive in-flight credentials"
+            let export = prepare_export(mut root, 0)?
+            let existing = "${root.store.config_path}/${export_name(export.key)}"
+            write_private(existing, "saved elsewhere")?
+            assert (try finish_export(mut root, run_export(move export))).is_err()
+            assert std.sys.Fs.read_text(existing)? == "saved elsewhere" && root.saving.is_none()
+            let export = prepare_export(mut root, 0)?
+            let failed = provide { JournalSyncFailure } { run_export(move export) }
+            assert (try finish_export(mut root, move failed)).is_err() && root.owners[0].unsaved.is_some()
+            root.store.blocked = true
+            assert (try prepare_recheck(mut root, 0)).is_err()
+            let result = run_export(prepare_export(mut root, 0)?)
+            let file = finish_export(mut root, move result)?
+            assert file.starts_with("${root.store.config_path}/export-")
+            check_private(std.sys.Fs.lstat(file)?)?
+            assert std.sys.Fs.read_text(file)? == expected && !expected.contains("credentials")
+            assert root.owners[0].unsaved is .Some(pending) && pending.tail == expected
+            assert root.owners[0].runtime.storage_error && root.store.blocked && root.saving.is_none()
+            assert advance_owner(mut root.owners[0], project, 0) is .Wait && !owner_idle(root.owners[0])
+            assert std.sys.Fs.read_text(path)? == partial && scan_guards(root.store.dir, root.store.config_path)?.len() == 1
+        }?
+    }
+}
+
+test "a journal at capacity can export just the unresolved queue without making it dispatchable" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recheck-quota") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let key = load_owner(mut root, mut ids, lineage_id(2))?
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            assert runtime_submit(mut root.owners[0].runtime, "already saved", false)
+            let saved = run_save(recheck_save(mut root, project, home)?)
+            assert saved.status.is_ok() && finish_save(mut root, move saved)
+            let path = "${root.store.dir}/sessions/${key.session_id}.jsonl"
+            let text = std.sys.Fs.read_text(path)?
+            root.owners[0].runtime.journal.bytes = SESSION_LIMIT
+            assert runtime_submit(mut root.owners[0].runtime, "too much", true)
+            assert (try recheck_save(mut root, project, home)).is_err()
+            assert root.owners[0].runtime.storage_error && root.owners[0].unsaved.is_none()
+            assert (try prepare_recheck(mut root, 0)).is_err()
+            let result = run_export(prepare_export(mut root, 0)?)
+            let file = finish_export(mut root, move result)?
+            assert std.sys.Fs.read_text(file)? == journal_record(.Queued { content: "too much", follow: true })
+            assert root.owners[0].runtime.journal.unsaved.len() == 1 && root.owners[0].runtime.journal.bytes == SESSION_LIMIT
+            assert std.sys.Fs.read_text(path)? == text && advance_owner(mut root.owners[0], project, 0) is .Wait
+        }?
+    }
+}

@@ -1,0 +1,62 @@
+namespace coding_agent
+
+priv struct FailedAgentUpdate {
+    owner: WorkKey
+    guard: RecoveryGuard
+}
+
+priv fn failed_agent_update(root: RootRegistry, owner: WorkKey, tree: AgentTree) -> FailedAgentUpdate {
+    let guard = tree_guard(root.store, tree)
+    if root.store.guard_attempt.is_none() && root.store.guard != .Some(guard.clone()) {
+        guard = tree_guard(root.store, root.tree)
+    }
+    FailedAgentUpdate { owner: owner.clone(), guard }
+}
+
+priv fn save_agent_update(mut root: RootRegistry, owner: u64, move tree: AgentTree)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if (try publish_tree(mut root.store, .Some(root.tree.clone()), tree)) is .Err(error) {
+        if !root.store.blocked { fail error }
+        root.failed_agent_update = .Some(failed_agent_update(root, root.owners[owner].runtime.key, tree))
+        root.owners[owner].runtime.storage_error = true
+        runtime_emit(mut root.owners[owner].runtime, .StorageFailed)
+        fail .StorageUnavailable
+    }
+    root.tree = move tree
+}
+
+priv fn manage_agent(mut root: RootRegistry, owner: u64, move name: Option<str>, mut frames: Vec<DeliveryFrame>)
+    -> protocol.Outcome needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
+    let target = root.owners.get_view(owner) ?? fail .RuntimeGone
+    let r = target.runtime
+    let key = r.key.clone()
+    let at = tree_open_index(root.tree, key.agent_id) ?? fail .StaleBinding
+    if root.tree.agents[at].current_session_id != key.session_id { fail .StaleBinding }
+    if key.agent_id == root.tree.root_agent_id { fail .Forbidden }
+    if root.store.blocked || r.storage_error || r.journal.failed { fail .StorageError }
+    if root.saving.is_some() || !owner_idle(target) || r.stopping.is_some() || !r.journal.unsaved.is_empty() ||
+        (root.loads.any { load => load.agent_id == key.agent_id }) { fail .Busy }
+    tree_check_owner(root.tree, key.session_id, r.journal.root_agent_id, r.journal.agent_id) ?? fail .StorageError
+    if r.journal.name != "${key.session_id}.jsonl" { fail .StorageError }
+    let tree = root.tree.clone()
+    if move name is .Some(next) { tree_rename(mut tree, key.agent_id, next) ?? fail .InvalidParams }
+    else { tree_close(mut tree, key.agent_id) ?? fail .Busy }
+    save_agent_update(mut root, owner, move tree) ?? fail .StorageError
+    let agent = published_agent(root.tree, root.tree.agents[at])
+    agent.writer = agent.writer && root.owners[owner].runtime.writer
+    agent.paused = root.owners[owner].runtime.paused
+    for item in mut root.owners { queue_agent_change(mut item, agent, key.session_id) }
+    flush_root(mut root, mut frames)
+    if agent.closed {
+        let epoch = root.control_epoch
+        let clients = root.owners[owner].subscribers.items_view().to_vec()
+        for client in clients { let _ = detach_owner(mut root, key, client) }
+        let retired = root.owners.swap_remove(owner) ?? fail .Internal
+        script_clear(mut retired.runtime.files)
+        if epoch != root.control_epoch {
+            control_changed(mut root)
+            flush_root(mut root, mut frames)
+        }
+    }
+    .Accepted { run_id: .None }
+}

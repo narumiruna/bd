@@ -1,0 +1,61 @@
+namespace coding_agent
+
+priv fn temp_store(home: str) -> TreeStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    let dir = open_dir(home)?
+    let project = (std.sys.Fs.stat(home) ?? fail .StorageUnavailable).file_id() ?? fail .StorageUnavailable
+    let instance = std.Uuid.v7() ?? fail .StorageUnavailable
+    TreeStore { dir: dir.clone(), config_path: dir, instance_id: instance.text(), project }
+}
+
+test "a crash guard blocks the original project and history until a matching clean drain" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-guard") { home =>
+            let store = temp_store(home)?
+            let root = std.Uuid.v7()?.text()
+            let id = std.Uuid.v7()?.text()
+            let guard = RecoveryGuard {
+                version: 1, root_agent_id: root.clone(), instance_id: store.instance_id.clone(),
+                dev: store.project.dev, inode: store.project.low, agents: [root.clone()], sessions: [id.clone()]
+            }
+            assert scan_guards(store.dir, store.config_path)?.is_empty()
+            publish_guard(mut store, guard.clone())?
+            let guards = scan_guards(store.dir, store.config_path)?
+            assert guards == [guard.clone()]
+            let other = std.sys.FileId { dev: store.project.dev, low: store.project.low + 1 }
+            assert review_only(guards, store.project, "", "")
+            assert review_only(guards, other, root, "") && review_only(guards, other, "", id)
+            assert !review_only(guards, other, "", "")
+            let restarted = temp_store(home)?
+            let stale = guard.clone()
+            stale.instance_id = restarted.instance_id.clone()
+            assert (try publish_guard(mut restarted, move stale)).is_err() && restarted.blocked
+            assert (try clear_drained_guard(mut restarted)).is_err()
+            guard.agents.push(std.Uuid.v7()?.text())
+            guard.sessions.push(std.Uuid.v7()?.text())
+            publish_guard(mut store, guard.clone())?
+            assert scan_guards(store.dir, store.config_path)? == [guard.clone()]
+            clear_drained_guard(mut store)?
+            assert scan_guards(store.dir, store.config_path)?.is_empty()
+        }?
+    }
+}
+
+test "ambiguous recovery files block execution and are never replaced or cleared" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-guard-invalid") { home =>
+            let store = temp_store(home)?
+            let root = std.Uuid.v7()?.text()
+            let guard = RecoveryGuard {
+                version: 1, root_agent_id: root.clone(), instance_id: store.instance_id.clone()
+                dev: store.project.dev, inode: store.project.low, agents: [root.clone()], sessions: [std.Uuid.v7()?.text()]
+            }
+            publish_guard(mut store, guard.clone())?
+            let file = "${store.dir}/recovery/$root.json"
+            write_private(file, "{")?
+            assert (try scan_guards(store.dir, store.config_path)).is_err()
+            assert (try publish_guard(mut store, move guard)).is_err() && store.blocked
+            assert (try clear_drained_guard(mut store)).is_err()
+            assert std.sys.Fs.read_text(file)? == "{"
+        }?
+    }
+}

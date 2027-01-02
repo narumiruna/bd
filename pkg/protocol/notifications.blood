@@ -1,0 +1,189 @@
+namespace protocol
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Event {
+    pub agent_id: str
+    pub session_id: str
+    pub runtime_id: str
+    pub event_seq: u64
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AgentChange { pub event: Event, pub agent: Agent, pub previous_session_id: str }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SessionChange {
+    pub event: Event
+    pub revision: u64
+    pub activity: Activity
+    pub queue: Vec<QueueItem>
+    pub preview_cursor: Option<PageCursor> = .None
+    pub model: Option<ActiveModel> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ControlChange { pub event: Event, pub control: Control }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RunEvent { pub event: Event, pub run_id: u64 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TurnEvent { pub event: Event, pub run_id: u64, pub turn_id: u64 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Delta {
+    pub event: Event
+    pub run_id: u64
+    pub turn_id: u64
+    pub text: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ToolStart {
+    pub event: Event
+    pub run_id: u64
+    pub turn_id: u64
+    pub operation_id: u64
+    pub call_id: str
+    pub name: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ToolEnd {
+    pub event: Event
+    pub run_id: u64
+    pub turn_id: u64
+    pub operation_id: u64
+    pub call_id: str
+    pub failed: bool
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DecisionRequest { pub event: Event, pub decision: Decision }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Resolution {
+    pub event: Event
+    pub run_id: u64
+    pub operation_id: u64
+    pub decision_id: u64
+    pub answer: Answer
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RunOutcome { Success, Interrupted, Failed }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Completion { pub event: Event, pub run_id: u64, pub outcome: RunOutcome }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StorageChange { pub event: Event, pub storage: Storage }
+
+@derive(Eq)
+pub enum Notification {
+    AgentChanged(AgentChange)
+    SessionChanged(SessionChange)
+    ControlChanged(ControlChange)
+    RunStarted(RunEvent)
+    TurnStarted(TurnEvent)
+    MessageDelta(Delta)
+    ToolStarted(ToolStart)
+    ToolCompleted(ToolEnd)
+    DecisionRequested(DecisionRequest)
+    DecisionResolved(Resolution)
+    TurnCompleted(TurnEvent)
+    RunCompleted(Completion)
+    StorageChanged(StorageChange)
+}
+
+pub fn Notification.event(n: Notification) -> Event {
+    match n {
+        .AgentChanged(p) => p.event.clone(),
+        .SessionChanged(p) => p.event.clone(),
+        .ControlChanged(p) => p.event.clone(),
+        .RunStarted(p) => p.event.clone(),
+        .TurnStarted(p) => p.event.clone(),
+        .MessageDelta(p) => p.event.clone(),
+        .ToolStarted(p) => p.event.clone(),
+        .ToolCompleted(p) => p.event.clone(),
+        .DecisionRequested(p) => p.event.clone(),
+        .DecisionResolved(p) => p.event.clone(),
+        .TurnCompleted(p) => p.event.clone(),
+        .RunCompleted(p) => p.event.clone(),
+        .StorageChanged(p) => p.event.clone()
+    }
+}
+
+priv fn validate_event(n: Notification) fails { Error } {
+    let e = n.event()
+    if e.event_seq == 0 || e.session_id.is_empty() || e.agent_id.is_empty() || e.runtime_id.is_empty() { fail .InvalidParams }
+    let valid = match n {
+        .RunStarted(p) => p.run_id != 0,
+        .RunCompleted(p) => p.run_id != 0,
+        .TurnStarted(p) | .TurnCompleted(p) => p.run_id != 0 && p.turn_id != 0,
+        .MessageDelta(p) => p.run_id != 0 && p.turn_id != 0,
+        .ToolStarted(p) => p.run_id != 0 && p.turn_id != 0 && p.operation_id != 0,
+        .ToolCompleted(p) => p.run_id != 0 && p.turn_id != 0 && p.operation_id != 0,
+        .DecisionRequested(p) => p.decision.run_id != 0 && p.decision.operation_id != 0 && p.decision.decision_id != 0,
+        .DecisionResolved(p) => p.run_id != 0 && p.operation_id != 0 && p.decision_id != 0,
+        _ => true
+    }
+    if !valid { fail .InvalidParams }
+}
+
+pub fn encode_notification(n: Notification) -> str fails { Error } {
+    validate_event(n)?
+    match n {
+        .AgentChanged(p) => notify("agent/changed", p)?,
+        .SessionChanged(p) => notify("session/changed", p)?,
+        .ControlChanged(p) => notify("control/changed", p)?,
+        .RunStarted(p) => notify("run/started", p)?,
+        .TurnStarted(p) => notify("turn/started", p)?,
+        .MessageDelta(p) => notify("message/delta", p)?,
+        .ToolStarted(p) => notify("tool/started", p)?,
+        .ToolCompleted(p) => notify("tool/completed", p)?,
+        .DecisionRequested(p) => notify("decision/requested", p)?,
+        .DecisionResolved(p) => notify("decision/resolved", p)?,
+        .TurnCompleted(p) => notify("turn/completed", p)?,
+        .RunCompleted(p) => notify("run/completed", p)?,
+        .StorageChanged(p) => notify("storage/changed", p)?
+    }
+}
+
+pub fn decode_notification(object: str) -> Notification fails { Error } {
+    let v = call_view(object)?
+    if !v.is_notification() { fail .InvalidRequest }
+    let name = v.method_str() ?? fail .InvalidRequest
+    let n: Notification = match name {
+        "agent/changed" => .AgentChanged(params<AgentChange>(v)?),
+        "session/changed" => .SessionChanged(params<SessionChange>(v)?),
+        "control/changed" => .ControlChanged(params<ControlChange>(v)?),
+        "run/started" => .RunStarted(params<RunEvent>(v)?),
+        "turn/started" => .TurnStarted(params<TurnEvent>(v)?),
+        "message/delta" => .MessageDelta(params<Delta>(v)?),
+        "tool/started" => .ToolStarted(params<ToolStart>(v)?),
+        "tool/completed" => .ToolCompleted(params<ToolEnd>(v)?),
+        "decision/requested" => .DecisionRequested(params<DecisionRequest>(v)?),
+        "decision/resolved" => .DecisionResolved(params<Resolution>(v)?),
+        "turn/completed" => .TurnCompleted(params<TurnEvent>(v)?),
+        "run/completed" => .RunCompleted(params<Completion>(v)?),
+        "storage/changed" => .StorageChanged(params<StorageChange>(v)?),
+        _ => fail .UnknownMethod
+    }
+    validate_event(n)?
+    move n
+}

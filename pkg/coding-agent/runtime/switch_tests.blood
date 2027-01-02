@@ -1,0 +1,316 @@
+namespace coding_agent
+
+priv fn at_owner(root: RootRegistry) -> SwitchTarget {
+    let r = root.owners[0].runtime
+    SwitchTarget { key: r.key.clone(), revision: r.revision, client: 10, control_epoch: 1 }
+}
+
+priv fn run_switch(mut job: SwitchJob, prompt: str, cwd: str) -> SwitchView
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let view = prepare_switch(mut job, prompt, cwd)?
+    publish_switch(mut job, move view)?
+}
+
+priv fn transition(mut root: RootRegistry, mut ids: std.uuid.Sequence, move action: SwitchAction, cwd: str)
+    -> SwitchNotice needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { StorageError } {
+    let current = at_owner(root)
+    let job = begin_switch(mut root, mut ids, current, move action)?
+    let result = try run_switch(mut job, "instructions", cwd)
+    finish_switch(mut root, move job, move result)?
+}
+
+priv fn save_step(mut root: RootRegistry, project: std.os.Fd, home: str)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let .Commit(key) = advance_owner(mut root.owners[0], project, 1) else { fail .StorageUnavailable }
+    let result = run_save(prepare_save(mut root, key, home)?)
+    if !finish_save(mut root, move result) || root.owners[0].runtime.storage_error { fail .StorageUnavailable }
+}
+
+priv fn saved_exchange(mut root: RootRegistry, project: std.os.Fd, home: str, text: str)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let key = root.owners[0].runtime.key.clone()
+    assert enqueue_input(mut root.owners[0], key, .Prompt { text: text.clone(), follow: false })
+    save_step(mut root, project, home)?
+    let .Dispatch(request) = advance_owner(mut root.owners[0], project, 2) else { fail .StorageUnavailable }
+    answer(mut root.owners[0].runtime, project, move request, ai.Completion { text: "reply $text", usage: .None })
+    save_step(mut root, project, home)?
+    assert advance_owner(mut root.owners[0], project, 3) is .Wait && owner_idle(root.owners[0])
+}
+
+test "switch commits a blank binding before retiring the old activation and invalidates its commands" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-switch") { home =>
+            let ids = std.uuid.Sequence {}
+            let root = registered_root(home)?
+            let old = load_owner(mut root, mut ids, lineage_id(6))?
+            let _ = root.owners[0].subscribers.insert(10)
+            let _ = root.owners[0].subscribers.insert(11)
+            let target = at_owner(root)
+            let job = begin_switch(mut root, mut ids, target, .New)?
+            assert (try reserve_delivery(mut root, lineage_id(1), root.tree.agents[2].handle)).is_err()
+            assert (try begin_switch(mut root, mut ids, target, .New)).is_err()
+            let result = try run_switch(mut job, "instructions", home)
+            let tree = read_agent_tree(root.store.dir, root.store.config_path, lineage_id(1))?
+            assert tree.agents[2].current_session_id == job.key.session_id && root.owners[0].runtime.key.session_id == old.session_id
+            let notice = finish_switch(mut root, move job, move result)?
+            assert notice.previous.session_id == old.session_id && notice.current.session_id != old.session_id
+            assert notice.subscribers.len() == 2 && notice.draft.is_none()
+            assert root.owners[0].subscribers.is_empty() && root.owners[0].runtime.session.history.len() == 1
+            assert root.tree == tree && !root.owners[0].runtime.writer
+            assert !enqueue_input(mut root.owners[0], old, .Prompt { text: "wrong", follow: false })
+            let delivery = reserve_delivery(mut root, lineage_id(1), tree.agents[2].handle)?
+            assert delivery.key == notice.current
+            assert (try transition(mut root, mut ids, .Resume(old.session_id.clone()), home)).is_err()
+            settle_delivery(mut root, delivery, .None)?
+            let again = transition(mut root, mut ids, .Resume(old.session_id.clone()), home)?
+            assert again.current.agent_id == old.agent_id && again.current.session_id == old.session_id
+            assert again.current.runtime_id != old.runtime_id && (try switch_slot(root, target)).is_err()
+            assert !std.sys.Fs.exists("${root.store.dir}/sessions")?
+        }?
+    }
+}
+
+test "both root and child fork restore only the chosen prefix, branch in place and resume the original" {
+    provide { std.sys.Host, std.os.Libc } {
+        for id in [2u64, 6] {
+            std.r#test.with_temp_dir("bd-fork-runtime") { home =>
+                let root = registered_root(home)?
+                let project = std.sys.Fs.open(home, .Read)?
+                defer std.sys.Fs.close_quiet(move project)
+                let ids = std.uuid.Sequence {}
+                let source = load_owner(mut root, mut ids, lineage_id(id))?
+                saved_exchange(mut root, project, home, "first")?
+                saved_exchange(mut root, project, home, "second")?
+                let notice = transition(mut root, mut ids, .Fork(3), home)?
+                assert notice.draft is .Some(draft) && draft.text == "second"
+                assert notice.current.agent_id == source.agent_id && notice.current.session_id != source.session_id
+                assert root.owners[0].runtime.session.history.len() == 3 && owner_idle(root.owners[0])
+                assert root.owners[0].runtime.writer == (id == 2)
+                assert root.owners[0].runtime.journal.saved == 3 && root.owners[0].runtime.journal.prefix.is_some()
+                let binding = tree_binding(root.tree, notice.current.session_id)?
+                assert binding.forked_from_session_id == .Some(source.session_id.clone()) && binding.has_history
+                let back = transition(mut root, mut ids, .Resume(source.session_id.clone()), home)?
+                assert back.current.session_id == source.session_id && root.owners[0].runtime.session.history.len() == 5
+                let before = at_owner(root)
+                let branch = transition(mut root, mut ids, .Branch(2), home)?
+                assert same_activation(branch.current, back.current)
+                assert root.owners[0].runtime.session.history.len() == 3 && (try switch_slot(root, before)).is_err()
+                let _ = transition(mut root, mut ids, .Resume(notice.current.session_id.clone()), home)?
+                assert root.owners[0].runtime.session.history.len() == 3 && owner_idle(root.owners[0])
+            }?
+        }
+    }
+}
+
+test "resume preserves both interrupted playback and an existing pause against peer wake" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-resume-pause") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let source = load_owner(mut root, mut ids, lineage_id(6))?
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            saved_exchange(mut root, project, home, "first")?
+            let queued = journal_record(.Queued { content: "pending", follow: true })
+            let pending = stage_journal_tail(root.owners[0].runtime.journal, move queued)?
+            let alternate = transition(mut root, mut ids, .New, home)?
+            commit_journal(root.store.dir, root.store.config_path, mut pending)?
+            assert !root.owners[0].runtime.paused
+            let _ = transition(mut root, mut ids, .Resume(source.session_id.clone()), home)?
+            assert playback_was_interrupted(root.owners[0].runtime) && root.owners[0].runtime.paused
+            assert read_agent_tree(root.store.dir, root.store.config_path, lineage_id(1))?.agents[2].paused
+            assert (try reserve_delivery(mut root, lineage_id(1), root.tree.agents[2].handle)) is .Err(.StorageUnavailable)
+            let _ = transition(mut root, mut ids, .Resume(alternate.current.session_id.clone()), home)?
+            assert !playback_was_interrupted(root.owners[0].runtime) && root.owners[0].runtime.paused
+            evict_idle(mut root, 0)?
+            let _ = load_owner(mut root, mut ids, alternate.current.session_id)?
+            assert root.owners[0].runtime.paused
+        }?
+    }
+}
+
+test "a recovered interruption blocks peer wake after switching to a clean session and eviction until a user restart" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, parent, false, "review")?
+            evict_idle(mut root, 0)?
+            let _ = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+            let queued = journal_record(.Queued { content: "pending", follow: true })
+            let pending = stage_journal_tail(root.owners[0].runtime.journal, move queued)?
+            evict_idle(mut root, 0)?
+            commit_journal(ctx.dir, ctx.config_path, mut pending)?
+            let recovered = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            assert root.owners[0].runtime.paused && !tree_record(root.tree, child.agent_id)?.paused
+            attach_owner(mut root, recovered, 10)?
+            assert claim_controller(mut root, 10)
+            let frames: Vec<DeliveryFrame> = []
+            let before = root.tree.clone()
+            let target = at_owner(root)
+            let job = begin_switch(mut root, mut ids, target, .New)?
+            job.approval = if ctx.settings.approval == .Yolo { .Auto } else { .Yolo }
+            let rejected = try run_context_switch(mut job, ctx)
+            assert (try finish_switch(mut root, move job, move rejected)) is .Err(.ApprovalChanged)
+            assert root.owners[0].runtime.paused && root.tree == before && read_agent_tree(ctx.dir, ctx.config_path, parent.agent_id)? == before
+            let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .New, mut frames)?
+            let clean = root.owners[0].runtime.key.clone()
+            assert root.owners[0].runtime.paused && !playback_was_interrupted(root.owners[0].runtime)
+            let tree = read_agent_tree(ctx.dir, ctx.config_path, parent.agent_id)?
+            assert tree == root.tree && tree_record(tree, child.agent_id)?.paused
+            assert detach_owner(mut root, clean, 10)
+            evict_idle(mut root, 0)?
+            let _ = load_current(mut root, mut ids, ctx, parent.session_id, true)?
+            let sent = peer_tool(mut root, mut ids, ctx, 0, direct(child.handle, "wake"))?
+            assert sent.status == .Error && sent.output.contains("stopped") && root.messages == 0 && root.owners.len() == 1
+            assert !std.sys.Fs.exists("${ctx.dir}/sessions/${clean.session_id}.jsonl")?
+            let current = load_current(mut root, mut ids, ctx, clean.session_id, true)?
+            assert current.runtime_id != clean.runtime_id && root.owners[1].runtime.paused
+            attach_owner(mut root, current, 10)?
+            assert claim_controller(mut root, 10)
+            let command = protocol.Command {
+                root_agent_id: parent.agent_id, agent_id: current.agent_id, session_id: current.session_id
+                revision: root.owners[1].runtime.revision
+                command_id: protocol.CommandId { runtime_id: current.runtime_id, control_epoch: root.control_epoch, counter: 1 }
+            }
+            let start = protocol.Method.RunStart(protocol.Submit { command, text: "restart" })
+            let receipt = live_command(mut root, mut ids, ctx, 10, start, mut frames)?
+            assert receipt.outcome is .Accepted { .. } && !root.owners[1].runtime.paused
+            let restarted = read_agent_tree(ctx.dir, ctx.config_path, root.tree.root_agent_id)?
+            assert restarted == root.tree && !tree_record(restarted, child.agent_id)?.paused
+        }?
+    }
+}
+
+test "a first-prompt fork saves its inherited model and effort on the first submission or peer message" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for peer in [false, true] {
+            communication_fixture { mut root, mut ids, ctx =>
+                let source = root.owners[0].runtime.key.clone()
+                attach_owner(mut root, source, 10)?
+                assert claim_controller(mut root, 10)
+                let _ = model_action(mut root, 0, ctx, "openai", "gpt-5.4", .Some(.High))?
+                let expected = runtime_choice(root.owners[0].runtime)
+                saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+                let target = at_owner(root)
+                let job = begin_switch(mut root, mut ids, target, .Fork(1))?
+                let result = try run_context_switch(mut job, ctx)
+                let fork = finish_switch(mut root, move job, move result)?
+                let path = "${ctx.dir}/sessions/${fork.current.session_id}.jsonl"
+                assert !std.sys.Fs.exists(path)? && runtime_choice(root.owners[0].runtime) == expected
+                if peer {
+                    assert runtime_peer(mut root.owners[0].runtime, Letter { id: 1, sender: "peer", message: "check" })
+                } else {
+                    let frames: Vec<DeliveryFrame> = []
+                    let start = protocol.Method.RunStart(protocol.Submit { command: test_command(root, 1), text: "edited" })
+                    let receipt = live_command(mut root, mut ids, ctx, 10, start, mut frames)?
+                    assert receipt.outcome is .Accepted { .. }
+                }
+                let batch = peer_dispatch(mut root, ctx, 0)?
+                let entries = decode_journal(std.sys.Fs.read_text(path)?)?
+                assert entries[0] is .Message { choice: .Some(choice), .. } && choice == expected
+                answer(mut root.owners[0].runtime, ctx.project, move batch, ai.Completion { text: "done", usage: .None })
+                save_step(mut root, ctx.project, ctx.cwd)?
+                assert advance_owner(mut root.owners[0], ctx.project, 3) is .Wait
+                evict_idle(mut root, 0)?
+                let _ = load_current(mut root, mut ids, ctx, fork.current.session_id, true)?
+                assert runtime_choice(root.owners[0].runtime) == expected
+            }?
+        }
+    }
+}
+
+test "destination approval rejection leaves the binding, guard and branch or fork history untouched" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, parent, false, "review")?
+            let original = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            evict_idle(mut root, 0)?
+            attach_owner(mut root, original, 10)?
+            assert claim_controller(mut root, 10)
+            let current = transition(mut root, mut ids, .New, ctx.cwd)?.current
+            attach_owner(mut root, current, 10)?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "second")?
+            let tree = root.tree.clone()
+            let guard = tree_guard(root.store, tree)
+            let path = "${ctx.dir}/sessions/${current.session_id}.jsonl"
+            let text = std.sys.Fs.read_text(path)?
+            let actions: Vec<SwitchAction> = [.New, .Resume(original.session_id.clone()), .Branch(2), .Fork(3)]
+            for action in move actions {
+                let target = at_owner(root)
+                let job = begin_switch(mut root, mut ids, target, move action)?
+                job.approval = if ctx.settings.approval == .Yolo { .Auto } else { .Yolo }
+                let result = try run_context_switch(mut job, ctx)
+                assert result is .Err(.ApprovalChanged)
+                assert (try finish_switch(mut root, move job, move result)) is .Err(.ApprovalChanged)
+                assert root.saving.is_none() && !root.store.blocked && owner_idle(root.owners[0])
+                assert same_activation(root.owners[0].runtime.key, current) && root.owners[0].runtime.revision == target.revision
+                assert root.tree == tree && read_agent_tree(ctx.dir, ctx.config_path, tree.root_agent_id)? == tree
+                assert root.store.guard == .Some(guard.clone()) && scan_guards(ctx.dir, ctx.config_path)? == [guard.clone()]
+                assert std.sys.Fs.read_text(path)? == text && std.sys.Fs.list("${ctx.dir}/sessions")?.len() == 1
+            }
+        }?
+    }
+}
+
+test "a tree conflict after branch append blocks recovery and returns a storage receipt without replay" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let key = root.owners[0].runtime.key.clone()
+            attach_owner(mut root, key, 10)?
+            assert claim_controller(mut root, 10)
+            saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "second")?
+            let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+            let before = std.sys.Fs.read_text(path)?
+            let spills = "${ctx.script.root.anchor}/."
+            assert root.owners[0].runtime.files.id.is_some() && std.sys.Fs.list(spills)?.len() == 1
+            let other = root.tree.clone()
+            other.agents[0].paused = true
+            write_agent_tree(ctx.dir, ctx.config_path, .Some(root.tree.clone()), other)?
+            let request = protocol.Method.SessionBranch(protocol.Position { command: test_command(root, 1), item_id: 2 })
+            let frames: Vec<DeliveryFrame> = []
+            let receipt = live_command(mut root, mut ids, ctx, 10, request, mut frames)?
+            assert receipt.outcome is .Rejected { error: .StorageError }
+            assert root.store.blocked && root.owners[0].runtime.storage_error && root.saving.is_none()
+            assert root.owners[0].runtime.session.history.len() == 5 && (try prepare_recheck(mut root, 0)).is_err()
+            assert std.sys.Fs.list(spills)?.len() == 1 && std.sys.Fs.exists(spill_test_dir(root.owners[0].runtime.files))?
+            assert scan_guards(ctx.dir, ctx.config_path)? == [tree_guard(root.store, root.tree)]
+            assert live_command(mut root, mut ids, ctx, 10, request, mut frames)? == receipt
+            let marker = journal_record(.Branch { parent: 2 })
+            assert std.sys.Fs.read_text(path)? == "$before$marker"
+        }?
+    }
+}
+
+test "switch rejects obsolete control and pending decisions, and keeps the old binding on persistence failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-switch-fail") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let key = load_owner(mut root, mut ids, lineage_id(6))?
+            let target = at_owner(root)
+            root.control_epoch += 1
+            assert (try begin_switch(mut root, mut ids, target, .New)).is_err()
+            root.control_epoch = 1
+            root.owners[0].decision = .Some(key.clone())
+            assert (try begin_switch(mut root, mut ids, target, .New)).is_err()
+            root.owners[0].decision = .None
+            assert (try transition(mut root, mut ids, .Resume(lineage_id(2)), home)).is_err()
+            let old = root.tree.clone()
+            root.owners[0].runtime.paused = true
+            let job = begin_switch(mut root, mut ids, target, .New)?
+            let guard = tree_guard(job.store, job.tree)
+            let file = "${root.store.dir}/agents/${lineage_id(1)}.json"
+            write_private(file, "{}")?
+            let result = try run_switch(mut job, "instructions", home)
+            assert result.is_err() && (try finish_switch(mut root, move job, move result)).is_err()
+            assert root.store.blocked && root.owners[0].runtime.storage_error
+            assert root.tree == old && owner_slot(root, key)? == 0 && root.owners[0].runtime.paused
+            assert root.store.guard == .Some(guard.clone()) && scan_guards(root.store.dir, root.store.config_path)? == [guard]
+            assert std.sys.Fs.read_text(file)? == "{}"
+        }?
+    }
+}

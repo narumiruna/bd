@@ -1,0 +1,184 @@
+namespace coding_agent
+
+@derive(Copy, Eq)
+priv struct ProjectOptions {
+    trust_override: Option<bool> = .None
+    no_mcp: bool = false
+    dialect: codemode.host.Dialect = .Script
+}
+
+@derive(Copy, Eq)
+priv struct McpProject {
+    id: std.sys.FileId
+    trust_override: Option<bool>
+}
+
+priv struct ExecutionContext {
+    project: std.os.Fd
+    cwd: str
+    id: std.sys.FileId
+    config: std.os.Fd
+    dir: str
+    config_path: str
+    env: std.Redacted<Vec<str>>
+    options: ProjectOptions
+    settings: Settings
+    binding: Option<[u8; 32]>
+    trusted: bool
+    pins: Vec<std.os.Fd>
+    skills: Skills
+    mcp: McpSettings
+    links: Vec<McpLink>
+    script: ScriptLease
+}
+
+priv fn tool_environment(env: std.sys.EnvMap) -> std.Redacted<Vec<str>> fails { StorageError } {
+    if env.case_mode() != std.sys.EnvCase.host() { fail .InvalidSettings }
+    let names = Set.new<str>()
+    let entries: Vec<str> = []
+    for entry in env.entries_bytes() {
+        let name = entry.key.to_str() ?? fail .InvalidSettings
+        let value = entry.value.to_str() ?? fail .InvalidSettings
+        if !names.insert(name.clone()) { fail .InvalidSettings }
+        entries.push("$name=$value")
+    }
+    std.Redacted.new(move entries)
+}
+
+priv fn context_trust(dir: str, cwd: str, override: Option<bool>, settings: Settings) -> bool needs { std.sys.Fs } fails { StorageError } {
+    if override is .Some(allow) { return allow }
+    if read_project_decision(dir, cwd)? is .Some(saved) { return saved.trusted }
+    settings.project_trust == .Some(.Always)
+}
+
+priv fn check_project(project: std.os.Fd, cwd: str, id: std.sys.FileId) needs { std.sys.Fs } fails { StorageError } {
+    let stat = std.sys.Fs.stat_fd(project) ?? fail .ConfigChanged
+    if stat.kind != .Dir || stat.file_id() != .Some(id) || project_location(project) != cwd { fail .ConfigChanged }
+}
+
+priv fn open_context(home: str, cwd: str, id: std.sys.FileId, env: std.sys.EnvMap, options: ProjectOptions = ProjectOptions {})
+    -> ExecutionContext needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { StorageError } {
+    if !valid_trust_path(cwd) { fail .ConfigChanged }
+    let entries = tool_environment(env)?
+    let project = mcp_directory(cwd)?
+    errdefer std.sys.Fs.close_quiet(move project)
+    let path = std.sys.Fs.resolve(cwd) ?? fail .ConfigChanged
+    check_project(project, path, id)?
+    let config_path = open_dir(home)?
+    let config = mcp_directory(config_path)?
+    errdefer std.sys.Fs.close_quiet(move config)
+    let dir = "${directory_path(config)?}/."
+    check_config_path(dir, config_path)?
+    let settings = load_settings(dir)?
+    let binding = saved_identity(dir, settings.provider)?
+    let trusted = context_trust(dir, path, options.trust_override, settings)?
+    let pins = SkillPins.new()
+    errdefer pins.close()
+    let roots = pins.discover(path, std.path.parent(config_path) ?? fail .ConfigChanged, dir)
+    if !trusted { roots.retain { root => root.personal } }
+    check_project(project, path, id)?
+    let skills = pins.load(roots, dir)
+    let mcp = McpSettings {}
+    if !options.no_mcp {
+        let pin = McpProject { id, trust_override: options.trust_override }
+        let lock = lock_dir(dir, .SharedNonBlocking)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let input = mcp_input(directory_path(lock)?, path, .Some(trusted), .Some(pin))?
+        mcp = provide { std.sys.Env.Fixed(env.clone()) } { mcp_settings(input)? }
+        let anchor = directory_path(project)?
+        for server in mut mcp.servers {
+            if !server.config.command.is_empty() { server.config.cwd = anchor.clone() }
+        }
+    }
+    check_project(project, path, id)?
+    check_config_path(dir, config_path)?
+    let script = script_store(dir, config_path, options.dialect == .Script)
+    let links = mcp_links(mcp, path)
+    let SkillPins { dirs, .. } = move pins
+    ExecutionContext {
+        project, cwd: path, id, config, dir, config_path, env: entries, options, settings, binding, trusted,
+        pins: dirs, skills, mcp, links, script
+    }
+}
+
+priv fn close_context(move ctx: ExecutionContext) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    std.sys.Fs.close_quiet(close_project(move ctx))
+}
+
+priv fn close_project(move ctx: ExecutionContext) -> std.os.Fd needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ExecutionContext { project, config, dir, config_path, pins, links, script, .. } = move ctx
+    mcp_shutdown(links.view_linear(), dir, config_path)
+    mcp_release(move links)
+    script_close(move script)
+    for pin in move pins { std.sys.Fs.close_quiet(move pin) }
+    std.sys.Fs.close_quiet(move project)
+    move config
+}
+
+priv fn validate_context(ctx: ExecutionContext) needs { std.sys.Fs } fails { StorageError } {
+    check_project(ctx.project, ctx.cwd, ctx.id)?
+    check_config_path(ctx.dir, ctx.config_path)?
+    let settings = load_settings(ctx.dir)?
+    if settings.approval != ctx.settings.approval { fail .ApprovalChanged }
+    if settings.codex_imagegen != ctx.settings.codex_imagegen ||
+        context_trust(ctx.dir, ctx.cwd, ctx.options.trust_override, settings)? != ctx.trusted { fail .ConfigChanged }
+    if saved_identity(ctx.dir, ctx.settings.provider)? != ctx.binding { fail .LoginChanged }
+    if !ctx.options.no_mcp && !mcp_pin_current(mcp_pin(ctx.config_path, ctx.cwd, ctx.mcp.revision), ctx.dir) { fail .McpChanged }
+}
+
+priv fn context_branch(ctx: ExecutionContext) -> str needs { std.sys.Process, std.sys.Fs } {
+    validate_context(ctx) ?? return ""
+    let cmd = std.sys.argv_command(["/usr/bin/git", "symbolic-ref", "--quiet", "--short", "HEAD"])
+    cmd.cwd = fd_path(ctx.project) ?? return ""
+    cmd.env = .Some(ctx.env.expose().to_owned())
+    cmd.stdout = .Capture
+    cmd.timeout_ns = 1_000_000_000
+    let result = std.sys.Process.run(cmd) ?? return ""
+    result.stdout.trim()
+}
+
+priv fn watch_context_mcp(ctx: ExecutionContext, review: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let links = ctx.links.view_linear()
+    if links.is_empty() { return }
+    let _ = std.tasks.for_n_bounded(links.len(), links.len()) { i =>
+        mcp_watch(links[i], ctx.dir, ctx.config_path, review)
+    }
+}
+
+priv layer ContextAccess(ctx: ExecutionContext, review: std.sync.Atomic<bool>): ScriptAccess needs { ScriptAccess, std.sys.Fs } {
+    fn paused() -> bool { review.load(.Acquire) }
+    fn bash_env() -> Option<Vec<str>> { .Some(ctx.env.expose().to_owned()) }
+
+    fn check(run: GuestRun, gate: std.sync.Mutex<ScriptGate>, call: ai.Call, now: u64) -> ToolStatus {
+        let status = ScriptAccess.check(run, gate, call, now)
+        if status != .Ok { return status }
+        if (try validate_context(ctx)).is_err() || review.load(.Acquire) { return .Interrupted }
+        .Ok
+    }
+}
+
+priv fn prepare_context_batch(ctx: ExecutionContext, mut batch: Batch) needs { std.sys.Fs } fails { StorageError } {
+    validate_context(ctx)?
+    if batch.codemode is .Some(dialect) && dialect != ctx.options.dialect { fail .ConfigChanged }
+    if batch.files.id.is_some() && batch.files.root.id != ctx.script.root.id { fail .ConfigChanged }
+    batch.grants.clear()
+    for job in batch.jobs {
+        if job is .Tool { call, approval } {
+            if approval != ctx.settings.approval { fail .ApprovalChanged }
+            batch.grants.push(ctx.skills.for_read(call, approval))
+        } else { batch.grants.push(.None) }
+    }
+}
+
+priv fn run_context_lane(ctx: ExecutionContext, lane: Lane, gate: std.sync.Channel<bool>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine } {
+    provide { ProviderWork } { run_managed_lane(ctx, lane, gate, std.sync.Atomic.new(false)) }
+}
+
+priv fn run_managed_lane(ctx: ExecutionContext, lane: Lane, gate: std.sync.Channel<bool>, review: std.sync.Atomic<bool>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine, ModelWork } {
+    provide { CheckScriptAccess, ContextAccess(ctx, review) } {
+        run_scoped_lane(lane, ctx.project, ctx.dir, ctx.config_path, gate, ctx.links.view_linear(), .Some(ctx))
+    }
+}

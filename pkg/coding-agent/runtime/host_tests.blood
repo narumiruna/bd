@@ -1,0 +1,213 @@
+namespace coding_agent
+
+priv fn fixture_project(home: str) -> ProjectRequest needs { std.sys.Fs } fails { StorageError } {
+    let cwd = std.sys.Fs.resolve(home) ?? fail .ConfigChanged
+    let id = (std.sys.Fs.stat(cwd) ?? fail .ConfigChanged).file_id() ?? fail .ConfigChanged
+    let env = std.sys.EnvMap.from([("LABEL", "resident")]) ?? fail .ConfigChanged
+    let dir = open_dir(home)?
+    write_private("$dir/settings.json", std.json.encode(key_settings()))?
+    ProjectRequest { cwd, id, env, options: ProjectOptions { no_mcp: true } }
+}
+
+priv fn evict_idle(mut root: RootRegistry, i: u64) needs { std.sys.Fs } fails { StorageError } {
+    let ticket = plan_unload(mut root, i, 0) ?? fail .StorageBusy
+    assert begin_unload(mut root, ticket, SESSION_TIMEOUT)
+    assert finish_unload(mut root, ticket)
+}
+
+test "releasing one subscription cannot evict a sibling, and a stale timer cannot evict the same active session" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-residency") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let key = load_owner(mut root, mut ids, lineage_id(2))?
+            let child = load_owner(mut root, mut ids, lineage_id(6))?
+            attach_owner(mut root, key, 10)?
+            attach_owner(mut root, child, 10)?
+            attach_owner(mut root, key, 11)?
+            assert plan_unload(mut root, 0, 0).is_none()
+            assert detach_owner(mut root, key, 10) && root.controller == .Some(10)
+            assert detach_owner(mut root, key, 11)
+            let timer = plan_unload(mut root, 0, 4) ?? fail StorageError.StorageBusy
+            assert !begin_unload(mut root, timer, SESSION_TIMEOUT + 3)
+            attach_owner(mut root, key, 10)?
+            assert !begin_unload(mut root, timer, SESSION_TIMEOUT + 4)
+            assert detach_owner(mut root, key, 10)
+            let next = plan_unload(mut root, 0, 4) ?? fail StorageError.StorageBusy
+            assert !begin_unload(mut root, timer, SESSION_TIMEOUT + 4)
+            assert begin_unload(mut root, next, SESSION_TIMEOUT + 4)
+            assert (try attach_owner(mut root, key, 12)) is .Err(.StorageBusy)
+            assert !finish_unload(mut root, timer) && finish_unload(mut root, next)
+            assert !tree_drained(root) && owner_slot(root, child)? == 0
+            let reloaded = load_owner(mut root, mut ids, lineage_id(2))?
+            assert reloaded.runtime_id != key.runtime_id && !finish_unload(mut root, next)
+            assert root.owners.len() == 2 && plan_unload(mut root, 0, 5).is_none()
+            attach_owner(mut root, child, 11)?
+            release_client(mut root, 10)
+            assert root.controller.is_none() && root.control_epoch == 2
+            assert claim_controller(mut root, 11) && !claim_controller(mut root, 10)
+            assert root.control_epoch == 3 && detach_owner(mut root, child, 11)
+            assert root.control_epoch == 4 && root.controller.is_none()
+            root.owners[0].decision = .Some(child.clone())
+            assert plan_unload(mut root, 0, 6).is_none()
+            root.owners[0].decision = .None
+            evict_idle(mut root, 0)?
+            evict_idle(mut root, 0)?
+            assert tree_drained(root)
+        }?
+    }
+}
+
+test "one pinned context survives root unload, child work and a peer wake, and drains before guard removal" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-context-lease") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            let key = open_root(mut host, project, .Start, true)?
+            let child = child_session(mut host.registry.roots[0], mut host.registry.ids, key, true, "inspect")?
+            let loaded = attach_current(mut host, 0, child.current_session_id, project, true)?
+            let alt = project.clone()
+            alt.options.no_mcp = false
+            assert (try attach_current(mut host, 0, child.current_session_id, alt, true)) is .Err(.ConfigChanged)
+            assert !host.registry.roots[0].owners[1].runtime.writer
+            evict_idle(mut host.registry.roots[0], 0)?
+            assert (try remove_drained(mut host, 0)) is .Err(.StorageBusy)
+            assert owner_slot(host.registry.roots[0], loaded)? == 0 && host.contexts.len_linear() == 1
+            let contexts = host.contexts.view_linear()
+            saved_exchange(mut host.registry.roots[0], contexts[0].project, project.cwd, "audit")?
+            assert contexts[0].env.expose().contains("LABEL=resident")
+            let sender = host.registry.roots[0].owners[0].runtime.key.clone()
+            let root_handle = tree_route_name(host.registry.roots[0].tree, sender.agent_id, "@root")?.handle
+            let token = route_delivery(mut host, 0, sender, root_handle)?
+            assert token.key.session_id == key.session_id && token.key.runtime_id != key.runtime_id
+            settle_delivery(mut host.registry.roots[0], token, .None)?
+            evict_idle(mut host.registry.roots[0], 1)?
+            evict_idle(mut host.registry.roots[0], 0)?
+            assert scan_guards(host.dir, host.dir)?.len() == 1
+            remove_drained(mut host, 0)?
+            assert host.contexts.is_empty_linear() && scan_guards(host.dir, host.dir)?.is_empty()
+            let cold = open_root(mut host, project, .Open(child.current_session_id.clone()), true)?
+            assert cold.agent_id == child.agent_id && cold.runtime_id != loaded.runtime_id
+            assert host.registry.roots[0].owners.len() == 1 && !host.registry.roots[0].owners[0].runtime.writer
+            assert host.registry.roots[0].owners[0].runtime.session.history.len() == 3
+            assert host.registry.roots[0].tree.root_agent_id == key.agent_id
+            evict_idle(mut host.registry.roots[0], 0)?
+            remove_drained(mut host, 0)?
+        }?
+    }
+}
+
+test "an idle root retires after a sibling changes approval without clearing the sibling guard" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-retire-policy") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            let _ = open_root(mut host, project, .Start, true)?
+            let key = open_root(mut host, project, .Start, true)?
+            let ctx = host.contexts.pop_linear()?
+            let action = protocol.Action.Settings { approval: .Some(.Auto), compaction_threshold: .None }
+            let result = try replace_context(mut host.registry.roots[1], home, mut ctx, action)
+            host.contexts.push_linear(move ctx)
+            assert result? is .Accepted { .. }
+            assert (try validate_context(host.contexts.view_linear()[0])) is .Err(.ApprovalChanged)
+            evict_idle(mut host.registry.roots[0], 0)?
+            remove_drained(mut host, 0)?
+            assert host.registry.recovery.is_empty() && owner_slot(host.registry.roots[0], key)? == 0
+            validate_context(host.contexts.view_linear()[0])?
+            let guards = scan_guards(host.dir, host.dir)?
+            assert guards.len() == 1 && guards[0].root_agent_id == key.agent_id
+            drain_host(mut host)?
+        }?
+    }
+}
+
+test "failed retirement hands off the guard without a fatal report or clearing a replacement directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-retire-storage") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            let key = open_root(mut host, project, .Start, true)?
+            let guard = host.registry.roots[0].store.guard.clone() ?? fail StorageError.StorageUnavailable
+            evict_idle(mut host.registry.roots[0], 0)?
+            std.sys.Fs.rename(host.dir, "$home/original")?
+            let dir = open_dir(home)?
+            assert scan_guards(dir, dir)?.is_empty()
+            write_private("$dir/recovery/${key.agent_id}.json", std.json.encode(guard))?
+            let report = retire_tree(mut host, 2)
+            assert report.slot == 2 && report.retired && !report.failure && report.leftover == .Some(guard.clone())
+            assert host.registry.roots.is_empty() && host.contexts.is_empty_linear()
+            assert scan_guards(host.dir, host.dir)? == [guard.clone()]
+            assert scan_guards("$home/original", "$home/original")? == [guard.clone()]
+        }?
+    }
+}
+
+test "retirement restores the private guard if its removal cannot be synced" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-retire-sync") { home =>
+            let root = registered_root(home)?
+            let guard = root.store.guard.clone() ?? fail StorageError.StorageUnavailable
+            let marker = "${root.store.dir}/recovery/${guard.root_agent_id}.json"
+            provide { FailRecoveryUnlinkSync(marker, "") } {
+                assert (try clear_retired_guard(mut root.store, guard)) is .Err(.StorageUnavailable)
+            }
+            assert root.store.blocked && scan_guards(root.store.dir, root.store.config_path)? == [guard]
+        }?
+    }
+}
+
+test "new roots and independent copies leave the source running and cannot adopt a modern journal as legacy" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-copy-root") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            let first = open_root(mut host, project, .Start, true)?
+            let contexts = host.contexts.view_linear()
+            saved_exchange(mut host.registry.roots[0], contexts[0].project, project.cwd, "original")?
+            assert enqueue_input(mut host.registry.roots[0].owners[0], first, .Prompt { text: "later", follow: true })
+            let second = open_root(mut host, project, .Start, true)?
+            let copy = open_root(mut host, project, .Copy(first.session_id.clone()), true)?
+            assert first.agent_id != second.agent_id && copy.agent_id != first.agent_id
+            assert copy.session_id != first.session_id && host.registry.roots.len() == 3
+            assert host.registry.roots[0].owners[0].mailbox.len() == 1
+            assert host.registry.roots[1].owners[0].runtime.session.history.len() == 1
+            assert host.registry.roots[2].owners[0].runtime.session.history.len() == 3
+            assert host.registry.roots[2].tree.sessions[0].forked_from_session_id == .Some(first.session_id.clone())
+            assert host.registry.roots[2].owners[0].runtime.journal.root_agent_id == .Some(copy.agent_id.clone())
+            evict_idle(mut host.registry.roots[2], 0)?
+            remove_drained(mut host, 2)?
+            std.sys.Fs.remove("${host.dir}/agents/${copy.agent_id}.json")?
+            assert (try open_root(mut host, project, .Open(copy.session_id.clone()), true)) is .Err(.StorageUnavailable)
+            assert host.registry.roots.len() == 2
+        }?
+    }
+}
+
+test "legacy activation needs project confirmation and persists the independent owner without rewriting its journal" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-legacy-owner") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            let id = "AAAAAAAAAAAAAAAAAAAAAA"
+            let source = Journal { name: "$id.jsonl" }
+            let session = agent.Session.new("legacy")
+            let _ = session.submit("existing", false)
+            let staged = stage_journal(source, session, Map.new(), "/not-current")?
+            commit_journal(host.dir, host.dir, mut staged)?
+            assert (try open_root(mut host, project, .Open(id.clone()), true)) is .Err(.ConfigChanged)
+            project.confirmed = true
+            let first = open_root(mut host, project, .Open(id.clone()), true)?
+            assert host.registry.roots[0].tree.sessions[0].legacy && host.registry.roots[0].tree.agents.len() == 1
+            evict_idle(mut host.registry.roots[0], 0)?
+            remove_drained(mut host, 0)?
+            let again = open_root(mut host, project, .Open(id.clone()), true)?
+            assert again.agent_id == first.agent_id && again.session_id == id && again.runtime_id != first.runtime_id
+            assert std.sys.Fs.read_text("${host.dir}/sessions/$id.jsonl")? == staged.tail
+        }?
+    }
+}

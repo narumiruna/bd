@@ -1,0 +1,43 @@
+namespace coding_agent
+
+priv fn terminal_route(mut client: DaemonClient, mut state: ConversationView, project: protocol.Project,
+    selected: protocol.Subscription, text: str) -> protocol.Subscription
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let stop = text.starts_with("/agent stop ")
+    let use_tab = text.starts_with("/agent use ")
+    let end = command_end(text)
+    let name = if stop { text[12..].trim() } else if use_tab { text[11..].trim() } else { text[1..end].clone() }
+    let body = text[end..].trim()
+    if !use_tab && !stop && (body.is_empty() || skill_credentials(body)) { fail .InvalidParams }
+    let source = view_target(state, selected.session_id)?
+    let root = source.agent.root_agent_id.clone()
+    let control = source.control.clone()
+    if !use_tab && control.controller != .Some(state.client_id) { fail .NotController }
+    let .Agents(list) = conversation_rpc(mut client, mut state, .AgentList)? else { fail .InvalidResponse }
+    let index = list.agents.find_index { a =>
+        a.root_agent_id == root && !a.closed && (if name == "/root" { a.agent_id == root }
+            else { std.text.lower(a.name) == std.text.lower(name) })
+    } ?? fail .NotFound
+    let agent = list.agents[index]
+    let id = agent.current_session_id.clone()
+    let previous = state.selected.clone()
+    errdefer { state.selected = previous.clone() }
+    let target = open_conversation(mut client, mut state, Options { resume: .Some(id.clone()) }, project)?
+    let snapshot = view_target(state, id)?
+    if snapshot.agent.agent_id != agent.agent_id || snapshot.agent.root_agent_id != root { fail .StaleBinding }
+    if use_tab { return move target }
+    if snapshot.control != control { fail .StaleEpoch }
+    let command = next_command(state, target)?
+    let receipt = if stop {
+        interrupt_selected(mut client, mut state, target, snapshot.run_id ?? fail .StaleRun)?
+    } else if snapshot.run_id is .Some(run_id) {
+        let input = protocol.Input { command, run_id, text: body }
+        issue_command(mut client, mut state, .RunSteer(move input))?
+    } else {
+        let start = client_project_start(state, target, project, false, command.command_id.counter, body)?
+        issue_command(mut client, mut state, start)?
+    }
+    if receipt.outcome is .Rejected { error } { fail error }
+    state.selected = move previous
+    selected.clone()
+}

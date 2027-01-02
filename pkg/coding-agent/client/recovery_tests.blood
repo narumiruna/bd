@@ -1,0 +1,177 @@
+namespace coding_agent
+
+priv fn cli_review() -> protocol.Recovery {
+    protocol.Recovery {
+        root_agent_id: lineage_id(1), review_id: std.text.repeat("a", 64)
+        agents: [lineage_id(1), lineage_id(2)], sessions: [lineage_id(3), WATCH_FIXTURE_ID]
+        evidence: ["interrupted call: 雪\x1b[2J\n", "unsent input\u{9b}C\u{202e}\r"]
+    }
+}
+
+priv fn recovery_peer(endpoint: DaemonEndpoint, replies: [str]) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let deadline = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+    wait_daemon_socket(endpoint.listener, .Readable, deadline) ?? return false
+    let peer = provide { std.sys.Unix.Live } { accept_daemon_client(endpoint) ?? return false }
+    defer std.sys.Net.close_quiet(move peer)
+    let init = protocol.Initialize { major: protocol.MAJOR, minor: protocol.MINOR, capabilities: ["recovery"] }
+    let hello = protocol.Initialized {
+        major: protocol.MAJOR, minor: protocol.MINOR, version: "test", instance_id: "recovery-fixture"
+        capabilities: if replies.is_empty() { [] } else { ["recovery"] }
+    }
+    let first = protocol.encode_request(1, .Initialize(move init)) ?? return false
+    if !expect_daemon_bytes(peer, "$first\n") { return false }
+    let handshake = protocol.encode_response(1, .Initialized(move hello)) ?? return false
+    std.sys.Net.send(peer, "$handshake\n") ?? return false
+    let review = cli_review()
+    let methods: Vec<protocol.Method> = [
+        .RecoveryReview(protocol.Review { root_agent_id: review.root_agent_id.clone() }),
+        .RecoveryResolve(protocol.Resolve { root_agent_id: review.root_agent_id, review_id: review.review_id, confirmed: true })
+    ]
+    for i in 0..replies.len() {
+        let expected = protocol.encode_request(i + 2, methods[i]) ?? return false
+        if !expect_daemon_bytes(peer, "$expected\n") { return false }
+        if replies[i].is_empty() { std.sys.Net.shutdown_write(peer) ?? return false }
+        else { std.sys.Net.send(peer, "${replies[i]}\n") ?? return false }
+    }
+    wait_daemon_socket(peer, .Readable, deadline) ?? return false
+    let extra = std.bytes.Bytes.new()
+    (std.sys.Net.recv_upto(peer, mut extra, 1) ?? return false) == 0
+}
+
+priv fn recovery_cli(args: [str], replies: [str]) -> (u8, str, str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    std.r#test.with_temp_dir_in("/tmp", "bd-recover") { home =>
+        let endpoint = bind_daemon_endpoint("$home/.bd")?
+        defer { let _ = try close_daemon_endpoint(move endpoint) }
+        provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Stdio.Capture.feed_text("yes\n")
+            scope {
+                let cli = fork { provide { std.sys.Unix.Live } { daemon_recovery(args) } }
+                let ok = recovery_peer(endpoint, replies)
+                let code = cli.join_ok()
+                let retried = try {
+                    let extra = std.sys.Net.accept_nonblocking(endpoint.listener)?
+                    std.sys.Net.close_quiet(move extra)
+                    true
+                } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => false
+                    _ => ?
+                }
+                assert ok && !retried && std.sys.Stdio.Capture.stdin_left() == 4
+                (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+            }
+        }
+    }?
+}
+
+test "recover rejects malformed roots and attestations before contacting or starting a daemon" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-recover") { home =>
+            provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("HOME", home)
+                let root = lineage_id(1)
+                let token = cli_review().review_id
+                assert daemon_recovery([]) == 2 && daemon_recovery(["recover"]) == 2
+                assert daemon_recovery(["watch", root.clone()]) == 2 && daemon_recovery(["recover", "../bad"]) == 2
+                assert daemon_recovery(["recover", WATCH_FIXTURE_ID]) == 2
+                assert daemon_recovery(["recover", root.clone(), "--confirm"]) == 2
+                assert daemon_recovery(["recover", root.clone(), "--yes", token.clone()]) == 2
+                assert daemon_recovery(["recover", root.clone(), "--confirm", token.clone(), "extra"]) == 2
+                for id in ["", "yes", "${token}\n", std.text.repeat("A", 64), std.text.repeat("z", 64)] {
+                    assert daemon_recovery(["recover", root.clone(), "--confirm", id.clone()]) == 2
+                }
+                assert !std.sys.Fs.exists("$home/.bd")? && std.sys.Stdio.Capture.stderr_text()?.contains("Usage: bd recover")
+            }
+        }?
+    }
+}
+
+test "recover requires recovery negotiation and refuses a missing guard without fallback" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let review = cli_review()
+        let args = ["recover", review.root_agent_id, "--confirm", review.review_id]
+        let (code, out, err) = recovery_cli(args, [])?
+        assert code == 1 && out.is_empty() && err.contains("does not support recovery")
+        let (busy, output, message) = recovery_cli(args, [protocol.encode_error(.Some(2), .Busy)?])?
+        assert busy == 1 && output.is_empty() && message.contains("live owner")
+        for n in [2u64, 4] {
+            let (missing, text, error) = recovery_cli(args[..n], [protocol.encode_error(.Some(2), .NotFound)?])?
+            assert missing == 1 && text.is_empty() && error.contains("no recovery guard")
+        }
+    }
+}
+
+test "recover shows every escaped evidence row and file ID without resolving or reading stdin" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let review = cli_review()
+        let root = review.root_agent_id
+        let (code, out, err) = recovery_cli(["recover", root.clone()], [protocol.encode_response(2, .Recovery(review.clone()))?])?
+        assert code == 0 && err.is_empty()
+        assert out.contains("recovery/$root.json") && out.contains("agents/$root.json")
+        for id in review.agents { assert out.contains("Agent: $id") }
+        for id in review.sessions { assert out.contains("sessions/$id.jsonl") }
+        assert out.contains(r"interrupted call: 雪\x1b[2J\n") && out.contains(r"unsent input\u{009b}C\u{202e}\r")
+        assert !out.contains("\x1b") && !out.contains("\u{9b}") && !out.contains("\u{202e}") && !out.contains("\r")
+        assert out.contains("child processes") && out.contains("retained history") && out.contains("external effects")
+        assert out.contains("does not stop processes, replay work or approve actions")
+        assert out.contains("bd recover $root --confirm ${review.review_id}")
+    }
+}
+
+test "blocked recovery shows evidence but offers no confirmation and cannot resolve" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let review = cli_review()
+        let args = ["recover", review.root_agent_id.clone(), "--confirm", review.review_id.clone()]
+        review.review_id = ""
+        review.evidence.push("ambiguous tail")
+        let blocked = protocol.encode_response(2, .Recovery(move review))?
+        for n in [2u64, 4] {
+            let (code, out, err) = recovery_cli(args[..n], [blocked.clone()])?
+            assert code == 1 && out.contains("ambiguous tail") && !out.contains("--confirm")
+            assert err.contains("remains blocked") && err.contains("confirmation is unavailable")
+        }
+    }
+}
+
+test "recover confirm refuses malformed incomplete or stale reviews without sending resolve" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let review = cli_review()
+        let args = ["recover", review.root_agent_id.clone(), "--confirm", review.review_id.clone()]
+        for invalid in [
+            protocol.Recovery { root_agent_id: lineage_id(2), ..review.clone() },
+            protocol.Recovery { review_id: "\x1b[2J", ..review.clone() },
+            protocol.Recovery { agents: [lineage_id(2)], ..review.clone() },
+            protocol.Recovery { agents: [lineage_id(1), "\x1b[2J"], ..review.clone() },
+            protocol.Recovery { sessions: [], ..review.clone() },
+            protocol.Recovery { sessions: [lineage_id(1)], ..review.clone() },
+            protocol.Recovery { sessions: ["\r\n\x1b[2J"], ..review.clone() },
+            protocol.Recovery { evidence: [], ..review.clone() },
+            protocol.Recovery { evidence: ["  "], ..review.clone() }
+        ] {
+            let (code, out, err) = recovery_cli(args, [protocol.encode_response(2, .Recovery(invalid.clone()))?])?
+            assert code == 1 && !err.is_empty() && !out.contains("--confirm") && !out.contains("\x1b")
+        }
+        let changed = protocol.Recovery { review_id: std.text.repeat("b", 64), ..review }
+        let (code, out, err) = recovery_cli(args, [protocol.encode_response(2, .Recovery(move changed))?])?
+        assert code == 1 && out.is_empty() && err.contains("stale review")
+    }
+}
+
+test "recover confirm rereads the current review and resolves exactly once even if the reply is lost" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let review = cli_review()
+        let args = ["recover", review.root_agent_id.clone(), "--confirm", review.review_id.clone()]
+        let current = protocol.encode_response(2, .Recovery(move review))?
+        let (code, out, err) = recovery_cli(args, [current.clone(), protocol.encode_response(3, .Done)?])?
+        assert code == 0 && err.is_empty() && out.contains("guard cleared")
+        let (stale, text, error) = recovery_cli(args, [current.clone(), protocol.encode_error(.Some(3), .StaleReview)?])?
+        assert stale == 1 && text.is_empty() && error.contains("stale review")
+        for reply in ["", protocol.encode_response(4, .Done)?] {
+            let (lost, output, message) = recovery_cli(args, [current.clone(), reply.clone()])?
+            assert lost == 1 && output.is_empty() && message.contains("outcome unknown")
+        }
+    }
+}

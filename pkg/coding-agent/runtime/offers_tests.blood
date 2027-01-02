@@ -1,0 +1,180 @@
+namespace coding_agent
+
+priv fn offer_context(home: str, no_mcp: bool = false, servers: str = MODEL_SERVERS) -> ExecutionContext
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { StorageError, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(home)?
+    let dir = open_dir(root)?
+    save_login(dir, key_settings(), fake_key())?
+    write_private("$dir/mcp.json", servers)?
+    let id = std.sys.Fs.lstat(root)?.file_id() ?? fail .ConfigChanged
+    open_context(root, root, id, std.sys.EnvMap.empty(), ProjectOptions { no_mcp })?
+}
+
+priv fn offer_worker(mut r: SessionRuntime, ctx: ExecutionContext, lane: Lane, move batch: Batch)
+    needs { std.sys.Fs } {
+    let key = batch.key.clone()
+    assert lane.start.try_send(move batch).is_ok()
+    let .Ok(reply) = lane.replies.recv_timeout(10_000_000_000) else { assert false; return }
+    assert reply.key == key && runtime_collect(mut r, move reply)
+    assert runtime_advance(mut r, ctx.project, 0) is .Join { key: expected, cancel: false } && expected == key
+    assert lane.finish.try_send(true).is_ok()
+    let .Ok(joined) = lane.joined.recv_timeout(10_000_000_000) else { assert false; return }
+    assert runtime_joined(mut r, move joined)
+}
+
+test "direct MCP readiness gates only new model work and the model and summary share a pinned disclosure" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = offer_context(tmp.path())?
+        defer close_context(move ctx)
+        let r = offline_session()?
+        r.binding = ctx.binding
+        r.threshold = 1
+        prepare_runtime_files(mut r, ctx)?
+        refresh_offers(mut r, ctx)?
+        let until = r.mcp_wait_until
+        assert r.offers.waiting && until > 0 && r.binding.is_some()
+        assert runtime_submit(mut r, "inspect", false)
+        confirm_next(mut r, ctx.project)
+        assert runtime_advance(mut r, ctx.project, until - 1) is .Wait && r.key.turn_id == 0
+        let links = ctx.links.view_linear()
+        assert links.len() == 2
+        mcp_publish(links[0], model_docs(links[0].server))
+        refresh_offers(mut r, ctx)?
+        r.compact.measured = r.model.context_window / 3
+        assert runtime_advance(mut r, ctx.project, until - 1) is .Wait
+        let .Dispatch(batch) = runtime_advance(mut r, ctx.project, until) else { assert false; return }
+        let .Model { input, tools, disclosure, binding, .. } = batch.jobs[0] else { assert false; return }
+        assert binding == ctx.binding && disclosure.is_some() && mcp_may_disclose(ctx.dir, disclosure)
+        assert input[0] is .Message(prompt) && prompt.content.contains("mcp__docs") &&
+            prompt.content.contains(r#"connecting: ["mcp__archive"]"#) && !prompt.content.contains("fixture")
+        assert r.session.history[0] is .Message(original) && !original.content.contains("mcp__")
+        assert declared_mcp(tools) == ["mcp__docs__get_index", "tool_search"]
+        assert (tools.any { tool => tool.name == "codemode" && tool.description.contains(MCP_SCRIPT_HELP) })
+        let .Some(summary) = r.compact.queued else { assert false; return }
+        assert summary.ticket.binding == binding && summary.disclosure.is_some() && mcp_may_disclose(ctx.dir, summary.disclosure)
+        assert declared_mcp(summary.tools) == declared_mcp(tools)
+        assert summary.input[0] is .Message(m) && m.content.contains("mcp__docs")
+        write_private("${ctx.dir}/mcp.json", r#"{"mcpServers":{}}"#)?
+        assert !mcp_may_disclose(ctx.dir, disclosure) && !mcp_may_disclose(ctx.dir, summary.disclosure)
+        assert (try refresh_offers(mut r, ctx)) is .Err(.McpChanged)
+    }
+}
+
+test "headless MCP search publishes only the next model grant and a withdrawn server cannot replace an offer" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = offer_context(tmp.path())?
+        defer close_context(move ctx)
+        let links = ctx.links.view_linear()
+        mcp_publish(links[0], model_docs(links[0].server))
+        mcp_publish(links[1], McpCatalog {}, "unavailable")
+        let r = offline_session()?
+        prepare_runtime_files(mut r, ctx)?
+        refresh_offers(mut r, ctx)?
+        assert !r.offers.waiting && runtime_submit(mut r, "find a page", false)
+        let model = next_batch(mut r, ctx.project)?
+        let id = r.offers.snapshot.catalog.tools[1].identity.clone()
+        answer(mut r, ctx.project, move model, ai.Completion { text: "", usage: .None, calls: [page_query(), page_call()] })
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        scope {
+            let worker = fork { run_context_lane(ctx, slots[0], gate) }
+            defer worker.cancel()
+            let search = next_batch(mut r, ctx.project)?
+            assert search.search.is_some() && search.offered.search && search.offered.guest
+            offer_worker(mut r, ctx, slots[0], move search)
+            assert r.journal.loaded.is_empty()
+            let denied = next_batch(mut r, ctx.project)?
+            assert r.journal.loaded == [id] && r.journal.results.front() is .Some(info) && info.loaded == r.journal.loaded
+            assert mcp_target(denied.offered, page_call(), true, false).is_none()
+            offer_worker(mut r, ctx, slots[0], move denied)
+        }
+        confirm_next(mut r, ctx.project)
+        refresh_offers(mut r, ctx)?
+        let .Dispatch(next) = runtime_advance(mut r, ctx.project, 0) else { assert false; return }
+        assert next.jobs[0] is .Model { tools, input, .. } && declared_mcp(tools).contains(page_call().name) &&
+            input[4] is .Output { call_id: "s", output, is_error: false, .. } && output.contains(page_call().name) &&
+            input[5] is .Output { call_id: "p", is_error: true, .. }
+        mcp_publish(links[0], McpCatalog {}, "withdrawn")
+        refresh_offers(mut r, ctx)?
+        let later = page_call()
+        later.call_id = "later"
+        answer(mut r, ctx.project, move next, ai.Completion { text: "", usage: .None, calls: [later] })
+        confirm_next(mut r, ctx.project)
+        refresh_offers(mut r, ctx)?
+        let .Dispatch(frozen) = runtime_advance(mut r, ctx.project, 0) else { assert false; return }
+        let .Some(target) = mcp_target(frozen.offered, page_call(), true, false) else { assert false; return }
+        assert target.generation == 1 && !links[0].report.with(|mut report| mcp_matches(report, target))
+        return_item(mut r, frozen, .Tool(message_error("withdrawn")))
+        join_group(mut r, ctx.project, move frozen)
+        confirm_next(mut r, ctx.project)
+        refresh_offers(mut r, ctx)?
+        assert r.compact.measured == 0
+        let .Dispatch(after) = runtime_advance(mut r, ctx.project, 0) else { assert false; return }
+        assert after.jobs[0] is .Model { tools, disclosure, .. } && declared_mcp(tools).is_empty() && disclosure.is_none()
+    }
+}
+
+test "a frozen MCP account is rechecked on a headless retry and on local tool search" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = offer_context(tmp.path(), false, "{\"mcpServers\":{$MCP_VISIBLE_FIXTURE}}")?
+        defer close_context(move ctx)
+        let links = ctx.links.view_linear()
+        let server = links[0].server
+        link_login(ctx.dir, server)?
+        mcp_publish(links[0], model_docs(server), "", "first")
+        mcp_publish(links[1], McpCatalog {})
+        let r = offline_session()?
+        r.binding = ctx.binding
+        prepare_runtime_files(mut r, ctx)?
+        refresh_offers(mut r, ctx)?
+        assert runtime_submit(mut r, "find", false)
+        let first = next_batch(mut r, ctx.project)?
+        assert first.jobs[0] is .Model { disclosure, .. } && disclosure.is_some() && mcp_may_disclose(ctx.dir, disclosure)
+        return_item(mut r, first, request_error(.Timeout))
+        join_group(mut r, ctx.project, move first)
+        assert runtime_advance(mut r, ctx.project, 0) is .Wait
+        mcp_logout(ctx.dir, server)?
+        mcp_publish(links[0], McpCatalog {}, "signed out")
+        refresh_offers(mut r, ctx)?
+        let retry = next_batch(mut r, ctx.project, r.retry_at)?
+        assert retry.jobs[0] is .Model { disclosure, tools, .. } && !mcp_may_disclose(ctx.dir, disclosure) &&
+            declared_mcp(tools).contains("tool_search")
+        answer(mut r, ctx.project, move retry, ai.Completion { text: "", usage: .None, calls: [page_query()] })
+        let search = next_batch(mut r, ctx.project)?
+        let .Some(request) = search.search else { assert false; return }
+        let (result, ids) = search_offered(request, search.offered, links, page_query(), ctx.dir)
+        assert result.status == .Error && ids.is_empty() && !result.output.contains("get_page")
+    }
+}
+
+test "a read-only runtime has no CodeMode, MCP discovery, disclosure, wait, or spill access" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = offer_context(tmp.path())?
+        defer close_context(move ctx)
+        let r = offline_session()?
+        r.writer = false
+        prepare_runtime_files(mut r, ctx)?
+        refresh_offers(mut r, ctx)?
+        assert r.mcp_wait_until == 0 && r.files.id.is_none()
+        assert runtime_submit(mut r, "look", false)
+        let model = next_batch(mut r, ctx.project)?
+        assert model.read_only && model.jobs[0] is .Model { input, tools, disclosure, .. } &&
+            !(tools.any { tool => tool.name == "codemode" || mcp_action(tool.name) }) && disclosure.is_none() &&
+            input[0] is .Message(m) && !m.content.contains("mcp__")
+        answer(mut r, ctx.project, move model, ai.Completion { text: "", usage: .None, calls: [journal_guest("unexpected")] })
+        let tool = next_batch(mut r, ctx.project)?
+        assert tool.read_only && tool.codemode.is_none() && tool.script.is_none() && tool.initial.is_empty() && tool.files.id.is_none()
+        assert tool.offered.catalog.tools.is_empty() && !tool.offered.guest && tool.search.is_none()
+    }
+}

@@ -1,0 +1,163 @@
+namespace coding_agent
+
+priv struct JournalCommit {
+    candidate: Journal
+    tail: str
+    prefix: Option<[u8; 32]>
+}
+
+priv fn bind_journal_prefix(mut journal: Journal, text: str) fails { StorageError } {
+    if journal.file.is_none() || journal.bytes != text.len() || text.len() > SESSION_LIMIT || !text.ends_with("\n") {
+        fail .StorageUnavailable
+    }
+    let hash = std.hash.blake3(text)
+    if journal.prefix.is_some() && journal.prefix != .Some(hash) { fail .StorageUnavailable }
+    journal.prefix = .Some(hash)
+}
+
+priv fn check_journal_base(journal: Journal) fails { StorageError } {
+    check_journal_name(journal.name)?
+    if journal.failed || journal.bytes > SESSION_LIMIT || journal.file.is_some() != (journal.bytes > 0) ||
+        journal.prefix.is_some() != journal.file.is_some() || journal.root_agent_id.is_some() != journal.agent_id.is_some() {
+        fail .StorageUnavailable
+    }
+}
+
+priv fn stage_journal(journal: Journal, session: agent.Session, skill_commands: Map<u64, str>, cwd: str,
+    move choice: Option<ModelChoice> = .None) -> JournalCommit fails { StorageError } {
+    check_journal_base(journal)?
+    if journal.saved > session.history.len() || (journal.saved == 0) != journal.file.is_none() { fail .StorageUnavailable }
+    let candidate = journal.clone()
+    let tail = ""
+    if journal.file.is_none() {
+        if session.history.is_empty() || !(session.history[0] is .Message(msg) && msg.role == .Developer) ||
+            (!journal.unsaved.is_empty() && journal.unsaved[0].at == 0) { fail .StorageUnavailable }
+        if session.history.len() == 1 && journal.unsaved.is_empty() {
+            if !journal.results.is_empty() || journal.summary.is_some() { fail .StorageUnavailable }
+            return JournalCommit { candidate, tail, prefix: .None }
+        }
+    }
+    if choice.is_some() {
+        candidate.choice = choice.clone()
+        candidate.legacy = false
+    }
+    append_records(mut candidate, session, skill_commands, cwd, move choice) { record =>
+        tail.push(record)
+        true
+    }?
+    JournalCommit { candidate, tail, prefix: journal.prefix }
+}
+
+priv fn check_journal_header(journal: Journal, header: SessionEntry) fails { StorageError } {
+    let .Message { root_agent_id, agent_id, session_id, .. } = header else { fail .StorageUnavailable }
+    if root_agent_id != journal.root_agent_id || agent_id != journal.agent_id { fail .StorageUnavailable }
+    if session_id is .Some(id) && journal.name != "$id.jsonl" { fail .StorageUnavailable }
+}
+
+priv fn stage_journal_tail(journal: Journal, move tail: str) -> JournalCommit fails { StorageError } {
+    check_journal_base(journal)?
+    let bytes = journal_size(journal, tail)?
+    let candidate = journal.clone()
+    if !tail.is_empty() {
+        if !tail.ends_with("\n") { fail .StorageUnavailable }
+        if journal.file.is_none() {
+            let entries = decode_journal(tail)?
+            candidate.records = entries.len()
+            candidate.positions = history_positions(entries)
+            check_journal_header(journal, entries[0])?
+        } else {
+            for line in tail.lines() { let _ = decode_record(line, true)? }
+        }
+    }
+    candidate.bytes = bytes
+    JournalCommit { candidate, tail, prefix: journal.prefix }
+}
+
+priv fn journal_owner(fd: std.os.Fd) needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if std.sys.Fs.native_fd(fd).is_none() || !spill_owner(fd) { fail .UnsafePermissions }
+}
+
+priv fn check_journal_target(config: str, config_path: str, dir: std.os.Fd, path: str, fd: std.os.Fd, journal: Journal) -> u64
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    check_config_path(config, config_path)?
+    check_config_path("${directory_path(dir)?}/.", "$config/sessions")?
+    journal_owner(fd)?
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    check_private(st)?
+    if st.file_id() != journal.file || (std.sys.Fs.lstat(path) ?? fail .StorageUnavailable) != st { fail .ConfigChanged }
+    st.len
+}
+
+priv fn write_journal_tail(pin: std.os.Fd, fd: std.os.Fd, staged: JournalCommit, size: u64) -> [u8; 32]
+    needs { std.sys.Fs } fails { StorageError } {
+    let total = staged.candidate.bytes
+    let base = total - staged.tail.len()
+    if size != base && size != total { fail .StorageUnavailable }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(pin, size) ?? fail .StorageUnavailable
+    if bytes.len() != size { fail .StorageUnavailable }
+    let hash = std.hash.Blake3.new()
+    hash.update(bytes.view_of()[..base])
+    if base > 0 && staged.prefix != .Some(hash.finish()) { fail .StorageUnavailable }
+    if size == total {
+        if !std.bytes.eq(bytes.view_of()[base..], staged.tail) { fail .StorageUnavailable }
+    } else {
+        std.sys.Fs.write_all(fd, staged.tail) ?? fail .StorageUnavailable
+    }
+    hash.update(staged.tail)
+    hash.finish()
+}
+
+priv fn commit_journal(config_dir: str, config_path: str, mut staged: JournalCommit)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    check_journal_name(staged.candidate.name)?
+    let total = staged.candidate.bytes
+    if total > SESSION_LIMIT || total < staged.tail.len() { fail .StorageUnavailable }
+    if total == 0 { return }
+    let publish = total == staged.tail.len()
+    let config_pin = std.sys.Fs.open(config_dir, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move config_pin)
+    journal_owner(config_pin)?
+    let config = "${directory_path(config_pin)?}/."
+    check_config_path(config, config_path)?
+    let root = "$config/sessions"
+    if staged.candidate.directory.is_none() && publish {
+        if (try std.sys.Fs.create_dir_mode(root, 0o700)) is .Err(e) && e.kind != .Exists { fail .StorageUnavailable }
+    }
+    let dir = lock_dir(root, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move dir)
+    journal_owner(dir)?
+    let directory = (std.sys.Fs.stat_fd(dir) ?? fail .StorageUnavailable).file_id() ?? fail .UnsafePermissions
+    if staged.candidate.directory is .Some(expected) && directory != expected { fail .ConfigChanged }
+    staged.candidate.directory = .Some(directory)
+    let sessions = "${directory_path(dir)?}/."
+    check_config_path(sessions, root)?
+    let path = "$sessions/${staged.candidate.name}"
+    let pin = if staged.candidate.file.is_none() {
+        if !publish { fail .StorageUnavailable }
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) ?? fail .StorageUnavailable
+    } else {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    }
+    defer std.sys.Fs.close_quiet(move pin)
+    journal_owner(pin)?
+    let id = (std.sys.Fs.stat_fd(pin) ?? fail .StorageUnavailable).file_id() ?? fail .UnsafePermissions
+    if staged.candidate.file is .Some(expected) && id != expected { fail .ConfigChanged }
+    staged.candidate.file = .Some(id)
+    let fd = private_append_fd(path, pin)?
+    let result: Result<[u8; 32], StorageError> = try {
+        lock_journal_append(fd)?
+        let size = check_journal_target(config, config_path, dir, path, fd, staged.candidate)?
+        let hash = write_journal_tail(pin, fd, staged, size)?
+        std.sys.Fs.sync(fd, .Stable) ?? fail .StorageUnavailable
+        if publish {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sessions)) ?? fail .StorageUnavailable
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(config)) ?? fail .StorageUnavailable
+        }
+        journal_owner(config_pin)?
+        journal_owner(dir)?
+        if check_journal_target(config, config_path, dir, path, fd, staged.candidate)? != total { fail .StorageUnavailable }
+        hash
+    }
+    std.sys.Fs.close(move fd) ?? fail .StorageUnavailable
+    staged.candidate.prefix = .Some(result?)
+}

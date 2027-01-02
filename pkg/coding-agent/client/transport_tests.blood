@@ -1,0 +1,100 @@
+namespace coding_agent
+
+priv fn expect_daemon_bytes(peer: std.os.Fd, expected: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+    while bytes.len() < expected.len() {
+        let n = std.sys.Net.recv_upto(peer, mut bytes, 8192) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_daemon_socket(peer, .Readable, deadline) ?? return false
+                continue
+            }
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { return false }
+    }
+    (bytes.to_str() ?? return false) == expected
+}
+
+test "daemon client writes a large request once across partial sends and correlates the next id" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let method: protocol.Method = .Initialize(protocol.Initialize {
+            major: protocol.MAJOR, minor: protocol.MINOR, capabilities: [std.text.repeat("a", 512 * 1024)]
+        })
+        let expected = "${protocol.encode_request(1, method)?}\n"
+        scope {
+            let drain = fork { expect_daemon_bytes(peer, expected) }
+            let id = send_daemon_request(mut client, method, std.sync.wait_clock_ns() + DAEMON_RPC_NS) ?? 0
+            assert drain.join_ok() && id == 1
+        }
+        std.sys.Net.send(peer, "${protocol.encode_response(2, .Pong)?}\n")?
+        assert daemon_rpc(mut client, .Ping)? == .Pong
+        assert expect_daemon_bytes(peer, "${protocol.encode_request(2, .Ping)?}\n")
+    }
+}
+
+test "daemon RPC rejects a mismatched id and never retries a possibly accepted request" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let reply: protocol.Reply = .DaemonShutdown(protocol.Shutdown { stopping: true, blockers: [] })
+        std.sys.Net.send(peer, "${protocol.encode_response(2, reply)?}\n")?
+        let error = try {
+            let _ = daemon_rpc(mut client, .DaemonShutdown)?
+            false
+        } catch { protocol.Error.InvalidResponse => true, _ => ? }
+        assert error && client.failed
+        let closed = try {
+            let _ = daemon_rpc(mut client, .DaemonShutdown)?
+            false
+        } catch { std.sys.IoError { kind: .BrokenPipe, .. } => true, _ => ? }
+        assert closed
+        assert expect_daemon_bytes(peer, "${protocol.encode_request(1, .DaemonShutdown)?}\n")
+        assert std.sys.Net.readable(peer)? == 0
+    }
+}
+
+test "daemon RPC rejects truncated frames and bounds a peer that sends an incomplete reply" {
+    provide { std.sys.Host } {
+        for eof in [false, true] {
+            let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            let client = DaemonClient { socket: move socket }
+            defer close_daemon_client(move client)
+            std.sys.Net.send(peer, protocol.encode_response(1, .Pong)?)?
+            if eof { std.sys.Net.shutdown_write(peer)? }
+            let deadline = std.sync.wait_clock_ns() + if eof { DAEMON_RPC_NS } else { 2_000_000 }
+            let rejected = try {
+                let _ = receive_daemon_frames(mut client, deadline)?
+                false
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => !eof && std.sync.wait_clock_ns() >= deadline
+                protocol.Error.InvalidResponse => eof
+                _ => ?
+            }
+            assert rejected && client.failed
+        }
+    }
+}
+
+test "daemon handshake checks required capabilities before conversation traffic" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let answer = protocol.Connection.new("test", "instance", []).initialized()
+        std.sys.Net.send(peer, "${protocol.encode_response(1, .Initialized(answer))?}\n")?
+        let refused = try {
+            let _ = initialize_daemon_client(mut client, ["session"])?
+            false
+        } catch { protocol.Error.CapabilityRequired => true, _ => ? }
+        assert refused && client.next_id == 2
+    }
+}

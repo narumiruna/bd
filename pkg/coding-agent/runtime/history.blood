@@ -1,0 +1,104 @@
+namespace coding_agent
+
+@derive(Copy)
+priv enum HistoryAction { Branch(u64), Fork(u64), Copy }
+
+priv struct HistoryChange {
+    draft: Option<PromptDraft>
+    staged: JournalCommit
+    playback: Playback
+}
+
+priv fn history_target(source: Journal, text: str, destination: Journal, action: HistoryAction) -> Journal fails { StorageError } {
+    check_journal_base(source)?
+    check_journal_base(destination)?
+    let base = Journal {
+        name: source.name.clone(), root_agent_id: source.root_agent_id.clone(), agent_id: source.agent_id.clone()
+        directory: source.directory, file: source.file, bytes: source.bytes, prefix: source.prefix
+    }
+    bind_journal_prefix(mut base, text)?
+    let same_owner = source.root_agent_id == destination.root_agent_id && source.agent_id == destination.agent_id
+    if action is .Branch(_) {
+        if destination.name != source.name || !same_owner { fail .StorageUnavailable }
+        return move base
+    }
+    if destination.name == source.name || destination.file.is_some() || destination.saved != 0 ||
+        destination.agent_id.is_none() || !destination.unsaved.is_empty() { fail .StorageUnavailable }
+    let root = destination.agent_id == destination.root_agent_id
+    if action is .Copy {
+        if !root || destination.agent_id == source.root_agent_id || destination.agent_id == source.agent_id { fail .StorageUnavailable }
+    } else if source.agent_id.is_some() && !same_owner || source.agent_id.is_none() && !root { fail .StorageUnavailable }
+    Journal {
+        name: destination.name.clone(), directory: destination.directory
+        root_agent_id: destination.root_agent_id.clone(), agent_id: destination.agent_id.clone()
+    }
+}
+
+priv fn prepare_history(source: Journal, text: str, destination: Journal, requested: HistoryAction, prompt: str, cwd: str)
+    -> HistoryChange fails { StorageError } {
+    let target = history_target(source, text, destination, requested)?
+    let entries = decode_journal(text)?
+    check_journal_header(source, entries[0])?
+    let .Message { choice, .. } = entries[0] else { fail .StorageUnavailable }
+    let (nodes, tip) = tree_nodes(entries)?
+    let action = requested
+    if requested is .Branch(row) && row < entries.len() && entries[row] is .Call { .. } {
+        let i = nodes.find_index { node => node.line > row } ?? fail .StorageUnavailable
+        let end = nodes[i].line
+        if !(entries[end] is .Output { .. } | .ImageOutput { .. } | .BlockOutput { .. }) { fail .StorageUnavailable }
+        action = .Branch(end)
+    }
+    if action is .Branch(chosen) {
+        if chosen == 0 || chosen >= entries.len() { fail .StorageUnavailable }
+        let ungrouped = entries.view_of()[nodes[nodes.len() - 1].line + 1..]
+        if (ungrouped.any { entry => entry is .Call { .. } }) { fail .StorageUnavailable }
+        let prompt_selected = entries[chosen] is .Message { role: .User, .. }
+        let end = if prompt_selected { chosen } else { chosen + 1 }
+        target.positions = history_positions(entries.view_of()[..end])
+        target.records = entries.len()
+        if prompt_selected || nodes[tip].line != chosen { target.records += 1 }
+    }
+    let draft: Option<PromptDraft> = .None
+    let path: Vec<SessionEntry> = []
+    let tail = match action {
+        .Copy => {
+            let _ = replay_chat(prompt, session_path(entries.clone()))?
+            let first = session_entry(agent.Session.new(prompt), target, Map.new(), cwd, 0, .None, choice.clone())?
+            let _ = entries.remove(0) ?? fail .StorageUnavailable
+            path = move entries
+            fork_records(first, mut path, true)?
+        }
+        .Branch(row) | .Fork(row) => {
+            if row == 0 || !(nodes.any { node => node.line == row }) { fail .StorageUnavailable }
+            if entries[row] is .Message { role: .User, .. } {
+                let selected = branch_prompt(entries[row])?
+                if protocol.json_size(selected.text) > protocol.LIMIT - 1024 { fail .DraftTooLarge }
+                draft = .Some(move selected)
+            }
+            if action is .Fork(_) && draft.is_none() { fail .StorageUnavailable }
+            if draft.is_none() && nodes[tip].line == row {
+                path = session_path(move entries)
+                ""
+            } else {
+                entries.truncate(row + 1)
+                path = session_path(move entries)
+                if draft.is_some() {
+                    let _ = replay_chat(prompt, path.clone())?
+                    let _ = path.pop() ?? fail .StorageUnavailable
+                }
+                if action is .Fork(_) {
+                    let first = session_entry(agent.Session.new(prompt), target, Map.new(), cwd, 0)?
+                    fork_records(first, mut path, false)?
+                } else {
+                    let marker = SessionEntry.Branch { parent: if draft.is_some() { row - 1 } else { row } }
+                    path.push(marker.clone())
+                    journal_record(marker)
+                }
+            }
+        }
+    }
+    let staged = stage_journal_tail(target, move tail)?
+    let playback = replay_chat(prompt, move path)?
+    if !(action is .Copy) && playback.saved != playback.session.history.len() { fail .StorageUnavailable }
+    HistoryChange { draft, staged, playback }
+}

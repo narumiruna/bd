@@ -1,0 +1,163 @@
+namespace coding_agent
+
+priv layer OfflineModel: ModelWork needs { ReactorSyncGate } {
+    fn run(job: Job, key: WorkKey, project: std.os.Fd, dir: str, pending: std.sync.Mutex<str>, gate: std.sync.Channel<bool>) -> Reply {
+        offline_model_reply(job, key, pending) { ReactorSyncGate.hold() }
+    }
+}
+
+priv fn live_server(home: str, dir: str, ready: std.sync.WaitFlag) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Clock,
+        std.os.Libc, std.tasks.Tasks, std.sys.Random, codemode.host.ScriptEngine, ModelWork, SubmissionStore } {
+    let signals = std.sys.Signals.open([.Usr2]) ?? return false
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let endpoint = bind_daemon_endpoint(dir, true) ?? return false
+    defer { close_daemon_endpoint(move endpoint) ?? () }
+    let host = start_agent_host(home, lineage_id(12)) ?? return false
+    ready.notify_all()
+    defer close_agent_host(move host)
+    serve_connections(mut host, endpoint, signals, "test", 2) ?? return false
+    true
+}
+
+priv fn live_client(dir: str) -> (DaemonClient, ConversationView)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc } fails { std.sys.IoError, protocol.Error } {
+    let client = DaemonClient { socket: connect_daemon_endpoint(dir)? }
+    errdefer close_daemon_client(move client)
+    let hello = initialize_daemon_client(mut client, protocol.capabilities())?
+    (move client, ConversationView { client_id: hello.client_id })
+}
+
+priv fn live_project(project: ProjectRequest) -> protocol.Project {
+    protocol.Project { cwd: project.cwd.clone(), dev: project.id.dev, inode: project.id.low, env: [], no_mcp: true }
+}
+
+priv fn wait_loaded(mut client: DaemonClient, id: str, subscribers: u64, activity: protocol.Activity)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let deadline = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+    while std.sync.wait_clock_ns() < deadline {
+        let .Sessions(sessions) = daemon_rpc(mut client, .SessionLoadedList)? else { fail .InvalidResponse }
+        for s in sessions.sessions {
+            if s.session_id == id && s.activity == activity && s.subscribers == subscribers && s.storage == .Healthy { return }
+        }
+    }
+    fail std.sys.io(.TimedOut, "waiting for live session")
+}
+
+test "two Unix clients detach during a committed run; the server finishes three turns and reconnects without replay" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let project = fixture_project(home)?
+        std.sys.write_text("$home/note", "old")?
+        let dir = open_dir(home)?
+        let ready = std.sync.WaitFlag.new()
+        let previous = protocol.Subscription { session_id: "", runtime_id: "" }
+        let committed = ""
+        let revision = 0u64
+        provide { std.tasks.PoolTasks, codemode.host.ScriptEngine, ReactorBarrier, OfflineModel, DurableInput } {
+            scope {
+                let server = fork { live_server(home, dir, ready) }
+                errdefer { ReactorSyncGate.release(); server.cancel() }
+                assert ready.wait_timeout(DAEMON_RPC_NS)
+                let (monitor, _) = live_client(dir)?
+                defer close_daemon_client(move monitor)
+                let (target, command, root) = {
+                    let (first, state) = live_client(dir)?
+                    defer close_daemon_client(move first)
+                    let start = protocol.Method.SessionStart(protocol.Start { project: live_project(project) })
+                    let .Snapshot(initial) = conversation_rpc(mut first, mut state, start)? else { fail protocol.Error.InvalidResponse }
+                    let id = initial.session_id
+                    assert initial.control.controller == .Some(state.client_id) && !initial.restored
+                    view_select(mut state, id)?
+                    let target = view_reconnect(state, id)?
+                    let (second, observer) = live_client(dir)?
+                    defer close_daemon_client(move second)
+                    let watch = protocol.Method.SessionResume(protocol.Resume { session_id: id.clone(), project: .None, observe: true })
+                    let .Snapshot(copy) = conversation_rpc(mut second, mut observer, watch)? else { fail protocol.Error.InvalidResponse }
+                    assert copy.runtime_id == target.runtime_id && copy.control == initial.control
+                    view_select(mut observer, id)?
+                    assert (try view_start(observer, target, true, 1, "must not run")) is .Err(.NotController)
+                    let run = view_start(state, target, true, 1, "fix note")?
+                    let command = run.command() ?? fail protocol.Error.InvalidParams
+                    let _ = send_daemon_request(mut first, run, std.sync.wait_clock_ns() + DAEMON_RPC_NS)?
+                    assert ReactorSyncGate.entered()
+                    let path = "$dir/sessions/$id.jsonl"
+                    assert decode_journal(std.sys.Fs.read_text(path)?)?.len() == 2
+                    assert daemon_rpc(mut monitor, .DaemonShutdown)? is .DaemonShutdown(status) && !status.stopping
+                    (move target, command.command_id, initial.agent.root_agent_id)
+                }
+                wait_loaded(mut monitor, target.session_id, 0, .Running)?
+                {
+                    let (other, v) = live_client(dir)?
+                    defer close_daemon_client(move other)
+                    let start = protocol.Method.SessionStart(protocol.Start { project: live_project(project) })
+                    let .Snapshot(second) = conversation_rpc(mut other, mut v, start)? else { fail protocol.Error.InvalidResponse }
+                    assert second.agent.root_agent_id != root && second.control.controller == .Some(v.client_id)
+                    view_select(mut v, second.session_id)?
+                    let selected = view_reconnect(v, second.session_id)?
+                    let submit = view_start(v, selected, true, 1, "interrupt me")?
+                    let result = conversation_rpc(mut other, mut v, submit)?
+                    assert result is .Receipt(receipt) && receipt.outcome is .Accepted { run_id: .Some(1) }
+                    let control = view_command(v, selected, 2)?
+                    control.revision = second.revision + 1
+                    let cancel = protocol.Method.RunInterrupt(protocol.RunTarget { command: control, run_id: 1 })
+                    assert conversation_rpc(mut other, mut v, cancel)? is .Receipt(stopping) && stopping.outcome is .Accepted { .. }
+                    wait_loaded(mut monitor, second.session_id, 1, .Idle)?
+                    wait_loaded(mut monitor, target.session_id, 0, .Running)?
+                    assert std.sys.Fs.read_text("$home/note")? == "old"
+                }
+                ReactorSyncGate.release()
+                wait_loaded(mut monitor, target.session_id, 0, .Idle)?
+                let (third, resumed) = live_client(dir)?
+                defer close_daemon_client(move third)
+                let reconnect = protocol.Method.SessionReconnect(target.clone())
+                let .Snapshot(snap) = conversation_rpc(mut third, mut resumed, reconnect)? else { fail protocol.Error.InvalidResponse }
+                assert snap.control.controller.is_none() && snap.runtime_id == target.runtime_id && snap.run_id.is_none()
+                let claim = protocol.Claim { root_agent_id: root.clone(), subscription: target.clone(), confirmed_project: true }
+                let _ = conversation_rpc(mut third, mut resumed, .ControlClaim(move claim))?
+                let lookup = protocol.CommandLookup { root_agent_id: root, command_id: command }
+                let receipt = conversation_rpc(mut third, mut resumed, .CommandStatus(move lookup))?
+                assert receipt is .Receipt(record) && record.outcome is .Accepted { run_id: .Some(1) }
+                conversation_history(mut third, mut resumed, target.session_id, false)?
+                let history = resumed.sessions[0].history
+                assert history.len() == 4 && history[0].data == "user: fix note" && history[3].data == "assistant: Updated."
+                assert std.sys.Fs.read_text("$home/note")? == "new"
+                let path = "$dir/sessions/${target.session_id}.jsonl"
+                let text = std.sys.Fs.read_text(path)?
+                assert decode_journal(text)?.len() == 7
+                previous = target.clone()
+                committed = text.clone()
+                revision = snap.revision
+                assert daemon_rpc(mut monitor, .DaemonShutdown)? is .DaemonShutdown(stopped) && stopped.stopping
+                assert server.join_ok()
+            }
+            assert scan_guards(dir, dir)?.is_empty()
+            let fresh = std.sync.WaitFlag.new()
+            scope {
+                let server = fork { live_server(home, dir, fresh) }
+                errdefer server.cancel()
+                assert fresh.wait_timeout(DAEMON_RPC_NS)
+                let (cold, v) = live_client(dir)?
+                defer close_daemon_client(move cold)
+                let lost = protocol.Method.SessionReconnect(previous.clone())
+                let rejected = daemon_rpc(mut cold, lost) catch { protocol.Error.RuntimeGone => protocol.Reply.Done, e => fail e }
+                assert rejected == .Done
+                let open = protocol.Method.SessionResume(protocol.Resume {
+                    session_id: previous.session_id.clone(), project: .Some(live_project(project))
+                })
+                let .Snapshot(restored) = conversation_rpc(mut cold, mut v, open)? else { fail protocol.Error.InvalidResponse }
+                assert restored.restored && restored.runtime_id != previous.runtime_id && restored.revision != revision
+                assert restored.activity == .Idle && restored.run_id.is_none()
+                conversation_history(mut cold, mut v, previous.session_id, false)?
+                assert v.sessions[0].history.len() == 4 && v.sessions[0].history[3].data == "assistant: Updated."
+                let stop = conversation_rpc(mut cold, mut v, .DaemonShutdown)?
+                assert stop is .DaemonShutdown(stopped) && stopped.stopping
+                assert server.join_ok()
+            }
+            assert scan_guards(dir, dir)?.is_empty()
+            assert std.sys.Fs.read_text("$dir/sessions/${previous.session_id}.jsonl")? == committed
+        }
+    }
+}

@@ -1,0 +1,143 @@
+namespace coding_agent
+
+priv fn fork_choice_source(move choice: Option<ModelChoice>, records: [SessionEntry], cwd: str = "") -> str {
+    let text = journal_record(.Message { role: .Developer, content: "old", images: [], choice, cwd: .Some(cwd.clone()) })
+    text.push(journal_record(.Queued { content: "withdrawn", follow: false }))
+    text.push(journal_record(.Discard {}))
+    text.push(journal_record(.Message { role: .Developer, content: agent.STOP_NOTICE.clone(), images: [] }))
+    for entry in records { text.push(journal_record(entry)) }
+    move text
+}
+
+priv fn copy_choice_history(text: str) -> HistoryChange fails { StorageError } {
+    let source = Journal { name: "$CATALOG_LEGACY.jsonl", file: .Some(std.sys.FileId { dev: 1, low: 2 }), bytes: text.len() }
+    bind_journal_prefix(mut source, text)?
+    prepare_history(source, text, history_journal(9, 8, 8), .Copy, "now", "/here")?
+}
+
+test "blank legacy copies cannot lose a saved choice and submit through the startup login" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        let retired = ModelChoice { provider: "retired", model: key_settings().model }
+        let cases: Vec<(Option<ModelChoice>, Vec<SessionEntry>)> = [
+            (.Some(retired.clone()), [])
+            (.Some(ModelChoice {}), [])
+            (.None, [.Selection { choice: saved_model_choice(key_settings()) }])
+            (.None, [.Selection { choice: retired }, .Branch { parent: 3 }, .Branch { parent: 4 }])
+        ]
+        for (choice, records) in cases {
+            std.r#test.with_temp_dir_in("/tmp", "bd-blank-choice") { home =>
+                let project = fixture_project(home)?
+                let host = start_agent_host(home, lineage_id(10))?
+                defer close_agent_host(move host)
+                save_login(host.dir, key_settings(), fake_key())?
+                assert saved_identity(host.dir, key_settings().provider)?.is_some()
+                let text = fork_choice_source(choice.clone(), records, project.cwd)
+                assert copy_choice_history(text)?.staged.tail.is_empty()
+                let source = stage_journal_tail(Journal { name: "$CATALOG_LEGACY.jsonl" }, text.clone())?
+                commit_journal(host.dir, host.dir, mut source)?
+                assert (try open_root(mut host, project, .Copy(CATALOG_LEGACY.clone()), true)) is .Err(.StorageUnavailable)
+                assert host.registry.roots.is_empty() && host.contexts.len_linear() == 0 && host.registry.recovery.is_empty()
+                assert scan_guards(host.dir, host.dir)?.is_empty() && list_agent_trees(host.dir, host.dir)?.is_empty()
+                assert std.sys.Fs.list("${host.dir}/sessions")?.len() == 1
+                assert std.sys.Fs.read_text("${host.dir}/sessions/$CATALOG_LEGACY.jsonl")? == text
+            }?
+        }
+    }
+}
+
+test "a blank legacy copy ignores a selection outside the final path" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-blank-legacy") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            save_login(host.dir, key_settings(), fake_key())?
+            let text = fork_choice_source(.None, [
+                .Selection { choice: ModelChoice { provider: "retired" } }
+                .Branch { parent: 3 }
+            ], project.cwd)
+            let source = stage_journal_tail(Journal { name: "$CATALOG_LEGACY.jsonl" }, text)?
+            commit_journal(host.dir, host.dir, mut source)?
+            let key = open_root(mut host, project, .Copy(CATALOG_LEGACY.clone()), true)?
+            let root = host.registry.roots[0]
+            assert !tree_binding(root.tree, key.session_id)?.has_history
+            assert recovery_absent("${host.dir}/sessions/${key.session_id}.jsonl")?
+            assert root.owners[0].runtime.binding.is_some() && root.owners[0].runtime.journal.choice.is_none()
+        }?
+    }
+}
+
+test "a copy returning to a stopped prefix cannot submit with another branch's provider" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-fork-choice") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            save_login(host.dir, key_settings(), fake_key())?
+            let selected = saved_model_choice(key_settings())
+            let unknown = ModelChoice { provider: "retired", model: selected.model.clone(), thinking: .Some(.High) }
+            let text = fork_choice_source(.Some(unknown.clone()), [
+                .Selection { choice: selected.clone() }
+                .Message { role: .User, content: "first", images: [] }
+                .Branch { parent: 3 }
+                .Message { role: .User, content: "second", images: [] }
+            ], project.cwd)
+            let source = stage_journal_tail(Journal { name: "$CATALOG_LEGACY.jsonl" }, text.clone())?
+            commit_journal(host.dir, host.dir, mut source)?
+            let key = open_root(mut host, project, .Copy(CATALOG_LEGACY.clone()), true)?
+            let copied = std.sys.Fs.read_text("${host.dir}/sessions/${key.session_id}.jsonl")?
+            assert !copied.contains("withdrawn") && !copied.contains(agent.STOP_NOTICE)
+            let entries = decode_journal(copied)?
+            let first = replay_chat("now", session_path(entries.slice(0, 2)))?
+            assert first.recovery.choice == .Some(selected.clone()) && first.session.history[1] is .Message(m) && m.content == "first"
+            let r = host.registry.roots[0].owners[0].runtime
+            assert r.journal.choice == .Some(unknown.clone()) && r.model_required && r.paused && r.binding.is_none()
+            assert r.session.history.len() == 2 && r.session.history[1] is .Message(m) && m.content == "second"
+            let request = protocol.Submit { command: test_command(host.registry.roots[0], 1), text: "next" }
+            assert (try stage_submission(mut host.registry.roots[0], 0, request, project.cwd)) is .Err(.Forbidden)
+            let ctx = host.contexts.view_linear()[0]
+            let _ = model_action(mut host.registry.roots[0], 0, ctx, selected.provider.clone(), selected.model.clone(), .None)?
+            assert runtime_submit(mut host.registry.roots[0].owners[0].runtime, "explicit", false)
+        }?
+    }
+}
+
+test "nested and repeated branches into omitted prefixes retain their own provider, effort and checkpoint boundary" {
+    let a = ModelChoice { provider: "openai", model: "gpt-5.4", thinking: .Some(.High) }
+    let b = ModelChoice { provider: "openai-codex", model: "gpt-6.3-astra", thinking: .Some(.Low) }
+    let text = fork_choice_source(.Some(a.clone()), [
+        .Selection { choice: b.clone() }
+        .Branch { parent: 3 }
+        .Message { role: .User, content: "a", images: [] }
+        .Branch { parent: 4 }
+        .Message { role: .User, content: "b", images: [] }
+        .Branch { parent: 5 }
+        .Message { role: .User, content: "a again", images: [] }
+        .Branch { parent: 4 }
+        .Message { role: .User, content: "b again", images: [] }
+        .Checkpoint { version: 1, generation: 1, boundary: 3, summary: "point", usage: .None }
+    ])
+    let copy = copy_choice_history(text)?
+    assert copy.playback.recovery.choice == .Some(b.clone()) && copy.playback.session.checkpoint is .Some(cp) && cp.boundary == 2
+    let entries = decode_journal(copy.staged.tail)?
+    let (nodes, _) = tree_nodes(entries)?
+    assert nodes.len() == 6
+    for (index, expected) in [(1u64, a.clone()), (2, b.clone()), (3, a.clone()), (4, b.clone())] {
+        let branch = replay_chat("now", session_path(entries.slice(0, nodes[index].line + 1)))?
+        assert branch.session.history.len() == 2 && branch.recovery.choice == .Some(expected.clone())
+    }
+}
+
+test "copy distinguishes an empty saved choice from an absent legacy choice that cannot be restored" {
+    let records: Vec<SessionEntry> = [
+        .Selection { choice: saved_model_choice(key_settings()) }
+        .Message { role: .User, content: "selected", images: [] }
+        .Branch { parent: 3 }
+        .Message { role: .User, content: "original", images: [] }
+    ]
+    let empty = copy_choice_history(fork_choice_source(.Some(ModelChoice {}), records))?
+    assert empty.playback.recovery.choice == .Some(ModelChoice {})
+    assert (try copy_choice_history(fork_choice_source(.None, records))) is .Err(.StorageUnavailable)
+    let legacy = copy_choice_history(fork_choice_source(.None, records.view_of()[1..]))?
+    assert legacy.playback.recovery.choice.is_none()
+}

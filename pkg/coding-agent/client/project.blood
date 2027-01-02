@@ -1,0 +1,34 @@
+namespace coding_agent
+
+priv fn client_project_pin(path: str) -> (str, std.sys.FileId) needs { std.sys.Fs } fails { protocol.Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .ProjectMismatch
+    defer std.sys.Fs.close_quiet(move fd)
+    let cwd = project_location(fd)
+    let id = (std.sys.Fs.stat_fd(fd) ?? fail .ProjectMismatch).file_id() ?? fail .ProjectMismatch
+    if !valid_trust_path(cwd) || id.high != 0 { fail .ProjectMismatch }
+    (move cwd, id)
+}
+
+priv fn client_project(opts: Options) -> protocol.Project needs { std.sys.Fs, std.sys.Env } fails { protocol.Error } {
+    let (cwd, id) = client_project_pin(".")?
+    let env = std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), std.sys.Env.vars_bytes()) ?? fail .InvalidParams
+    let entries = tool_environment(env) ?? fail .InvalidParams
+    protocol.Project {
+        cwd, dev: id.dev, inode: id.low, env: std.Redacted.into_inner(move entries)
+        trust: opts.trust_override, no_mcp: opts.no_mcp, dialect: if opts.dialect == .Script { .Script } else { .Blood }
+    }
+}
+
+priv fn client_project_matches(project: protocol.Project, snapshot: protocol.Snapshot, confirmation_pending: bool, path: str)
+    -> bool needs { std.sys.Fs } {
+    if confirmation_pending || project.confirmed_project || snapshot.cwd != project.cwd { return false }
+    let (cwd, id) = client_project_pin(path) ?? return false
+    cwd == project.cwd && id.dev == project.dev && id.low == project.inode
+}
+
+priv fn client_project_start(state: ConversationView, target: protocol.Subscription, project: protocol.Project,
+    confirmation_pending: bool, counter: u64, text: str) -> protocol.Method needs { std.sys.Fs } fails { protocol.Error } {
+    let snapshot = view_target(state, target.session_id)?
+    let compatible = client_project_matches(project, snapshot, confirmation_pending, ".")
+    view_start(state, target, compatible, counter, text)?
+}

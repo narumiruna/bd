@@ -1,0 +1,79 @@
+namespace coding_agent
+
+test "a second blank child selection replaces the first for peer wake without changing its role" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+            let top = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, top, true, "audit")?
+            let key = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            attach_owner(mut root, key, 10)?
+            let _ = model_action(mut root, 1, ctx, "openai", "gpt-5.4", .Some(.High))?
+            let next = model_action(mut root, 1, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
+            assert next is .Accepted { run_id: .None } && detach_owner(mut root, key, 10)
+            evict_idle(mut root, 1)?
+            let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+            assert !std.sys.Fs.exists(path)?
+            let sent = peer_tool(mut root, mut ids, ctx, 0, direct(child.handle, "check"))?
+            assert sent.status == .Ok && peer_letter(ctx, root.owners[1])?.message == "check"
+            let batch = peer_dispatch(mut root, ctx, 1)?
+            assert batch.read_only && batch.jobs[0] is .Model { model, effort: .Some(.Low), binding, .. } &&
+                model.provider == .OpenAICodex && model.id == "gpt-6.3-astra" && binding == .Some(identity(fake_account()))
+            let entries = decode_journal(std.sys.Fs.read_text(path)?)?
+            assert entries.len() == 2 && entries[0] is .Message { choice: .Some(initial), .. } &&
+                initial == runtime_choice(root.owners[1].runtime)
+        }?
+    }
+}
+
+test "blank selection respects unsaved siblings and failed metadata sync keeps the prior selection and revision" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let key = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, key, false, "worker")?
+            let _ = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            let old = saved_model_choice(ctx.settings)
+            let _ = model_action(mut root, 0, ctx, old.provider.clone(), old.model.clone(), .None)?
+            let before = read_agent_tree(ctx.dir, ctx.config_path, key.agent_id)?
+            assert before.sessions[0].selected_choice == .Some(old.clone())
+            let revision = root.owners[0].runtime.revision
+            let _ = publish_events(mut root.owners[0])
+            root.owners[1].runtime.journal.unsaved.push(QueueEvent { at: 1, entry: .Discard {} })
+            assert (try model_action(mut root, 0, ctx, "openai", "gpt-5.4", .None)) is .Err(.Busy)
+            assert root.owners[1].runtime.journal.unsaved.len() == 1 && root.tree == before && !root.store.blocked
+            root.owners[1].runtime.journal.unsaved.clear()
+            let failure = provide { JournalSyncFailure } { try model_action(mut root, 0, ctx, "openai", "gpt-5.4", .None) }
+            assert failure is .Err(.StorageError) && root.store.blocked && root.failed_agent_update is .Some(update) && update.owner == key
+            assert root.tree == before && read_agent_tree(ctx.dir, ctx.config_path, key.agent_id)? == before
+            let owner = root.owners[0]
+            assert owner.runtime.storage_error && owner.pending_model.is_none() && owner.unsaved.is_none()
+            assert owner.runtime.revision == revision && runtime_choice(owner.runtime) == old && owner.runtime.journal.choice == .Some(old.clone())
+            assert !std.sys.Fs.exists("${ctx.dir}/sessions/${key.session_id}.jsonl")?
+            let changes = publish_events(mut root.owners[0])
+            assert changes.len() == 1 && changes[0] is .StorageChanged(_)
+        }?
+    }
+}
+
+test "a retired explicit blank selection or unsupported effort cannot silently use a different choice" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        for choice in [ModelChoice { provider: "retired", model: "old" },
+            ModelChoice { provider: "openai", model: "gpt-5.4", thinking: .Some(.Minimal) }] {
+            communication_fixture { mut root, mut ids, ctx =>
+                let key = root.owners[0].runtime.key.clone()
+                evict_idle(mut root, 0)?
+                root.tree.sessions[0].selected_choice = .Some(choice.clone())
+                write_private("${ctx.dir}/agents/${key.agent_id}.json", std.json.encode(root.tree))?
+                root.tree = read_agent_tree(ctx.dir, ctx.config_path, key.agent_id)?
+                let _ = load_current(mut root, mut ids, ctx, key.session_id, true)?
+                let r = root.owners[0].runtime
+                assert r.paused && r.model_required && r.binding.is_none() && !runtime_submit(mut root.owners[0].runtime, "blocked", false)
+                let _ = model_action(mut root, 0, ctx, "openai", "gpt-5.4", .Some(.High))?
+                assert root.owners[0].runtime.paused && !root.owners[0].runtime.model_required && root.tree.agents[0].paused
+                assert runtime_submit(mut root.owners[0].runtime, "explicit", false)
+                let batch = peer_dispatch(mut root, ctx, 0)?
+                assert batch.jobs[0] is .Model { model, effort: .Some(.High), .. } && model.id == "gpt-5.4"
+            }?
+        }
+    }
+}

@@ -1,0 +1,117 @@
+namespace coding_agent
+
+priv struct CommandRecord {
+    fingerprint: [u8; 32]
+    receipt: protocol.Receipt
+}
+
+priv struct CommandScope {
+    runtime_id: str
+    epoch: u64
+    high: u64 = 0
+    records: Vec<CommandRecord> = []
+}
+
+priv enum Admission {
+    Execute { owner: u64, id: protocol.CommandId }
+    Existing(protocol.Receipt)
+}
+
+priv fn control_state(root: RootRegistry) -> protocol.Control {
+    protocol.Control {
+        root_agent_id: root.tree.root_agent_id.clone(), controller: root.controller, control_epoch: root.control_epoch
+    }
+}
+
+priv fn receipt_status(root: RootRegistry, id: protocol.CommandId) -> protocol.Receipt fails { protocol.Error } {
+    for scope in root.receipts {
+        if scope.runtime_id != id.runtime_id || scope.epoch != id.control_epoch { continue }
+        if id.counter == 0 || id.counter > scope.high { fail .NotFound }
+        for record in scope.records {
+            if record.receipt.command_id == id { return record.receipt.clone() }
+        }
+        fail .OutcomeUnknown
+    }
+    fail .OutcomeUnknown
+}
+
+priv fn settle_command(mut root: RootRegistry, id: protocol.CommandId, move outcome: protocol.Outcome)
+    -> protocol.Receipt fails { protocol.Error } {
+    if outcome is .Pending { fail .InvalidParams }
+    for scope in mut root.receipts {
+        if scope.runtime_id != id.runtime_id || scope.epoch != id.control_epoch { continue }
+        for record in mut scope.records {
+            if record.receipt.command_id != id { continue }
+            if !(record.receipt.outcome is .Pending) { fail .CommandConflict }
+            record.receipt.outcome = move outcome
+            return record.receipt.clone()
+        }
+    }
+    fail .OutcomeUnknown
+}
+
+priv fn reserve_counter(mut scope: CommandScope, id: protocol.CommandId, fingerprint: [u8; 32])
+    -> Option<protocol.Receipt> fails { protocol.Error } {
+    if id.counter <= scope.high {
+        for record in scope.records {
+            if record.receipt.command_id != id { continue }
+            if record.fingerprint != fingerprint { fail .CommandConflict }
+            return .Some(record.receipt.clone())
+        }
+        fail .OutcomeUnknown
+    }
+    if id.counter - scope.high != 1 { fail .CounterGap }
+    if scope.records.len() >= 64 {
+        let i = 0u64
+        while i < scope.records.len() && scope.records[i].receipt.outcome is .Pending { i += 1 }
+        if i == scope.records.len() { fail .Busy }
+        let _ = scope.records.remove(i) ?? fail .Internal
+    }
+    scope.high = id.counter
+    scope.records.push(CommandRecord {
+        fingerprint, receipt: protocol.Receipt { command_id: id.clone(), outcome: .Pending }
+    })
+    .None
+}
+
+priv fn admit_command(mut root: RootRegistry, client: u64, method: protocol.Method) -> Admission fails { protocol.Error } {
+    let command = method.command() ?? fail .InvalidParams
+    let id = command.command_id
+    let owner = 0u64
+    while owner < root.owners.len() && root.owners[owner].runtime.key.runtime_id != id.runtime_id { owner += 1 }
+    let index = 0u64
+    while index < root.receipts.len() &&
+        (root.receipts[index].runtime_id != id.runtime_id || root.receipts[index].epoch != id.control_epoch) { index += 1 }
+    let active = owner < root.owners.len()
+    let known = index < root.receipts.len()
+    command.check_grant(client, control_state(root), if active || known { id.runtime_id } else { "" })?
+    if !active && id.counter > root.receipts[index].high { fail .RuntimeGone }
+    let fingerprint = std.hash.blake3(protocol.encode_request(0, method)?)
+    if !known {
+        if id.counter != 1 { fail .CounterGap }
+        root.receipts.push(CommandScope { runtime_id: id.runtime_id.clone(), epoch: id.control_epoch })
+    }
+    if reserve_counter(mut root.receipts[index], id, fingerprint)? is .Some(receipt) { return .Existing(move receipt) }
+    let current = protocol.Target {
+        runtime_id: root.owners[owner].runtime.key.runtime_id.clone()
+        agent_id: root.owners[owner].runtime.key.agent_id.clone()
+        session_id: root.owners[owner].runtime.key.session_id.clone()
+        revision: root.owners[owner].runtime.revision
+        run_id: if root.owners[owner].runtime.running { .Some(root.owners[owner].runtime.key.run_id) } else { .None }
+        busy: !owner_idle(root.owners[owner]), decision: root.owners[owner].question.clone()
+    }
+    let check: Result<(), protocol.Error> = try {
+        method.check_target(current)?
+        if root.owners[owner].closing { fail .Closing }
+        if root.review_required && !(method is .RunInterrupt(_) | .RunWithdraw(_) | .StorageExport(_) | .StorageAbandon(_) |
+            .DecisionRespond(protocol.Respond { answer: .Deny | .Cancel, .. })) { fail .RecoveryRequired }
+        if (root.store.blocked || root.owners[owner].runtime.storage_error) &&
+            !(method is .RunInterrupt(_) | .StorageRecheck(_) | .StorageExport(_) | .StorageAbandon(_)) {
+            fail .StorageError
+        }
+    }
+    if check is .Err(error) {
+        return .Existing(settle_command(mut root, id, .Rejected { error })?)
+    }
+    .Execute { owner, id: id.clone() }
+}

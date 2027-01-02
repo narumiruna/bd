@@ -181,6 +181,11 @@ priv fn advance(mut app: App, lanes: [Lane], project: std.os.Fd, summaries: std.
         save_session(mut app)
         return changed
     }
+    if app.chat.journal.deferred {
+        save_session(mut app)
+        if app.chat.journal.deferred { return changed }
+        changed = true
+    }
     app.chat.compact.now = std.sys.Clock.now()
     let was_busy = chat_busy(app.chat)
     if was_busy && app.chat.writer {
@@ -199,6 +204,10 @@ priv fn advance(mut app: App, lanes: [Lane], project: std.os.Fd, summaries: std.
         log_event(mut app, .Finish { trace, outcome })
     }
     save_session(mut app)
+    if app.chat.journal.deferred {
+        if app.chat.job is .Some(.Model { .. }) { app.chat.job = .None }
+        return true
+    }
     if current.is_none() && app.chat.compact.queued.take() is .Some(snapshot) {
         check_config(app)?
         let trigger: CompactTrigger = if snapshot.ticket.manual { .Manual }
@@ -291,7 +300,7 @@ priv fn pump(mut app: App, mut pins: SkillPins, mut terminal: tui.Terminal, mut 
                 swap_chat(mut app, i)
                 defer {
                     if peer_index(app, selected) is .Some(back) { swap_chat(mut app, back) }
-                    else { focus_agent(mut app, MAIN_ID); dismiss_completion(mut app) }
+                    else { focus_agent(mut app, ROOT_ID); dismiss_completion(mut app) }
                 }
                 if advance(mut app, slots, project, jobs, mut current)? { redraw = true }
             }
@@ -493,12 +502,16 @@ pub fn run_with_callbacks(args: Vec<str>) -> u8 needs {
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         std.sys.Stdio.write_out(r#"Usage: bd [--approve | --no-approve] [--no-mcp] [--codemode LANGUAGE] [-r ID | --fork ID] [-p TEXT]
        bd mcp add|remove|list|login|logout ...
+       bd daemon start|status|stop|restart
+       bd ls
+       bd watch ID
+       bd recover ROOT_AGENT_ID [--confirm REVIEW_ID]
        bd update
 
 Start an interactive coding agent in the current directory.
 At the prompt, type /login to sign in, / for commands or /help for shortcuts.
-Use /agent to list agents and commands. /agent new [NAME] opens a tab with main's tools.
-Omit NAME for a random lowercase name. Address @NAME or @all in chat.
+Use /agent to list agents and commands. /agent new [NAME] opens a tab with root's tools.
+Omit NAME for a random lowercase name. Address @root, @NAME or @all in chat.
 Use /tree to switch branches or /fork to start a separate session from a prompt.
 Use /exit or press Ctrl+D at an empty, idle prompt to quit.
 Use /trust to save folder trust for future runs. The nearest folder decision applies.
@@ -517,6 +530,9 @@ Options:
       --version           Show the installed bd version and exit
   -h, --help              Show this help and exit
 
+Use bd ls to list saved sessions and bd watch ID to read a saved conversation.
+Use bd recover ROOT_AGENT_ID to review an unclean shutdown before confirming.
+These commands can start the daemon. Interactive chats still run in this terminal.
 Run bd update to replace this executable with the latest GitHub release.
 
 Examples:
@@ -547,6 +563,18 @@ Examples:
         let config = std.sys.Fs.open(open_dir(home)?, .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move config)
         let dir = "${directory_path(config)?}/."
+        let execution = lock_home_file("$dir/execution.lock", .SharedNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Stdio.eprintln("This terminal cannot safely open daemon-managed data. Stop the execution daemon first.")
+                return 1
+            }
+            _ => fail StorageError.UnsafePermissions
+        }
+        defer std.sys.Fs.close_quiet(move execution)
+        if !terminal_storage_available(dir)? {
+            std.sys.Stdio.eprintln("This terminal cannot safely open daemon-managed data. Use bd ls to inspect it. Keep the original files.")
+            return 1
+        }
         let settings = load_settings(dir)?
         let binding = saved_identity(dir, settings.provider)?
         let app = bootstrap(dir, home, move settings, binding)

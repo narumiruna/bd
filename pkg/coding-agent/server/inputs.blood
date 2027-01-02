@@ -1,0 +1,150 @@
+namespace coding_agent
+
+priv struct RecipientInput {
+    key: WorkKey
+    journal: JournalCommit
+}
+
+priv struct SubmissionJob {
+    command_id: protocol.CommandId
+    store: TreeStore
+    previous: AgentTree
+    tree: AgentTree
+    inputs: Vec<RecipientInput>
+}
+
+priv enum StartResult {
+    Save(SubmissionJob)
+    Reply(protocol.Receipt)
+}
+
+priv fn submit_targets(root: RootRegistry, owner: u64, submit: protocol.Submit) -> Vec<u64>
+    needs { std.sys.Fs } fails { protocol.Error } {
+    if root.saving.is_some() || root.store.blocked { fail .Busy }
+    if submit.text.trim().is_empty() || submit.recipients.len() >= AGENT_LIMIT { fail .InvalidParams }
+    let indices: Vec<u64> = [owner]
+    for target in submit.recipients {
+        let record = tree_record(root.tree, target.agent_id) ?? fail .StaleBinding
+        if record.closed || record.current_session_id != target.session_id { fail .StaleBinding }
+        let i = root.owners.find_index { o => o.runtime.key.session_id == target.session_id } ?? fail .RuntimeGone
+        if indices.contains(i) || root.owners[i].runtime.key.agent_id != target.agent_id { fail .InvalidParams }
+        indices.push(i)
+    }
+    for index in indices {
+        let r = root.owners[index].runtime
+        if !owner_idle(root.owners[index]) { fail .Busy }
+        if r.model_required { fail .Forbidden }
+        let record = tree_record(root.tree, r.key.agent_id) ?? fail .StaleBinding
+        if record.closed || record.current_session_id != r.key.session_id { fail .StaleBinding }
+        tree_check_owner(root.tree, r.key.session_id, r.journal.root_agent_id, r.journal.agent_id) ?? fail .StorageError
+        if r.journal.name != "${r.key.session_id}.jsonl" { fail .StorageError }
+    }
+    if indices.len() > 1 {
+        let lock = lock_dir(root.store.dir, .SharedNonBlocking) catch { e => fail live_error(e) }
+        defer std.sys.Fs.close_quiet(move lock)
+        for index in indices {
+            let r = root.owners[index].runtime
+            let _ = bound_login(root.store.dir, r.model.provider, r.binding) catch {
+                StorageError.LoginRequired => fail .Forbidden
+                StorageError.LoginChanged => fail .ProjectMismatch
+                e => fail live_error(e)
+            }
+        }
+    }
+    move indices
+}
+
+priv fn stage_submission(mut root: RootRegistry, owner: u64, submit: protocol.Submit, cwd: str)
+    -> SubmissionJob needs { std.sys.Fs } fails { protocol.Error } {
+    let indices = submit_targets(root, owner, submit)?
+    let tree = root.tree.clone()
+    let inputs: Vec<RecipientInput> = []
+    let command_id = submit.command.command_id.clone()
+    for i in indices {
+        let key = root.owners[i].runtime.key.clone()
+        let at = tree_open_index(tree, key.agent_id) ?? fail .StaleBinding
+        tree.agents[at].paused = false
+        for binding in mut tree.sessions { if binding.session_id == key.session_id { binding.has_history = true } }
+        root.owners[i].waiting_for = .Some(command_id.clone())
+        root.owners[i].idle_since = .None
+    }
+    errdefer {
+        for input in move inputs {
+            if (try owner_slot(root, input.key)) is .Ok(i) { root.owners[i].unsaved = .Some(move input.journal) }
+        }
+        for n in 0..indices.len() {
+            let i = indices[n]
+            root.owners[i].runtime.commit = .None
+            root.owners[i].runtime.storage_error = true
+            runtime_emit(mut root.owners[i].runtime, .StorageFailed)
+        }
+    }
+    for i in indices {
+        if !runtime_submit(mut root.owners[i].runtime, submit.text.clone(), false) { fail .Internal }
+        let key = runtime_operation(mut root.owners[i].runtime)
+        root.owners[i].runtime.commit = .Some(key.clone())
+        let r = root.owners[i].runtime
+        let journal = stage_runtime_journal(r, cwd, runtime_choice(r)) ?? fail .StorageError
+        inputs.push(RecipientInput { key, journal })
+    }
+    root.saving = .Some(inputs[0].key.clone())
+    SubmissionJob { command_id, store: root.store.clone(), previous: root.tree.clone(), tree, inputs }
+}
+
+priv fn begin_submission(mut root: RootRegistry, client: u64, submit: protocol.Submit, cwd: str)
+    -> StartResult needs { std.sys.Fs } fails { protocol.Error } {
+    let method = protocol.Method.RunStart(submit.clone())
+    match admit_command(mut root, client, method)? {
+        .Existing(receipt) => .Reply(move receipt)
+        .Execute { owner, id } => match try stage_submission(mut root, owner, submit, cwd) {
+            .Ok(job) => .Save(move job)
+            .Err(error) => .Reply(settle_command(mut root, id, .Rejected { error })?)
+        }
+    }
+}
+
+priv shareable service SubmissionStore {
+    fn save(mut job: SubmissionJob) fails { StorageError }
+}
+
+priv layer DurableInput: SubmissionStore needs { std.sys.Fs, std.os.Libc } {
+    fn save(mut job: SubmissionJob) fails { StorageError } { write_submission(mut job)? }
+}
+
+priv fn write_submission(mut job: SubmissionJob) needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    publish_tree(mut job.store, .Some(job.previous.clone()), job.tree)?
+    for input in mut job.inputs {
+        commit_journal(job.store.dir, job.store.config_path, mut input.journal)?
+    }
+}
+
+priv fn finish_submission(mut root: RootRegistry, move job: SubmissionJob, status: Result<(), StorageError>)
+    -> protocol.Receipt fails { protocol.Error } {
+    if job.inputs.is_empty() || !(root.saving is .Some(key) && key == job.inputs[0].key) || root.tree != job.previous {
+        fail .StaleBinding
+    }
+    let indices: Vec<u64> = []
+    for input in job.inputs {
+        let i = owner_slot(root, input.key) ?? fail .RuntimeGone
+        if root.owners[i].waiting_for != .Some(job.command_id.clone()) ||
+            !(root.owners[i].runtime.commit is .Some(key) && key == input.key) { fail .StaleBinding }
+        indices.push(i)
+    }
+    let run_id = job.inputs[0].key.run_id
+    root.store = move job.store
+    root.saving = .None
+    if !root.store.blocked { root.tree = move job.tree }
+    let ok = status.is_ok() && !root.store.blocked
+    if ok { root.messages = 0 }
+    for j in 0..indices.len() {
+        let input = job.inputs.pop() ?? fail .Internal
+        let index = indices[indices.len() - 1 - j]
+        if ok {
+            root.owners[index].runtime.journal = move input.journal.candidate
+            root.owners[index].waiting_for = .None
+        } else { root.owners[index].unsaved = .Some(move input.journal) }
+        if !runtime_confirm(mut root.owners[index].runtime, input.key, ok) { fail .Internal }
+    }
+    let outcome: protocol.Outcome = if ok { .Accepted { run_id: .Some(run_id) } } else { .Rejected { error: .StorageError } }
+    settle_command(mut root, job.command_id, move outcome)?
+}

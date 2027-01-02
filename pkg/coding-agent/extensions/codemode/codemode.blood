@@ -138,10 +138,15 @@ priv fn script_dispatch(run: u64, request: codemode.host.Call, approval: Approva
 }
 
 priv shareable service ScriptAccess {
+    fn paused() -> bool
+    fn bash_env() -> Option<Vec<str>>
     fn check(run: GuestRun, gate: std.sync.Mutex<ScriptGate>, call: ai.Call, now: u64) -> ToolStatus
 }
 
 priv layer CheckScriptAccess: ScriptAccess {
+    fn paused() -> bool { false }
+    fn bash_env() -> Option<Vec<str>> { .None }
+
     fn check(run: GuestRun, gate: std.sync.Mutex<ScriptGate>, call: ai.Call, now: u64) -> ToolStatus {
         if std.tasks.scope_cancelled() || now >= run.deadline { return .Interrupted }
         gate.with { mut state =>
@@ -173,12 +178,15 @@ priv fn guest_project(mut run: GuestRun, call: ai.Call, project: std.os.Fd, dir:
     } else if permission == .Skipped {
         ToolResult { status: .Skipped, output: agent.SKIP_FAILED.clone() }
     } else if lower && call.name == "bash" {
-        let (capture, inspectable) = script_bash(call, run.approval, project, run.files, run.deadline - now)
+        let (capture, inspectable) = script_bash(call, run.approval, project, run.files, run.deadline - now, ScriptAccess.bash_env())
         run.inspectable = inspectable
         move capture
     } else if run.dialect == .Script && script_file_tool(run.files, call, run.approval) is .Some(saved) {
         move saved
-    } else { run.approval.run(call, project, dir, run.deadline - now) }
+    } else {
+        let env: Option<Vec<str>> = if call.name == "bash" { ScriptAccess.bash_env() } else { .None }
+        run_tool(run.approval, call, project, dir, run.deadline - now, env)
+    }
     if result.status == .Error && std.tasks.scope_cancelled() { result = interrupted() }
     if lower && call.name != "bash" && result.status == .Ok {
         let value = script_read_value(mut result)
@@ -207,12 +215,13 @@ priv fn guest_status(status: ToolStatus) -> Option<codemode.host.Status> {
     }
 }
 
-priv fn dispatch_guest(mut run: GuestRun, request: codemode.host.Call, project: std.os.Fd, dir: str,
+priv fn dispatch_compiled(mut run: GuestRun, request: codemode.host.Call, deadline: u64, project: std.os.Fd, dir: str,
     events: std.sync.Channel<CodeModeEvent>, config_path: str, snapshot: McpSnapshot, links: [McpLink])
-    -> Result<codemode.host.Reply, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    -> Result<codemode.host.Reply, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ScriptAccess } {
+    run.deadline = deadline
     let gate = std.sync.Mutex.new(ScriptGate { failed: run.failed })
     defer std.sync.Mutex.into_inner(move gate)
-    provide { CheckScriptAccess } { dispatch_checked(mut run, request, project, dir, events, config_path, snapshot, links, gate) }
+    dispatch_checked(mut run, request, project, dir, events, config_path, snapshot, links, gate)
 }
 
 priv fn dispatch_checked(mut run: GuestRun, request: codemode.host.Call, project: std.os.Fd, dir: str,
@@ -264,16 +273,14 @@ priv fn guest_result(move outcome: codemode.host.Outcome, failed: bool) -> ToolR
 
 priv fn run_codemode(call: ai.Call, approval: Approval, project: std.os.Fd, dir: str, events: std.sync.Channel<CodeModeEvent>,
     config_path: str, selected: Option<codemode.host.Dialect>, snapshot: McpSnapshot, links: [McpLink], files: ScriptFiles, initial: str) -> (ToolResult, str)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, codemode.host.ScriptEngine } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, codemode.host.ScriptEngine, ScriptAccess } {
     let .Some(dialect) = selected else { return (message_error("CodeMode unavailable. Requires a writer and the selected runtime."), "") }
-    provide { CheckScriptAccess } {
-        if dialect == .Script { return evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files, initial) }
-        try {
-            with_timeout(std.time.nanos(codemode.host.TIMEOUT_NS)) {
-                evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files)
-            }
-        } catch { std.tasks.Timeout { .. } => (codemode_failure("timed out"), "") }
-    }
+    if dialect == .Script { return evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files, initial) }
+    try {
+        with_timeout(std.time.nanos(codemode.host.TIMEOUT_NS)) {
+            evaluate_guest(call, approval, project, dir, events, config_path, snapshot, links, dialect, files)
+        }
+    } catch { std.tasks.Timeout { .. } => (codemode_failure("timed out"), "") }
 }
 
 priv fn script_execute(source: codemode.host.Source, call: ai.Call, approval: Approval, project: std.os.Fd, dir: str,
@@ -325,8 +332,7 @@ priv fn evaluate_guest(call: ai.Call, approval: Approval, project: std.os.Fd, di
     }
     let run = GuestRun { approval, dialect, deadline, outer: call.call_id.clone() }
     let outcome = dialect.execute(source) { request, deadline =>
-        run.deadline = deadline
-        dispatch_guest(mut run, request, project, dir, events, config_path, snapshot, links)
+        dispatch_compiled(mut run, request, deadline, project, dir, events, config_path, snapshot, links)
     }
     (guest_result(move outcome, run.failed), "")
 }

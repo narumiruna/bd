@@ -1,0 +1,311 @@
+namespace coding_agent
+
+priv linear struct RecoveryPin {
+    fd: std.os.Fd
+    path: str
+    stat: std.sys.Stat
+    digest: Option<[u8; 32]> = .None
+}
+
+priv linear struct RecoveryLocks {
+    mode: std.os.FlockMode
+    pins: Vec<RecoveryPin>
+    absent: Vec<str> = []
+}
+
+priv fn release_recovery(move locks: RecoveryLocks) needs { std.sys.Fs } {
+    let RecoveryLocks { pins, .. } = move locks
+    pins.drain_with { move pin =>
+        let RecoveryPin { fd, .. } = move pin
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn recovery_folder(mut locks: RecoveryLocks, path: str) -> u64 needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let fd = lock_dir(path, .SharedNonBlocking)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    journal_owner(fd)?
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    if stat.file_id().is_none() || (std.sys.Fs.lstat(path) ?? fail .ConfigChanged) != stat { fail .ConfigChanged }
+    std.sys.Fs.lock(fd, .Unlock) ?? fail .StorageUnavailable
+    let index = locks.pins.len()
+    locks.pins.push_linear(RecoveryPin { fd, path: path.clone(), stat })
+    index
+}
+
+priv fn recovery_absent(path: str) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true
+        _ => fail .StorageUnavailable
+    }
+    false
+}
+
+priv fn recovery_file(mut locks: RecoveryLocks, path: str, limit: u64) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    errdefer std.sys.Fs.close_quiet(move fd)
+    journal_owner(fd)?
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    check_private(stat)?
+    if stat.file_id().is_none() || stat.len == 0 || stat.len > limit { fail .StorageUnavailable }
+    std.sys.Fs.lock(fd, locks.mode) ?? fail .StorageBusy
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, stat.len) ?? fail .StorageUnavailable
+    if bytes.len() != stat.len || (std.sys.Fs.lstat(path) ?? fail .ConfigChanged) != stat { fail .ConfigChanged }
+    let text = bytes.to_str() ?? fail .StorageUnavailable
+    locks.pins.push_linear(RecoveryPin { fd, path: path.clone(), stat, digest: .Some(std.hash.blake3(text)) })
+    move text
+}
+
+priv fn recovery_token(locks: RecoveryLocks) -> str needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let hash = std.hash.Blake3.new()
+    hash.update("bd-recovery-v1:")
+    for pin in locks.pins {
+        let st = pin.stat
+        if pin.digest.is_some() { verify_recovery_pin(pin)? }
+        hash.update("${st.dev}:${st.inode}:${st.inode_hi}:")
+        if pin.digest is .Some(digest) {
+            hash.update("file:${st.len}:${st.changed.ns}:${st.modified.ns}:")
+            hash.update(digest)
+        } else { hash.update("directory:") }
+    }
+    for path in locks.absent { if !recovery_absent(path)? { fail .ConfigChanged } }
+    for pin in locks.pins {
+        if pin.digest.is_some() { continue }
+        std.sys.Fs.lock(pin.fd, .SharedNonBlocking) ?? fail .StorageBusy
+        verify_recovery_pin(pin)?
+        std.sys.Fs.lock(pin.fd, .Unlock) ?? fail .StorageUnavailable
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn verify_recovery_pin(pin: RecoveryPin) needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    journal_owner(pin.fd)?
+    if (std.sys.Fs.stat_fd(pin.fd) ?? fail .ConfigChanged) != pin.stat ||
+        (std.sys.Fs.lstat(pin.path) ?? fail .ConfigChanged) != pin.stat { fail .ConfigChanged }
+}
+
+priv fn recovery_tree(locks: RecoveryLocks, agents: u64, recovery: u64, guard: RecoveryGuard) -> AgentTree
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let folder = locks.pins[agents].fd
+    let tree = read_tree_file(folder, guard.root_agent_id)? ?? fail .StorageUnavailable
+    if guard.agents != [a.agent_id.clone() for a in tree.agents] || guard.sessions != [s.session_id.clone() for s in tree.sessions] {
+        fail .StorageUnavailable
+    }
+    let ids = Set.new<str>()
+    for id in guard.agents { let _ = ids.insert(id.clone()) }
+    for id in guard.sessions { let _ = ids.insert(id.clone()) }
+    let markers = locks.pins[recovery].fd
+    let guards = std.sys.Fs.list("${directory_path(markers)?}/.") ?? fail .StorageUnavailable
+    for entry in guards {
+        if entry.name == "${guard.root_agent_id}.json" { continue }
+        let other = read_guard(markers, entry.name)? ?? fail .StorageUnavailable
+        for id in other.agents { if ids.contains(id) { fail .StorageUnavailable } }
+        for id in other.sessions { if ids.contains(id) { fail .StorageUnavailable } }
+    }
+    let entries = std.sys.Fs.list("${directory_path(folder)?}/.") ?? fail .StorageUnavailable
+    for entry in entries {
+        let root = entry.name.strip_suffix(".json") ?? fail .StorageUnavailable
+        if root == guard.root_agent_id { continue }
+        let other = read_tree_file(folder, root)? ?? fail .StorageUnavailable
+        for a in other.agents { if ids.contains(a.agent_id) { fail .StorageUnavailable } }
+        for s in other.sessions { if ids.contains(s.session_id) { fail .StorageUnavailable } }
+    }
+    move tree
+}
+
+priv fn recovery_history(tree: AgentTree, id: str, text: str) -> str fails { StorageError } {
+    if !text.ends_with("\n") { fail .StorageUnavailable }
+    let entries = decode_journal(text)?
+    let .Message { images, skill_command, attachment_at, literal, meter, peer, .. } = entries[0]
+        else { fail .StorageUnavailable }
+    if !images.is_empty() || skill_command.is_some() || attachment_at.is_some() || literal.is_some() || meter.is_some() || peer.is_some() {
+        fail .StorageUnavailable
+    }
+    check_history_header(.Some(tree), id, entries[0])?
+    let _ = tree_nodes(entries)?
+    let lines = text.split_views("\n")
+    if lines.len() < entries.len() { fail .StorageUnavailable }
+    let prefix = lines[0].len() + 1
+    let branch_budget = 8 * SESSION_LIMIT
+    let pending = Set.new<str>()
+    for i in 1..entries.len() {
+        if entries[i] is .Message { root_agent_id: .Some(_), .. } | .Message { agent_id: .Some(_), .. } |
+            .Checkpoint { version: 0, .. } { fail .StorageUnavailable }
+        if entries[i] is .Call { call_id, .. } {
+            if call_id.trim().is_empty() || !pending.insert(call_id.clone()) { fail .StorageUnavailable }
+        }
+        if entries[i] is .Output { call_id, .. } | .ImageOutput { call_id, .. } | .BlockOutput { call_id, .. } {
+            if !pending.remove(call_id) { fail .StorageUnavailable }
+        }
+        if entries[i] is .Branch { parent } && parent + 1 < i {
+            if prefix > branch_budget { fail .StorageUnavailable }
+            branch_budget -= prefix
+            let _ = replay_chat("", session_path(entries.slice(0, i)))?
+        }
+        prefix += lines[i].len() + 1
+    }
+    let playback = replay_chat("", session_path(move entries))?
+    let unsent: u64 = 0
+    for input in playback.recovery.inputs { if !input.resolved { unsent += 1 } }
+    let unfinished: u64 = 0
+    for item in playback.session.history[playback.saved..] { if item is .Output { .. } { unfinished += 1 } }
+    let inputs = if unsent == 1 { "1 unsent input" } else { "$unsent unsent inputs" }
+    let calls = if unfinished == 1 { "1 interrupted tool call" } else { "$unfinished interrupted tool calls" }
+    let summary = "${text.len()} bytes; $inputs; $calls"
+    if unfinished != 0 { summary.push(" (external outcomes unknown)") }
+    if playback.session.history[playback.saved - 1] is .Message(m) && m.role == .User {
+        summary.push("; no recorded response to the last user input")
+    }
+    move summary
+}
+
+priv fn recovery_session(mut locks: RecoveryLocks, folder: str, tree: AgentTree, binding: SessionBinding) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if !binding.has_history {
+        if !folder.is_empty() {
+            let blank = "$folder/${binding.session_id}.jsonl"
+            if !recovery_absent(blank)? { fail .StorageUnavailable }
+            locks.absent.push(move blank)
+        }
+        return "blank binding (no file)"
+    }
+    if folder.is_empty() { fail .StorageUnavailable }
+    let text = recovery_file(mut locks, "$folder/${binding.session_id}.jsonl", SESSION_LIMIT)?
+    recovery_history(tree, binding.session_id, text)?
+}
+
+priv fn recovery_evidence(mut locks: RecoveryLocks, config: str, recovery: u64, guard: RecoveryGuard, mut evidence: Vec<str>) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let agents = recovery_folder(mut locks, "$config/agents")?
+    let tree = recovery_tree(locks, agents, recovery, guard)?
+    let name = "${guard.root_agent_id}.json"
+    let path = "${directory_path(locks.pins[agents].fd)?}/$name"
+    if recovery_file(mut locks, path, STORAGE_LIMIT)? != std.json.encode(tree) { fail .ConfigChanged }
+    let sessions = "$config/sessions"
+    if recovery_absent(sessions)? {
+        locks.absent.push(sessions.clone())
+        sessions = ""
+    } else {
+        let index = recovery_folder(mut locks, sessions)?
+        sessions = "${directory_path(locks.pins[index].fd)?}/."
+        for id in guard.agents {
+            let conflicting = "$sessions/$id.jsonl"
+            if !recovery_absent(conflicting)? { fail .StorageUnavailable }
+            locks.absent.push(move conflicting)
+        }
+    }
+    evidence.push("agents/$name: verified ownership and permissions")
+    let valid = true
+    for binding in tree.sessions {
+        let summary = recovery_session(mut locks, sessions, tree, binding) catch {
+            StorageError.StorageUnavailable | StorageError.UnsafePermissions => {
+                valid = false
+                "blocked: history missing, unsafe or ambiguous; left untouched"
+            }
+            error => fail error
+        }
+        evidence.push("sessions/${binding.session_id}.jsonl: $summary")
+    }
+    valid
+}
+
+priv fn sync_recovery(locks: RecoveryLocks) needs { std.sys.Fs } fails { StorageError } {
+    for pin in locks.pins {
+        if pin.digest.is_some() { std.sys.Fs.sync(pin.fd, .Stable) ?? fail .StorageUnavailable }
+    }
+    let i = locks.pins.len()
+    while i > 0 {
+        i -= 1
+        if locks.pins[i].digest.is_none() {
+            let path = "${directory_path(locks.pins[i].fd)?}/."
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) ?? fail .StorageUnavailable
+        }
+    }
+    for pin in locks.pins {
+        if pin.digest is .Some(digest) {
+            let bytes = std.sys.Fs.read_regular_bounded_fd(pin.fd, pin.stat.len) ?? fail .StorageUnavailable
+            if bytes.len() != pin.stat.len || std.hash.blake3(bytes) != digest { fail .ConfigChanged }
+        }
+    }
+}
+
+priv fn restore_recovery_guard(config: str, config_path: str, folder: std.os.Fd, guard: RecoveryGuard)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    check_metadata_dir(config, config_path, "recovery", folder)?
+    journal_owner(folder)?
+    let path = "${directory_path(folder)?}/${guard.root_agent_id}.json"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move fd)
+    journal_owner(fd)?
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    check_private(stat)?
+    if stat.file_id().is_none() || (std.sys.Fs.lstat(path) ?? fail .ConfigChanged) != stat { fail .ConfigChanged }
+    std.sys.Fs.write_all(fd, std.json.encode(guard)) ?? fail .StorageUnavailable
+    std.sys.Fs.sync(fd, .Stable) ?? fail .StorageUnavailable
+    std.sys.Fs.sync(folder, .Stable) ?? fail .StorageUnavailable
+}
+
+priv fn review_recovery(dir: str, config_path: str, guard: RecoveryGuard, confirmation: Option<str>) -> protocol.Recovery
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let name = "${guard.root_agent_id}.json"
+    validate_guard(guard, name)?
+    let locks = RecoveryLocks {
+        mode: if confirmation.is_some() { .ExclusiveNonBlocking } else { .SharedNonBlocking }
+        pins: Vec.new_linear<RecoveryPin>()
+    }
+    defer release_recovery(move locks)
+    let root = recovery_folder(mut locks, dir)?
+    let config = "${directory_path(locks.pins[root].fd)?}/."
+    check_config_path(config, config_path)?
+    let recovery = recovery_folder(mut locks, "$config/recovery")?
+    let path = "${directory_path(locks.pins[recovery].fd)?}/$name"
+    if recovery_file(mut locks, path, STORAGE_LIMIT)? != std.json.encode(guard) { fail .ConfigChanged }
+    let review = protocol.Recovery {
+        root_agent_id: guard.root_agent_id.clone(), review_id: "", agents: guard.agents.clone(), sessions: guard.sessions.clone()
+        evidence: ["recovery/$name: the previous daemon left this work marked for review",
+            "Before confirming, review the retained history, possible external effects and any processes that may still be running.",
+            "Nothing will be replayed, approved or stopped automatically."]
+    }
+    let valid = recovery_evidence(mut locks, config, recovery, guard, mut review.evidence) catch {
+        StorageError.StorageUnavailable | StorageError.UnsafePermissions => {
+            review.evidence.push("agents/$name: blocked; cannot verify metadata or history storage")
+            for id in guard.sessions { review.evidence.push("sessions/$id.jsonl: blocked; not verified") }
+            false
+        }
+        error => fail error
+    }
+    check_config_path(config, config_path)?
+    let token = recovery_token(locks)?
+    if !valid {
+        if confirmation.is_some() { fail .StorageUnavailable }
+        return move review
+    }
+    if confirmation is .Some(expected) {
+        if expected != token { fail .ConfigChanged }
+        sync_recovery(locks)?
+        check_config_path(config, config_path)?
+        let folder = locks.pins[recovery].fd
+        if read_guard(folder, name)? != .Some(guard.clone()) || recovery_token(locks)? != expected { fail .ConfigChanged }
+        std.sys.Fs.remove(path) ?? fail .StorageUnavailable
+        if (try std.sys.Fs.sync(folder, .Stable)) is .Err(_) {
+            restore_recovery_guard(config, config_path, folder, guard)?
+            fail .StorageUnavailable
+        }
+        check_metadata_dir(config, config_path, "recovery", folder)?
+        if !recovery_absent(path)? { fail .ConfigChanged }
+    }
+    review.review_id = move token
+    move review
+}
+
+priv fn inspect_recovery(dir: str, config_path: str, guard: RecoveryGuard) -> protocol.Recovery
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    review_recovery(dir, config_path, guard, .None)?
+}
+
+priv fn resolve_recovery(dir: str, config_path: str, guard: RecoveryGuard, resolve: protocol.Resolve)
+    needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    if !resolve.confirmed || resolve.root_agent_id != guard.root_agent_id || resolve.review_id.is_empty() { fail .StorageUnavailable }
+    let _ = review_recovery(dir, config_path, guard, .Some(resolve.review_id.clone()))?
+}

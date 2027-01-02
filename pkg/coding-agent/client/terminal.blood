@@ -1,0 +1,251 @@
+namespace coding_agent
+
+priv fn terminal_line(mut page: tui.Frame, row: u64, cols: u64, text: str) {
+    let end = text.floor_char_boundary(std.num.min(text.len(), cols * 4))
+    let escaped = std.text.escape_term_hazards(text[..end].clone())
+    let n = std.num.min(cols, escaped.len())
+    n = escaped.floor_char_boundary(n)
+    while n > 0 && std.text.str_width(escaped[..n]) > cols { n = escaped.floor_char_boundary(n - 1) }
+    page.push("\x1b[${row};1H")
+    page.push(escaped[..n])
+}
+
+priv fn client_frame(s: SessionView, controller: bool, editor: tui.Editor, notice: str, cols: u64, rows: u64) -> tui.Frame {
+    let page = tui.Frame.new(cols, rows)
+    if rows < 5 || cols < 5 { return move page }
+    let role = if controller { "controller" } else { "observer" }
+    let activity = activity_name(s.snapshot.activity)
+    terminal_line(mut page, 1, cols, "Session: ${s.snapshot.session_id}")
+    terminal_line(mut page, 2, cols, "${s.snapshot.agent.name} | $role | $activity")
+    terminal_line(mut page, 3, cols, "Size: ${cols}x${rows}")
+    let request = review_lines(s.snapshot, cols, rows)
+    if s.snapshot.decisions.len() == 1 {
+        for j in 0..request.len() { terminal_line(mut page, j + 4, cols, request[j]) }
+        if request.is_empty() { terminal_line(mut page, 4, cols, "Full review unavailable. Enlarge the window or deny.") }
+    } else {
+        if rows > 5 {
+            let source = if s.snapshot.restored { "Restored" } else { "Live" }
+            terminal_line(mut page, 4, cols, "$source: ${s.snapshot.cwd}")
+        }
+        if rows > 6 && s.snapshot.model is .Some(m) {
+            terminal_line(mut page, 5, cols, "${m.provider}/${m.model} | approval ${std.json.encode(m.approval)} | threshold ${m.compaction_threshold}%")
+        } else if rows > 6 {
+            terminal_line(mut page, 5, cols, "Saved model unavailable. Use /model before sending.")
+        }
+        let n = std.num.min(s.history.len(), rows - std.num.min(7, rows))
+        for j in 0..n {
+            let entry: view protocol.SerializedRow = s.history[s.history.len() - n + j]
+            terminal_line(mut page, j + 6, cols, "#${entry.item_id} ${entry.data}")
+        }
+    }
+    let question = if !s.snapshot.decisions.is_empty() && controller {
+        let id = review_label(s.snapshot, s.snapshot.decisions[0])
+        if request.is_empty() { "/deny $id" } else { "/allow or /deny followed by $id" }
+    } else { "" }
+    let hint = if !notice.is_empty() { notice.clone() }
+        else if s.status == .Retired { "Session switched. Use /resume or /detach." }
+        else if s.snapshot.storage != .Healthy { "Storage error. Use /recover." }
+        else if !question.is_empty() { move question }
+        else if !s.snapshot.partial.is_empty() {
+            let end = s.snapshot.partial.floor_char_boundary(std.num.min(s.snapshot.partial.len(), cols * 4))
+            s.snapshot.partial[..end].clone()
+        }
+        else if controller { "Enter send   Esc stop   /detach leaves work running" }
+        else if s.snapshot.control.controller.is_none() { "No controller   /control claim   /detach to leave" }
+        else { "Read only   /control for status   /detach to leave" }
+    terminal_line(mut page, rows - 1, cols, hint)
+    page.push("\x1b[${rows};1H")
+    page.push(editor.field(false, cols - 1, "Ask bd to work on this project…", ""))
+    move page
+}
+
+priv fn terminal_events(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    for _ in 0..16 {
+        let .Some(frames) = poll_daemon_frames(mut client)? else { break }
+        for frame in frames {
+            let n = protocol.decode_notification(frame)?
+            let _ = view_notify(mut state, n)
+        }
+    }
+    let i = view_slot(state, target.session_id)?
+    if state.sessions[i].status != .Retired { refresh_session(mut client, mut state, target)? }
+}
+
+priv fn detach_text(state: ConversationView) -> str {
+    let text = ""
+    for s in state.sessions {
+        if !s.draft.is_empty() { text.push("An unsent draft was not saved.\n") }
+        if s.status != .Live { continue }
+        if s.snapshot.activity != .Idle { text.push("Work continues and may incur charges.\n") }
+        if valid_session_id(s.snapshot.session_id) { text.push("Resume with bd -r ${s.snapshot.session_id}\n") }
+    }
+    if state.uncertain.is_some() { text.push("A command outcome is unknown. Check it before retrying.\n") }
+    move text
+}
+
+priv fn terminal_draft(mut session: SessionView) -> tui.Editor {
+    let editor = tui.Editor.new()
+    editor.text = std.mem.take(mut session.draft)
+    editor.literal = std.mem.replace(mut session.draft_literal, false)
+    move editor
+}
+
+priv fn terminal_command(editor: tui.Editor) -> view str {
+    if editor.literal { return "" }
+    editor.text
+}
+
+priv fn terminal_interrupt(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription,
+    run_id: u64, mut notice: str) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let receipt = interrupt_selected(mut client, mut state, target, run_id)?
+    if receipt.outcome is .Rejected { error } {
+        notice = "Interrupt rejected: ${std.json.encode(error)}"
+        let i = view_slot(state, target.session_id)?
+        if error == .StaleRevision && state.sessions[i].status == .Live { state.sessions[i].status = .OutOfSync }
+    }
+}
+
+priv fn terminal_submit(mut client: DaemonClient, mut state: ConversationView, project: protocol.Project,
+    target: protocol.Subscription, editor: tui.Editor, follow: bool, visible: bool, mut notice: str) -> protocol.Subscription
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let text = terminal_command(editor)
+    if text.starts_with("/resume ") {
+        let id = text[8..].trim()
+        if !valid_session_id(id) { fail .InvalidParams }
+        let .Sessions(list) = conversation_rpc(mut client, mut state, .SessionList)? else { fail .InvalidResponse }
+        let i = list.sessions.find_index { s => s.session_id == id } ?? fail .NotFound
+        let slot = view_slot(state, target.session_id)?
+        let current = state.sessions[slot].snapshot
+        if current.agent.agent_id == list.sessions[i].agent_id && target.session_id != id && state.sessions[slot].status == .Live {
+            let command = next_command(state, target)?
+            let resume = protocol.Resume { session_id: id.clone(), switch: .Some(command), project: .None }
+            let result = issue_command(mut client, mut state, .SessionResume(move resume))?
+            if result.outcome is .Rejected { error } { fail error }
+            return follow_switch(mut client, mut state, result)?
+        }
+        return open_conversation(mut client, mut state, Options { resume: .Some(id.clone()) }, project)?
+    }
+    let snapshot = view_target(state, target.session_id)?
+    let root = snapshot.agent.root_agent_id.clone()
+    if text == "/control" {
+        notice = if snapshot.control.controller == .Some(state.client_id) { "You control this tree. Use /control release." }
+            else if snapshot.control.controller.is_some() { "Another client controls this tree." }
+            else { "No controller. Use /control claim." }
+        return target.clone()
+    }
+    if text == "/control claim" || text == "/control release" {
+        let method: protocol.Method = if text == "/control release" {
+            protocol.Method.ControlRelease(protocol.Release { root_agent_id: root, control_epoch: snapshot.control.control_epoch })
+        } else { .ControlClaim(protocol.Claim { root_agent_id: root, subscription: target.clone() }) }
+        let _ = conversation_rpc(mut client, mut state, method)?
+        return target.clone()
+    }
+    if text.starts_with("/agent use ") || text.starts_with("/agent stop ") || text.starts_with("@") {
+        return terminal_route(mut client, mut state, project, target, text)?
+    }
+    let command = next_command(state, target)?
+    if text == "/new" && snapshot.agent.parent_agent_id.is_none() {
+        return open_conversation(mut client, mut state, Options {}, project)?
+    }
+    let method: protocol.Method = if text == "/new" { .SessionNew(command) }
+        else if text.starts_with("/fork ") || text.starts_with("/tree ") {
+            let n = std.num.parse_u64(text[6..].trim()) ?? fail .InvalidParams
+            let position = protocol.Position { command, item_id: n }
+            if text.starts_with("/fork ") { .SessionFork(position) } else { .SessionBranch(position) }
+        }
+        else if text.starts_with("/agent new ") { .AgentSpawn(protocol.Named { command, name: text[11..].trim() }) }
+        else if text.starts_with("/agent rename ") { .AgentRename(protocol.Named { command, name: text[14..].trim() }) }
+        else if text == "/agent close" { .AgentClose(command) }
+        else if text.starts_with("/recover ") { terminal_storage(snapshot, move command, text)? }
+        else if text.starts_with("/allow ") || text.starts_with("/deny ") { terminal_decision(state, target, text, visible)? }
+        else if text.starts_with("/") { .SessionAction(protocol.SessionAction { command, action: terminal_action(editor.text)? }) }
+        else if text.starts_with("!") || text.starts_with("@") || skill_credentials(editor.text) { fail .InvalidParams }
+        else if snapshot.run_id is .Some(run_id) {
+            let input = protocol.Input { command, run_id, text: editor.text.clone() }
+            if follow { .RunEnqueue(input) } else { .RunSteer(input) }
+        }
+        else { client_project_start(state, target, project, false, command.command_id.counter, editor.text)? }
+    let receipt = issue_command(mut client, mut state, method)?
+    if receipt.outcome is .Rejected { error } { fail error }
+    if receipt.outcome is .Switched { .. } { return follow_switch(mut client, mut state, receipt)? }
+    if receipt.outcome is .Pending { fail .OutcomeUnknown }
+    if receipt.outcome is .RefreshRequired { notice = "Preference update not confirmed. Check the saved setting and use /reload before continuing." }
+    if receipt.outcome is .Exported { path } { notice = "Private export: $path" }
+    if method is .StorageAbandon(_) { notice = "Unsaved state abandoned. Review with bd recover $root." }
+    if receipt.outcome is .Spawned { session_id, .. } {
+        return open_conversation(mut client, mut state, Options { resume: .Some(session_id.clone()) }, project)?
+    }
+    target.clone()
+}
+
+priv fn run_terminal_client(mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    project: protocol.Project, move target: protocol.Subscription)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net } fails { std.sys.IoError, protocol.Error } {
+    let editor = tui.Editor.new()
+    let notice = ""
+    let next_ping = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+    loop {
+        if std.sync.wait_clock_ns() >= next_ping {
+            let _ = conversation_rpc(mut client, mut state, .Ping)?
+            next_ping = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+        }
+        terminal_events(mut client, mut state, target)?
+        let i = view_slot(state, target.session_id)?
+        let selected: view SessionView = state.sessions[i]
+        let control = selected.snapshot.control.controller == .Some(state.client_id)
+        let (cols, rows) = terminal.size()
+        terminal.paint(client_frame(selected, control, editor, notice, cols, rows))?
+        let keys = terminal.read(true)?
+        for key in move keys {
+            notice = ""
+            if key is .Eof { view_draft(mut state, target.session_id, move editor.text, editor.literal)?; return }
+            let command = terminal_command(editor)
+            if key is .CtrlD || (key is .Enter && command == "/exit") {
+                if (key is .CtrlD && !editor.text.is_empty()) ||
+                    (state.sessions.any { s => s.status == .Live && (s.snapshot.activity != .Idle ||
+                        !s.snapshot.decisions.is_empty() || s.snapshot.storage != .Healthy || !s.draft.is_empty()) }) {
+                    notice = "Work or drafts remain. Use /detach to leave work running."
+                    continue
+                }
+                return
+            }
+            if key is .Escape || key is .Interrupt {
+                if state.sessions[i].snapshot.run_id is .Some(id) && control {
+                    terminal_interrupt(mut client, mut state, target, id, mut notice)?
+                } else { editor = tui.Editor.new() }
+                break
+            }
+            if key is .Enter | .AltEnter {
+                if editor.text.trim().is_empty() { continue }
+                if command == "/detach" { return }
+                if command == "/recover" {
+                    let snap = state.sessions[i].snapshot
+                    notice = if snap.storage == .Healthy { "Storage is healthy." } else { "Use /recover recheck, /recover export or /recover abandon." }
+                    editor = tui.Editor.new()
+                    break
+                }
+                if command == "/recover abandon" {
+                    notice = "Discard unsaved work in this tree: /recover abandon ${target.runtime_id}"
+                    editor = tui.Editor.new()
+                    break
+                }
+                let visible = !review_lines(state.sessions[i].snapshot, cols, rows).is_empty()
+                let updated = terminal_submit(mut client, mut state, project, target, editor, key is .AltEnter, visible, mut notice) catch {
+                    std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+                    error => {
+                        if client.failed { fail error }
+                        notice = if state.uncertain.is_some() { "Command outcome unknown. Do not resend." }
+                            else { "Request rejected: ${std.json.encode(error)}" }
+                        break
+                    }
+                }
+                target = move updated
+                let index = view_slot(state, target.session_id)?
+                editor = terminal_draft(mut state.sessions[index])
+                break
+            }
+            editor.apply(key)
+        }
+    }
+}

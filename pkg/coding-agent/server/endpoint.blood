@@ -1,0 +1,242 @@
+namespace coding_agent
+
+priv const DAEMON_DIR_MODE: u16 = 0o040700
+priv const DAEMON_LOCK_MODE: u16 = 0o100600
+priv const DAEMON_SOCKET_MODE: u16 = 0o140600
+
+priv linear struct DaemonDirectory {
+    name: str
+    pin: std.os.Fd
+    socket: str
+    lock: str
+}
+
+priv linear struct DaemonLease {
+    dir: DaemonDirectory
+    lock: std.os.Fd
+    execution: Option<std.os.Fd>
+}
+
+priv linear struct DaemonEndpoint {
+    lease: DaemonLease
+    listener: std.os.Fd
+    socket: std.sys.Stat
+}
+
+priv fn check_daemon_uid(uid: u32, path: str) fails { std.sys.IoError } {
+    if std.os.current_euid() != .Some(uid) { fail std.sys.io(.Denied, path) }
+}
+
+priv fn daemon_metadata(raw: std.sys.CStat, mode: u16, path: str) -> std.sys.Stat fails { std.sys.IoError } {
+    check_daemon_uid(std.sys.stat_uid(raw), path)?
+    let st = std.sys.stat_meta(raw)
+    if st.mode != mode || st.file_id().is_none() || (mode != DAEMON_DIR_MODE && st.nlink != 1) {
+        fail std.sys.io(.Denied, path)
+    }
+    st
+}
+
+priv fn daemon_entry(path: str, mode: u16) -> std.sys.Stat needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw = std.os.lstat(path) catch { e => fail std.sys.io_of(e.code, path) }
+    daemon_metadata(raw, mode, path)?
+}
+
+priv fn check_daemon_pin(fd: std.os.Fd, path: str, mode: u16) -> std.sys.FileId
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if std.sys.Fs.native_fd(fd).is_none() { fail std.sys.io(.Denied, path) }
+    let raw = fd.fstat() catch { e => fail std.sys.io_of(e.code, path) }
+    let id = daemon_metadata(raw, mode, path)?.file_id() ?? fail std.sys.io(.Denied, path)
+    if daemon_entry(path, mode)?.file_id() != .Some(id) { fail std.sys.io(.Denied, path) }
+    id
+}
+
+priv fn daemon_directory(dir: str, create: bool) -> DaemonDirectory
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if std.os.UNIX_PATH_MAX == 0 { fail std.sys.io_of(std.os.ENOSYS, dir) }
+    if dir.len() + "/.bsXXXXXXXX/s".len() > std.os.UNIX_PATH_MAX {
+        fail std.sys.io_of(std.os.ENAMETOOLONG, "$dir/daemon.sock")
+    }
+    if !valid_trust_path(dir) || dir.ends_with("/") { fail std.sys.io(.Invalid, dir) }
+    if create && (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) && e.kind != .Exists { fail e }
+    let before = daemon_entry(dir, DAEMON_DIR_MODE)?
+    let pin = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move pin)
+    let id = check_daemon_pin(pin, dir, DAEMON_DIR_MODE)?
+    if before.file_id() != .Some(id) { fail std.sys.io(.Denied, dir) }
+    let root = fd_path(pin)?
+    if daemon_entry("$root/.", DAEMON_DIR_MODE)?.file_id() != .Some(id) { fail std.sys.io(.Denied, dir) }
+    DaemonDirectory { name: dir.clone(), pin: move pin, socket: "$root/daemon.sock", lock: "$root/daemon.lock" }
+}
+
+priv fn close_daemon_directory(move dir: DaemonDirectory) needs { std.sys.Fs } {
+    let DaemonDirectory { pin, .. } = move dir
+    std.sys.Fs.close_quiet(move pin)
+}
+
+priv fn lock_home_file(path: str, mode: std.os.FlockMode) -> std.os.Fd
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let before: Option<std.sys.Stat> = try { .Some(daemon_entry(path, DAEMON_LOCK_MODE)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        e => fail e
+    }
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let id = check_daemon_pin(lock, path, DAEMON_LOCK_MODE)?
+    if before is .Some(st) && st.file_id() != .Some(id) { fail std.sys.io(.Denied, path) }
+    std.sys.Fs.lock(lock, mode) catch { e => fail std.sys.io(e.kind, path) }
+    let _ = check_daemon_pin(lock, path, DAEMON_LOCK_MODE)?
+    move lock
+}
+
+priv fn acquire_daemon_lock(path: str, executes: bool = false) -> DaemonLease
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir = daemon_directory(path, true)?
+    errdefer close_daemon_directory(move dir)
+    let lock = lock_home_file(dir.lock, .ExclusiveNonBlocking)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let execution: Option<std.os.Fd> = if executes {
+        .Some(lock_home_file("${fd_path(dir.pin)?}/execution.lock", .ExclusiveNonBlocking)?)
+    } else { .None }
+    DaemonLease { dir: move dir, lock: move lock, execution: move execution }
+}
+
+priv fn check_daemon_lease(lease: DaemonLease) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let _ = check_daemon_pin(lease.dir.pin, lease.dir.name, DAEMON_DIR_MODE)?
+    let _ = check_daemon_pin(lease.lock, lease.dir.lock, DAEMON_LOCK_MODE)?
+    if lease.execution is .Some(fd) {
+        let _ = check_daemon_pin(fd, "${fd_path(lease.dir.pin)?}/execution.lock", DAEMON_LOCK_MODE)?
+    }
+}
+
+priv fn release_daemon_lock(move lease: DaemonLease) needs { std.sys.Fs } {
+    let DaemonLease { dir, lock, execution } = move lease
+    if move execution is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    close_daemon_directory(move dir)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn darwin_daemon_refused(path: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if path.len() < 6 || path.len() > std.os.UNIX_PATH_MAX { fail std.os.Errno { code: std.os.EINVAL } }
+    let raw = std.os.Libc.socket(std.os.AF_UNIX, std.os.SOCK_DGRAM, 0)?
+    let probe = std.os.from_raw(raw)
+    defer std.os.close_quiet(move probe)
+    std.sys.close_on_exec(raw)?
+    std.os.fcntl_nonblocking(raw, true)?
+    let bytes: [u8] = path
+    let addr = std.os.SockAddrIn {
+        len: (3 + path.len()).to_u8(), family: std.os.AF_UNIX.to_u8(),
+        port: std.bytes.load_u16_le(bytes, 0), addr: std.bytes.load_u32_le(bytes, 2), zero: [0; 120]
+    }
+    let _ = std.slice.copy_bytes(mut addr.zero[..bytes.len() - 6], bytes[6..])
+    let _ = std.os.Libc.connect(raw, addr, addr.len.to_u32()) catch {
+        e => {
+            if e.code == std.os.ECONNREFUSED { return true }
+            if e.code == std.os.EPROTOTYPE { return false }
+            fail e
+        }
+    }
+    false
+}
+
+priv fn dial_daemon(path: str) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.sys.IoError } {
+    let conn = std.os.unix_connect_nonblocking(path) catch {
+        e => {
+            if e.code != std.os.ECONNREFUSED { fail std.sys.io_of(e.code, path) }
+            if std.os.macos() {
+                let refused = darwin_daemon_refused(path) catch { err => fail std.sys.io_of(err.code, path) }
+                if !refused { fail std.sys.io(.WouldBlock, path) }
+            }
+            return .None
+        }
+    }
+    .Some(move conn)
+}
+
+priv fn check_daemon_socket(lease: DaemonLease, socket: std.sys.Stat)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    check_daemon_lease(lease)?
+    if daemon_entry(lease.dir.socket, DAEMON_SOCKET_MODE)? != socket { fail std.sys.io(.Denied, lease.dir.socket) }
+}
+
+priv fn remove_stale_daemon_socket(lease: DaemonLease, expected: Option<std.sys.Stat>)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    check_daemon_lease(lease)?
+    let socket = daemon_entry(lease.dir.socket, DAEMON_SOCKET_MODE) catch {
+        std.sys.IoError { kind: .NotFound, .. } if expected.is_none() => return
+        e => fail e
+    }
+    if expected is .Some(original) && original != socket { fail std.sys.io(.Denied, lease.dir.socket) }
+    if dial_daemon(lease.dir.socket)? is .Some(conn) {
+        std.sys.Net.close_quiet(move conn)
+        fail std.sys.io_of(std.os.EADDRINUSE, "${lease.dir.name}/daemon.sock")
+    }
+    check_daemon_socket(lease, socket)?
+    std.os.unlink(lease.dir.socket) catch { e => fail std.sys.io_of(e.code, lease.dir.socket) }
+}
+
+priv fn bind_daemon_endpoint(dir: str, executes: bool = false) -> DaemonEndpoint
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let lease = acquire_daemon_lock(dir, executes)?
+    let (listener, socket) = {
+        errdefer release_daemon_lock(move lease)
+        remove_stale_daemon_socket(lease, .None)?
+        let fd = std.sys.Unix.listen_with_mode(lease.dir.socket, 64, 0o600)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        let st = daemon_entry(lease.dir.socket, DAEMON_SOCKET_MODE)?
+        (move fd, st)
+    }
+    let endpoint = DaemonEndpoint { lease: move lease, listener: move listener, socket }
+    errdefer { let _ = try close_daemon_endpoint(move endpoint) }
+    std.sys.Net.set_nonblocking(endpoint.listener, true)?
+    check_daemon_endpoint(endpoint)?
+    move endpoint
+}
+
+priv fn check_daemon_endpoint(endpoint: DaemonEndpoint) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    check_daemon_socket(endpoint.lease, endpoint.socket)?
+}
+
+priv fn check_daemon_peer(conn: std.os.Fd, path: str) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let peer = std.sys.Unix.peer(conn) catch { e => fail e.with_path(path) }
+    check_daemon_uid(peer.uid(), path)?
+}
+
+priv fn accept_daemon_client(endpoint: DaemonEndpoint) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept_nonblocking(endpoint.listener)?
+    errdefer std.sys.Net.close_quiet(move conn)
+    check_daemon_peer(conn, endpoint.lease.dir.socket)?
+    check_daemon_endpoint(endpoint)?
+    move conn
+}
+
+priv fn connect_daemon_endpoint(dir: str) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let root = daemon_directory(dir, false)?
+    defer close_daemon_directory(move root)
+    let socket = daemon_entry(root.socket, DAEMON_SOCKET_MODE)?
+    let .Some(conn) = dial_daemon(root.socket)? else { fail std.sys.io_of(std.os.ECONNREFUSED, "$dir/daemon.sock") }
+    errdefer std.sys.Net.close_quiet(move conn)
+    check_daemon_peer(conn, root.socket)?
+    let _ = check_daemon_pin(root.pin, dir, DAEMON_DIR_MODE)?
+    if daemon_entry(root.socket, DAEMON_SOCKET_MODE)? != socket { fail std.sys.io(.Denied, root.socket) }
+    move conn
+}
+
+priv fn shutdown_daemon_endpoint(move endpoint: DaemonEndpoint) -> (DaemonLease, Result<(), std.sys.IoError>)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let DaemonEndpoint { lease, listener, socket } = move endpoint
+    let result: Result<(), std.sys.IoError> = try {
+        std.sys.Net.close(move listener)?
+        remove_stale_daemon_socket(lease, .Some(socket))?
+        .Ok(())
+    } catch { e => .Err(e) }
+    (move lease, move result)
+}
+
+priv fn close_daemon_endpoint(move endpoint: DaemonEndpoint)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let (lease, result) = shutdown_daemon_endpoint(move endpoint)
+    release_daemon_lock(move lease)
+    result?
+}

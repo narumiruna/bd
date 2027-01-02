@@ -1,0 +1,47 @@
+namespace coding_agent
+
+priv fn abandon_storage(mut root: RootRegistry, owner: u64, mut frames: Vec<DeliveryFrame>)
+    -> protocol.Outcome needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
+    if root.abandoned || root.saving.is_some() || !root.loads.is_empty() || owner >= root.owners.len() { fail .Busy }
+    let target = root.owners[owner]
+    if !target.runtime.storage_error { fail .InvalidParams }
+    for i in 0..root.owners.len() {
+        let item = root.owners[i]
+        if item.closing || item.summaries != 0 || item.lane.is_some() || item.decision.is_some() ||
+            !item.deliveries.is_empty() || !item.mailbox.is_empty() || item.runtime.commit.is_some() ||
+            (item.runtime.flight is .Some(f) && f.returned.is_none()) { fail .Busy }
+        if i == owner || (owner_idle(item) && item.runtime.journal.unsaved.is_empty()) { continue }
+        if root.failed_agent_update.is_some() { fail .Busy }
+        let submission = target.waiting_for.is_some() && item.waiting_for == target.waiting_for
+        let peers = target.failed_peer_group.is_some() && item.failed_peer_group == target.failed_peer_group
+        if !item.runtime.storage_error || (!submission && !peers) { fail .Busy }
+    }
+    let guard = if root.store.guard_attempt is .Some(attempt) {
+        if root.failed_agent_update.is_none() || root.store.guard != .Some(tree_guard(root.store, root.tree)) { fail .StorageError }
+        attempt.guard.clone()
+    } else { root.store.guard.clone() ?? fail .StorageError }
+    if guard.root_agent_id != root.tree.root_agent_id || !guard.agents.contains(target.runtime.key.agent_id) ||
+        !guard.sessions.contains(target.runtime.key.session_id) ||
+        guard.instance_id != root.store.instance_id || guard.dev != root.store.project.dev || guard.inode != root.store.project.low {
+        fail .StorageError
+    }
+    if root.failed_agent_update is .Some(update) && (!root.store.blocked || !same_activation(update.owner, target.runtime.key) ||
+        guard != update.guard) { fail .StorageError }
+    if target.failed_peer_group.is_some() && guard != tree_guard(root.store, root.tree) { fail .StorageError }
+    let dir = private_metadata_dir(root.store.dir, root.store.config_path, "recovery", false) ?? fail .StorageError
+    defer std.sys.Fs.close_quiet(move dir)
+    let current = read_guard(dir, "${guard.root_agent_id}.json", root.store.guard_attempt) ?? fail .StorageError
+    if current != .Some(move guard) { fail .StorageError }
+    check_metadata_dir(root.store.dir, root.store.config_path, "recovery", dir) ?? fail .StorageError
+    flush_root(mut root, mut frames)
+    for item in mut root.owners {
+        let key = item.runtime.key.clone()
+        publish_storage(mut item.view, key, .ReviewRequired)
+        for n in move std.mem.take(mut item.view.pending) { notify_clients(item.subscribers, n, mut frames) }
+    }
+    root.store.guard = move current
+    root.store.guard_attempt = .None
+    root.store.blocked = true
+    root.abandoned = true
+    .Accepted { run_id: .None }
+}

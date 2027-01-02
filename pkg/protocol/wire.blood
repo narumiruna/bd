@@ -1,0 +1,89 @@
+namespace protocol
+
+pub fn json_size<T: std.Json>(value: T) -> u64 {
+    page_json_size(value)
+}
+
+priv fn request_id(id: u64) -> jsonrpc.Id fails { Error } {
+    if id > std.i64.MAX.to_u64() { fail .InvalidRequest }
+    .Int(id.to_i64())
+}
+
+priv fn finish_object(move out: std.bytes.Bytes) -> str fails { Error } {
+    if out.len() > LIMIT { fail .TooLarge }
+    std.bytes.Bytes.into_str(move out) ?? fail .Internal
+}
+
+priv fn rpc_options() -> jsonrpc.Options {
+    jsonrpc.Options.default().with_max_payload_bytes(LIMIT)
+}
+
+priv fn envelope_fields(object: str, response: bool) -> bool fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(object)
+    while fields.next_field()? is .Some(f) {
+        if f.key_eq("jsonrpc") || f.key_eq("id") { continue }
+        if response {
+            if f.key_eq("result") { continue }
+            if !f.key_eq("error") { return false }
+            let error = f.value
+            while error.next_field()? is .Some(k) {
+                if !k.key_eq("code") && !k.key_eq("message") && !k.key_eq("data") { return false }
+            }
+        } else if !f.key_eq("method") && !f.key_eq("params") { return false }
+    }
+    true
+}
+
+priv fn call_view(object: str) -> jsonrpc.RequestView from { object } fails { Error } {
+    if object.len() > LIMIT { fail .TooLarge }
+    let v = jsonrpc.parse_request_view_with(object, rpc_options()) catch {
+        jsonrpc.Error { kind, .. } => {
+            if kind is .ParseError { fail .Parse }
+            fail .InvalidRequest
+        }
+    }
+    if !(envelope_fields(object, false) ?? false) { fail .InvalidRequest }
+    v
+}
+
+priv fn reply_view(object: str, id: u64) -> jsonrpc.ResponseView from { object } fails { Error } {
+    if object.len() > LIMIT { fail .TooLarge }
+    let v = jsonrpc.parse_response_view_with(object, rpc_options()) ?? fail .InvalidResponse
+    if !v.id.eq_id(request_id(id)?) || !(envelope_fields(object, true) ?? false) { fail .InvalidResponse }
+    if v.is_error { fail remote_error(v) }
+    v
+}
+
+priv fn params<T: std.Json>(v: jsonrpc.RequestView) -> T fails { Error } {
+    v.decode_params<T>() ?? fail .InvalidParams
+}
+
+priv fn payload_buffer<T: std.Json>(value: T) -> std.bytes.Bytes fails { Error } {
+    let size = json_size(value)
+    if size > LIMIT { fail .TooLarge }
+    std.bytes.Bytes.with_capacity(size + 96)
+}
+
+priv fn call<T: std.Json>(id: jsonrpc.Id, name: str, value: T) -> str fails { Error } {
+    let out = payload_buffer(value)?
+    jsonrpc.encode_request_typed_into(id, name, value, mut out) ?? fail .InvalidParams
+    finish_object(move out)?
+}
+
+priv fn no_params(id: jsonrpc.Id, name: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_request_no_params_into(id, name, mut out)
+    finish_object(move out)?
+}
+
+priv fn result<T: std.Json>(id: jsonrpc.Id, value: T) -> str fails { Error } {
+    let out = payload_buffer(value)?
+    jsonrpc.encode_result_into(id, value, mut out)
+    finish_object(move out)?
+}
+
+priv fn notify<T: std.Json>(name: str, value: T) -> str fails { Error } {
+    let out = payload_buffer(value)?
+    jsonrpc.encode_notification_typed_into(name, value, mut out) ?? fail .InvalidParams
+    finish_object(move out)?
+}

@@ -1,0 +1,212 @@
+namespace coding_agent
+
+test "lineage persists a child first with empty ancestors, no fabricated prompts, and a durable empty replacement" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-lineage-child") { home =>
+            let dir = open_dir(home)?
+            let pin = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move pin)
+            let anchor = "${directory_path(pin)?}/."
+            let tree = nested_lineage()?
+            let root = tree.root_agent_id.clone()
+            let child = lineage_id(5)
+            assert list_agent_trees(anchor, dir)?.is_empty() && !std.sys.Fs.exists("$dir/agents")?
+            assert (try read_agent_tree(anchor, dir, root)).is_err()
+            write_agent_tree(anchor, dir, .None, tree)?
+            check_dir(std.sys.Fs.lstat("$dir/agents")?)?
+            check_private(std.sys.Fs.lstat("$dir/agents/$root.json")?)?
+            assert !std.sys.Fs.exists("$dir/sessions")?
+            let journal = Journal { name: "${lineage_id(6)}.jsonl", root_agent_id: .Some(root.clone()), agent_id: .Some(child.clone()) }
+            let session = agent.Session.new("prompt")
+            let _ = session.submit("child first", false)
+            let commit = stage_journal(journal, session, Map.new(), home)?
+            commit_journal(anchor, dir, mut commit)?
+            let next = tree.clone()
+            next.sessions[2].has_history = true
+            tree_bind_new(mut next, child, lineage_id(7), false)?
+            write_agent_tree(anchor, dir, .Some(tree.clone()), next)?
+            let loaded = read_agent_tree(anchor, dir, root)?
+            assert loaded == next && list_agent_trees(anchor, dir)? == [next.clone()]
+            assert !loaded.sessions[0].has_history && !loaded.sessions[1].has_history
+            assert loaded.sessions[2].has_history && !loaded.sessions[3].has_history
+            assert std.sys.Fs.list("$dir/sessions")?.len() == 1
+            let entries = decode_journal(std.sys.Fs.read_text("$dir/sessions/${journal.name}")?)?
+            let .Message { root_agent_id, agent_id, .. } = entries[0] else { fail StorageError.StorageUnavailable }
+            tree_check_owner(loaded, lineage_id(6), root_agent_id, agent_id)?
+            assert tree_route_name(loaded, child, "@root")?.agent_id == root
+            assert !tree_record(loaded, child)?.writer && tree_record(loaded, child)?.current_session_id == lineage_id(7)
+            let rollback = loaded.clone()
+            rollback.sessions[2].has_history = false
+            assert (try write_agent_tree(anchor, dir, .Some(loaded.clone()), rollback)) is .Err(.ConfigChanged)
+            assert read_agent_tree(anchor, dir, root)? == loaded
+        }?
+    }
+}
+
+test "legacy bindings keep canonical bytes and a fork choice is immutable even on first save" {
+    let a = lineage_id(1)
+    let s = lineage_id(2)
+    let json = "{\"session_id\":\"$s\",\"agent_id\":\"$a\",\"forked_from_session_id\":null,\"legacy\":false,\"has_history\":false}"
+    let binding = std.json.decode<SessionBinding>(json)?
+    assert binding.inherited_choice.is_none() && binding.selected_choice.is_none() && std.json.encode(binding) == json
+    let tree = new_agent_tree(a, s, true)?
+    tree.sessions[0].has_history = true
+    tree_bind_new(mut tree, a, lineage_id(3), true)?
+    let original = tree.clone()
+    let choice = saved_model_choice(key_settings())
+    tree.sessions[1].inherited_choice = .Some(choice.clone())
+    tree_validate(tree)?
+    assert (try check_tree_update(original, tree)) is .Err(.ConfigChanged)
+    let next = tree.clone()
+    next.sessions[1].has_history = true
+    check_tree_update(tree, next)?
+    next.sessions[1].inherited_choice = .None
+    assert (try check_tree_update(tree, next)) is .Err(.ConfigChanged)
+    next.sessions[1].inherited_choice = .Some(saved_model_choice(account_settings()))
+    assert (try check_tree_update(tree, next)) is .Err(.ConfigChanged)
+    next.sessions[0].inherited_choice = .Some(move choice)
+    assert (try tree_validate(next)).is_err()
+}
+
+test "only the current blank session can change its explicit selection without changing provenance" {
+    let tree = nested_lineage()?
+    let child = tree.agents[2].agent_id.clone()
+    let selected = saved_model_choice(account_settings())
+    let next = tree.clone()
+    next.sessions[2].selected_choice = .Some(selected.clone())
+    tree_validate(next)?
+    check_tree_update(tree, next)?
+    assert (try check_tree_update(next, tree)) is .Err(.ConfigChanged)
+    let changed = next.clone()
+    changed.sessions[2].selected_choice = .Some(saved_model_choice(key_settings()))
+    check_tree_update(next, changed)?
+    changed.sessions[2].has_history = true
+    assert (try check_tree_update(next, changed)) is .Err(.ConfigChanged)
+    next.sessions[2].has_history = true
+    assert (try check_tree_update(next, changed)) is .Err(.ConfigChanged)
+    next = tree.clone()
+    tree_bind_new(mut next, child, lineage_id(7), false)?
+    let stale = next.clone()
+    stale.sessions[2].selected_choice = .Some(selected.clone())
+    assert (try check_tree_update(next, stale)) is .Err(.ConfigChanged)
+    next.sessions[3].selected_choice = .Some(selected.clone())
+    assert (try check_tree_update(tree, next)) is .Err(.ConfigChanged)
+    next = tree.clone()
+    tree_close(mut next, child)?
+    stale = next.clone()
+    stale.sessions[2].selected_choice = .Some(selected.clone())
+    assert (try check_tree_update(next, stale)) is .Err(.ConfigChanged)
+    for unsafe in [ModelChoice {}, ModelChoice { provider: "sk-FAKE", model: "ok" },
+        ModelChoice { provider: "llama.cpp", model: "repo/hf_FAKE" }] {
+        stale.sessions[2].selected_choice = .Some(unsafe.clone())
+        assert (try tree_validate(stale)).is_err()
+    }
+}
+
+test "lineage rejects conflicting writers and immutable ownership changes under the metadata directory lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-lineage-conflict") { home =>
+            let dir = open_dir(home)?
+            let tree = nested_lineage()?
+            let root = tree.root_agent_id.clone()
+            write_agent_tree(dir, dir, .None, tree)?
+            let other = tree.clone()
+            tree_rename(mut other, lineage_id(3), "renamed")?
+            assert (try write_agent_tree(dir, dir, .None, other)) is .Err(.ConfigChanged)
+            let lock = lock_dir("$dir/agents", .ExclusiveNonBlocking)?
+            let result = try write_agent_tree(dir, dir, .Some(tree.clone()), other)
+            std.sys.Fs.close_quiet(move lock)
+            assert result is .Err(.StorageBusy)
+            provide { FailDirectorySync } {
+                assert (try write_agent_tree(dir, dir, .Some(tree.clone()), other)).is_err()
+            }
+            provide { JournalSyncFailure } {
+                assert (try write_agent_tree(dir, dir, .Some(tree.clone()), other)).is_err()
+            }
+            assert read_agent_tree(dir, dir, root)? == tree
+            write_agent_tree(dir, dir, .Some(tree.clone()), other)?
+            assert (try write_agent_tree(dir, dir, .Some(tree.clone()), tree)) is .Err(.ConfigChanged)
+            let forged = other.clone()
+            forged.agents[2].by_tool = false
+            forged.agents[2].writer = true
+            assert (try write_agent_tree(dir, dir, .Some(other.clone()), forged)) is .Err(.ConfigChanged)
+            forged = other.clone()
+            forged.agents[2].parent_agent_id = .Some(root.clone())
+            assert (try write_agent_tree(dir, dir, .Some(other.clone()), forged)) is .Err(.ConfigChanged)
+            forged = other.clone()
+            forged.sessions[2].session_id = lineage_id(7)
+            forged.sessions[2].has_history = true
+            forged.agents[2].current_session_id = lineage_id(7)
+            assert (try write_agent_tree(dir, dir, .Some(other.clone()), forged)) is .Err(.ConfigChanged)
+            assert read_agent_tree(dir, dir, root)? == other
+        }?
+    }
+}
+
+test "lineage rejects absent, corrupt, ambiguous, wrongly named or cyclic metadata without overwriting it" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-lineage-invalid") { home =>
+            let dir = open_dir(home)?
+            let tree = nested_lineage()?
+            let root = tree.root_agent_id.clone()
+            let path = "$dir/agents/$root.json"
+            write_agent_tree(dir, dir, .None, tree)?
+            assert (try read_agent_tree(dir, dir, "../escape")).is_err()
+            let json = std.json.encode(tree)
+            let cycle = tree.clone()
+            cycle.agents[1].parent_agent_id = .Some(lineage_id(5))
+            let other = new_agent_tree(lineage_id(7), lineage_id(8), true)?
+            for corrupt in ["{", json.replace("\"version\":1,", ""), json.replace("\"version\":1", "\"version\":2"),
+                json.replace("\"writer\":false", "\"writer\":true,\"writer\":false"), std.json.encode(cycle), std.json.encode(other)] {
+                write_private(path, corrupt)?
+                assert (try read_agent_tree(dir, dir, root)).is_err()
+                assert (try list_agent_trees(dir, dir)).is_err()
+                assert (try write_agent_tree(dir, dir, .Some(tree.clone()), tree)).is_err()
+                assert std.sys.Fs.read_text(path)? == corrupt
+            }
+            std.sys.Fs.remove(path)?
+            assert (try read_agent_tree(dir, dir, root)).is_err()
+            assert (try write_agent_tree(dir, dir, .Some(tree.clone()), tree)).is_err()
+            assert !std.sys.Fs.exists(path)?
+        }?
+    }
+}
+
+test "lineage refuses redirected metadata directories, symlinks and a replaced config directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-lineage-path") { home =>
+            let dir = open_dir(home)?
+            let tree = nested_lineage()?
+            let root = tree.root_agent_id.clone()
+            let path = "$dir/agents/$root.json"
+            write_agent_tree(dir, dir, .None, tree)?
+            std.sys.Fs.rename(path, "$dir/old")?
+            std.sys.Fs.symlink("$dir/old", path)?
+            assert (try read_agent_tree(dir, dir, root)).is_err()
+            assert (try write_agent_tree(dir, dir, .Some(tree.clone()), tree)).is_err()
+            assert std.sys.Fs.read_link(path)? == "$dir/old"
+            std.sys.Fs.remove(path)?
+            let readonly = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o400)?
+            defer std.sys.Fs.close_quiet(move readonly)
+            std.sys.Fs.write_all(readonly, std.json.encode(tree))?
+            assert (try read_agent_tree(dir, dir, root)) is .Err(.UnsafePermissions)
+            assert (try write_agent_tree(dir, dir, .Some(tree.clone()), tree)) is .Err(.UnsafePermissions)
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.rename("$dir/old", path)?
+            let pin = private_metadata_dir(dir, dir, "agents", false)?
+            defer std.sys.Fs.close_quiet(move pin)
+            std.sys.Fs.rename("$dir/agents", "$dir/old")?
+            std.sys.Fs.symlink("$dir/old", "$dir/agents")?
+            assert (try check_metadata_dir(dir, dir, "agents", pin)).is_err()
+            assert (try list_agent_trees(dir, dir)).is_err()
+            assert (try write_agent_tree(dir, dir, .Some(tree.clone()), tree)).is_err()
+            let config = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move config)
+            let anchor = "${directory_path(config)?}/."
+            std.sys.Fs.rename(dir, "$home/before")?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            assert (try write_agent_tree(anchor, dir, .None, tree)) is .Err(.ConfigChanged)
+            assert !std.sys.Fs.exists("$dir/agents")?
+        }?
+    }
+}

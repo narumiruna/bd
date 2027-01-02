@@ -1,0 +1,170 @@
+namespace coding_agent
+
+priv fn run_then_interrupt(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription,
+    counter: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let start = view_start(state, target, true, counter, "allowed")?
+    let command = start.command() ?? fail .InvalidRequest
+    let receipt = issue_command(mut client, mut state, start)?
+    let .Accepted { run_id: .Some(run) } = receipt.outcome else { fail .InvalidResponse }
+    let stop = next_command(state, target)?
+    stop.revision = command.revision + 1
+    let cancel = protocol.Method.RunInterrupt(protocol.RunTarget { command: stop, run_id: run })
+    assert conversation_rpc(mut client, mut state, cancel)? is .Receipt(stopping) && stopping.outcome is .Accepted { .. }
+}
+
+test "project review accepts finished work and interrupts but holds new tools and reuses prior receipts" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let pool = session_workers()
+            defer release_workers(move pool)
+            let frames: Vec<DeliveryFrame> = []
+            let target = subscription_key(root.owners[0].runtime.key)
+            let _ = subscribe(mut root, target, Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let request = protocol.Method.RunStart(protocol.Submit { command: test_command(root, 1), text: "first" })
+            let receipt = live_command(mut root, mut ids, ctx, 10, request, mut frames)?
+            let .Accepted { run_id: .Some(run_id) } = receipt.outcome else { assert false; return }
+            let batch = peer_dispatch(mut root, ctx, 0)?
+            let review = std.sync.Atomic.new(true)
+            let write = ai.Call { name: "write", call_id: "w", arguments: r#"{"path":"note","content":"blocked"}"# }
+            answer(mut root.owners[0].runtime, ctx.project, move batch, ai.Completion { text: "", calls: [write], usage: .None })
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
+            assert root.owners[0].lane.is_none() && root.owners[0].runtime.session.pending_call(0).is_some()
+            assert live_command(mut root, mut ids, ctx, 10, request, mut frames)? == receipt
+            let input = protocol.Method.RunEnqueue(protocol.Input { command: test_command(root, 2), run_id, text: "later" })
+            let rejected = live_command(mut root, mut ids, ctx, 10, input, mut frames)?
+            assert rejected.outcome is .Rejected { error: .RecoveryRequired }
+            let stop = protocol.Method.RunInterrupt(protocol.RunTarget { command: test_command(root, 3), run_id })
+            assert live_command(mut root, mut ids, ctx, 10, stop, mut frames)?.outcome is .Accepted { .. }
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
+            assert owner_idle(root.owners[0])
+            review.store(false, .Release)
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
+            assert root.owners[0].lane.is_none() && root.owners[0].runtime.session.pending_call(0).is_none()
+        }?
+    }
+}
+
+priv layer HoldJournalSync(path: str): std.sys.Fs needs { std.sys.Fs, ReactorSyncGate } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if (try std.sys.Fs.lstat(path)) is .Ok(journal) && journal.file_id() == std.sys.Fs.stat_fd(fd)?.file_id() &&
+            !ReactorSyncGate.hold() { fail std.sys.io(.TimedOut, "journal sync") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a project fence raised during one owner sync holds a second owner's committed write" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, std.tasks.PoolTasks, ReactorBarrier } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let peer = child_session(mut root, mut ids, parent, false, "peer")?
+            let _ = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+            assert runtime_submit(mut root.owners[1].runtime, "write a note", false)
+            let model = peer_dispatch(mut root, ctx, 1)?
+            let write = ai.Call { name: "write", call_id: "w", arguments: r#"{"path":"note","content":"held"}"# }
+            answer(mut root.owners[1].runtime, ctx.project, move model, ai.Completion { text: "", calls: [write], usage: .None })
+            let .Commit(key) = advance_owner(mut root.owners[1], ctx.project, 1) else { fail StorageError.StorageUnavailable }
+            let result = run_save(prepare_save(mut root, key, ctx.cwd)?)
+            assert result.status.is_ok() && finish_save(mut root, move result)
+            let revision = root.owners[0].runtime.revision
+            assert runtime_submit(mut root.owners[0].runtime, "first", false)
+            let pool = session_workers()
+            defer release_workers(move pool)
+            let frames: Vec<DeliveryFrame> = []
+            let review = std.sync.Atomic.new(false)
+            scope {
+                let fence = fork {
+                    let entered = ReactorSyncGate.entered()
+                    review.store(true, .Release)
+                    ReactorSyncGate.release()
+                    entered
+                }
+                errdefer { ReactorSyncGate.release(); fence.cancel() }
+                provide { HoldJournalSync("${ctx.dir}/sessions/${parent.session_id}.jsonl") } {
+                    assert drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
+                }
+                assert fence.join() is .Ok(true)
+            }
+            assert root.review_required && !root.store.blocked && root.owners[0].runtime.revision == revision + 1
+            assert root.owners[1].lane.is_none() && root.owners[1].runtime.flight.is_none()
+            assert root.owners[1].runtime.session.pending_call(0) is .Some(call) && call.name == "write"
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
+            let lanes = pool.lanes.view_linear()
+            for i in 0..lanes.len() { assert lanes[i].start.try_recv().is_err() }
+            review.store(false, .Release)
+            assert drive_tree(mut root, mut ids, ctx, pool, mut frames, review)?
+            let slot = root.owners[1].lane ?? fail StorageError.StorageUnavailable
+            let .Ok(batch) = lanes[slot].start.try_recv() else { fail StorageError.StorageUnavailable }
+            assert batch.jobs.len() == 1 && batch.jobs[0] is .Tool { call, .. } && call.name == "write"
+        }?
+    }
+}
+
+test "abandonment fences a second live root by project until reviewed without blocking another project" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-live-guard")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let project = live_project(fixture_project(home)?)
+        let dir = open_dir(home)?
+        let marker = "$home/pause"
+        let other = std.r#test.TempDir.new_in("/tmp", "bd-unrelated")?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let independent = live_project(fixture_project(other.path())?)
+        let ready = std.sync.WaitFlag.new()
+        provide { std.tasks.PoolTasks, codemode.host.ScriptEngine, ReactorBarrier, BlockedModel, PausedSubmission(marker) } {
+            scope {
+                let server = fork { live_server(home, dir, ready) }
+                errdefer { ReactorSyncGate.release(); server.cancel() }
+                assert ready.wait_timeout(DAEMON_RPC_NS)
+                let (writer, state) = live_client(dir)?
+                defer close_daemon_client(move writer)
+                let (sibling, peer) = live_client(dir)?
+                defer close_daemon_client(move sibling)
+                let (monitor, _) = live_client(dir)?
+                defer close_daemon_client(move monitor)
+                let first = open_conversation(mut writer, mut state, Options {}, project)?
+                let second = open_conversation(mut sibling, mut peer, Options {}, project)?
+                let start = view_start(state, first, true, 1, "interrupted")?
+                let root = (start.command() ?? fail protocol.Error.InvalidRequest).root_agent_id
+                std.sys.write_text(marker, "$dir/sessions/${first.session_id}.jsonl")?
+                let id = send_daemon_request(mut writer, start, std.sync.wait_clock_ns() + DAEMON_RPC_NS)?
+                assert ReactorSyncGate.entered()
+                ReactorSyncGate.release()
+                let failed = conversation_reply(mut writer, mut state, start, id, std.sync.wait_clock_ns() + DAEMON_RPC_NS)?
+                assert failed is .Receipt(r) && r.outcome is .Rejected { error: .StorageError }
+                std.sys.Fs.remove(marker)?
+                let abandon = protocol.Method.StorageAbandon(protocol.Abandon { command: view_command(state, first, 2)?, confirmed: true })
+                assert conversation_rpc(mut writer, mut state, abandon)? is .Receipt(r) && r.outcome is .Accepted { .. }
+                let request = view_start(peer, second, true, 1, "blocked")?
+                let blocked = issue_command(mut sibling, mut peer, request)?
+                assert blocked.outcome is .Rejected { error: .RecoveryRequired }
+                let lookup = protocol.CommandLookup {
+                    command_id: blocked.command_id.clone(), root_agent_id: (request.command() ?? fail protocol.Error.InvalidRequest).root_agent_id
+                }
+                assert conversation_rpc(mut sibling, mut peer, .CommandStatus(lookup))? == .Receipt(blocked.clone())
+                let snap = conversation_rpc(mut sibling, mut peer, .SessionReconnect(second.clone()))?
+                assert snap is .Snapshot(s) && s.run_id.is_none() && s.cursor.is_none()
+                assert !std.sys.Fs.exists("$dir/sessions/${second.session_id}.jsonl")?
+                let deadline = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+                while std.sync.wait_clock_ns() < deadline {
+                    if daemon_rpc(mut monitor, .DaemonStatus)? is .DaemonStatus(status) && status.loaded == 1 { break }
+                }
+                let third = open_conversation(mut writer, mut state, Options {}, independent)?
+                run_then_interrupt(mut writer, mut state, third, 1)?
+                wait_loaded(mut monitor, third.session_id, 1, .Idle)?
+                let review = protocol.Method.RecoveryReview(protocol.Review { root_agent_id: root })
+                let .Recovery(info) = daemon_rpc(mut monitor, review)? else { fail protocol.Error.InvalidResponse }
+                assert !info.review_id.is_empty()
+                assert daemon_rpc(mut monitor, .RecoveryResolve(confirm_review(info)))? is .Done
+                assert conversation_rpc(mut sibling, mut peer, request)? == .Receipt(blocked.clone())
+                run_then_interrupt(mut sibling, mut peer, second, 2)?
+                wait_loaded(mut monitor, second.session_id, 1, .Idle)?
+                assert daemon_rpc(mut monitor, .DaemonShutdown)? is .DaemonShutdown(stop) && stop.stopping
+                assert server.join_ok()
+            }
+        }
+        assert scan_guards(dir, dir)?.is_empty()
+    }
+}

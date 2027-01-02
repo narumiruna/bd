@@ -1,0 +1,162 @@
+namespace coding_agent
+
+priv const CONTROLLER_TIMEOUT: u64 = 30_000_000_000
+
+priv struct DeliveryFrame {
+    client: u64
+    data: Result<str, protocol.Error>
+}
+
+priv fn notify_clients(clients: Set<u64>, notification: protocol.Notification, mut frames: Vec<DeliveryFrame>) {
+    if clients.is_empty() { return }
+    let data = try protocol.encode_notification(notification)
+    for client in clients.items_view() { frames.push(DeliveryFrame { client, data: data.clone() }) }
+}
+
+priv fn flush_root(mut root: RootRegistry, mut frames: Vec<DeliveryFrame>) {
+    for owner in mut root.owners {
+        for event in move publish_events(mut owner) { notify_clients(owner.subscribers, event, mut frames) }
+    }
+}
+
+priv fn control_changed(mut root: RootRegistry) {
+    let control = control_state(root)
+    for owner in mut root.owners { queue_control_change(mut owner, control) }
+}
+
+priv fn client_left(mut root: RootRegistry, client: u64) {
+    let epoch = root.control_epoch
+    release_client(mut root, client)
+    if epoch != root.control_epoch { control_changed(mut root) }
+}
+
+priv fn check_heartbeat(mut root: RootRegistry, now: u64) {
+    if root.expires is .Some(until) && now >= until && root.controller is .Some(client) {
+        if release_controller(mut root, client) { control_changed(mut root) }
+    }
+}
+
+priv fn heartbeat(mut root: RootRegistry, client: u64, now: u64) {
+    check_heartbeat(mut root, now)
+    if root.controller == .Some(client) { root.expires = .Some(now + CONTROLLER_TIMEOUT) }
+}
+
+priv fn find_subscription(root: RootRegistry, target: protocol.Subscription) -> u64 fails { protocol.Error } {
+    for i in 0..root.owners.len() {
+        let key = root.owners[i].runtime.key
+        if key.session_id == target.session_id && key.runtime_id == target.runtime_id {
+            if root.owners[i].closing { fail .Closing }
+            return i
+        }
+    }
+    fail .RuntimeGone
+}
+
+priv fn claim_tree(mut root: RootRegistry, client: u64, claim: protocol.Claim, now: u64) -> protocol.Control fails { protocol.Error } {
+    if root.tree.root_agent_id != claim.root_agent_id { fail .StaleBinding }
+    let i = find_subscription(root, claim.subscription)?
+    if !root.owners[i].subscribers.contains(client) { fail .Forbidden }
+    if !root.verified.contains(client) && !claim.confirmed_project { fail .ProjectMismatch }
+    check_heartbeat(mut root, now)
+    if !claim_controller(mut root, client) { fail .Busy }
+    let _ = root.verified.insert(client)
+    heartbeat(mut root, client, now)
+    control_changed(mut root)
+    control_state(root)
+}
+
+priv fn release_tree(mut root: RootRegistry, client: u64, request: protocol.Release) -> protocol.Control fails { protocol.Error } {
+    request.check_grant(client, control_state(root))?
+    if !release_controller(mut root, client) { fail .NotController }
+    control_changed(mut root)
+    control_state(root)
+}
+
+priv fn unsubscribe(mut root: RootRegistry, client: u64, subscription: protocol.Subscription) fails { protocol.Error } {
+    let i = find_subscription(root, subscription)?
+    let key = root.owners[i].runtime.key.clone()
+    let epoch = root.control_epoch
+    if !detach_owner(mut root, key, client) { fail .NotFound }
+    if epoch != root.control_epoch { control_changed(mut root) }
+}
+
+@derive(Copy)
+priv struct Subscriber {
+    client: u64
+    eligible: bool = false
+    restored: bool = false
+}
+
+priv fn subscribe(mut root: RootRegistry, target: protocol.Subscription, caller: Subscriber, cwd: str,
+    now: u64, mut frames: Vec<DeliveryFrame>) -> protocol.Snapshot fails { protocol.Error } {
+    let i = find_subscription(root, target)?
+    let key = root.owners[i].runtime.key.clone()
+    let record = tree_record(root.tree, key.agent_id) ?? fail .StaleBinding
+    if record.current_session_id != key.session_id || record.closed { fail .StaleBinding }
+    let client = caller.client
+    let observing = root.owners.any { owner => owner.subscribers.contains(client) }
+    check_heartbeat(mut root, now)
+    flush_root(mut root, mut frames)
+    attach_owner(mut root, key, client) ?? fail .Closing
+    if caller.eligible {
+        let _ = root.verified.insert(client)
+        if !observing && claim_controller(mut root, client) {
+            heartbeat(mut root, client, now)
+            control_changed(mut root)
+            let _ = root.owners[i].subscribers.remove(client)
+            flush_root(mut root, mut frames)
+            let _ = root.owners[i].subscribers.insert(client)
+        }
+    }
+    let agent = published_agent(root.tree, record)
+    agent.writer = root.owners[i].runtime.writer
+    agent.paused = root.owners[i].runtime.paused
+    capture_snapshot(root.owners[i], agent, control_state(root), cwd, caller.restored)
+}
+
+priv fn decision_current(r: SessionRuntime, key: WorkKey) -> bool {
+    if r.image is .Some(pending) {
+        return !pending.approved && pending.key == key && runtime_image_current(r, pending)
+    }
+    r.key == key
+}
+
+priv fn ask_decision(mut owner: SessionOwner, key: WorkKey, move reason: str, move allowed: Vec<protocol.Answer>)
+    -> protocol.Decision fails { protocol.Error } {
+    if !decision_current(owner.runtime, key) || key.operation_id == 0 || !owner.runtime.running || owner.runtime.stopping.is_some() ||
+        owner.runtime.storage_error || owner.closing || owner.decision.is_some() || allowed.is_empty() { fail .Busy }
+    owner.next_question += 1
+    let question = protocol.Decision {
+        decision_id: owner.next_question, run_id: key.run_id, operation_id: key.operation_id, reason, allowed
+    }
+    owner.idle_since = .None
+    owner.decision = .Some(key.clone())
+    owner.question = .Some(question.clone())
+    queue_decision_request(mut owner, question)
+    move question
+}
+
+priv fn end_decision(mut owner: SessionOwner, answer: protocol.Answer) {
+    if owner.question.take() is .Some(question) { queue_decision_resolution(mut owner, question, answer) }
+    owner.decision = .None
+}
+
+priv fn respond_decision(mut root: RootRegistry, client: u64, answer: protocol.Respond, policy_current: bool)
+    -> (protocol.Receipt, Option<protocol.Answer>) fails { protocol.Error } {
+    let request = protocol.Method.DecisionRespond(answer.clone())
+    let .Execute { owner, id } = admit_command(mut root, client, request)? else {
+        return (receipt_status(root, answer.command.command_id)?, .None)
+    }
+    finish_decision(mut root, owner, id, answer, policy_current)?
+}
+
+priv fn finish_decision(mut root: RootRegistry, owner: u64, id: protocol.CommandId, answer: protocol.Respond,
+    policy_current: bool) -> (protocol.Receipt, Option<protocol.Answer>) fails { protocol.Error } {
+    let r = root.owners[owner].runtime
+    if !policy_current || r.stopping.is_some() || !(root.owners[owner].decision is .Some(key) &&
+        key.operation_id == answer.operation_id && decision_current(r, key)) {
+        return (settle_command(mut root, id, .Rejected { error: .StaleDecision })?, .None)
+    }
+    end_decision(mut root.owners[owner], answer.answer)
+    (settle_command(mut root, id, .Accepted { run_id: .Some(answer.run_id) })?, .Some(answer.answer))
+}

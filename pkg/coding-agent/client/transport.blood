@@ -1,0 +1,112 @@
+namespace coding_agent
+
+priv const DAEMON_RPC_NS: u64 = 5_000_000_000
+
+priv linear struct DaemonClient {
+    socket: std.os.Fd
+    reader: protocol.FrameReader = protocol.FrameReader.new()
+    next_id: u64 = 1
+    failed: bool = false
+}
+
+priv fn close_daemon_client(move client: DaemonClient) needs { std.sys.Net } {
+    let DaemonClient { socket, .. } = move client
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn wait_daemon_socket(socket: std.os.Fd, interest: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    wait_client_io(socket, interest, .Some(deadline))?
+}
+
+priv fn wait_client_io(socket: std.os.Fd, interest: std.sys.InterestFlag, deadline: Option<u64>)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let slot = std.sync.IoSlot.new()
+    defer { let _ = try std.sync.IoSlot.close(move slot) }
+    let source = slot.io(socket.borrow(), std.sys.Interest.of(interest))?
+    defer { let _ = try slot.remove(source) }
+    let ready = std.sync.wait_any(mut slot, [source], deadline) catch {
+        std.tasks.Cancelled {} => fail std.sys.io_of(std.os.ECANCELED, "daemon RPC")
+        e => fail e
+    }
+    if ready.is_none() { fail std.sys.io(.TimedOut, "daemon RPC") }
+}
+
+priv fn send_daemon_request(mut client: DaemonClient, method: protocol.Method, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if client.failed { fail std.sys.io(.BrokenPipe, "daemon RPC") }
+    let id = client.next_id
+    let object = protocol.encode_request(id, method)?
+    let bytes: [u8] = object
+    let offset: u64 = 0
+    errdefer { client.failed = true }
+    while offset <= bytes.len() {
+        if std.sync.wait_clock_ns() >= deadline { fail std.sys.io(.TimedOut, "daemon RPC") }
+        let n = std.sys.Net.send_vectored2(client.socket, bytes[offset..], "\n") catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_daemon_socket(client.socket, .Writable, deadline)?
+                continue
+            }
+            e => fail e
+        }
+        if n == 0 { fail std.sys.io(.BrokenPipe, "daemon RPC") }
+        offset += n
+    }
+    client.next_id += 1
+    id
+}
+
+priv fn receive_daemon_frames(mut client: DaemonClient, deadline: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if client.failed { fail std.sys.io(.BrokenPipe, "daemon RPC") }
+    errdefer { client.failed = true }
+    loop {
+        if std.sync.wait_clock_ns() >= deadline { fail std.sys.io(.TimedOut, "daemon RPC") }
+        if move poll_daemon_frames(mut client)? is .Some(frames) {
+            if !frames.is_empty() { return move frames }
+        } else { wait_daemon_socket(client.socket, .Readable, deadline)? }
+    }
+}
+
+priv fn poll_daemon_frames(mut client: DaemonClient) -> Option<Vec<str>>
+    needs { std.sys.Net } fails { std.sys.IoError, protocol.Error } {
+    let bytes = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(client.socket, mut bytes, 16 * 1024) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .None
+        e => fail e
+    }
+    if n == 0 {
+        client.reader.finish() ?? fail .InvalidResponse
+        fail std.sys.io(.UnexpectedEof, "daemon RPC")
+    }
+    let frames = client.reader.feed(bytes.view_of()) catch {
+        protocol.FrameError.TooLarge => fail .TooLarge
+        _ => fail .InvalidResponse
+    }
+    .Some(move frames)
+}
+
+priv fn daemon_rpc(mut client: DaemonClient, method: protocol.Method) -> protocol.Reply
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let deadline = std.sync.wait_clock_ns() + DAEMON_RPC_NS
+    let id = send_daemon_request(mut client, method, deadline)?
+    let frames = receive_daemon_frames(mut client, deadline)?
+    if frames.len() != 1 { client.failed = true; fail .InvalidResponse }
+    protocol.decode_response(frames[0], id, method) catch {
+        e => {
+            if e == .InvalidResponse { client.failed = true }
+            fail e
+        }
+    }
+}
+
+priv fn initialize_daemon_client(mut client: DaemonClient, required: Vec<str>, optional: Vec<str> = []) -> protocol.Initialized
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let request = protocol.Initialize { major: protocol.MAJOR, minor: protocol.MINOR, capabilities: required.clone() }
+    for name in optional { request.capabilities.push(name.clone()) }
+    let .Initialized(reply) = daemon_rpc(mut client, .Initialize(move request))? else { fail .InvalidResponse }
+    for name in required {
+        if !reply.capabilities.contains(name) { fail .CapabilityRequired }
+    }
+    move reply
+}

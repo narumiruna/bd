@@ -1,0 +1,142 @@
+namespace coding_agent
+
+test "same-agent journal swaps cannot be read, resumed, copied or confirmed during recovery" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let first = root.owners[0].runtime.key.clone()
+            attach_owner(mut root, first, 10)?
+            assert claim_controller(mut root, 10)
+            let _ = model_action(mut root, 0, ctx, "openai", "gpt-5.4-mini", .None)?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+            let _ = model_action(mut root, 0, ctx, "openai", "gpt-5.4", .Some(.High))?
+            let frames: Vec<DeliveryFrame> = []
+            let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .Fork(1), mut frames)?
+            let second = root.owners[0].runtime.key.clone()
+            assert second.agent_id == first.agent_id && second.session_id != first.session_id
+            let _ = model_action(mut root, 0, ctx, "openai", "gpt-5.4", .Some(.High))?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "second")?
+            let dir = ctx.config_path.clone()
+            let registry = AgentRegistry {}
+            let copy = RootIntent.Copy(first.session_id.clone())
+            let plan = plan_root(mut registry, root.store.clone(), copy, ctx.cwd, true, true)?
+            assert plan.history is .Some(j) && j.choice == root.tree.sessions[1].selected_choice
+            assert catalog_page(dir, first.session_id)?.rows[0].data == "user: first"
+            let older = root.tree.clone()
+            assert older.sessions[1].inherited_choice.is_some()
+            assert older.sessions[1].inherited_choice != older.sessions[1].selected_choice
+            older.sessions[1].selected_choice = .None
+            let entries = decode_journal(std.sys.Fs.read_text("$dir/sessions/${second.session_id}.jsonl")?)?
+            assert (try check_history_header(.Some(older), second.session_id, entries[0])) is .Err(.StorageUnavailable)
+            let .Message { role, content, root_agent_id, agent_id, choice, .. } = entries[0] else { fail StorageError.StorageUnavailable }
+            let legacy = SessionEntry.Message {
+                role, content: content.clone(), images: [], root_agent_id: root_agent_id.clone()
+                agent_id: agent_id.clone(), choice: choice.clone()
+            }
+            check_history_header(.Some(older), second.session_id, legacy)?
+            check_rejected_swap(root, ctx, first.session_id, second.session_id)?
+        }?
+    }
+}
+
+test "child replacements bind the initial inherited provider even after later selections reverse the choices" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+            let parent = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, parent, false, "review")?
+            evict_idle(mut root, 0)?
+            let key = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            attach_owner(mut root, key, 10)?
+            assert claim_controller(mut root, 10)
+            let frames: Vec<DeliveryFrame> = []
+            let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .New, mut frames)?
+            let first = root.owners[0].runtime.key.session_id.clone()
+            saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+            let _ = model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
+            let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .New, mut frames)?
+            let second = root.owners[0].runtime.key.session_id.clone()
+            saved_exchange(mut root, ctx.project, ctx.cwd, "second")?
+            let _ = model_action(mut root, 0, ctx, "openai", "gpt-5.4-mini", .None)?
+            let a = tree_binding(root.tree, first)?
+            let b = tree_binding(root.tree, second)?
+            assert a.agent_id == child.agent_id && b.agent_id == child.agent_id && first != second
+            assert a.selected_choice.is_none() && b.selected_choice.is_none()
+            assert a.inherited_choice is .Some(x) && x.provider == "openai"
+            assert b.inherited_choice is .Some(y) && y.provider == "openai-codex"
+            let registry = AgentRegistry {}
+            for (id, expected) in [(first.clone(), b.inherited_choice.clone()), (second.clone(), a.inherited_choice.clone())] {
+                for intent in [RootIntent.Copy(id.clone()), .Open(id.clone())] {
+                    let plan = plan_root(mut registry, root.store.clone(), intent, ctx.cwd, true, true)?
+                    assert plan.history is .Some(j) && j.choice == expected
+                }
+                assert !catalog_page(ctx.config_path, id)?.rows.is_empty()
+            }
+            let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .New, mut frames)?
+            let _ = model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
+            saved_exchange(mut root, ctx.project, ctx.cwd, "explicit")?
+            let explicit = tree_binding(root.tree, root.owners[0].runtime.key.session_id)?
+            assert explicit.inherited_choice == a.inherited_choice && explicit.selected_choice == b.inherited_choice
+            check_rejected_swap(root, ctx, first, second)?
+        }?
+    }
+}
+
+test "first-prompt forks bind each new journal to its own session even for the same provider" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        for different in [true, false] {
+            communication_fixture { mut root, mut ids, ctx =>
+                save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+                let parent = root.owners[0].runtime.key.clone()
+                let child = child_session(mut root, mut ids, parent, false, "review")?
+                evict_idle(mut root, 0)?
+                let key = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+                attach_owner(mut root, key, 10)?
+                assert claim_controller(mut root, 10)
+                let frames: Vec<DeliveryFrame> = []
+                saved_exchange(mut root, ctx.project, ctx.cwd, "source one")?
+                let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .Fork(1), mut frames)?
+                let first = root.owners[0].runtime.key.session_id.clone()
+                saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+                if different {
+                    let _ = model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
+                }
+                let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .New, mut frames)?
+                saved_exchange(mut root, ctx.project, ctx.cwd, "source two")?
+                let _ = execute_switch(mut root, mut ids, ctx, 10, 0, .Fork(1), mut frames)?
+                let second = root.owners[0].runtime.key.session_id.clone()
+                saved_exchange(mut root, ctx.project, ctx.cwd, "second")?
+                let a = tree_binding(root.tree, first)?
+                let b = tree_binding(root.tree, second)?
+                assert a.forked_from_session_id.is_some() && b.forked_from_session_id.is_some()
+                assert a.selected_choice.is_none() && b.selected_choice.is_none()
+                assert a.inherited_choice.is_some() && b.inherited_choice.is_some()
+                assert (a.inherited_choice != b.inherited_choice) == different
+                check_rejected_swap(root, ctx, first, second)?
+            }?
+        }
+    }
+}
+
+priv fn check_rejected_swap(root: RootRegistry, ctx: ExecutionContext, first: str, second: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { StorageError, std.sys.IoError } {
+    let dir = ctx.config_path.clone()
+    let a = "$dir/sessions/$first.jsonl"
+    let b = "$dir/sessions/$second.jsonl"
+    let guard = tree_guard(root.store, root.tree)
+    let original = inspect_recovery(dir, dir, guard)?
+    assert !original.review_id.is_empty()
+    std.sys.Fs.rename(a, "$dir/tmp")?
+    std.sys.Fs.rename(b, a)?
+    std.sys.Fs.rename("$dir/tmp", b)?
+    let review = inspect_recovery(dir, dir, guard)?
+    assert review.review_id.is_empty()
+    assert (try resolve_recovery(dir, dir, guard, confirm_review(original))).is_err()
+    let registry = AgentRegistry {}
+    for id in [first.clone(), second.clone()] {
+        assert (try catalog_page(dir, id)) is .Err(.StorageError)
+        for intent in [RootIntent.Copy(id.clone()), .Open(id.clone())] {
+            assert (try plan_root(mut registry, root.store.clone(), intent, ctx.cwd, true, true)) is .Err(.StorageUnavailable)
+        }
+    }
+    assert scan_guards(dir, dir)? == [guard] && list_agent_trees(dir, dir)? == [root.tree.clone()]
+}

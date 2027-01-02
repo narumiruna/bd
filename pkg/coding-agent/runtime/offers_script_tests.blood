@@ -1,0 +1,119 @@
+namespace coding_agent
+
+test "headless CodeMode publishes state only after journal commit, then the next script and read share its spill scope" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = offer_context(tmp.path(), true)?
+        defer close_context(move ctx)
+        let r = offline_session()?
+        r.journal.name = "q3J9Xk_2mN8vL0aBcD-eFg.jsonl"
+        prepare_runtime_files(mut r, ctx)?
+        refresh_offers(mut r, ctx)?
+        let other = offline_session("other")?
+        prepare_runtime_files(mut other, ctx)?
+        let .Some(path) = script_save(r.files, "spill body", "txt") else { assert false; return }
+        assert r.files.id.is_some() && r.files.id != other.files.id && spill_request(other.files, path).status == .Error
+        assert runtime_submit(mut r, "store", false)
+        let model = next_batch(mut r, ctx.project)?
+        assert model.jobs[0] is .Model { tools, disclosure, .. } && disclosure.is_none() &&
+            (tools.any { tool => tool.name == "codemode" && !tool.description.contains(MCP_SCRIPT_HELP) })
+        let save = example_guest(r#"store("cursor",17); return "saved""#, "blood-script")
+        let load = example_guest(r#"return load("cursor")"#, "blood-script")
+        load.call_id = "next"
+        let read = ai.Call { call_id: "spill", name: "read", arguments: "{\"path\":\"$path\"}" }
+        answer(mut r, ctx.project, move model, ai.Completion { text: "", usage: .None, calls: [save, load, read] })
+        let gate = login_gate()
+        defer std.sync.Channel.release(move gate)
+        let lanes = new_lanes()
+        defer release_lanes(move lanes)
+        let slots = lanes.view_linear()
+        scope {
+            let worker = fork { run_context_lane(ctx, slots[0], gate) }
+            defer worker.cancel()
+            let first = next_batch(mut r, ctx.project)?
+            assert first.jobs.len() == 1 && first.codemode == .Some(.Script) && first.initial.is_empty()
+            assert first.files.id == r.files.id && first.files.root.id == ctx.script.root.id
+            assert first.script is .Some(pos) && pos.serial == first.key.operation_id && pos.at == r.session.history.len() &&
+                pos.runtime_id == r.key.runtime_id && pos.call == "guest" && pos.journal == r.journal.name
+            offer_worker(mut r, ctx, slots[0], move first)
+            let .Commit(key) = runtime_advance(mut r, ctx.project, 0) else { assert false; return }
+            assert r.journal.state.values.is_empty() && r.journal.results.front() is .Some(info) && info.state.is_some()
+            assert runtime_advance(mut r, ctx.project, 0) is .Wait
+            let staged = stage_journal(r.journal, r.session, r.commands, ctx.cwd)?
+            commit_journal(ctx.dir, ctx.config_path, mut staged)?
+            r.journal = move staged.candidate
+            assert runtime_confirm(mut r, key, true)
+            assert r.journal.state.values.lookup("cursor") == .Some("17")
+            let second = next_batch(mut r, ctx.project)?
+            assert second.script is .Some(p) && p.call == "next" && p.at == r.session.history.len()
+            assert second.initial == script_initial(r.journal.state)
+            offer_worker(mut r, ctx, slots[0], move second)
+            let last = next_batch(mut r, ctx.project)?
+            assert last.script.is_none() && last.initial.is_empty() && last.files.id == r.files.id
+            offer_worker(mut r, ctx, slots[0], move last)
+        }
+        let report = next_batch(mut r, ctx.project)?
+        assert report.jobs[0] is .Model { input, .. } && input[5] is .Output { call_id: "guest", output, .. } &&
+            output.contains("saved") && !output.contains("cursor") && input[6] is .Output { call_id: "next", output: value, .. } &&
+            value.ends_with("17") && input[7] is .Output { call_id: "spill", output: "spill body", .. }
+    }
+}
+
+test "a compiled Blood offer never accepts script state or changes the requested language" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = std.sys.Fs.open(tmp.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let r = offline_session()?
+        r.offers.dialect = .Some(.Blood)
+        assert runtime_submit(mut r, "run", false)
+        let model = next_batch(mut r, project)?
+        assert model.jobs[0] is .Model { tools, .. } && (tools.any { tool =>
+            tool.name == "codemode" && tool.description == compiled_help(r.approval)
+        })
+        let guest = example_guest("return 1", "blood-script")
+        answer(mut r, project, move model, ai.Completion { text: "", usage: .None, calls: [guest] })
+        let batch = next_batch(mut r, project)?
+        assert batch.codemode == .Some(.Blood) && batch.script.is_none() && batch.initial.is_empty()
+        assert runtime_collect(mut r, Finished {
+            key: batch.key.clone(), index: 0, duration_ms: 0, reply: .Tool(ToolResult { output: "forged" })
+            delta: std.json.encode(journal_delta(.Some("42")))
+        })
+        join_group(mut r, project, move batch)
+        confirm_next(mut r, project)
+        assert r.journal.results.front() is .Some(info) && info.state.is_none() && info.status == .Error
+    }
+}
+
+test "cancelled, duplicate, stale, or malformed script results never enter the headless journal state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = std.sys.Fs.open(tmp.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        for kind in ["cancel", "stale", "journal", "duplicate", "invalid", "missing", "failed"] {
+            let r = offline_session()?
+            r.offers.dialect = .Some(.Script)
+            assert runtime_submit(mut r, "store", false)
+            let model = next_batch(mut r, project)?
+            answer(mut r, project, move model, ai.Completion { text: "", usage: .None, calls: [journal_guest("store")] })
+            let batch = next_batch(mut r, project)?
+            let .Some(position) = batch.script else { assert false; return }
+            let item = state_reply(position, "17", batch.key)
+            if kind == "stale" { item.script = .None }
+            if kind == "journal" { r.journal.name = "other.jsonl" }
+            if kind == "invalid" { item.delta = "invalid" }
+            if kind == "missing" { item.delta = std.json.encode(journal_delta(.None)) }
+            if kind == "failed" { item.reply = .Tool(message_error("failed")) }
+            assert runtime_collect(mut r, move item)
+            if kind == "duplicate" { assert runtime_collect(mut r, state_reply(position, "18", batch.key)) }
+            if kind == "cancel" { assert runtime_interrupt(mut r, r.key.runtime_id.clone(), r.key.run_id) }
+            join_group(mut r, project, move batch, kind == "cancel")
+            confirm_next(mut r, project)
+            assert r.journal.state.values.is_empty()
+            assert r.journal.results.front() is .Some(info) && info.state.is_none() && info.status != .Ok
+        }
+    }
+}

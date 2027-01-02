@@ -13,9 +13,9 @@ test "retries reuse the accepted steer and leave the next one undelivered on fai
         defer std.sync.Channel.release(move summaries)
         let current: Option<Ticket> = .None
         add_agent(mut app, "Bob")
-        assert communicate(mut app, direct(MAIN_ID, "first")).status == .Ok
-        assert communicate(mut app, direct(MAIN_ID, "second")).status == .Ok
-        focus_agent(mut app, MAIN_ID)
+        assert communicate(mut app, direct(ROOT_ID, "first")).status == .Ok
+        assert communicate(mut app, direct(ROOT_ID, "second")).status == .Ok
+        focus_agent(mut app, ROOT_ID)
         let slots = lanes.view_linear()
         let lane: view Lane = slots[0]
         let original: Vec<str> = []
@@ -37,6 +37,71 @@ test "retries reuse the accepted steer and leave the next one undelivered on fai
         assert app.chat.flight.is_none() && lane.start.try_recv().is_err() && app.chat.paused
         assert app.chat.journal.received.len() == 1 && app.chat.transcript.contains("Stopped after $MAX_RETRIES retries")
         assert app.chat.transcript.contains("not delivered · Bob  second") && !app.chat.transcript.contains("not delivered · Bob  first")
+    }
+}
+
+test "a deferred save lets Alt+Up withdraw or replace a steer before dispatch and retries keep the accepted input" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc } {
+        for replace in [false, true] {
+            let home = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let app = compaction_app(home.path())?
+            let project = std.sys.Fs.open(home.path(), .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let lanes = new_lanes()
+            defer release_lanes(move lanes)
+            let slots = lanes.view_linear()
+            let lane: view Lane = slots[0]
+            let summaries = std.sync.Channel.new<Snapshot>(1)
+            defer std.sync.Channel.release(move summaries)
+            let current: Option<Ticket> = .None
+            submit(mut app, "start", false)
+            assert advance(mut app, slots, project, summaries, mut current)?
+            let .Ok(first) = lane.start.try_recv() else { assert false; return }
+            submit(mut app, "withdraw me", false)
+            save_session(mut app)
+            let path = "${app.dir}/sessions/${app.chat.journal.name}"
+            let lock = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move lock)
+            std.sys.Fs.lock(lock, .SharedNonBlocking)?
+            reply_on_lane(lane, move first, .Model(ai.Completion { text: "answered", usage: .None }))
+            assert advance(mut app, slots, project, summaries, mut current)?
+            assert lane.finish.try_recv() is .Ok(true) && lane.start.try_recv().is_err()
+            assert app.chat.journal.deferred && !app.chat.journal.failed && app.chat.journal.saved == 2
+            on_key(mut app, .TakeQueue)
+            assert app.chat.drafts.len() == 1 && app.chat.drafts[0].text == "withdraw me" && app.chat.session.queued() == 0
+            on_key(mut app, .Escape)
+            if replace { submit(mut app, "replacement", false) }
+            std.sys.Fs.lock(lock, .Unlock)?
+            assert advance(mut app, slots, project, summaries, mut current)?
+            assert !app.chat.journal.deferred && !app.chat.journal.failed && app.chat.session.queued() == 0
+            if !replace {
+                assert lane.start.try_recv().is_err() && !chat_busy(app.chat)
+                assert app.chat.session.history.len() == 3 && reopen(app.dir).chat.sent == ["start"]
+                continue
+            }
+            let .Ok(batch) = lane.start.try_recv() else { assert false; return }
+            assert batch.jobs[0] is .Model { input, .. } && input.len() == 4 && input[3] is .Message(m) && m.content == "replacement"
+            assert app.chat.session.history.len() == 4 && app.chat.session.history[3] is .Message(m) && m.content == "replacement"
+            reply_on_lane(lane, move batch, request_error(.Timeout))
+            assert advance(mut app, slots, project, summaries, mut current)?
+            assert lane.finish.try_recv() is .Ok(true)
+            std.sys.Fs.lock(lock, .SharedNonBlocking)?
+            submit(mut app, "withdraw during backoff", false)
+            save_session(mut app)
+            assert app.chat.journal.deferred && !app.chat.journal.failed
+            on_key(mut app, .TakeQueue)
+            on_key(mut app, .Escape)
+            submit(mut app, "later", false)
+            std.sys.Fs.lock(lock, .Unlock)?
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 8_000_000_000 })
+            assert advance(mut app, slots, project, summaries, mut current)?
+            let .Ok(retry) = lane.start.try_recv() else { assert false; return }
+            assert retry.jobs[0] is .Model { input, .. } && input.len() == 4 && input[3] is .Message(m) && m.content == "replacement"
+            assert app.chat.session.history.len() == 4 && app.chat.session.queued_input(0) is .Some(item) && item.text == "later"
+            assert !app.chat.journal.deferred && !app.chat.journal.failed && app.chat.journal.saved == 4
+            assert reopen(app.dir).chat.sent == ["start", "replacement"]
+        }
     }
 }
 

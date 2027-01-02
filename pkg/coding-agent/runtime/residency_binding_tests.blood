@@ -1,0 +1,137 @@
+namespace coding_agent
+
+test "peer wake keeps a choice-less legacy session on its original provider and effort after reload" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-idle-default") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            save_login(host.dir, key_settings(), fake_key())?
+            let startup = save_preference(host.dir, .Thinking(.Some(.High)))?
+            let text = journal_record(.Message { role: .Developer, content: "old", images: [], cwd: .Some(project.cwd.clone()) })
+            text.push(journal_record(.Message { role: .User, content: "first", images: [] }))
+            text.push(journal_record(.Message { role: .Assistant, content: "reply", images: [] }))
+            let staged = stage_journal_tail(Journal { name: "$CATALOG_LEGACY.jsonl" }, move text)?
+            commit_journal(host.dir, host.dir, mut staged)?
+            let key = open_root(mut host, project, .Open(CATALOG_LEGACY.clone()), true)?
+            let root = host.registry.roots.pop()?
+            let ctx = host.contexts.pop_linear()?
+            defer close_context(move ctx)
+            let peer = child_session(mut root, mut host.registry.ids, key, false, "review")?
+            let _ = load_current(mut root, mut host.registry.ids, ctx, peer.current_session_id, true)?
+            save_login(host.dir, account_settings(), fake_account())?
+            let next = save_preference(host.dir, .Thinking(.Some(.Low)))?
+            assert replace_context(mut root, home, mut ctx, .Reload)? is .Accepted { .. }
+            assert ctx.settings == next && ctx.binding == .Some(identity(fake_account()))
+            assert root.owners[0].runtime.journal.choice.is_none() && runtime_choice(root.owners[0].runtime) == saved_model_choice(startup)
+            evict_idle(mut root, 0)?
+            let call = direct(root.tree.agents[0].handle, "continue")
+            assert peer_tool(mut root, mut host.registry.ids, ctx, 0, call)?.status == .Ok
+            let r = root.owners[1].runtime
+            assert r.key.session_id == key.session_id && r.key.runtime_id != key.runtime_id && root.idle_sessions.is_empty()
+            assert r.journal.choice == .Some(saved_model_choice(startup)) && r.journal.received.len() == 1
+            let batch = peer_dispatch(mut root, ctx, 1)?
+            assert batch.jobs[0] is .Model { model, effort, binding, .. } && model.provider.id() == startup.provider &&
+                model.id == startup.model && effort == startup.thinking && binding == .Some(identity(fake_key()))
+        }?
+    }
+}
+
+test "a changed account blocks repeated idle peer wakes until explicit selection, but token rotation is safe" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let other = ai.Credential.OAuth { access: "OTHER", refresh: "DUMMY", expires: 1, account_id: "B" }
+            save_login(ctx.dir, account_settings(), other, .None, false)?
+            let top = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, top, false, "review")?
+            let key = load_current(mut root, mut ids, ctx, child.current_session_id, false)?
+            let _ = model_action(mut root, 1, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
+            assert child.writer && !root.owners[1].runtime.writer && root.owners[1].runtime.binding == .Some(identity(other))
+            let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
+            for account in [fake_account(), other.clone()] {
+                evict_idle(mut root, 1)?
+                save_login(ctx.dir, account_settings(), account, .None, false)?
+                assert peer_tool(mut root, mut ids, ctx, 0, direct(child.handle, "blocked"))?.status == .Error
+                let r = root.owners[1].runtime
+                assert r.model_required && r.binding.is_none() && !r.paused && !r.writer && owner_idle(root.owners[1])
+                assert !runtime_submit(mut root.owners[1].runtime, "blocked", false)
+                assert root.messages == 0 && !std.sys.Fs.exists(path)? && root.idle_sessions.is_empty()
+            }
+            save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+            assert model_action(mut root, 1, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))? is .Accepted { .. }
+            evict_idle(mut root, 1)?
+            save_login(ctx.dir, account_settings(), rotated_account(), .None, false)?
+            assert peer_tool(mut root, mut ids, ctx, 0, direct(child.handle, "check"))?.status == .Ok
+            assert peer_letter(ctx, root.owners[1])?.message == "check"
+            let batch = peer_dispatch(mut root, ctx, 1)?
+            assert batch.read_only && batch.jobs[0] is .Model { model, effort: .Some(.Low), binding, .. } &&
+                model.provider == .OpenAICodex && binding == .Some(identity(fake_account()))
+        }?
+    }
+}
+
+test "branch navigation cannot confirm a replacement account even after an idle reload" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        for scenario in ["resident", "evicted", "rotated"] {
+            communication_fixture { mut root, mut ids, ctx =>
+                save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+                let _ = model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
+                saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+                let source = root.owners[0].runtime.key.clone()
+                let peer = child_session(mut root, mut ids, source, false, "review")?
+                let _ = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+                let evicted = scenario == "evicted"
+                if evicted { evict_idle(mut root, 0)? }
+                let next = if scenario == "rotated" { rotated_account() } else {
+                    ai.Credential.OAuth { access: "OTHER", refresh: "DUMMY", expires: 1, account_id: "B" }
+                }
+                save_login(ctx.dir, account_settings(), next, .None, false)?
+                let key = load_current(mut root, mut ids, ctx, source.session_id, true)?
+                let (owner, sender) = if evicted { (1u64, 0u64) } else { (0u64, 1u64) }
+                assert root.owners[owner].runtime.model_required == evicted
+                attach_owner(mut root, key, 10)?
+                assert claim_controller(mut root, 10)
+                let frames: Vec<DeliveryFrame> = []
+                let path = "${ctx.dir}/sessions/${source.session_id}.jsonl"
+                let before = std.sys.Fs.read_text(path)?
+                for _ in 0..2 {
+                    let _ = execute_switch(mut root, mut ids, ctx, 10, owner, .Branch(2), mut frames)?
+                    let r = root.owners[owner].runtime
+                    assert same_activation(key, r.key) && !r.paused && r.model_required == (scenario != "rotated")
+                }
+                let handle = root.tree.agents[0].handle
+                if scenario != "rotated" {
+                    assert root.owners[owner].runtime.binding.is_none()
+                    assert peer_tool(mut root, mut ids, ctx, sender, direct(handle, "blocked"))?.status == .Error
+                    assert root.messages == 0 && owner_idle(root.owners[owner]) && std.sys.Fs.read_text(path)? == before
+                    let _ = model_action(mut root, owner, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
+                }
+                assert peer_tool(mut root, mut ids, ctx, sender, direct(handle, "continue"))?.status == .Ok
+                let batch = peer_dispatch(mut root, ctx, owner)?
+                assert batch.jobs[0] is .Model { binding, .. } && binding == .Some(identity(next))
+            }?
+        }
+    }
+}
+
+test "an idle session without a binding cannot adopt a new login, and closing it releases the pin" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let top = root.owners[0].runtime.key.clone()
+            let child = child_session(mut root, mut ids, top, true, "review")?
+            let tree = root.tree.clone()
+            tree.sessions[1].selected_choice = .Some(saved_model_choice(account_settings()))
+            save_agent_update(mut root, 0, move tree)?
+            let _ = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+            assert root.owners[1].runtime.binding.is_none() && root.owners[1].runtime.model.provider == .OpenAICodex
+            evict_idle(mut root, 1)?
+            save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+            assert peer_tool(mut root, mut ids, ctx, 0, direct(child.handle, "blocked"))?.status == .Error
+            assert root.owners[1].runtime.model_required && root.owners[1].runtime.binding.is_none() && root.messages == 0
+            evict_idle(mut root, 1)?
+            assert root.idle_sessions.len() == 1
+            let close = agent_control("agent_close", [child.handle])
+            assert peer_tool(mut root, mut ids, ctx, 0, close)?.status == .Ok && root.idle_sessions.is_empty()
+        }?
+    }
+}

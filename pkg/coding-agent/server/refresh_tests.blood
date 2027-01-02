@@ -1,0 +1,193 @@
+namespace coding_agent
+
+priv fn project_action(view: ConversationView, target: protocol.Subscription, move action: protocol.Action)
+    -> protocol.Method fails { protocol.Error } {
+    let command = next_command(view, target)?
+    .SessionAction(protocol.SessionAction { command, action })
+}
+
+test "an idle context reload preserves caller environment, model, role, journal and spill lease across trust and MCP changes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-refresh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.sys.Fs.resolve(temp.path())?
+        let _ = fixture_project(home)?
+        let project = "$home/project"
+        let id = context_project(project, "original")?
+        let env = std.sys.EnvMap.from([("PROJECT", "original")])?
+        let host = start_agent_host(home, lineage_id(13))?
+        defer close_agent_host(move host)
+        let request = ProjectRequest { cwd: project, id, env }
+        let key = open_root(mut host, request, .Start, true)?
+        let child = child_session(mut host.registry.roots[0], mut host.registry.ids, key, true, "Bob")?
+        let ctx = host.contexts.pop_linear()?
+        defer close_context(move ctx)
+        let root = host.registry.roots.pop()?
+        let _ = load_current(mut root, mut host.registry.ids, ctx, child.current_session_id, true)?
+        assert !ctx.trusted && ctx.links.view_linear().is_empty()
+        let chat = root.owners[0].runtime.files.id
+        let model = root.owners[0].runtime.model.clone()
+        let epoch = root.owners[0].runtime.revision
+        assert chat.is_some() && (try refresh_permitted(root, 1, .Reload)) is .Err(.Forbidden)
+        assert replace_context(mut root, home, mut ctx, .Trust { trusted: true })? is .Accepted { .. }
+        assert ctx.trusted && ctx.links.view_linear().len() == 1
+        assert ctx.links.view_linear()[0].server.config.env == ["LABEL=original"]
+        assert root.owners[0].runtime.files.id == chat && spill_active(root.owners[0].runtime.files.root)
+        assert root.owners[0].runtime.offers.extended && root.owners[1].runtime.offers.dialect.is_none()
+        assert !root.owners[1].runtime.writer && root.owners[1].runtime.files.id.is_none()
+        assert replace_context(mut root, home, mut ctx, .Mcp { name: "local", action: .Disable })? is .Accepted { .. }
+        assert ctx.links.view_linear().is_empty() && !ctx.mcp.servers[0].enabled
+        assert replace_context(mut root, home, mut ctx, .Reload)? is .Accepted { .. }
+        assert ctx.links.view_linear().is_empty() && ctx.env.expose().to_owned() == ["PROJECT=original"]
+        assert replace_context(mut root, home, mut ctx, .Mcp { name: "local", action: .Enable })? is .Accepted { .. }
+        assert ctx.links.view_linear()[0].server.config.env == ["LABEL=original"]
+        assert replace_context(mut root, home, mut ctx, .Trust { trusted: false })? is .Accepted { .. }
+        assert !ctx.trusted && ctx.links.view_linear().is_empty()
+        assert root.owners[0].runtime.key == key && root.owners[0].runtime.model == model
+        assert root.owners[0].runtime.revision == epoch + 5 && root.owners[0].runtime.files.id == chat
+        assert root.owners[0].runtime.session.history.len() == 1 && !std.sys.Fs.exists("$home/.bd/sessions")?
+        validate_context(ctx)?
+        assert root.store.dir == ctx.dir
+        script_clear(mut root.owners[0].runtime.files)
+    }
+}
+
+test "an unsynced settings write distinguishes a restored preference from a visible change" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-refresh-sync") { home =>
+            let project = fixture_project(home)?
+            let ctx = open_context(home, project.cwd, project.id, project.env, project.options)?
+            defer close_context(move ctx)
+            provide { FailDirectorySync } {
+                assert (try refresh_settings(ctx, .Some(.Auto), .None)).is_err()
+            }
+            assert load_settings(ctx.dir)? == ctx.settings
+            provide { FailDirectorySync, FailSecondRename } {
+                assert refresh_settings(ctx, .Some(.Auto), .None)? is .Unconfirmed
+            }
+            assert load_settings(ctx.dir)?.approval == .Auto
+        }?
+    }
+}
+
+priv layer SwitchLoginOnReopen(dir: str): std.sys.Random needs { std.sys.Random, std.sys.Fs } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if std.sys.Fs.exists("$dir/new-login") ?? false {
+            assert (try std.sys.Fs.rename("$dir/new-login", "$dir/auth.json")).is_ok()
+        }
+        std.sys.Random.bytes(n)?
+    }
+    ..
+}
+
+test "a stale child login rejects before writing and a login change after commit cannot replay approval" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-refresh-binding") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            let top = open_root(mut host, project, .Start, true)?
+            let child = child_session(mut host.registry.roots[0], mut host.registry.ids, top, true, "review")?
+            let _ = attach_current(mut host, 0, child.current_session_id, project, true)?
+            let dir = host.dir.clone()
+            save_login(dir, account_settings(), fake_account(), .None, false)?
+            let ctx = host.contexts.view_linear()[0]
+            let _ = model_action(mut host.registry.roots[0], 1, ctx, "openai-codex", "gpt-6.3-astra", .None)?
+            attach_owner(mut host.registry.roots[0], top, 10)?
+            assert claim_controller(mut host.registry.roots[0], 10)
+            let other = ai.Credential.OAuth { access: "OTHER", refresh: "DUMMY", expires: 1, account_id: "B" }
+            save_login(dir, account_settings(), other, .None, false)?
+            validate_context(ctx)?
+            let action = protocol.Action.Settings { approval: .Some(.Auto), compaction_threshold: .Some(35) }
+            let first = test_command(host.registry.roots[0], 1)
+            let stale = TreeCall { client: 10, request: protocol.Request { id: 1, method: .SessionAction(protocol.SessionAction {
+                command: first.clone(), action: action.clone()
+            }) } }
+            assert begin_refresh(mut host.registry.roots[0], stale)?.is_none()
+            let _ = finish_refresh(mut host, stale, 0)?
+            assert receipt_status(host.registry.roots[0], first.command_id)?.outcome is .Rejected { error: .ProjectMismatch }
+            assert load_settings(dir)? == key_settings()
+            std.sys.Fs.rename("$dir/auth.json", "$dir/new-login")?
+            save_login(dir, account_settings(), rotated_account(), .None, false)?
+            check_refresh_bindings(host.registry.roots[0], host.contexts.view_linear()[0])?
+            let next = test_command(host.registry.roots[0], 2)
+            let race = TreeCall { client: 10, request: protocol.Request { id: 2, method: .SessionAction(protocol.SessionAction {
+                command: next.clone(), action
+            }) } }
+            assert begin_refresh(mut host.registry.roots[0], race)?.is_none()
+            provide { SwitchLoginOnReopen(dir) } {
+                let _ = finish_refresh(mut host, race, 0)?
+            }
+            let receipt = receipt_status(host.registry.roots[0], next.command_id)?
+            assert !std.sys.Fs.exists("$dir/new-login")?
+            assert load_settings(dir)?.approval == .Auto && load_settings(dir)?.compaction_threshold == 35
+            assert receipt.outcome is .RefreshRequired
+            assert host.registry.roots[0].owners[0].runtime.revision == first.revision
+            assert host.registry.roots[0].owners[1].runtime.binding == .Some(identity(fake_account()))
+            assert (try validate_context(host.contexts.view_linear()[0])) is .Err(.ApprovalChanged)
+            let _ = save_preference(dir, .Approval(.Yolo))?
+            assert begin_refresh(mut host.registry.roots[0], race)? == .Some(receipt)
+            assert load_settings(dir)?.approval == .Yolo
+            drain_host(mut host)?
+        }?
+    }
+}
+
+test "the reactor retains subscriptions during scoped worker renewal and rejects stale or busy settings changes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bd-reload")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let project = live_project(fixture_project(home)?)
+        let dir = open_dir(home)?
+        let ready = std.sync.WaitFlag.new()
+        provide { std.tasks.PoolTasks, codemode.host.ScriptEngine, BlockedModel, DurableInput } {
+            scope {
+                let server = fork { live_server(home, dir, ready) }
+                errdefer server.cancel()
+                assert ready.wait_timeout(DAEMON_RPC_NS)
+                let (client, view) = live_client(dir)?
+                defer close_daemon_client(move client)
+                let target = open_conversation(mut client, mut view, Options {}, project)?
+                let (watcher, observer) = live_client(dir)?
+                defer close_daemon_client(move watcher)
+                let other = open_conversation(mut watcher, mut observer, Options { resume: .Some(target.session_id.clone()) }, project)?
+                assert other == target
+                let revision = view.sessions[0].snapshot.revision
+                let method = project_action(view, target, .Settings { approval: .Some(.Auto), compaction_threshold: .Some(35) })?
+                assert switch_rejection(mut watcher, mut observer, method)? == .NotController
+                let receipt = issue_command(mut client, mut view, method)?
+                assert receipt.outcome is .Accepted { run_id: .None }
+                let settings = load_settings(dir)?
+                assert settings.compaction_threshold == 35 && settings.approval == .Auto
+                assert conversation_rpc(mut client, mut view, method)? is .ActionResult(a) && a.receipt == receipt
+                let _ = conversation_rpc(mut watcher, mut observer, .Ping)?
+                assert view.sessions[0].snapshot.revision == revision + 1 && observer.sessions[0].snapshot.revision == revision + 1
+                assert observer.sessions[0].snapshot.model is .Some(m) && m.compaction_threshold == 35 && m.approval == .Auto
+                let invalid = project_action(view, target, .Settings { approval: .None, compaction_threshold: .Some(110) })?
+                assert issue_command(mut client, mut view, invalid)?.outcome is .Rejected { error: .InvalidParams }
+                let _ = save_preference(dir, .Threshold(50))?
+                let conflict = project_action(view, target, .Settings { approval: .None, compaction_threshold: .Some(55) })?
+                assert issue_command(mut client, mut view, conflict)?.outcome is .Rejected { error: .ProjectMismatch }
+                assert load_settings(dir)?.compaction_threshold == 50
+                let update = project_action(view, target, .Reload)?
+                assert issue_command(mut client, mut view, update)?.outcome is .Accepted { run_id: .None }
+                assert view.sessions[0].snapshot.revision == revision + 2 && view_reconnect(view, target.session_id)? == target
+                let id = next_command(view, target)?.command_id.counter
+                let submit = view_start(view, target, true, id, "after reload")?
+                assert issue_command(mut client, mut view, submit)?.outcome is .Accepted { run_id: .Some(1) }
+                let _ = conversation_rpc(mut client, mut view, .SessionReconnect(target.clone()))?
+                assert view.sessions[0].snapshot.activity == .Running
+                let busy = project_action(view, target, .Reload)?
+                assert issue_command(mut client, mut view, busy)?.outcome is .Rejected { error: .Busy }
+                assert interrupt_selected(mut client, mut view, target, 1)?.outcome is .Accepted { .. }
+                let (monitor, _) = live_client(dir)?
+                defer close_daemon_client(move monitor)
+                wait_loaded(mut monitor, target.session_id, 2, .Idle)?
+                assert daemon_rpc(mut monitor, .DaemonShutdown)? is .DaemonShutdown(stop) && stop.stopping
+                assert server.join_ok()
+            }
+        }
+        assert scan_guards(dir, dir)?.is_empty()
+    }
+}

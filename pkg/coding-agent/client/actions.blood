@@ -1,0 +1,79 @@
+namespace coding_agent
+
+priv fn terminal_action(text: str) -> protocol.Action fails { protocol.Error } {
+    if text == "/reload" { return .Reload }
+    if text == "/trust accept" || text == "/trust deny" { return .Trust { trusted: text == "/trust accept" } }
+    if !text.starts_with("/model ") && !text.starts_with("/settings ") && !text.starts_with("/mcp ") { fail .InvalidParams }
+    if text.len() > 2048 || skill_credentials(text) { fail .InvalidParams }
+    let words = text.split(" ")
+    if words.len() < 3 || (words.any { word => word.is_empty() || word.trim() != word }) { fail .InvalidParams }
+    if words[0] == "/model" && words.len() <= 4 {
+        let effort: Option<protocol.Effort> = .None
+        if words.len() == 4 { effort = .Some(std.json.decode<protocol.Effort>(std.json.encode(words[3])) ?? fail .InvalidParams) }
+        return .Model { provider: words[1].clone(), model: words[2].clone(), effort }
+    }
+    if words.len() != 3 { fail .InvalidParams }
+    if words[0] == "/mcp" {
+        let action: protocol.McpAction = match words[1] {
+            "enable" => .Enable, "disable" => .Disable, "reconnect" => .Reconnect
+            _ => fail .InvalidParams
+        }
+        return .Mcp { name: words[2].clone(), action }
+    }
+    if words[1] == "threshold" {
+        let n = std.num.parse_u64(words[2]) ?? fail .InvalidParams
+        if n > 100 { fail .InvalidParams }
+        return .Settings { approval: .None, compaction_threshold: .Some(n) }
+    }
+    if words[1] != "approval" { fail .InvalidParams }
+    let level = std.json.decode<protocol.Approval>(std.json.encode(words[2])) ?? fail .InvalidParams
+    .Settings { approval: .Some(level), compaction_threshold: .None }
+}
+
+priv fn review_label(s: protocol.Snapshot, d: protocol.Decision) -> str {
+    "${s.runtime_id}:${s.control.control_epoch}:${d.decision_id}"
+}
+
+priv fn review_lines(s: protocol.Snapshot, cols: u64, rows: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if s.decisions.len() != 1 || cols < 5 || rows < 7 { return [] }
+    let d = s.decisions[0]
+    if d.reason.is_empty() || d.reason == "[redacted]" || d.reason.len() > cols * (rows - 5) { return [] }
+    for line in d.reason.split("\n") {
+        let value = std.text.escape_term_hazards(line)
+        let offset: u64 = 0
+        while offset < value.len() {
+            if lines.len() >= rows - 5 { return [] }
+            let end = value.floor_char_boundary(std.num.min(value.len(), offset + cols))
+            while end > offset && std.text.str_width(value[offset..end]) > cols { end = value.floor_char_boundary(end - 1) }
+            if end <= offset { return [] }
+            lines.push(value[offset..end].clone())
+            offset = end
+        }
+    }
+    move lines
+}
+
+priv fn terminal_decision(state: ConversationView, target: protocol.Subscription, text: str, visible: bool)
+    -> protocol.Method fails { protocol.Error } {
+    let s = view_target(state, target.session_id)?
+    if s.decisions.len() != 1 { fail .StaleDecision }
+    let d = s.decisions[0]
+    let id = review_label(s, d)
+    let answer: protocol.Answer = if text == "/deny $id" { .Deny }
+        else if visible && text == "/allow $id" { .Allow }
+        else { fail .StaleDecision }
+    let response = protocol.Respond {
+        command: next_command(state, target)?, decision_id: d.decision_id, run_id: d.run_id
+        operation_id: d.operation_id, answer
+    }
+    view_respond(state, response)?
+}
+
+priv fn terminal_storage(s: protocol.Snapshot, move command: protocol.Command, text: str) -> protocol.Method fails { protocol.Error } {
+    if s.storage != .StorageError { fail .InvalidParams }
+    if text == "/recover recheck" { return .StorageRecheck(command) }
+    if text == "/recover export" { return .StorageExport(command) }
+    if text != "/recover abandon ${s.runtime_id}" { fail .InvalidParams }
+    .StorageAbandon(protocol.Abandon { command, confirmed: true })
+}

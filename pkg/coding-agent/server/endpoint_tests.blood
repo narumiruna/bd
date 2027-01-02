@@ -1,0 +1,341 @@
+namespace coding_agent
+
+priv fn daemon_bind_error(dir: str) -> std.sys.IoKind
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let endpoint = bind_daemon_endpoint(dir) catch { e => return e.kind }
+    close_daemon_endpoint(move endpoint)?
+    fail std.sys.io(.Invalid, "unexpected daemon bind: $dir")
+}
+
+priv fn daemon_connect_error(dir: str) -> std.sys.IoKind
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let conn = connect_daemon_endpoint(dir) catch { e => return e.kind }
+    std.sys.Net.close(move conn)?
+    fail std.sys.io(.Invalid, "unexpected daemon connection: $dir")
+}
+
+test "daemon peers are same-uid and nonblocking, and shutdown unlinks before unlocking" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-ep") { home =>
+            let dir = "$home/.bd"
+            let socket = "$dir/daemon.sock"
+            let lock = "$dir/daemon.lock"
+            assert daemon_connect_error(dir)? == .NotFound && !std.sys.Fs.exists(dir)?
+            let endpoint = bind_daemon_endpoint(dir)?
+            {
+                errdefer { let _ = try close_daemon_endpoint(move endpoint) }
+                assert std.sys.Fs.lstat(dir)?.mode == 0o040700
+                assert std.sys.Fs.lstat(socket)?.mode == 0o140600
+                assert std.sys.Fs.lstat(lock)?.mode == 0o100600
+                let idle = try accept_daemon_client(endpoint)
+                match move idle {
+                    .Err(e) => assert e.kind == .WouldBlock
+                    .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false }
+                }
+                let client = connect_daemon_endpoint(dir)?
+                defer std.sys.Net.close_quiet(move client)
+                let server = accept_daemon_client(endpoint)?
+                defer std.sys.Net.close_quiet(move server)
+                assert std.os.current_euid() == .Some(std.sys.Unix.peer(client)?.uid())
+                assert std.os.current_euid() == .Some(std.sys.Unix.peer(server)?.uid())
+                let bytes = std.bytes.Bytes.new()
+                assert (try std.sys.Net.recv_upto(server, mut bytes, 1)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+                assert (try std.sys.Net.recv_upto(client, mut bytes, 1)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+                std.sys.Net.send(client, "a")?
+                assert std.sys.Net.recv_upto(server, mut bytes, 1)? == 1
+                std.sys.Net.send(server, "b")?
+                assert std.sys.Net.recv_upto(client, mut bytes, 1)? == 1 && bytes.to_str()? == "ab"
+                assert daemon_bind_error(dir)? == .WouldBlock
+            }
+            let (lease, result) = shutdown_daemon_endpoint(move endpoint)
+            let contender = {
+                errdefer release_daemon_lock(move lease)
+                result?
+                assert !std.sys.Fs.exists(socket)? && std.sys.Fs.exists(lock)?
+                assert daemon_bind_error(dir)? == .WouldBlock && !std.sys.Fs.exists(socket)?
+                std.sys.Fs.open(lock, .ReadWriteNoFollow)?
+            }
+            defer std.sys.Fs.close_quiet(move contender)
+            assert (try std.sys.Fs.lock(contender, .ExclusiveNonBlocking)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+            release_daemon_lock(move lease)
+            std.sys.Fs.lock(contender, .ExclusiveNonBlocking)?
+        }?
+    }
+}
+
+test "ten concurrent daemon starts on an empty home elect exactly one listener" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-ep") { home =>
+            let dir = "$home/.bd"
+            let winners = Vec.new_linear<DaemonEndpoint>()
+            defer { for owner in move winners { let _ = try close_daemon_endpoint(move owner) } }
+            let busy: u64 = 0
+            scope {
+                let jobs = Vec.new_linear<std.tasks.Task<Result<DaemonEndpoint, std.sys.IoError>, std.tasks.NoError>>()
+                for _ in 0..10 {
+                    let job = fork { try bind_daemon_endpoint(dir) }
+                    jobs.push_linear(move job)
+                }
+                for job in move jobs {
+                    match move std.tasks.Task.join_ok(move job) {
+                        .Ok(owner) => winners.push_linear(move owner)
+                        .Err(e) => if e.kind == .WouldBlock { busy += 1 }
+                    }
+                }
+            }
+            assert winners.len() == 1 && busy == 9
+            let client = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move client)
+            let conn = accept_daemon_client(winners.view_linear()[0])?
+            std.sys.Net.close(move conn)?
+        }?
+    }
+}
+
+test "only a lock holder replaces a refused private daemon socket" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-ep") { dir =>
+            let socket = "$dir/daemon.sock"
+            let old = std.sys.Unix.listen_with_mode(socket, 4, 0o600)?
+            std.sys.Net.close(move old)?
+            let stale = std.sys.Fs.lstat(socket)?
+            assert daemon_connect_error(dir)? == .Other(std.os.ECONNREFUSED)
+            {
+                let lock = acquire_daemon_lock(dir)?
+                defer release_daemon_lock(move lock)
+                assert daemon_bind_error(dir)? == .WouldBlock
+                assert std.sys.Fs.lstat(socket)? == stale
+            }
+            let endpoint = bind_daemon_endpoint(dir)?
+            defer { let _ = try close_daemon_endpoint(move endpoint) }
+            let client = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move client)
+            let server = accept_daemon_client(endpoint)?
+            std.sys.Net.close(move server)?
+        }?
+    }
+}
+
+test "a live or saturated listener without a daemon lock is not stale" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-ep") { dir =>
+            let socket = "$dir/daemon.sock"
+            let listener = std.sys.Unix.listen_with_mode(socket, 1, 0o600)?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.set_nonblocking(listener, true)?
+            let original = std.sys.Fs.lstat(socket)?
+            assert daemon_bind_error(dir)? == .Other(std.os.EADDRINUSE)
+            let probe = std.sys.Net.accept_nonblocking(listener)?
+            std.sys.Net.close(move probe)?
+            let clients = Vec.new_linear<std.os.Fd>()
+            defer { for fd in move clients { std.sys.Net.close_quiet(move fd) } }
+            for _ in 0..8 {
+                let fd = connect_daemon_endpoint(dir) catch { e => {
+                    assert e.kind == .WouldBlock
+                    break
+                } }
+                clients.push_linear(move fd)
+            }
+            assert clients.len() > 0 && clients.len() < 8
+            assert daemon_bind_error(dir)? == .WouldBlock
+            assert std.sys.Fs.lstat(socket)? == original
+            let live = std.sys.Net.accept_nonblocking(listener)?
+            std.sys.Net.close(move live)?
+        }?
+    }
+}
+
+test "daemon refuses a symlinked directory, socket or lock and never deletes a non-socket" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-ep") { home =>
+            let dir = "$home/.bd"
+            std.sys.Fs.symlink(home, dir)?
+            assert daemon_bind_error(dir)? == .Denied && daemon_connect_error(dir)? == .Denied
+            assert std.sys.Fs.read_link(dir)? == home && !std.sys.Fs.exists("$home/daemon.lock")?
+            std.sys.Fs.remove(dir)?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let target = "$home/target"
+            std.sys.write_text(target, "untouched")?
+            for leaf in ["daemon.lock", "daemon.sock"] {
+                let path = "$dir/$leaf"
+                std.sys.Fs.symlink(target, path)?
+                assert daemon_bind_error(dir)? == .Denied
+                if leaf == "daemon.sock" { assert daemon_connect_error(dir)? == .Denied }
+                assert std.sys.Fs.read_link(path)? == target && std.sys.Fs.read_text(target)? == "untouched"
+                std.sys.Fs.remove(path)?
+            }
+            let file = "$dir/daemon.sock"
+            std.sys.write_text(file, "keep")?
+            assert daemon_bind_error(dir)? == .Denied && daemon_connect_error(dir)? == .Denied
+            assert std.sys.Fs.read_text(file)? == "keep"
+        }?
+    }
+}
+
+test "daemon rejects loose modes and does not repair existing entries" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-ep") { home =>
+            let dir = "$home/.bd"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            let pin = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move pin)
+            std.os.fchmod(pin.borrow().raw_fd(), 0o750)?
+            assert daemon_bind_error(dir)? == .Denied && daemon_connect_error(dir)? == .Denied
+            assert std.sys.Fs.lstat(dir)?.mode == 0o040750 && std.sys.Fs.list(dir)?.is_empty()
+            std.os.fchmod(pin.borrow().raw_fd(), 0o700)?
+            let lock = std.sys.Fs.open("$dir/daemon.lock", .ReadWriteCreateNoFollow)?
+            defer std.sys.Fs.close_quiet(move lock)
+            std.os.fchmod(lock.borrow().raw_fd(), 0o640)?
+            assert daemon_bind_error(dir)? == .Denied && std.sys.Fs.stat_fd(lock)?.mode == 0o100640
+            std.os.fchmod(lock.borrow().raw_fd(), 0o600)?
+            std.os.link("$dir/daemon.lock", "$home/alias")?
+            assert daemon_bind_error(dir)? == .Denied && std.sys.Fs.stat_fd(lock)?.nlink == 2
+            std.sys.Fs.remove("$home/alias")?
+            let socket = "$dir/daemon.sock"
+            let loose = std.sys.Unix.listen_with_mode(socket, 1, 0o660)?
+            std.sys.Net.close(move loose)?
+            assert daemon_bind_error(dir)? == .Denied && daemon_connect_error(dir)? == .Denied
+            assert std.sys.Fs.lstat(socket)?.mode == 0o140660
+        }?
+    }
+}
+
+test "daemon checks the byte length of the socket and staging paths before creation" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-ep") { home =>
+            let prefix = "$home/界"
+            let dir = "$prefix${std.text.repeat("x", std.os.UNIX_PATH_MAX - 14 - prefix.len())}"
+            let endpoint = bind_daemon_endpoint(dir)?
+            close_daemon_endpoint(move endpoint)?
+            assert !std.sys.Fs.exists("$dir/daemon.sock")?
+            for extra in ["x", "xx", "界"] {
+                let long = "$dir$extra"
+                assert daemon_bind_error(long)? == .Other(std.os.ENAMETOOLONG)
+                assert daemon_connect_error(long)? == .Other(std.os.ENAMETOOLONG)
+                assert !std.sys.Fs.exists(long)?
+            }
+            assert daemon_bind_error("$home/prefix\x00suffix")? == .Invalid
+            assert daemon_connect_error(".bd")? == .Invalid
+        }?
+    }
+}
+
+priv layer MissingDaemonPeer: std.sys.Unix needs { std.sys.Unix } {
+    fn peer(fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "")
+    }
+    ..
+}
+
+test "daemon client and server both fail closed without peer credentials" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-ep") { dir =>
+            let endpoint = bind_daemon_endpoint(dir)?
+            defer { let _ = try close_daemon_endpoint(move endpoint) }
+            let client = connect_daemon_endpoint(dir)?
+            defer std.sys.Net.close_quiet(move client)
+            let uid = std.sys.Unix.peer(client)?.uid()
+            assert (try check_daemon_uid(uid ^ 1, dir)) is .Err(std.sys.IoError { kind: .Denied, .. })
+            provide { MissingDaemonPeer } {
+                let attempt = try accept_daemon_client(endpoint)
+                match move attempt {
+                    .Err(e) => assert e.kind == .Denied
+                    .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false }
+                }
+                assert daemon_connect_error(dir)? == .Denied
+            }
+            let bytes = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(client, mut bytes, 1)? == 0
+            let rejected = std.sys.Net.accept_nonblocking(endpoint.listener)?
+            defer std.sys.Net.close_quiet(move rejected)
+            assert std.sys.Net.recv_upto(rejected, mut bytes, 1)? == 0
+        }?
+    }
+}
+
+priv layer ReplacedDaemonPeer: std.sys.Unix needs { std.sys.Fs, std.sys.Unix, std.sys.Env, std.sys.Net } {
+    fn peer(fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } {
+        let peer = std.sys.Unix.peer(fd)?
+        let dir = std.sys.Env.var("HOME") ?? fail std.sys.io(.Invalid, "")
+        let socket = "$dir/daemon.sock"
+        std.sys.Fs.rename(socket, "$dir/original")?
+        let replacement = std.sys.Unix.listen_with_mode(socket, 1, 0o600)?
+        std.sys.Net.close(move replacement)?
+        peer
+    }
+    ..
+}
+
+test "daemon client rechecks the socket after verifying the peer" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-ep") { dir =>
+            let endpoint = bind_daemon_endpoint(dir)?
+            defer { let _ = try close_daemon_endpoint(move endpoint) }
+            provide { std.sys.Env.Test, ReplacedDaemonPeer } {
+                std.sys.Env.Test.set("HOME", dir)
+                assert daemon_connect_error(dir)? == .Denied
+            }
+            assert std.sys.Fs.lstat("$dir/daemon.sock")?.file_id() != endpoint.socket.file_id()
+            let attempt = try accept_daemon_client(endpoint)
+            match move attempt {
+                .Err(e) => assert e.kind == .Denied
+                .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false }
+            }
+        }?
+    }
+}
+
+priv layer FailedDaemonSetup: std.sys.Net needs { std.sys.Net } {
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "")
+    }
+    ..
+}
+
+test "daemon setup failure closes its listener, removes its socket and releases its lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-ep") { dir =>
+            provide { FailedDaemonSetup } { assert daemon_bind_error(dir)? == .Invalid }
+            assert !std.sys.Fs.exists("$dir/daemon.sock")?
+            let endpoint = bind_daemon_endpoint(dir)?
+            close_daemon_endpoint(move endpoint)?
+        }?
+    }
+}
+
+test "daemon release rechecks directory, lock and socket identities and never unlinks replacements" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-ep") { home =>
+            for leaf in ["daemon.lock", "daemon.sock", "directory"] {
+                let dir = "$home/$leaf"
+                let endpoint = bind_daemon_endpoint(dir)?
+                let socket = "$dir/daemon.sock"
+                let saved = "$home/$leaf-old"
+                let original = {
+                    errdefer { let _ = try close_daemon_endpoint(move endpoint) }
+                    if leaf == "directory" {
+                        std.sys.Fs.rename(dir, saved)?
+                        std.sys.Fs.create_dir_mode(dir, 0o700)?
+                    } else {
+                        std.sys.Fs.rename("$dir/$leaf", saved)?
+                    }
+                    if leaf == "daemon.lock" {
+                        let next = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/daemon.lock"), .ReadWriteCreateNew, 0o600)?
+                        std.sys.Fs.close(move next)?
+                    } else {
+                        let next = std.sys.Unix.listen_with_mode(socket, 1, 0o600)?
+                        std.sys.Net.close(move next)?
+                    }
+                    assert (try check_daemon_endpoint(endpoint)).is_err()
+                    std.sys.Fs.lstat(socket)?
+                }
+                assert (try close_daemon_endpoint(move endpoint)).is_err()
+                assert std.sys.Fs.lstat(socket)? == original
+                let held = if leaf == "directory" { "$saved/daemon.lock" } else if leaf == "daemon.lock" { saved } else { "$dir/daemon.lock" }
+                let fd = std.sys.Fs.open(held, .ReadWriteNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            }
+        }?
+    }
+}

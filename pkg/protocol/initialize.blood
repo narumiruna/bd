@@ -1,0 +1,113 @@
+namespace protocol
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Initialize { pub major: u64, pub minor: u64, pub capabilities: Vec<str> }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Initialized {
+    pub client_id: u64 = 0
+    pub major: u64
+    pub minor: u64
+    pub capabilities: Vec<str>
+    pub version: str
+    pub instance_id: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DaemonStatus {
+    pub version: str
+    pub instance_id: str
+    pub closing: bool
+    pub loaded: u64
+    pub blockers: Vec<str>
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Shutdown { pub stopping: bool, pub blockers: Vec<str> }
+
+@derive(Copy, Eq)
+priv enum State { New, Ready, Incompatible }
+
+pub struct Connection {
+    priv state: State = .New
+    priv supported: Vec<str>
+    priv hello: Initialized
+}
+
+pub fn capabilities() -> Vec<str> {
+    ["agent", "session", "control", "decision", "command", "run", "storage", "recovery", "action", "history"]
+}
+
+pub fn Connection.new(version: str, instance_id: str, supported: Vec<str>) -> Connection {
+    Connection {
+        supported: supported.clone()
+        hello: Initialized {
+            version: version.clone()
+            instance_id: instance_id.clone()
+            major: MAJOR
+            minor: MINOR
+            capabilities: []
+        }
+    }
+}
+
+pub fn Connection.initialized(c: Connection) -> Initialized { c.hello.clone() }
+
+priv fn negotiate(mut c: Connection, hello: Initialize) fails { Error } {
+    if c.state == .Ready { fail .AlreadyInitialized }
+    if hello.major != MAJOR || c.state == .Incompatible {
+        c.state = .Incompatible
+        fail .IncompatibleVersion
+    }
+    if c.hello.instance_id.is_empty() || c.hello.version.is_empty() { fail .Internal }
+    c.hello.minor = std.num.min(hello.minor, MINOR)
+    for name in move capabilities() {
+        if c.supported.contains(name) && hello.capabilities.contains(name) {
+            c.hello.capabilities.push(move name)
+        }
+    }
+    c.state = .Ready
+}
+
+priv fn require_scope(c: Connection, name: str) fails { Error } {
+    if c.state == .Incompatible { fail .IncompatibleVersion }
+    if c.state != .Ready { fail .NotInitialized }
+    if !c.hello.capabilities.contains(name) { fail .CapabilityRequired }
+}
+
+priv fn require_history(c: Connection, scope: str) fails { Error } {
+    if c.hello.capabilities.contains("history") { require_scope(c, "history")? }
+    else { require_scope(c, scope)? }
+}
+
+priv fn check_hello(request: Initialize, reply: Initialized) fails { Error } {
+    if reply.major != request.major || reply.major != MAJOR || reply.minor > request.minor || reply.minor > MINOR {
+        fail .IncompatibleVersion
+    }
+    if reply.instance_id.is_empty() || reply.version.is_empty() { fail .InvalidResponse }
+    let known = capabilities()
+    let seen: Vec<str> = []
+    for name in reply.capabilities {
+        if !known.contains(name) || !request.capabilities.contains(name) || seen.contains(name) { fail .InvalidResponse }
+        seen.push(name.clone())
+    }
+}
+
+pub fn Connection.receive(mut c: Connection, object: str) -> Request fails { Rejection } {
+    let v = match try call_view(object) {
+        .Err(error) => fail Rejection { id: .None, error },
+        .Ok(view) => view
+    }
+    let .Some(.Int(n)) = v.id else { fail Rejection { id: .None, error: .InvalidRequest } }
+    if n < 0 { fail Rejection { id: .None, error: .InvalidRequest } }
+    let id = n.to_u64()
+    let parsed = try decode_method(mut c, v)
+    match move parsed {
+        .Err(error) => fail Rejection { id: .Some(id), error },
+        .Ok(method) => Request { id, method }
+    }
+}

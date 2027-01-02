@@ -1,0 +1,63 @@
+namespace coding_agent
+
+priv fn clean_collateral(owner: SessionOwner) -> bool {
+    let r = owner.runtime
+    let j = r.journal
+    let interrupted = r.stopping is .Some(.Interrupted)
+    let eligible = if !r.running {
+        r.summary.is_some() && !r.compact.waiting && !r.turn_open && !r.session.busy() &&
+            r.stopping.is_none() && r.flight.is_none() && r.prepared.is_none()
+    } else if r.flight.view_of() is .Some(flight) {
+        let .Some(batch) = flight.returned.view_of() else { return false }
+        let failed = interrupted && flight.done.len() == 1 && flight.done.get_view(0) is .Some(item) &&
+            (item.reply is .Error(_) | .Storage(_)) && item.script.is_none() && item.delta.is_empty() && item.loaded.is_empty()
+        flight.joining && flight.model && (flight.done.is_empty() || failed) && batch.jobs.len() == 1 && batch.jobs[0] is .Model { .. } &&
+            r.turn_open && (r.stopping.is_none() || interrupted) && !r.action_failed && r.prepared.is_none()
+    } else {
+        interrupted && (r.prepared is .None | .Some(.Model { .. }))
+    }
+    let compact_done = if r.summary.view_of() is .Some(result) {
+        (!r.running || interrupted) && result.response.is_none() && !result.ticket.manual &&
+            r.compact.active is .Some(ticket) && ticket == result.ticket
+    } else { r.compact.active.is_none() && !r.compact.waiting }
+    eligible &&
+        !r.storage_error && !owner.view.history_error && !j.failed && !j.deferred &&
+        j.file.is_some() && j.saved == r.session.history.len() && j.generation == r.session.generation() &&
+        j.unsaved.is_empty() && j.results.is_empty() && j.meters.is_empty() && j.summary.is_none() &&
+        r.session.queued() == 0 && r.session.pending_call(0).is_none() && r.commit.is_none() && r.staged.is_empty() &&
+        r.retry.is_none() && r.image.is_none() && compact_done && r.compact.queued.is_none() && owner.summaries == 0 &&
+        !owner.closing && owner.unsaved.is_none() && owner.pending_model.is_none() && owner.waiting_for.is_none() &&
+        owner.failed_peer_group.is_none() && owner.mailbox.is_empty() && owner.deliveries.is_empty() &&
+        owner.decision.is_none() && owner.question.is_none()
+}
+
+priv fn drain_collateral(mut owner: SessionOwner) -> bool {
+    if owner.lane.is_some() {
+        let .Some(flight) = owner.runtime.flight.take() else { return false }
+        let cancel = !flight.joining
+        flight.joining = true
+        owner.runtime.flight = .Some(move flight)
+        return cancel
+    }
+    if !clean_collateral(owner) { return false }
+    owner.runtime.summary = .None
+    owner.runtime.compact.active = .None
+    owner.runtime.compact.waiting = false
+    if !owner.runtime.running { return false }
+    owner.runtime.flight = .None
+    owner.runtime.prepared = .None
+    owner.runtime.retries = 0
+    owner.runtime.action_failed = false
+    let committed = owner.runtime.session.history.len()
+    let _ = owner.runtime.session.stop_inputs()
+    owner.runtime.session.history.truncate(committed)
+    owner.runtime.streaming = ""
+    owner.runtime.stopping = .None
+    owner.runtime.running = false
+    if owner.runtime.turn_open {
+        owner.runtime.turn_open = false
+        runtime_emit(mut owner.runtime, .TurnCompleted)
+    }
+    runtime_emit(mut owner.runtime, .RunCompleted(.Interrupted))
+    false
+}

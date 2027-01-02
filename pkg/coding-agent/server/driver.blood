@@ -1,0 +1,131 @@
+namespace coding_agent
+
+priv struct SessionWorkers {
+    lanes: Vec<Lane>
+    summaries: std.sync.Channel<Snapshot>
+    results: std.sync.Channel<Summary>
+}
+
+priv fn session_workers() -> SessionWorkers {
+    SessionWorkers {
+        lanes: new_lanes(), summaries: std.sync.Channel.new<Snapshot>(AGENT_LIMIT)
+        results: std.sync.Channel.new<Summary>(AGENT_LIMIT)
+    }
+}
+
+priv fn release_workers(move pool: SessionWorkers) {
+    release_lanes(move pool.lanes)
+    std.sync.Channel.release(move pool.summaries)
+    std.sync.Channel.release(move pool.results)
+}
+
+priv fn consume_workers(mut root: RootRegistry, pool: SessionWorkers) {
+    while pool.results.try_recv() is .Ok(result) {
+        let i = owner_slot(root, result.ticket.key) ?? continue
+        if root.owners[i].summaries == 0 { continue }
+        root.owners[i].summaries -= 1
+        let _ = runtime_summary(mut root.owners[i].runtime, move result, root.store.blocked)
+    }
+    let lanes = pool.lanes.view_linear()
+    for i in 0..root.owners.len() {
+        let .Some(slot) = root.owners[i].lane else { continue }
+        let _ = poll_lane(lanes[slot], mut root.owners[i].runtime)
+        if root.owners[i].runtime.flight is .Some(f) && f.returned.is_some() { root.owners[i].lane = .None }
+    }
+}
+
+priv fn dispatch_group(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, lanes: [Lane], move batch: Batch)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError } {
+    if communication_batch(batch) {
+        let replies = run_communication(mut root, mut ids, ctx, batch)
+        let i = owner_slot(root, batch.key)?
+        for item in move replies {
+            if !runtime_collect(mut root.owners[i].runtime, move item) { fail .StorageUnavailable }
+        }
+        let action = runtime_advance(mut root.owners[i].runtime, ctx.project, std.sys.Clock.now())
+        if !(action is .Join { key, .. } && key == batch.key) ||
+            !runtime_joined(mut root.owners[i].runtime, move batch) { fail .StorageUnavailable }
+        return
+    }
+    let i = owner_slot(root, batch.key)?
+    for lane in 0..lanes.len() {
+        if (root.owners.any { o => o.lane == .Some(lane) }) { continue }
+        if !dispatch_lane(lanes[lane], move batch) { fail .StorageUnavailable }
+        root.owners[i].lane = .Some(lane)
+        return
+    }
+    fail .StorageBusy
+}
+
+priv fn drive_tree(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, pool: SessionWorkers,
+    mut frames: Vec<DeliveryFrame>, review: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc }
+    fails { StorageError } {
+    consume_workers(mut root, pool)
+    flush_root(mut root, mut frames)
+    let keys = [owner.runtime.key.clone() for owner in root.owners]
+    let again = false
+    for key in keys {
+        let i = owner_slot(root, key) ?? continue
+        if root.store.blocked {
+            if drain_collateral(mut root.owners[i]) {
+                let lane = root.owners[i].lane ?? fail .StorageUnavailable
+                let slots = pool.lanes.view_linear()
+                if !finish_lane(slots[lane], true) { fail .StorageUnavailable }
+            }
+            flush_root(mut root, mut frames)
+            continue
+        }
+        if owner_idle(root.owners[i]) { continue }
+        let r = root.owners[i].runtime
+        if !review.load(.Acquire) && r.running && r.flight.is_none() && r.stopping.is_none() && !r.storage_error && r.commit.is_none() &&
+            r.staged.is_empty() && root.owners[i].decision.is_none() &&
+            (try refresh_offers(mut root.owners[i].runtime, ctx)).is_err() {
+            root.owners[i].runtime.stopping = .Some(.Failed)
+        }
+        let action = advance_owner(mut root.owners[i], ctx.project, std.sys.Clock.now(), review)
+        match move action {
+            .Wait => { if !review.load(.Acquire) && open_image_decision(mut root.owners[i], ctx) { again = true } }
+            .Commit(ticket) => {
+                if (try prepare_save(mut root, ticket, ctx.cwd)) is .Ok(job) {
+                    if !finish_save(mut root, run_save(move job)) { fail .StorageUnavailable }
+                    again = true
+                }
+            }
+            .Dispatch(batch) => {
+                dispatch_group(mut root, mut ids, ctx, pool.lanes.view_linear(), move batch)?
+                again = true
+            }
+            .Join { cancel, .. } => {
+                let lane = root.owners[i].lane ?? fail .StorageUnavailable
+                let slots = pool.lanes.view_linear()
+                if !finish_lane(slots[lane], cancel) { fail .StorageUnavailable }
+            }
+            .Summarize(snapshot) => {
+                if pool.summaries.try_send(move snapshot).is_ok() { root.owners[i].summaries += 1 }
+                else { root.owners[i].runtime.stopping = .Some(.Failed) }
+                again = true
+            }
+        }
+        flush_root(mut root, mut frames)
+    }
+    root.review_required = review.load(.Acquire)
+    again
+}
+
+priv fn tree_deadline(mut root: RootRegistry, now: u64) -> u64 {
+    let deadline = root.expires ?? (now + SESSION_TIMEOUT)
+    let i = root.owners.len()
+    while i > 0 {
+        i -= 1
+        if plan_unload(mut root, i, now) is .Some(ticket) {
+            deadline = std.num.min(deadline, ticket.since + SESSION_TIMEOUT)
+        }
+        let r = root.owners[i].runtime
+        if root.owners[i].lane.is_some() || (!root.review_required && r.running && r.offers.waiting && r.mcp_wait_until > now) {
+            deadline = std.num.min(deadline, now + 10_000_000)
+        }
+        if !root.review_required && r.retry.is_some() && !r.storage_error { deadline = std.num.min(deadline, r.retry_at) }
+    }
+    deadline
+}

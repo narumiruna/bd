@@ -1,0 +1,35 @@
+namespace coding_agent
+
+test "watch stops when abandonment arrives with the resume snapshot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let session = protocol.Session {
+            session_id: "s", agent_id: "root", revision: 4, forked_from_session_id: .None, cwd: "/fixture"
+            activity: .Idle, residency: .Loaded, subscribers: 1, storage: .StorageError
+        }
+        let list = protocol.Sessions { sessions: [session] }
+        std.sys.Net.send(peer, "${protocol.encode_response(1, .Sessions(move list))?}\n")?
+        let resume = protocol.Resume { session_id: "s", revision: .Some(4), project: .None, observe: true }
+        let requests = "${protocol.encode_request(1, .SessionLoadedList)?}\n${protocol.encode_request(2, .SessionResume(move resume))?}\n"
+        let snapshot = view_fixture()
+        snapshot.storage = .StorageError
+        let abandoned = protocol.StorageChange { event: client_event(8), storage: .ReviewRequired }
+        let reply = "${protocol.encode_response(2, .Snapshot(move snapshot))?}\n${protocol.encode_notification(.StorageChanged(move abandoned))?}\n"
+        scope {
+            let responder = fork {
+                let ok = expect_daemon_bytes(peer, requests) && (try std.sys.Net.send(peer, reply)).is_ok()
+                let _ = try std.sys.Net.shutdown_write(peer)
+                ok
+            }
+            let result: Option<()> = provide { std.sys.Stdio.Capture } {
+                let read: Option<()> = try observe_history(mut client, 2, "s")
+                assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("bd recover")
+                read
+            }
+            assert responder.join_ok() && result.is_some() && client.next_id == 3
+        }
+    }
+}

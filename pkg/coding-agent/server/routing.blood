@@ -1,0 +1,159 @@
+namespace coding_agent
+
+priv struct ActiveTree {
+    opening: Option<str> = .None
+    abandoning: Option<u64> = .None
+    route: Option<TreeRoute> = .None
+    pending: Set<u64> = Set.new()
+}
+
+priv fn routing_key(method: protocol.Method) -> str {
+    if method.command() is .Some(c) { return c.root_agent_id.clone() }
+    match method {
+        .ControlClaim(p) => p.root_agent_id.clone()
+        .ControlRelease(p) => p.root_agent_id.clone()
+        .CommandStatus(p) => p.root_agent_id.clone()
+        .SessionUnsubscribe(p) | .SessionReconnect(p) => p.session_id.clone()
+        .SessionResume(p) => p.session_id.clone()
+        .SessionRead(p) => p.session_id.clone()
+        _ => ""
+    }
+}
+
+priv fn tree_for_request(state: DaemonState, method: protocol.Method) -> Option<u64> {
+    let key = routing_key(method)
+    if key.is_empty() { return .None }
+    for i in 0..state.slots.len() {
+        let slot = state.slots[i]
+        if slot.opening is .Some(id) && key == id && method is .SessionResume(_) { return .Some(i) }
+        let .Some(route) = slot.route else { continue }
+        if method is .SessionRead(_) {
+            if (route.loaded.any { item => item.session_id == key }) { return .Some(i) }
+        } else if route.root == key || route.bound.contains(key) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn loaded_sessions(state: DaemonState) -> Vec<protocol.Session> {
+    let sessions: Vec<protocol.Session> = []
+    for slot in state.slots {
+        if slot.route is .Some(route) {
+            for session in route.loaded { sessions.push(session.clone()) }
+        }
+    }
+    move sessions
+}
+
+priv fn fork_revision(state: DaemonState, source: protocol.History) -> u64 fails { protocol.Error } {
+    for slot in state.slots {
+        let .Some(route) = slot.route else { continue }
+        for s in route.loaded {
+            if s.session_id != source.session_id { continue }
+            if s.storage != .Healthy { fail .StorageError }
+            if s.revision != source.revision { fail .StaleRevision }
+            if !slot.pending.is_empty() { fail .Busy }
+            return route.saved.lookup(s.session_id) ?? fail .Busy
+        }
+    }
+    source.revision
+}
+
+priv fn route_request(mut state: DaemonState, registry: AgentRegistry, boxes: [TreeInbox], reads: std.sync.Channel<ReadJob>,
+    client: u64, move request: protocol.Request) fails { protocol.Error } {
+    if state.closing { fail .Closing }
+    for tree in state.slots {
+        if tree.pending.contains(client) { fail .Busy }
+    }
+    if tree_for_request(state, request.method) is .Some(i) {
+        let abandon = request.method is .StorageAbandon(_)
+        if state.slots[i].abandoning.is_some() { fail .Busy }
+        if abandon && (state.slots.any { slot => slot.opening.is_some() }) { fail .Busy }
+        let call = TreeCall { client, request }
+        if !send_tree(boxes[i], .Call(move call)) { fail .Busy }
+        if abandon { state.slots[i].abandoning = .Some(client) }
+        let _ = state.slots[i].pending.insert(client)
+        return
+    }
+    if request.method is .SessionStart(_) | .SessionResume(_) {
+        if request.method is .SessionResume(p) && (p.observe || p.switch.is_some()) { fail .RuntimeGone }
+        if state.reviewing.is_some() || (state.slots.any { slot => slot.opening.is_some() || slot.abandoning.is_some() }) { fail .Busy }
+        let i = state.slots.find_index { slot => slot.route.is_none() && slot.pending.is_empty() } ?? fail .Busy
+        if request.method is .SessionStart(p) && p.fork is .Some(source) {
+            let revision = fork_revision(state, source)?
+            let history = protocol.History { session_id: source.session_id.clone(), revision }
+            request.method = .SessionStart(protocol.Start { project: p.project.clone(), fork: .Some(move history) })
+        }
+        let token = if request.method is .SessionResume(p) { p.session_id.clone() } else { "loading" }
+        let call = TreeCall { client, request }
+        if !send_tree(boxes[i], .Open { call, recovery: registry.recovery.clone() }) { fail .Busy }
+        state.slots[i].opening = .Some(move token)
+        let _ = state.slots[i].pending.insert(client)
+        return
+    }
+    let review: Option<str> = .None
+    if request.method is .RecoveryReview(p) { review = .Some(p.root_agent_id.clone()) }
+    else if request.method is .RecoveryResolve(p) { review = .Some(p.root_agent_id.clone()) }
+    else if !(request.method is .AgentList | .SessionList | .SessionRead(_) | .SessionLoadedList) {
+        if request.method is .CommandStatus(_) { fail .OutcomeUnknown }
+        fail .RuntimeGone
+    }
+    if review is .Some(id) {
+        if !valid_lineage_id(id) { fail .InvalidParams }
+        if state.reviewing.is_some() { fail .Busy }
+        for slot in state.slots {
+            if slot.opening.is_some() || (slot.route is .Some(route) && route.root == id) { fail .Busy }
+        }
+    }
+    let loaded = if request.method is .SessionList | .SessionLoadedList { loaded_sessions(state) } else { [] }
+    if reads.try_send(ReadJob { client, request, guards: registry.recovery.clone(), loaded }).is_err() { fail .Busy }
+    if review.is_some() { state.reviewing = move review }
+}
+
+priv fn sync_project_reviews(state: DaemonState, guards: [RecoveryGuard], boxes: [TreeInbox]) {
+    for i in 0..state.slots.len() {
+        let required = state.slots[i].route is .Some(route) && review_only(guards, route.project, route.root, "")
+        if boxes[i].review.swap(required, .AcqRel) != required { let _ = boxes[i].wake.try_send(true) }
+    }
+}
+
+priv fn handle_report(mut state: DaemonState, mut registry: AgentRegistry, mut reactor: Reactor<ServerResult>,
+    move result: ServerResult, mut pending: Set<u64>, boxes: [TreeInbox]) fails { StorageError } {
+    match move result {
+        .Tree(report) => {
+            if report.failure { fail .StorageUnavailable }
+            let sync = report.leftover.is_some() || report.retired || state.slots[report.slot].opening.is_some()
+            if move report.leftover is .Some(guard) { registry.recovery.push(move guard) }
+            let slot = report.slot
+            if report.client is .Some(client) {
+                if state.slots[slot].abandoning == .Some(client) { state.slots[slot].abandoning = .None }
+                let _ = state.slots[slot].pending.remove(client)
+                let _ = pending.remove(client)
+            }
+            if report.retired { state.draining = false }
+            if report.retired || report.route.is_some() {
+                state.slots[slot].route = move report.route
+                state.slots[slot].opening = .None
+            }
+            if sync { sync_project_reviews(state, registry.recovery, boxes) }
+            for frame in move report.frames { deliver_frame(mut reactor, move frame) }
+        }
+        .Read(read) => {
+            if read.review {
+                if read.resolved && state.reviewing is .Some(id) {
+                    registry.recovery.retain { guard => guard.root_agent_id != id }
+                    sync_project_reviews(state, registry.recovery, boxes)
+                }
+                state.reviewing = .None
+            }
+            let _ = pending.remove(read.client)
+            deliver_frame(mut reactor, DeliveryFrame { client: read.client, data: read.data })
+        }
+    }
+}
+
+priv fn deliver_frame(mut reactor: Reactor<ServerResult>, move frame: DeliveryFrame) {
+    match move frame.data {
+        .Ok(text) => reactor_send(mut reactor, frame.client, move text)
+        .Err(_) => reactor_disconnect(mut reactor, frame.client)
+    }
+}

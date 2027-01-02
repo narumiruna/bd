@@ -1,0 +1,191 @@
+namespace coding_agent
+
+priv fn lineage_id(n: u64) -> str {
+    std.Uuid.v7_from(1, 0, n & std.uuid.LOW_BITS).text()
+}
+
+priv fn nested_lineage() -> AgentTree fails { StorageError } {
+    let tree = new_agent_tree(lineage_id(1), lineage_id(2), true)?
+    tree_spawn(mut tree, lineage_id(1), false, lineage_id(3), lineage_id(4), "review")?
+    tree_spawn(mut tree, lineage_id(3), true, lineage_id(5), lineage_id(6), "check")?
+    move tree
+}
+
+test "lineage reserves UUIDv7 IDs before a journal exists and retains legacy IDs only for legacy bindings" {
+    provide { std.sys.Host } {
+        let ids = std.uuid.Sequence {}
+        let root = reserve_lineage_id(mut ids)?
+        let session = reserve_lineage_id(mut ids)?
+        assert valid_lineage_id(root) && valid_lineage_id(session) && root < session
+        let tree = new_agent_tree(root, session, false)?
+        assert !tree.agents[0].writer && !tree.sessions[0].legacy && !tree.sessions[0].has_history
+        assert (try new_agent_tree(root, root, true)).is_err()
+        assert (try new_agent_tree("../agent", session, true)).is_err()
+        assert (try new_agent_tree(root, "00000000-0000-4000-8000-000000000001", true)).is_err()
+        assert (try new_agent_tree(root, "00000000-0000-7000-0000-000000000001", true)).is_err()
+        let legacy_id = "q3J9Xk_2mN8vL0aBcD-eFg"
+        assert (try new_agent_tree(root, legacy_id, true)).is_err()
+        assert (try legacy_agent_tree(root, "../legacy", true)).is_err()
+        let legacy = legacy_agent_tree(root, legacy_id, true)?
+        assert tree_binding(legacy, legacy_id)?.legacy && legacy.sessions[0].has_history
+        tree_check_owner(legacy, legacy_id, .None, .None)?
+        assert (try tree_check_owner(legacy, legacy_id, .Some(root.clone()), .Some(root.clone()))).is_err()
+        tree_bind_new(mut legacy, root, session, true)?
+        assert !tree_binding(legacy, session)?.legacy
+        assert tree_binding(legacy, session)?.forked_from_session_id == .Some(legacy_id.clone())
+        tree_resume(mut legacy, root, legacy_id)?
+        let independent = new_agent_tree(lineage_id(1), lineage_id(2), false, .Some(legacy_id.clone()))?
+        assert independent.agents.len() == 1 && independent.agents[0].parent_agent_id.is_none()
+        assert independent.sessions[0].forked_from_session_id == .Some(legacy_id)
+    }
+}
+
+test "lineage routes a nested child's messages to its own unloaded root by identity" {
+    let tree = nested_lineage()?
+    let child = lineage_id(5)
+    let root = tree_record(tree, lineage_id(1))?
+    let unrelated = new_agent_tree(lineage_id(7), lineage_id(8), true)?
+    assert tree_route_name(tree, child, "@root")? == root
+    assert tree_route_name(tree, child, "/root")? == root
+    assert tree_route_handle(tree, child, root.handle)? == root
+    assert tree_route_name(tree, child, "@REVIEW")?.agent_id == lineage_id(3)
+    assert (try tree_route_name(tree, child, "check")).is_err()
+    assert (try tree_route_name(unrelated, child, "@root")).is_err()
+    assert (try tree_route_handle(tree, child, unrelated.agents[0].handle)).is_err()
+    assert (try tree_route_handle(tree, unrelated.root_agent_id, root.handle)).is_err()
+    tree_bind_new(mut tree, root.agent_id, lineage_id(9), true)?
+    assert tree_route_name(tree, child, "@root")?.current_session_id == lineage_id(9)
+    assert tree_route_handle(tree, child, root.handle)?.agent_id == root.agent_id
+    tree.agents[0].paused = true
+    assert (try tree_route_name(tree, child, "@root")).is_err()
+    assert (try tree_route_handle(tree, child, root.handle)).is_err()
+}
+
+test "lineage keeps roles, descendants and user stop through new, fork and previous Session bindings" {
+    let tree = nested_lineage()?
+    let child = lineage_id(5)
+    tree_spawn(mut tree, child, false, lineage_id(7), lineage_id(8), "nested")?
+    let descendant = tree_record(tree, lineage_id(7))?
+    assert !descendant.writer && descendant.parent_agent_id == .Some(child.clone())
+    assert !record_can_write(tree.agents[2], true)
+    assert !record_can_write(tree.agents[0], false)
+    assert record_can_write(tree.agents[1], true)
+    assert (try tree_spawn(mut tree, child, true, lineage_id(11), lineage_id(12), "illegal")).is_err()
+    assert (try tree_spawn(mut tree, lineage_id(1), true, lineage_id(11), lineage_id(12), "denied", false)).is_err()
+    tree_spawn(mut tree, lineage_id(1), false, lineage_id(11), lineage_id(12), "limited", false)?
+    assert !tree_record(tree, lineage_id(11))?.writer
+    tree.agents[2].paused = true
+    let before = tree_record(tree, child)?
+    assert (try tree_bind_new(mut tree, lineage_id(1), lineage_id(9), false)).is_err()
+    tree_bind_new(mut tree, child, lineage_id(9), false)?
+    assert tree_binding(tree, lineage_id(9))?.forked_from_session_id.is_none()
+    tree_bind_new(mut tree, child, lineage_id(10), true)?
+    assert tree_binding(tree, lineage_id(10))?.forked_from_session_id == .Some(lineage_id(9))
+    let expected = before.clone()
+    expected.current_session_id = lineage_id(10)
+    assert tree_record(tree, child)? == expected && tree_record(tree, lineage_id(7))? == descendant
+    let switched = tree.clone()
+    assert (try tree_resume(mut tree, child, lineage_id(4))).is_err()
+    assert (try tree_bind_new(mut tree, child, lineage_id(6), true)).is_err()
+    assert tree == switched
+    tree_resume(mut tree, child, lineage_id(6))?
+    assert tree_record(tree, child)? == before
+}
+
+test "lineage retires names and handles without recycling a closed peer or its saved Session" {
+    let tree = nested_lineage()?
+    let root = lineage_id(1)
+    let parent = lineage_id(3)
+    let child = lineage_id(5)
+    let old = tree_record(tree, child)?
+    let original = tree.clone()
+    for invalid in ["ROOT", "all", "bad name", "", "Review", "abcdefghijklmnopqrstuvwxyz"] {
+        assert (try tree_rename(mut tree, child, invalid)).is_err()
+        assert (try tree_spawn(mut tree, root, false, lineage_id(7), lineage_id(8), invalid)).is_err()
+    }
+    assert (try tree_close(mut tree, root)).is_err()
+    assert (try tree_rename(mut tree, root, "renamed")).is_err()
+    assert (try tree_close(mut tree, parent)).is_err()
+    assert tree == original
+    tree_rename(mut tree, child, "Check")?
+    tree_close(mut tree, child)?
+    tree_close(mut tree, parent)?
+    assert (try tree_resume(mut tree, child, lineage_id(6))).is_err()
+    assert (try tree_spawn(mut tree, parent, false, lineage_id(7), lineage_id(8), "check")).is_err()
+    tree_spawn(mut tree, root, false, lineage_id(7), lineage_id(8), "check")?
+    let next = tree_route_name(tree, root, "@check")?
+    assert next.agent_id != old.agent_id && next.handle > old.handle
+    assert (try tree_route_handle(tree, root, old.handle)).is_err()
+    assert tree_binding(tree, lineage_id(6))?.agent_id == old.agent_id
+}
+
+test "lineage counts only open Agents toward the nine Agent limit" {
+    let tree = new_agent_tree(lineage_id(1), lineage_id(2), true)?
+    for i in 1..AGENT_LIMIT {
+        tree_spawn(mut tree, lineage_id(1), false, lineage_id(i * 2 + 1), lineage_id(i * 2 + 2), "peer-$i")?
+    }
+    assert (try tree_spawn(mut tree, lineage_id(1), false, lineage_id(21), lineage_id(22), "extra")).is_err()
+    assert tree.agents.len() == AGENT_LIMIT && tree.sessions.len() == AGENT_LIMIT
+    tree_close(mut tree, lineage_id(3))?
+    tree_spawn(mut tree, lineage_id(1), false, lineage_id(21), lineage_id(22), "extra")?
+    assert tree.agents.len() == AGENT_LIMIT + 1
+}
+
+test "lineage rejects incomplete ancestry, cycles, duplicate owners, forged role ceilings and fork references" {
+    let tree = nested_lineage()?
+    let bad = tree.clone()
+    bad.version = 2
+    assert (try tree_validate(bad)).is_err()
+    bad = tree.clone()
+    bad.agents[1].parent_agent_id = .None
+    assert (try tree_validate(bad)).is_err()
+    bad.agents[1].parent_agent_id = .Some(lineage_id(99))
+    assert (try tree_validate(bad)).is_err()
+    bad.agents[1].parent_agent_id = .Some(lineage_id(5))
+    assert (try tree_validate(bad)).is_err()
+    bad = tree.clone()
+    bad.agents[2].writer = true
+    assert (try tree_validate(bad)).is_err()
+    bad = tree.clone()
+    bad.agents[0].writer = false
+    assert (try tree_validate(bad)).is_err()
+    bad = tree.clone()
+    bad.agents[2].handle = tree.agents[1].handle
+    assert (try tree_validate(bad)).is_err()
+    bad = tree.clone()
+    bad.agents[2].agent_id = lineage_id(3)
+    assert (try tree_validate(bad)).is_err()
+    bad = tree.clone()
+    bad.agents[2].current_session_id = lineage_id(4)
+    assert (try tree_validate(bad)).is_err()
+    bad = tree.clone()
+    bad.sessions.push(SessionBinding { session_id: lineage_id(4), agent_id: lineage_id(5) })
+    assert (try tree_validate(bad)).is_err()
+    assert (try tree_resume(mut bad, lineage_id(3), lineage_id(4))).is_err()
+    bad = tree.clone()
+    bad.agents[2].current_session_id = lineage_id(99)
+    assert (try tree_validate(bad)).is_err()
+    bad = tree.clone()
+    bad.sessions[2].forked_from_session_id = .Some(lineage_id(4))
+    assert (try tree_validate(bad)).is_err()
+    bad.sessions[2].forked_from_session_id = .Some(lineage_id(6))
+    assert (try tree_validate(bad)).is_err()
+    bad = tree.clone()
+    bad.sessions[1].legacy = true
+    assert (try tree_validate(bad)).is_err()
+}
+
+test "lineage verifies both journal references and never treats a missing child owner as legacy" {
+    let tree = nested_lineage()?
+    let session = lineage_id(6)
+    let root: Option<str> = .Some(lineage_id(1))
+    let child: Option<str> = .Some(lineage_id(5))
+    tree_check_owner(tree, session, root, child)?
+    assert (try tree_check_owner(tree, session, .None, .None)).is_err()
+    assert (try tree_check_owner(tree, session, root, .None)).is_err()
+    assert (try tree_check_owner(tree, session, .None, child)).is_err()
+    assert (try tree_check_owner(tree, session, child, child)).is_err()
+    assert (try tree_check_owner(tree, session, root, root)).is_err()
+    assert (try tree_check_owner(tree, lineage_id(4), root, child)).is_err()
+    assert (try tree_check_owner(tree, lineage_id(9), root, child)).is_err()
+}

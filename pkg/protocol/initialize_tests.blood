@@ -1,0 +1,107 @@
+namespace protocol
+
+priv fn handshake() -> Method {
+    .Initialize(Initialize { major: MAJOR, minor: MINOR, capabilities: capabilities() })
+}
+
+priv fn ready_connection() -> Connection fails { Rejection, Error } {
+    let c = Connection.new("1.2.3", "instance", capabilities())
+    let _ = c.receive(encode_request(1, handshake())?)?
+    move c
+}
+
+priv fn rejected(mut c: Connection, object: str) -> Rejection {
+    let .Err(r) = try c.receive(object) else { assert false; return Rejection { id: .None, error: .Internal } }
+    r
+}
+
+test "initialize negotiates instance, version and capability intersection per connection" {
+    let c = Connection.new("1.2.3", "daemon-a", ["session", "control", "other"])
+    let other = Connection.new("1.2.3", "daemon-a", capabilities())
+    let request = encode_request(20, .SessionList)?
+    assert rejected(mut c, request) == Rejection { id: .Some(20), error: .NotInitialized }
+    let raw = r#"{"jsonrpc":"2.0","id":17,"method":"initialize","params":{"major":1,"minor":7,"capabilities":["other","run","session","session"]}}"#
+    let init = c.receive(raw)?
+    assert init.id == 17 && init.method is .Initialize(p) && p.minor == 7
+    let hello = c.initialized()
+    assert hello == Initialized { major: 1, minor: 0, capabilities: ["session"], version: "1.2.3", instance_id: "daemon-a" }
+    let wire = encode_response(init.id, .Initialized(hello.clone()))?
+    assert decode_response(wire, init.id, init.method)? == .Initialized(hello.clone())
+    assert rejected(mut c, raw).error == .AlreadyInitialized
+    assert c.receive(request)?.method == .SessionList
+    assert rejected(mut other, request).error == .NotInitialized
+    assert rejected(mut c, r#"{"jsonrpc":"2.0","id":13,"method":"run/start","params":{}}"#).error == .CapabilityRequired
+    assert rejected(mut c, r#"{"jsonrpc":"2.0","id":14,"method":"control/claim"}"#).error == .CapabilityRequired
+    assert rejected(mut c, r#"{"jsonrpc":"2.0","id":15,"method":"session/exec"}"#).error == .UnknownMethod
+}
+
+test "incompatible connection can inspect and safely stop but cannot reinitialize or dispatch" {
+    let c = Connection.new("2.0.0", "instance", capabilities())
+    let wrong = encode_request(1, .Initialize(Initialize { major: MAJOR + 1, minor: MINOR, capabilities: capabilities() }))?
+    assert rejected(mut c, wrong).error == .IncompatibleVersion
+    assert rejected(mut c, encode_request(1, handshake())?).error == .IncompatibleVersion
+    assert rejected(mut c, encode_request(2, .AgentList)?).error == .IncompatibleVersion
+    assert c.receive(encode_request(3, .Ping)?)?.method == .Ping
+    assert c.receive(encode_request(4, .DaemonStatus)?)?.method == .DaemonStatus
+    assert c.receive(encode_request(5, .DaemonShutdown)?)?.method == .DaemonShutdown
+    let status: Reply = .DaemonStatus(DaemonStatus {
+        version: "2.0.0", instance_id: "instance", loaded: 1, closing: false, blockers: ["busy"]
+    })
+    let shutdown: Reply = .DaemonShutdown(Shutdown { stopping: false, blockers: ["busy"] })
+    assert decode_response(encode_response(3, .Pong)?, 3, .Ping)? == .Pong
+    assert decode_response(encode_response(4, status)?, 4, .DaemonStatus)? == status
+    assert decode_response(encode_response(5, shutdown)?, 5, .DaemonShutdown)? == shutdown
+}
+
+test "malformed or mixed envelopes never initialize or invoke lifecycle methods" {
+    let c = Connection.new("dev", "instance", capabilities())
+    let invalid = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"major":1,"minor":0}}"#,
+        r#"{"jsonrpc":"2.0","method":"initialize","params":{"major":1,"minor":0,"capabilities":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"major":1,"major":2,"minor":0,"capabilities":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"major":1,"minor":0,"capabilities":[],"force":true}}"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"daemon/shutdown"}"#,
+        r#"{"jsonrpc":"2.0","id":"1","method":"daemon/shutdown"}"#,
+        r#"{"jsonrpc":"2.0","id":-1,"method":"daemon/shutdown"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"daemon/shutdown","params":{"force":true}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"daemon/shutdown","params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"daemon/shutdown","params":null}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"daemon/shutdown","result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"daemon/shutdown","error":null}"#,
+        r#"{"jsonrpc":"2.0","id":1,"\u0069d":2,"method":"daemon/shutdown"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"daemon/shutdown","more":true}"#,
+        r#"{"jsonrpc":"1.0","id":1,"method":"daemon/shutdown"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"daemon/shutdown"}{}"#,
+        r#"[{"jsonrpc":"2.0","id":1,"method":"daemon/shutdown"}]"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{}}"#
+    ]
+    for object in invalid { assert (try c.receive(object)).is_err() }
+    assert rejected(mut c, encode_request(99, .SessionList)?).error == .NotInitialized
+    assert c.receive(r#"{"id":7,"method":"daemon\u002fstatus","params":{},"jsonrpc":"2.0"}"#)?.method == .DaemonStatus
+    assert (try encode_request(std.u64.MAX, .Ping)) is .Err(.InvalidRequest)
+}
+
+test "response correlation refuses unexpected results errors and server capability escalation" {
+    let invalid = [
+        r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{},"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32601,"message":"bad"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"bad","data":"closing"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"unexpected":true}}"#,
+        r#"[{"jsonrpc":"2.0","id":1,"result":{}}]"#
+    ]
+    for object in invalid { assert (try decode_response(object, 1, .Ping)) is .Err(.InvalidResponse) }
+    let init: Method = .Initialize(Initialize { major: 1, minor: 0, capabilities: ["session"] })
+    let hello = Initialized { major: 1, minor: 0, capabilities: ["run"], version: "v", instance_id: "d" }
+    assert (try decode_response(encode_response(1, .Initialized(hello.clone()))?, 1, init)) is .Err(.InvalidResponse)
+    hello.capabilities = []
+    hello.major += 1
+    assert (try decode_response(encode_response(1, .Initialized(hello.clone()))?, 1, init)) is .Err(.IncompatibleVersion)
+    let errors: Vec<Error> = [.NotInitialized, .InvalidRequest, .InvalidParams, .IncompatibleVersion, .UnknownMethod,
+        .CapabilityRequired, .OutcomeUnknown, .RuntimeGone, .StaleCursor, .StorageError, .Closing, .Internal]
+    for e in errors {
+        let raw = encode_error(.Some(31), e)?
+        assert (try decode_response(raw, 31, .Ping)) is .Err(actual) && actual == e
+    }
+    assert std.json.Cursor.new(encode_error(.None, .Parse)?).field("id")?.kind()? is .Null
+}

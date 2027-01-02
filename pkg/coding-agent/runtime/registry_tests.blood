@@ -1,0 +1,177 @@
+namespace coding_agent
+
+priv fn registered_root(home: str) -> RootRegistry
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { StorageError } {
+    let store = temp_store(home)?
+    let tree = nested_lineage()?
+    publish_tree(mut store, .None, tree)?
+    RootRegistry { tree, store, controller: .Some(10), control_epoch: 1 }
+}
+
+priv fn load_owner(mut root: RootRegistry, mut ids: std.uuid.Sequence, session_id: str) -> WorkKey
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { StorageError, ai.Error } {
+    let project = root.store.project
+    let .Load(key) = reserve_load(mut root, mut ids, session_id, project)? else { fail StorageError.StorageBusy }
+    errdefer { let _ = release_load(mut root, key) }
+    let model = ai.Provider.OpenAI.model("gpt-5.4")?
+    let r = read_session(root.store, root.tree, key, "instructions", model, .Yolo, true)?
+    activate_session(mut root, move r)?
+    key.clone()
+}
+
+test "concurrent resumes reserve one load, revalidate every project and never replace a live owner" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-reserve") { home =>
+            let registry = AgentRegistry {}
+            register_tree(mut registry, registered_root(home)?)?
+            let root = registry.roots.pop()?
+            let project = root.store.project
+            let id = lineage_id(6)
+            let .Load(key) = reserve_load(mut root, mut registry.ids, id, project)? else { assert false; return }
+            for _ in 0..9 {
+                assert reserve_load(mut root, mut registry.ids, id, project)? is .Pending(k) && k == key
+            }
+            assert root.loads.len() == 1 && root.owners.is_empty()
+            let wrong = std.sys.FileId { dev: project.dev, low: project.low + 1 }
+            assert (try reserve_load(mut root, mut registry.ids, id, wrong)).is_err()
+            let r = read_session(root.store, root.tree, key, "instructions", ai.Provider.OpenAI.model("gpt-5.4")?, .Yolo, true)?
+            assert !r.writer && r.session.history.len() == 1
+            activate_session(mut root, r.clone())?
+            assert (try activate_session(mut root, move r)).is_err()
+            assert reserve_load(mut root, mut registry.ids, id, project)? is .Attach(k) && k == key
+            assert root.loads.is_empty() && root.owners.len() == 1
+            assert !std.sys.Fs.exists("${root.store.dir}/sessions")?
+            root.owners[0].closing = true
+            assert (try reserve_load(mut root, mut registry.ids, id, project)) is .Err(.StorageBusy)
+            let _ = root.owners.pop()?
+            let next = load_owner(mut root, mut registry.ids, id)?
+            assert key.runtime_id != next.runtime_id
+            assert (try owner_slot(root, key)).is_err()
+            assert !enqueue_input(mut root.owners[0], key, .Prompt { text: "late", follow: false })
+            assert root.owners.len() == 1 && owner_idle(root.owners[0])
+            let conflict = root.clone()
+            register_tree(mut registry, move root)?
+            assert (try register_tree(mut registry, move conflict)) is .Err(.StorageBusy)
+        }?
+    }
+}
+
+test "a delivery pins its owner and a queued letter or prompt keeps a session switch from passing" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-mail") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let key = load_owner(mut root, mut ids, lineage_id(6))?
+            let handle = root.tree.agents[2].handle
+            let target = SwitchTarget { key: key.clone(), revision: 0, client: 10, control_epoch: 1 }
+            assert switch_slot(root, target)? == 0
+            let delivery = reserve_delivery(mut root, lineage_id(1), handle)?
+            assert (try switch_slot(root, target)).is_err()
+            settle_delivery(mut root, delivery, .None)?
+            assert (try settle_delivery(mut root, delivery, .None)).is_err()
+            assert switch_slot(root, target)? == 0
+            let delivery = reserve_delivery(mut root, lineage_id(3), handle)?
+            settle_delivery(mut root, delivery, .Some(Letter { sender: "review", id: 1, message: "first" }))?
+            assert enqueue_input(mut root.owners[0], key, .Prompt { text: "second", follow: false })
+            assert (try switch_slot(root, target)).is_err()
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let .Commit(commit) = advance_owner(mut root.owners[0], project, 1) else { assert false; return }
+            assert root.owners[0].runtime.session.history[1] is .Message(m) && decode_letter(m.content)?.message == "first"
+            assert advance_owner(mut root.owners[0], project, 2) is .Wait && root.owners[0].mailbox.len() == 1
+            assert runtime_confirm(mut root.owners[0].runtime, commit, true)
+            assert advance_owner(mut root.owners[0], project, 3) is .Commit(_)
+            assert root.owners[0].mailbox.is_empty() && root.owners[0].runtime.session.queued() == 1
+        }?
+    }
+}
+
+test "a user stop discards pending peer letters but preserves mailbox prompts in order" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let project = std.sys.Fs.open(home.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move project)
+        let owner = SessionOwner { runtime: offline_session()? }
+        assert runtime_submit(mut owner.runtime, "start", false)
+        confirm_next(mut owner.runtime, project)
+        let key = owner.runtime.key.clone()
+        for id in 1..=2 {
+            assert enqueue_input(mut owner, key, .Peer(Letter { sender: "review", id, message: "pending" }))
+            assert enqueue_input(mut owner, key, .Prompt { text: "later $id", follow: id == 2 })
+        }
+        assert runtime_interrupt(mut owner.runtime, key.runtime_id, key.run_id)
+        let .Commit(commit) = advance_owner(mut owner, project, 1) else { assert false; return }
+        assert runtime_confirm(mut owner.runtime, commit, true)
+        assert owner.runtime.paused && !owner.runtime.running && owner.mailbox.len() == 2
+        assert owner.mailbox.pop_front() is .Some(.Prompt { text: "later 1", follow: false })
+        assert owner.mailbox.pop_front() is .Some(.Prompt { text: "later 2", follow: true })
+        assert owner_idle(owner)
+    }
+}
+
+test "journal and guard must be durable before a child sees accepted or can start a worker" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-ordered-save") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let key = load_owner(mut root, mut ids, lineage_id(6))?
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            assert enqueue_input(mut root.owners[0], key, .Prompt { text: "check", follow: false })
+            let .Commit(commit) = advance_owner(mut root.owners[0], project, 0) else { assert false; return }
+            let job = prepare_save(mut root, commit, home)?
+            assert root.owners[0].runtime.events.is_empty() && root.owners[0].runtime.journal.saved == 0
+            assert advance_owner(mut root.owners[0], project, 1) is .Wait
+            let result = run_save(move job)
+            assert result.status.is_ok()
+            assert scan_guards(root.store.dir, root.store.config_path)?.len() == 1
+            assert root.owners[0].runtime.events.is_empty() && advance_owner(mut root.owners[0], project, 2) is .Wait
+            assert finish_save(mut root, result.clone()) && !finish_save(mut root, move result)
+            assert root.owners[0].runtime.events[1].kind is .Accepted
+            assert root.owners[0].runtime.journal.saved == 2
+            let .Dispatch(request) = advance_owner(mut root.owners[0], project, 3) else { assert false; return }
+            assert request.read_only
+            answer(mut root.owners[0].runtime, project, move request, ai.Completion { text: "report", usage: .None })
+            let .Commit(final_key) = advance_owner(mut root.owners[0], project, 4) else { assert false; return }
+            let saved = run_save(prepare_save(mut root, final_key, home)?)
+            assert saved.status.is_ok() && finish_save(mut root, move saved)
+            assert advance_owner(mut root.owners[0], project, 5) is .Wait && owner_idle(root.owners[0])
+            assert std.sys.Fs.list("${root.store.dir}/sessions")?.len() == 1
+            let _ = root.owners.pop()?
+            clear_drained_guard(mut root.store)?
+            root.tree = read_agent_tree(root.store.dir, root.store.config_path, lineage_id(1))?
+            let cold = load_owner(mut root, mut ids, lineage_id(6))?
+            assert cold.runtime_id != key.runtime_id && root.owners.len() == 1
+            assert !root.owners[0].runtime.writer && root.owners[0].runtime.session.history.len() == 3
+            assert root.owners[0].runtime.session.history[2] is .Message(m) && m.content == "report"
+            assert advance_owner(mut root.owners[0], project, 6) is .Wait
+        }?
+    }
+}
+
+test "failed guard revalidation or journal publication holds admission and preserves staged input" {
+    provide { std.sys.Host, std.os.Libc } {
+        for guard in [true, false] {
+            std.r#test.with_temp_dir("bd-reject-save") { home =>
+                let root = registered_root(home)?
+                let ids = std.uuid.Sequence {}
+                let key = load_owner(mut root, mut ids, lineage_id(2))?
+                let project = std.sys.Fs.open(home, .Read)?
+                defer std.sys.Fs.close_quiet(move project)
+                assert enqueue_input(mut root.owners[0], key, .Prompt { text: "waiting", follow: false })
+                let .Commit(commit) = advance_owner(mut root.owners[0], project, 0) else { assert false; return }
+                let job = prepare_save(mut root, commit, home)?
+                if guard { write_private("${root.store.dir}/recovery/${lineage_id(1)}.json", "{}")? }
+                else { write_private("${root.store.dir}/sessions", "not a directory")? }
+                let result = run_save(move job)
+                assert result.status.is_err() && finish_save(mut root, move result)
+                assert root.store.blocked == guard && root.owners[0].runtime.storage_error
+                assert root.owners[0].runtime.journal.saved == 0 && !owner_idle(root.owners[0])
+                assert root.owners[0].unsaved is .Some(pending) && pending.tail.contains("waiting")
+                assert root.owners[0].runtime.events.len() == 1 && root.owners[0].runtime.events[0].kind is .StorageFailed
+                assert advance_owner(mut root.owners[0], project, 1) is .Wait
+            }?
+        }
+    }
+}

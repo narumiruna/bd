@@ -1,0 +1,223 @@
+namespace coding_agent
+
+test "blocked rename cancels a pending model once and only a clean return permits confirmed abandon" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for scenario in ["cancel", "queued", "timeout", "login", "timeout joined", "login joined", "timeout queued"] {
+            let failed = scenario.starts_with("timeout") || scenario.starts_with("login")
+            let queued = scenario.ends_with("queued")
+            let join_first = scenario.ends_with("joined")
+            communication_fixture { mut root, mut ids, ctx =>
+                let parent = root.owners[0].runtime.key.clone()
+                let peer = child_session(mut root, mut ids, parent, false, "peer")?
+                let child = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+                let frames: Vec<DeliveryFrame> = []
+                let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+                attach_owner(mut root, child, 10)?
+                let pool = session_workers()
+                defer release_workers(move pool)
+                let start = protocol.Method.RunStart(protocol.Submit { command: test_command(root, 1), text: "first" })
+                assert live_command(mut root, mut ids, ctx, 10, start, mut frames)?.outcome is .Accepted { run_id: .Some(1) }
+                assert drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                let lanes = pool.lanes.view_linear()
+                let lane: view Lane = lanes[root.owners[0].lane ?? fail protocol.Error.Internal]
+                let .Ok(batch) = lane.start.try_recv() else { fail protocol.Error.Internal }
+                assert batch.jobs[0] is .Model { .. } && root.owners[0].runtime.journal.saved == 2
+                let path = "${ctx.dir}/sessions/${parent.session_id}.jsonl"
+                let saved = std.sys.Fs.read_text(path)?
+                if queued { assert runtime_submit(mut root.owners[0].runtime, "unsaved", true) }
+                let lock = lock_dir("${ctx.dir}/agents", .ExclusiveNonBlocking)?
+                let rename = try manage_agent(mut root, 1, .Some("audit"), mut frames)
+                std.sys.Fs.close_quiet(move lock)
+                assert rename is .Err(.StorageError) && root.store.blocked && root.owners[1].runtime.storage_error
+                let guards = scan_guards(ctx.dir, ctx.config_path)?
+                assert guards == [tree_guard(root.store, root.tree)]
+                if failed {
+                    let reply = if scenario.starts_with("timeout") { request_error(.Timeout) } else { Reply.Storage(.LoginChanged) }
+                    assert lane.replies.try_send(Finished { key: batch.key.clone(), index: 0, reply, duration_ms: 1 }).is_ok()
+                }
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert lane.finish.try_recv() is .Ok(false)
+                if failed {
+                    assert root.owners[0].runtime.flight is .Some(f) && f.done.len() == 1 && f.returned.is_none()
+                }
+                if join_first {
+                    assert lane.joined.try_send(batch.clone()).is_ok()
+                    assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                    assert root.owners[0].lane.is_none() && root.owners[0].runtime.running
+                    assert root.owners[0].runtime.flight is .Some(f) && f.returned.is_some() && f.done.len() == 1
+                }
+                assert (try abandon_storage(mut root, 1, mut frames)) is .Err(.Busy)
+                let stop = protocol.Method.RunInterrupt(protocol.RunTarget { command: test_command(root, 2), run_id: 1 })
+                assert live_command(mut root, mut ids, ctx, 10, stop, mut frames)?.outcome is .Accepted { .. }
+                if !join_first {
+                    assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)? && lane.finish.try_recv().is_err()
+                    assert (try abandon_storage(mut root, 1, mut frames)) is .Err(.Busy)
+                    assert lane.joined.try_send(move batch).is_ok()
+                }
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                for i in 0..lanes.len() { assert lanes[i].start.try_recv().is_err() }
+                assert lane.finish.try_recv().is_err() && pool.summaries.try_recv().is_err()
+                let owner = root.owners[0]
+                assert owner.lane.is_none() && !owner.runtime.storage_error && owner.runtime.session.history.len() == 2
+                assert std.sys.Fs.read_text(path)? == saved && root.owners[1].runtime.storage_error
+                if queued {
+                    assert owner.runtime.flight is .Some(f) && f.returned.is_some() && owner.runtime.running
+                    if failed { assert owner.runtime.flight is .Some(f) && f.done.len() == 1 }
+                    assert owner.runtime.session.queued_input(0) is .Some(input) && input.text == "unsaved"
+                    assert owner.runtime.journal.unsaved.len() == 1 && !owner.runtime.staged.is_empty()
+                    assert (try abandon_storage(mut root, 1, mut frames)) is .Err(.Busy) && !root.abandoned
+                } else {
+                    assert owner_idle(owner) && owner.view.activity == .Idle && owner.view.run_id.is_none()
+                    assert frame_event(frames.pop()?)? is .RunCompleted(c) && c.outcome == .Interrupted
+                    assert frame_event(frames.pop()?)? is .TurnCompleted(_)
+                    confirm_drain_abandon(mut root, mut ids, ctx, mut frames)?
+                }
+                assert scan_guards(ctx.dir, ctx.config_path)? == guards
+            }?
+        }
+    }
+}
+
+test "interrupt during MCP readiness after a blocked rename drains only a committed run without queued input" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for queued in [false, true] {
+            std.r#test.with_temp_dir_in("/tmp", "bd-drain-mcp") { home =>
+                let project = fixture_project(home)?
+                project.options.no_mcp = false
+                let host = start_agent_host(home, lineage_id(10))?
+                defer close_agent_host(move host)
+                save_login(host.dir, key_settings(), fake_key())?
+                write_private("${host.dir}/mcp.json", MODEL_SERVERS)?
+                let parent = open_root(mut host, project, .Start, true)?
+                let root = host.registry.roots.pop()?
+                let ids = std.mem.replace(mut host.registry.ids, std.uuid.Sequence {})
+                let ctx = host.contexts.pop_linear()?
+                defer close_context(move ctx)
+                let peer = child_session(mut root, mut ids, parent, false, "peer")?
+                let child = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+                let frames: Vec<DeliveryFrame> = []
+                let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+                attach_owner(mut root, child, 10)?
+                let pool = session_workers()
+                defer release_workers(move pool)
+                let start = protocol.Method.RunStart(protocol.Submit { command: test_command(root, 1), text: "first" })
+                assert live_command(mut root, mut ids, ctx, 10, start, mut frames)?.outcome is .Accepted { run_id: .Some(1) }
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                let waiting = root.owners[0].runtime
+                assert waiting.offers.waiting && waiting.mcp_wait_until > std.sys.Clock.now() && waiting.journal.saved == 2
+                assert waiting.running && waiting.flight.is_none() && waiting.key.turn_id == 0
+                if queued {
+                    let input = protocol.Input { command: test_command(root, 2), run_id: 1, text: "later" }
+                    assert live_command(mut root, mut ids, ctx, 10, .RunEnqueue(input), mut frames)?.outcome is .Accepted { .. }
+                }
+                let path = "${ctx.dir}/sessions/${parent.session_id}.jsonl"
+                let saved = std.sys.Fs.read_text(path)?
+                let command = protocol.Command {
+                    root_agent_id: parent.agent_id.clone(), agent_id: child.agent_id.clone(), session_id: child.session_id.clone()
+                    revision: root.owners[1].runtime.revision
+                    command_id: protocol.CommandId { runtime_id: child.runtime_id.clone(), control_epoch: root.control_epoch, counter: 1 }
+                }
+                let lock = lock_dir("${ctx.dir}/agents", .ExclusiveNonBlocking)?
+                let rename = protocol.Method.AgentRename(protocol.Named { command: command.clone(), name: "audit" })
+                let receipt = try live_command(mut root, mut ids, ctx, 10, rename, mut frames)
+                std.sys.Fs.close_quiet(move lock)
+                assert receipt is .Ok(r) && r.outcome is .Rejected { error: .StorageError } && root.store.blocked
+                let guards = scan_guards(ctx.dir, ctx.config_path)?
+                assert guards == [tree_guard(root.store, root.tree)]
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert (try abandon_storage(mut root, 1, mut frames)) is .Err(.Busy)
+                let stop = protocol.RunTarget { command: test_command(root, if queued { 3 } else { 2 }), run_id: 1 }
+                assert live_command(mut root, mut ids, ctx, 10, .RunInterrupt(stop), mut frames)?.outcome is .Accepted { run_id: .Some(1) }
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                let owner = root.owners[0]
+                assert owner.lane.is_none() && owner.runtime.flight.is_none() && owner.runtime.session.history.len() == 2
+                assert !owner.runtime.storage_error && root.owners[1].runtime.storage_error && std.sys.Fs.read_text(path)? == saved
+                let lanes = pool.lanes.view_linear()
+                for i in 0..lanes.len() { assert lanes[i].start.try_recv().is_err() }
+                assert pool.summaries.try_recv().is_err()
+                for frame in frames { assert !(frame_event(frame)? is .TurnStarted(_) | .TurnCompleted(_)) }
+                if queued {
+                    assert owner.runtime.running && owner.runtime.session.queued_input(0) is .Some(input) && input.text == "later"
+                    assert (try abandon_storage(mut root, 1, mut frames)) is .Err(.Busy) && !root.abandoned
+                } else {
+                    assert owner_idle(owner) && owner.view.activity == .Idle && owner.view.run_id.is_none()
+                    assert frame_event(frames.pop()?)? is .RunCompleted(c) && c.run_id == 1 && c.outcome == .Interrupted
+                    command.command_id.counter = 2
+                    let abandon = protocol.Method.StorageAbandon(protocol.Abandon { command, confirmed: true })
+                    assert live_command(mut root, mut ids, ctx, 10, abandon, mut frames)?.outcome is .Accepted { .. }
+                    assert root.abandoned && root.store.blocked
+                }
+                assert scan_guards(ctx.dir, ctx.config_path)? == guards
+            }?
+        }
+    }
+}
+
+test "an interrupted retry closes its turn but a committed steer awaiting dispatch has no turn to close" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        for retry in [false, true] {
+            communication_fixture { mut root, mut _ids, ctx =>
+                assert runtime_submit(mut root.owners[0].runtime, "first", false)
+                if retry {
+                    let batch = peer_dispatch(mut root, ctx, 0)?
+                    return_item(mut root.owners[0].runtime, batch, request_error(.Timeout))
+                    join_group(mut root.owners[0].runtime, ctx.project, move batch)
+                    assert advance_owner(mut root.owners[0], ctx.project, 1) is .Wait
+                    assert root.owners[0].runtime.retry.is_some()
+                } else {
+                    save_step(mut root, ctx.project, ctx.cwd)?
+                    assert runtime_submit(mut root.owners[0].runtime, "steer", false)
+                    save_step(mut root, ctx.project, ctx.cwd)?
+                    save_step(mut root, ctx.project, ctx.cwd)?
+                    assert root.owners[0].runtime.prepared.is_some() && root.owners[0].runtime.journal.saved == 3
+                }
+                let key = root.owners[0].runtime.key.clone()
+                root.owners[0].runtime.events.clear()
+                assert runtime_interrupt(mut root.owners[0].runtime, key.runtime_id, key.run_id)
+                assert !drain_collateral(mut root.owners[0]) && owner_idle(root.owners[0])
+                let events = root.owners[0].runtime.events
+                if retry { assert events.len() == 2 && events[0].kind is .TurnCompleted }
+                else { assert events.len() == 1 }
+                assert events[events.len() - 1].kind is .RunCompleted(.Interrupted)
+            }?
+        }
+    }
+}
+
+test "a blocked tree retains collateral model and tool results awaiting reconciliation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        for tool in [false, true] {
+            communication_fixture { mut root, mut ids, ctx =>
+                let parent = root.owners[0].runtime.key.clone()
+                let peer = child_session(mut root, mut ids, parent, false, "peer")?
+                let _ = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+                if tool {
+                    let batch = peer_request(mut root, ctx, 0, direct(peer.handle, "inspect"))?
+                    return_item(mut root.owners[0].runtime, batch, .Tool(ToolResult { status: .Ok, output: "keep" }))
+                    join_group(mut root.owners[0].runtime, ctx.project, move batch)
+                } else {
+                    assert runtime_submit(mut root.owners[0].runtime, "start", false)
+                    let batch = peer_dispatch(mut root, ctx, 0)?
+                    answer(mut root.owners[0].runtime, ctx.project, move batch, ai.Completion { text: "keep", usage: .None })
+                }
+                let frames: Vec<DeliveryFrame> = []
+                let lock = lock_dir("${ctx.dir}/agents", .ExclusiveNonBlocking)?
+                let rename = try manage_agent(mut root, 1, .Some("audit"), mut frames)
+                std.sys.Fs.close_quiet(move lock)
+                assert rename is .Err(.StorageError) && root.store.blocked
+                let pool = session_workers()
+                defer release_workers(move pool)
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                assert (try abandon_storage(mut root, 1, mut frames)) is .Err(.Busy)
+                assert runtime_interrupt(mut root.owners[0].runtime, parent.runtime_id, 1)
+                assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+                let .Some(f) = root.owners[0].runtime.flight else { fail protocol.Error.Internal }
+                assert f.returned.is_some() && f.done.len() == 1
+                let item = f.done.get_view(0) ?? fail protocol.Error.Internal
+                if tool { assert item.reply is .Tool(t) && t.output == "keep" }
+                else { assert item.reply is .Model(m) && m.text == "keep" }
+                assert (try abandon_storage(mut root, 1, mut frames)) is .Err(.Busy) && !root.abandoned
+            }?
+        }
+    }
+}

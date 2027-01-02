@@ -410,6 +410,32 @@ class LegacyExport(unittest.TestCase):
             path.unlink()
         self.assertEqual(auth.read_bytes(), b"fake-secret")
 
+    def test_daemon_lock_and_lineage_must_not_be_bypassed_on_downgrade(self):
+        write(self.journal, lines(DEVELOPER, USER))
+        original = self.journal.read_bytes()
+        lease = self.src / "daemon.lock"
+        write(lease, b"")
+        with lease.open() as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIn("storage busy", self.export(fails=True))
+        socket = self.src / "daemon.sock"
+        socket.symlink_to(self.journal)
+        self.assertIn("stop the daemon", self.export(fails=True))
+        socket.unlink()
+        for name in ("agents", "recovery"):
+            folder = self.src / name
+            folder.mkdir(mode=0o700)
+            metadata = folder / "root.json"
+            write(metadata, b"fake-secret")
+            self.assertIn("use a pre-daemon backup", self.export(fails=True))
+            self.assertEqual(metadata.read_bytes(), b"fake-secret")
+            metadata.unlink()
+        self.export()
+        self.assertEqual(original, self.journal.read_bytes())
+        self.assertEqual([json.loads(line) for line in (self.dst / "sessions" / self.journal.name).read_bytes().splitlines()],
+                         [DEVELOPER, USER])
+        self.assertFalse((self.dst / "daemon.lock").exists())
+
     def test_busy_and_oversized_storage(self):
         write(self.journal, lines(DEVELOPER, USER))
         for path in (self.src, self.sessions, self.journal):

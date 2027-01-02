@@ -34,8 +34,18 @@ priv fn mcp_allocate(catalog: McpCatalog, model: ai.Model, loaded: Vec<str>, res
     (move names, limited)
 }
 
-priv fn mcp_declare(mut offered: Vec<ai.Tool>, catalog: McpCatalog, model: ai.Model, loaded: Vec<str>, guest: bool)
-    -> McpSnapshot {
+priv fn mcp_declare(mut offered: Vec<ai.Tool>, catalog: McpCatalog, model: ai.Model, loaded: Vec<str>, guest: bool,
+    script: bool = false) -> McpSnapshot {
+    mcp_declare_owned(mut offered, catalog.clone(), model, loaded, guest, script)
+}
+
+priv fn mcp_declare_owned(mut offered: Vec<ai.Tool>, move catalog: McpCatalog, model: ai.Model, loaded: Vec<str>,
+    guest: bool, script: bool) -> McpSnapshot {
+    if guest {
+        for tool in mut offered {
+            if tool.name == "codemode" { tool.description.push(if script { MCP_SCRIPT_HELP } else { MCP_GUEST_HELP }) }
+        }
+    }
     let search = catalog.tools.any { entry => entry.exposure == .Deferred }
     let reserved = ai.tool_tokens(offered) + if search { ai.tool_tokens([mcp_search_tool()]) } else { 0 }
     let slots = 128u64.saturating_sub(offered.len() + if search { 1 } else { 0 })
@@ -44,7 +54,7 @@ priv fn mcp_declare(mut offered: Vec<ai.Tool>, catalog: McpCatalog, model: ai.Mo
         if direct.contains(entry.name) { offered.push(mcp_definition(entry)) }
     }
     if search { offered.push(mcp_search_tool()) }
-    McpSnapshot { catalog: catalog.clone(), guest, direct, search, reserved, slots, limited }
+    McpSnapshot { catalog, guest, direct, search, reserved, slots, limited }
 }
 
 priv fn mcp_registered(catalog: McpCatalog, name: str) -> Option<view McpEntry> from { catalog } {
@@ -106,12 +116,12 @@ priv fn mcp_output(result: mcp_client.CallResult, guest: bool) -> ToolResult {
     ToolResult { output, status }
 }
 
-priv fn mcp_perform(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, writer: bool, guest: bool,
-    dir: str, path: str, deadline: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
+priv fn mcp_perform_checked(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, writer: bool, guest: bool,
+    dir: str, path: str, deadline: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ScriptAccess } fails { mcp_client.Error } {
     if std.tasks.scope_cancelled() { fail .Cancelled }
     if std.sys.Clock.now() >= deadline { fail .Timeout }
     let entry = mcp_target(snapshot, call, writer, guest) ?? return failed(INVALID.clone())
-    let result = mcp_perform_known(links, entry, call.arguments, dir, path, deadline) { true } catch {
+    let result = mcp_perform_known(links, entry, call.arguments, dir, path, deadline) { !ScriptAccess.paused() } catch {
         mcp_client.Error.InvalidArguments => return message_error(mcp_problem(.InvalidArguments))
         _ => ?
     }
@@ -126,9 +136,9 @@ priv fn mcp_perform_known(links: [McpLink], entry: McpEntry, arguments: str, dir
     fail .Unavailable
 }
 
-priv fn mcp_dispatch(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, writer: bool, guest: bool,
-    dir: str, path: str, deadline: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    mcp_perform(snapshot, links, call, writer, guest, dir, path, deadline) catch {
+priv fn mcp_dispatch_checked(snapshot: McpSnapshot, links: [McpLink], call: ai.Call, writer: bool, guest: bool,
+    dir: str, path: str, deadline: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ScriptAccess } {
+    mcp_perform_checked(snapshot, links, call, writer, guest, dir, path, deadline) catch {
         mcp_client.Error.Cancelled => interrupted()
         e => message_error(mcp_problem(e))
     }

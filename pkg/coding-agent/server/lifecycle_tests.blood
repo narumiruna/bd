@@ -1,0 +1,72 @@
+namespace coding_agent
+
+priv fn test_daemon() -> DaemonState {
+    DaemonState { version: "0.1.0", instance_id: lineage_id(10) }
+}
+
+test "shutdown closes admission before checking loads, queued prompts, decisions and failed writes" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-admission") { home =>
+            let registry = AgentRegistry {}
+            register_tree(mut registry, registered_root(home)?)?
+            let state = test_daemon()
+            let child = lineage_id(6)
+            let project = registry.roots[0].store.project
+            let .Load(load) = reserve_load(mut registry.roots[0], mut registry.ids, child, project)? else { assert false; return }
+            let busy = stop_daemon(mut state, registry, 1)
+            assert !busy.stopping && !state.closing && busy.blockers == [child.clone()]
+            assert release_load(mut registry.roots[0], load)
+            let key = load_owner(mut registry.roots[0], mut registry.ids, child)?
+            assert enqueue_input(mut registry.roots[0].owners[0], key, .Prompt { text: "first", follow: false })
+            assert !stop_daemon(mut state, registry, 2).stopping && !state.closing
+            let _ = registry.roots[0].owners[0].mailbox.pop_front()
+            registry.roots[0].owners[0].decision = .Some(key.clone())
+            assert !stop_daemon(mut state, registry, 3).stopping
+            registry.roots[0].owners[0].decision = .None
+            registry.roots[0].owners[0].runtime.storage_error = true
+            assert !stop_daemon(mut state, registry, 4).stopping
+            registry.roots[0].owners[0].runtime.storage_error = false
+            assert stop_daemon(mut state, registry, 5).stopping && state.closing
+            assert (try daemon_request(mut state, registry, 1, .SessionList, 6)) is .Err(.Closing)
+            assert daemon_status(state, registry).loaded == 1 && state.drain_until == 1_000_000_005
+        }?
+    }
+}
+
+test "incompatible clients see management replies without admission or replacement" {
+    let state = test_daemon()
+    let registry = AgentRegistry {}
+    state.clients.insert(1, protocol.Connection.new(state.version, state.instance_id, []))
+    let hello = protocol.Method.Initialize(protocol.Initialize { major: 42, minor: 0, capabilities: [] })
+    let .Immediate(message) = daemon_message(mut state, registry, 1, protocol.encode_request(1, hello)?, 0)? else { assert false; return }
+    assert (try protocol.decode_response(message, 1, hello)) is .Err(.IncompatibleVersion)
+    let .Immediate(blocked) = daemon_message(mut state, registry, 1, protocol.encode_request(2, .SessionList)?, 1)? else { assert false; return }
+    assert (try protocol.decode_response(blocked, 2, .SessionList)) is .Err(.IncompatibleVersion)
+    let .Immediate(status) = daemon_message(mut state, registry, 1, protocol.encode_request(3, .DaemonStatus)?, 2)? else { assert false; return }
+    assert protocol.decode_response(status, 3, .DaemonStatus)? is .DaemonStatus(info) &&
+        info.instance_id == state.instance_id && !info.closing && info.blockers.is_empty()
+    let .Immediate(stop) = daemon_message(mut state, registry, 1, protocol.encode_request(4, .DaemonShutdown)?, 3)? else { assert false; return }
+    assert protocol.decode_response(stop, 4, .DaemonShutdown)? is .DaemonShutdown(info) && info.stopping
+}
+
+test "deadline-driven idle drain holds one context while its last subscriber remains" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-deadline") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            let first = open_root(mut host, project, .Start, true)?
+            let second = open_root(mut host, project, .Start, true)?
+            attach_owner(mut host.registry.roots[1], second, 4)?
+            assert daemon_timeouts(mut host, 1)? == .Some(1 + SESSION_TIMEOUT)
+            assert daemon_timeouts(mut host, SESSION_TIMEOUT)? == .Some(1 + SESSION_TIMEOUT)
+            assert daemon_timeouts(mut host, SESSION_TIMEOUT + 1)?.is_none()
+            assert host.registry.roots.len() == 1 && host.contexts.len_linear() == 1
+            assert host.registry.roots[0].tree.root_agent_id != first.agent_id
+            assert scan_guards(host.dir, host.dir)?.len() == 1
+            assert attach_current(mut host, 0, second.session_id, project, true)? == second
+            drain_host(mut host)?
+            assert host.registry.roots.is_empty() && scan_guards(host.dir, host.dir)?.is_empty()
+        }?
+    }
+}

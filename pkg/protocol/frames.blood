@@ -1,0 +1,67 @@
+namespace protocol
+
+@derive(Copy, Eq, Show)
+pub enum FrameError { Malformed, Batch, TooLarge, Truncated }
+
+pub struct FrameReader {
+    priv framer: std.json.Framer = std.json.Framer.with_options(std.json.FramerOptions { max_value_bytes: .Some(LIMIT) })
+    priv line_bytes: u64 = 0
+    priv pending: str = ""
+    priv failed: bool = false
+}
+
+pub fn FrameReader.new() -> FrameReader { FrameReader {} }
+
+priv fn FrameReader.fragment(mut reader: FrameReader, bytes: [u8]) fails { FrameError } {
+    let consumed: u64 = 0
+    if reader.pending.is_empty() {
+        if reader.framer.is_idle() {
+            let first = std.json.skip_ws(bytes, 0)
+            if first == bytes.len() { return }
+            if bytes[first] == '[' { fail .Batch }
+            if bytes[first] != '{' { fail .Malformed }
+        }
+        match reader.framer.feed(bytes) {
+            .NeedMore => return
+            .Invalid { reason: .ValueTooLarge, .. } => fail .TooLarge
+            .Invalid { .. } | .Eof => fail .Malformed
+            .Value { span, consumed: end } => {
+                let value = reader.framer.value(bytes, span)
+                let _ = jsonrpc.parse_message_bytes_with(value, rpc_options()) ?? fail .Malformed
+                reader.pending = std.text.from_utf8_slice(value) ?? fail .Malformed
+                consumed = end
+            }
+        }
+    }
+    if std.json.skip_ws(bytes, consumed) != bytes.len() { fail .Malformed }
+}
+
+pub fn FrameReader.feed(mut reader: FrameReader, bytes: [u8]) -> Vec<str> fails { FrameError } {
+    if reader.failed { fail .Malformed }
+    errdefer { reader.failed = true }
+    let frames: Vec<str> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let remaining = LIMIT - reader.line_bytes
+        let end = at + std.num.min(bytes.len() - at, remaining + 1)
+        let lf = std.bytes.find_byte(bytes, at, end, '\n')
+        if lf - at > remaining { fail .TooLarge }
+        reader.line_bytes += lf - at
+        reader.fragment(bytes[at..lf])?
+        if lf == bytes.len() { break }
+        if reader.pending.is_empty() { fail .Malformed }
+        frames.push(std.mem.take(mut reader.pending))
+        reader.framer.reset()
+        reader.line_bytes = 0
+        at = lf + 1
+    }
+    frames
+}
+
+pub fn FrameReader.finish(mut reader: FrameReader) fails { FrameError } {
+    if reader.failed { fail .Malformed }
+    if reader.line_bytes != 0 {
+        reader.failed = true
+        fail .Truncated
+    }
+}

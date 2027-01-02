@@ -1,0 +1,277 @@
+namespace coding_agent
+
+priv struct TreeCall {
+    client: u64
+    request: protocol.Request
+}
+
+priv enum ServerResult {
+    Tree(TreeReport)
+    Read(ReadResult)
+}
+
+priv enum TreeMessage {
+    Open { call: TreeCall, recovery: Vec<RecoveryGuard> }
+    Call(TreeCall)
+    Drain
+}
+
+priv struct TreeInbox {
+    requests: std.sync.Channel<TreeMessage>
+    wake: std.sync.Channel<bool>
+    clients: std.sync.Mutex<Map<u64, u64>>
+    review: std.sync.Atomic<bool>
+}
+
+priv fn new_inboxes(count: u64) -> Vec<TreeInbox> {
+    let boxes = Vec.new_linear<TreeInbox>()
+    for _ in 0..count {
+        boxes.push_linear(TreeInbox {
+            requests: std.sync.Channel.new<TreeMessage>(REACTOR_CLIENTS * 3 + 1)
+            wake: std.sync.Channel.new<bool>(1)
+            clients: std.sync.Mutex.new<Map<u64, u64>>(Map.new())
+            review: std.sync.Atomic.new(false)
+        })
+    }
+    move boxes
+}
+
+priv fn release_inboxes(move boxes: Vec<TreeInbox>) {
+    boxes.drain_with { move box =>
+        std.sync.Channel.release(move box.requests)
+        std.sync.Channel.release(move box.wake)
+        let _ = std.sync.Mutex.into_inner(move box.clients)
+    }
+}
+
+priv fn send_tree(box: TreeInbox, move message: TreeMessage) -> bool {
+    if !box.requests.try_send(move message).is_ok() { return false }
+    let _ = box.wake.try_send(true)
+    true
+}
+
+@derive(Eq)
+priv struct TreeRoute {
+    root: str
+    project: std.sys.FileId
+    bound: Vec<str>
+    saved: Map<str, u64> = Map.new()
+    loaded: Vec<protocol.Session>
+    blockers: Vec<str>
+}
+
+priv struct TreeReport {
+    slot: u64
+    route: Option<TreeRoute> = .None
+    client: Option<u64> = .None
+    frames: Vec<DeliveryFrame> = []
+    retired: bool = false
+    failure: bool = false
+    leftover: Option<RecoveryGuard> = .None
+}
+
+priv fn tree_route(root: RootRegistry, ctx: ExecutionContext) -> TreeRoute {
+    let route = TreeRoute {
+        root: root.tree.root_agent_id.clone(), project: ctx.id, bound: [s.session_id.clone() for s in root.tree.sessions]
+        loaded: [], blockers: []
+    }
+    if root.store.blocked { route.blockers.push(root.tree.root_agent_id.clone()) }
+    for owner in root.owners {
+        let key = owner.runtime.key
+        if !owner_idle(owner) { route.blockers.push(key.session_id.clone()) }
+        let source = tree_binding(root.tree, key.session_id) ?? continue
+        if owner.unsaved.is_none() && owner.runtime.commit.is_none() &&
+            (try saved_revision(owner.runtime.journal, source)) is .Ok(version) { route.saved.insert(key.session_id.clone(), version) }
+        route.loaded.push(protocol.Session {
+            session_id: key.session_id.clone(), agent_id: key.agent_id.clone(), revision: owner.view.revision
+            forked_from_session_id: source.forked_from_session_id, cwd: published_text(ctx.cwd)
+            residency: if owner.closing { .Unloading } else { .Loaded }
+            activity: owner.view.activity, subscribers: owner.subscribers.len()
+            storage: if root.store.blocked || owner.runtime.storage_error { .StorageError } else { .Healthy }
+        })
+    }
+    move route
+}
+
+priv fn tree_reply(mut report: TreeReport, call: TreeCall, move reply: Result<protocol.Reply, protocol.Error>) {
+    report.client = .Some(call.client)
+    report.frames.push(DeliveryFrame { client: call.client, data: try encode_daemon_reply(call.request.id, move reply) })
+}
+
+priv fn launch_tree(mut host: AgentHost, call: TreeCall) -> protocol.Reply
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } fails { protocol.Error } {
+    let expected: Option<u64> = .None
+    let (project, intent) = match call.request.method {
+        .SessionStart(p) => {
+            let intent = RootIntent.Start
+            if p.fork is .Some(history) {
+                expected = .Some(history.revision)
+                intent = .Copy(history.session_id.clone())
+            }
+            (context_request(p.project)?, move intent)
+        }
+        .SessionResume(p) => {
+            if p.observe || p.switch.is_some() { fail .RuntimeGone }
+            let .Some(project) = p.project else { fail .ProjectMismatch }
+            expected = p.revision
+            (context_request(project)?, RootIntent.Open(p.session_id.clone()))
+        }
+        _ => fail .InvalidParams
+    }
+    if review_only(host.registry.recovery, project.id, "", "") { fail .RecoveryRequired }
+    let plan = reserve_root(mut host, project, intent, true) catch { e => fail live_error(e) }
+    if expected is .Some(revision) && revision != plan.revision { fail .StaleRevision }
+    let key = activate_root(mut host, project, move plan, true) catch { e => fail live_error(e) }
+    let initial: Vec<DeliveryFrame> = []
+    let caller = Subscriber { client: call.client, eligible: true, restored: intent is .Open(_) }
+    .Snapshot(subscribe(mut host.registry.roots[0], subscription_key(key), caller, project.cwd, std.sys.Clock.now(), mut initial)?)
+}
+
+priv fn retire_idle(mut root: RootRegistry, now: u64) needs { std.sys.Fs } {
+    let i = root.owners.len()
+    while i > 0 {
+        i -= 1
+        if plan_unload(mut root, i, now) is .Some(ticket) && begin_unload(mut root, ticket, now) {
+            let _ = finish_unload(mut root, ticket)
+        }
+    }
+}
+
+priv fn sync_presence(mut root: RootRegistry, inbox: TreeInbox, now: u64) {
+    let clients = inbox.clients.with { mut live => live.clone() }
+    let gone = Set.new<u64>()
+    for owner in root.owners {
+        for id in owner.subscribers.items_view() {
+            if !clients.contains(id) { let _ = gone.insert(id) }
+        }
+    }
+    for client in gone.items_view() { client_left(mut root, client) }
+    if root.controller is .Some(client) && root.expires is .Some(expires) && clients.lookup(client) is .Some(at) &&
+        at < expires && at + CONTROLLER_TIMEOUT > expires { root.expires = .Some(at + CONTROLLER_TIMEOUT) }
+    check_heartbeat(mut root, now)
+}
+
+priv fn run_tree(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, pool: SessionWorkers,
+    inbox: TreeInbox, output: std.sync.Channel<ServerResult>, slot: u64) -> Option<TreeCall>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, SubmissionStore } fails { StorageError } {
+    let prior = tree_route(root, ctx)
+    loop {
+        if std.tasks.scope_cancelled() || inbox.requests.is_closed() { fail .StorageUnavailable }
+        let now = std.sys.Clock.now()
+        sync_presence(mut root, inbox, now)
+        let report = TreeReport { slot }
+        let incoming = inbox.requests.try_recv()
+        root.review_required = inbox.review.load(.Acquire)
+        if move incoming is .Ok(message) {
+            match move message {
+                .Open { .. } => fail .StorageBusy
+                .Drain => return .None
+                .Call(call) if refresh_action(call.request.method) => {
+                    heartbeat(mut root, call.client, now)
+                    match try begin_refresh(mut root, call) {
+                        .Err(e) => tree_reply(mut report, call, .Err(e))
+                        .Ok(.Some(receipt)) => tree_reply(mut report, call, .Ok(.ActionResult(protocol.ActionResult { receipt, login: .None })))
+                        .Ok(.None) => return .Some(move call)
+                    }
+                }
+                .Call(call) => {
+                    let response = try live_request(mut root, mut ids, ctx, call.client, call.request, now, mut report.frames)
+                    tree_reply(mut report, call, move response)
+                }
+            }
+        }
+        if root.abandoned {
+            report.leftover = root.store.guard.clone()
+            if output.send(.Tree(move report)).is_err() { fail .StorageUnavailable }
+            return .None
+        }
+        let again = drive_tree(mut root, mut ids, ctx, pool, mut report.frames, inbox.review)?
+        retire_idle(mut root, now)
+        let current = tree_route(root, ctx)
+        if current != prior {
+            report.route = .Some(current.clone())
+            prior = move current
+        }
+        if report.route.is_some() || !report.frames.is_empty() {
+            if output.send(.Tree(move report)).is_err() { fail .StorageUnavailable }
+        }
+        if tree_drained(root) { return .None }
+        if again || inbox.requests.len() != 0 { continue }
+        let until = tree_deadline(mut root, now)
+        let at = std.sys.Clock.now()
+        if until > at { let _ = inbox.wake.recv_timeout(until - at) }
+    }
+}
+
+priv fn tree_scope(mut host: AgentHost, inbox: TreeInbox, output: std.sync.Channel<ServerResult>, slot: u64, gate: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine, ModelWork, SubmissionStore }
+    fails { StorageError } {
+    loop {
+        let pending = {
+            let contexts = host.contexts.view_linear()
+            let ctx = contexts[0]
+            let pool = session_workers()
+            defer release_workers(move pool)
+            scope {
+                let workers = fork { serve_lanes(ctx, pool.lanes.view_linear(), gate, pool.summaries, pool.results, inbox.wake, inbox.review) }
+                defer workers.cancel()
+                run_tree(mut host.registry.roots[0], mut host.registry.ids, ctx, pool, inbox, output, slot)?
+            }
+        }
+        let .Some(call) = move pending else { break }
+        let report = finish_refresh(mut host, call, slot)?
+        if output.send(.Tree(move report)).is_err() { fail .StorageUnavailable }
+    }
+}
+
+priv fn retire_tree(mut host: AgentHost, slot: u64) -> TreeReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let report = TreeReport { slot, retired: true }
+    if host.registry.roots[0].abandoned {
+        for owner in mut host.registry.roots[0].owners { script_clear(mut owner.runtime.files) }
+    } else {
+        let root = host.registry.roots[0].tree.root_agent_id.clone()
+        if (try drain_host(mut host)).is_err() {
+            if host.registry.roots.is_empty() && (try host.registry.recovery.pop()) is .Ok(guard) && guard.root_agent_id == root {
+                report.leftover = .Some(move guard)
+            } else { report.failure = true }
+        }
+    }
+    move report
+}
+
+priv fn tree_service(slot: u64, inbox: TreeInbox, output: std.sync.Channel<ServerResult>, gate: std.sync.Channel<bool>,
+    home: str, dir: str, instance_id: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine, ModelWork, SubmissionStore } {
+    while (try inbox.requests.recv()) is .Ok(message) {
+        let report = TreeReport { slot }
+        match move message {
+            .Open { call, recovery } => {
+                let previous_guards = recovery.len()
+                let host = AgentHost {
+                    registry: AgentRegistry { recovery }, contexts: Vec.new_linear<ExecutionContext>()
+                    home: home.clone(), dir: dir.clone(), instance_id: instance_id.clone()
+                }
+                defer close_agent_host(move host)
+                let reply = try launch_tree(mut host, call)
+                tree_reply(mut report, call, move reply)
+                if host.registry.roots.is_empty() {
+                    report.retired = true
+                    if host.registry.recovery.len() > previous_guards {
+                        report.leftover = .Some(host.registry.recovery[previous_guards].clone())
+                    }
+                } else {
+                    let contexts = host.contexts.view_linear()
+                    report.route = .Some(tree_route(host.registry.roots[0], contexts[0]))
+                    if output.send(.Tree(move report)).is_err() { return }
+                    let finished = try tree_scope(mut host, inbox, output, slot, gate)
+                    report = if finished.is_err() { TreeReport { slot, retired: true, failure: true } }
+                        else { retire_tree(mut host, slot) }
+                }
+            }
+            .Call(call) => tree_reply(mut report, call, .Err(.RuntimeGone))
+            _ => continue
+        }
+        if output.send(.Tree(move report)).is_err() { return }
+    }
+}

@@ -6,7 +6,7 @@
 
 ## blood-script in bd
 
-Start `bd` or `bd --codemode blood-script`. `main` and agents you add with `/agent new` get `codemode(language, code)` at startup and after `/reload`. Set `language` to `"blood-script"` and supply the script itself as `code`. This experimental Blood subset is not JavaScript or full Blood. Await each dependency before using its value. Use an explicit `return`, `text`, `image` or `console.log` to show a result. Do not rely on unawaited calls running. The standalone worker's synchronous numeric programs are not supported here.
+Start `bd` or `bd --codemode blood-script`. `root` and agents you add with `/agent new` get `codemode(language, code)` at startup and after `/reload`. Set `language` to `"blood-script"` and supply the script itself as `code`. This experimental Blood subset is not JavaScript or full Blood. Await each dependency before using its value. Use an explicit `return`, `text`, `image` or `console.log` to show a result. Do not rely on unawaited calls running. The standalone worker's synchronous numeric programs are not supported here.
 
 For example, put `notes.md` in `index.txt` and a short note in `notes.md`. This script returns only `yes` or `no`, not the contents of either file:
 

@@ -1,0 +1,239 @@
+namespace coding_agent
+
+priv fn offline_session(runtime: str = "active") -> SessionRuntime fails { ai.Error } {
+    let model = ai.Provider.OpenAI.model("gpt-5.4")?
+    SessionRuntime {
+        key: WorkKey { agent_id: "a", session_id: "s", runtime_id: runtime.clone() }
+        session: agent.Session.new("Use project tools.")
+        model, approval: .Yolo, writer: true
+    }
+}
+
+priv fn confirm_next(mut r: SessionRuntime, project: std.os.Fd, now: u64 = 0) needs { std.sys.Fs } {
+    let .Commit(key) = runtime_advance(mut r, project, now) else { assert false; return }
+    assert runtime_advance(mut r, project, now) is .Wait
+    assert runtime_confirm(mut r, key, true)
+    assert !runtime_confirm(mut r, key, true)
+}
+
+priv fn next_batch(mut r: SessionRuntime, project: std.os.Fd, now: u64 = 0) -> Batch needs { std.sys.Fs } fails { NotFound } {
+    loop {
+        match runtime_advance(mut r, project, now) {
+            .Commit(key) => assert runtime_confirm(mut r, key, true)
+            .Dispatch(batch) => return move batch
+            _ => fail NotFound {}
+        }
+    }
+}
+
+priv fn return_item(mut r: SessionRuntime, batch: Batch, move reply: Reply, index: u64 = 0) {
+    assert runtime_collect(mut r, Finished { key: batch.key.clone(), index, reply, duration_ms: 1 })
+}
+
+priv fn join_group(mut r: SessionRuntime, project: std.os.Fd, move batch: Batch, cancel: bool = false) needs { std.sys.Fs } {
+    let .Join { key, cancel: requested } = runtime_advance(mut r, project, 0) else { assert false; return }
+    assert key == batch.key && requested == cancel
+    assert runtime_advance(mut r, project, 0) is .Wait
+    assert runtime_joined(mut r, move batch)
+}
+
+priv fn answer(mut r: SessionRuntime, project: std.os.Fd, move batch: Batch, move response: ai.Completion) needs { std.sys.Fs } {
+    assert batch.jobs.len() == 1 && batch.jobs[0] is .Model { .. }
+    return_item(mut r, batch, .Model(move response))
+    join_group(mut r, project, move batch)
+}
+
+test "three turns read edit report in one headless run with a commit before each dispatch" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-headless") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            std.sys.write_text("$root/note", "old")?
+            let r = offline_session()?
+            assert runtime_submit(mut r, "fix note", false)
+            assert r.events.is_empty()
+            let calls = [
+                ai.Call { name: "read", call_id: "r", arguments: r#"{"path":"note"}"# }
+                ai.Call { name: "edit", call_id: "e", arguments: r#"{"path":"note","old_text":"old","new_text":"new"}"# }
+            ]
+            for i in 0..2 {
+                confirm_next(mut r, project)
+                let .Dispatch(model) = runtime_advance(mut r, project, 0) else { assert false; return }
+                assert model.key.turn_id == i + 1 && model.key.run_id == 1
+                assert model.jobs[0] is .Model { input, .. } && input.len() == 2 + 2 * i
+                answer(mut r, project, move model, ai.Completion { text: "", calls: [calls[i].clone()], usage: .None })
+                confirm_next(mut r, project)
+                let .Dispatch(tool) = runtime_advance(mut r, project, 0) else { assert false; return }
+                assert tool.key.turn_id == i + 1 && tool.key.run_id == 1
+                let .Tool { call, approval } = tool.jobs[0] else { assert false; return }
+                assert call.call_id == calls[i].call_id
+                let result = approval.run(call, project, "$root/.bd")
+                assert result.status == .Ok
+                if i == 0 { assert result.output == "old" }
+                return_item(mut r, tool, .Tool(move result))
+                join_group(mut r, project, move tool)
+                assert r.running
+            }
+            assert std.sys.Fs.read_text("$root/note")? == "new"
+            confirm_next(mut r, project)
+            let .Dispatch(report) = runtime_advance(mut r, project, 0) else { assert false; return }
+            assert report.jobs[0] is .Model { input, .. } && input.len() == 6 &&
+                input[3] is .Output { call_id: "r", output: "old", .. } && input[5] is .Output { call_id: "e", .. }
+            answer(mut r, project, move report, ai.Completion { text: "Updated.", usage: .None })
+            confirm_next(mut r, project)
+            assert runtime_advance(mut r, project, 0) is .Wait && !r.running
+            assert runtime_advance(mut r, project, 0) is .Wait
+            let runs: u64 = 0
+            let starts: Vec<u64> = []
+            let ends: Vec<u64> = []
+            for event in r.events {
+                assert event.key.runtime_id == "active" && event.key.run_id == 1
+                match event.kind {
+                    .TurnStarted => starts.push(event.key.turn_id)
+                    .TurnCompleted => ends.push(event.key.turn_id)
+                    .RunCompleted(outcome) => { assert outcome is .Success && ends.len() == 3; runs += 1 }
+                    _ => {}
+                }
+            }
+            assert starts == [1, 2, 3] && ends == starts && runs == 1
+            assert r.session.history.len() == 7 && r.journal.usage.total.requests == 3
+        }?
+    }
+}
+
+test "two groups complete FIFO then peer and user steers precede the follow-up" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-fifo") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let r = offline_session()?
+            assert runtime_submit(mut r, "start", false)
+            let model = next_batch(mut r, project)?
+            let calls: Vec<ai.Call> = []
+            for i in 0..6 { calls.push(ai.Call { name: "read", call_id: "id$i", arguments: r#"{"path":"note"}"# }) }
+            answer(mut r, project, move model, ai.Completion { text: "", calls, usage: .None })
+            let first = next_batch(mut r, project)?
+            assert first.jobs.len() == 4
+            assert runtime_submit(mut r, "follow", true)
+            confirm_next(mut r, project)
+            assert runtime_peer(mut r, Letter { id: 1, sender: "other", message: "context" })
+            assert runtime_submit(mut r, "steer", false)
+            confirm_next(mut r, project)
+            for i in 0..4 { return_item(mut r, first, .Tool(ToolResult { output: "out${3 - i}" }), 3 - i) }
+            join_group(mut r, project, move first)
+            let second = next_batch(mut r, project)?
+            assert second.jobs.len() == 2 && second.key.turn_id == 1
+            return_item(mut r, second, .Tool(ToolResult { output: "out5" }), 1)
+            assert runtime_advance(mut r, project, 0) is .Wait
+            return_item(mut r, second, .Tool(ToolResult { output: "out4" }))
+            join_group(mut r, project, move second)
+            for text in ["context", "steer", "follow"] {
+                let request = next_batch(mut r, project)?
+                let .Model { input, .. } = request.jobs[0] else { assert false; return }
+                for i in 0..6 {
+                    assert input[i + 8] is .Output { call_id, output, .. } && call_id == "id$i" && output == "out$i"
+                }
+                let .Message(msg) = input[input.len() - 1] else { assert false; return }
+                if text == "context" { assert msg.role == .Assistant && decode_letter(msg.content)?.message == text }
+                else { assert msg.role == .User && msg.content == text }
+                answer(mut r, project, move request, ai.Completion { text: "ok", usage: .None })
+            }
+            confirm_next(mut r, project)
+            assert runtime_advance(mut r, project, 0) is .Wait && !r.running && r.session.queued() == 0
+        }?
+    }
+}
+
+test "an interrupted run drains before reuse and ignores stale results and deltas" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-drain") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let r = offline_session()?
+            assert runtime_submit(mut r, "first", false)
+            let first = next_batch(mut r, project)?
+            let old = first.key.clone()
+            assert runtime_preview(mut r, old, "partial")
+            assert !runtime_interrupt(mut r, "other", old.run_id) && !runtime_interrupt(mut r, "active", 2)
+            assert runtime_interrupt(mut r, "active", old.run_id)
+            assert !runtime_submit(mut r, "too early", false) && !runtime_preview(mut r, old, "late")
+            join_group(mut r, project, move first, true)
+            confirm_next(mut r, project)
+            assert runtime_advance(mut r, project, 0) is .Wait && !r.running && r.paused
+            assert !runtime_peer(mut r, Letter { id: 1, sender: "other", message: "wake" })
+            assert runtime_submit(mut r, "second", false)
+            let second = next_batch(mut r, project)?
+            assert second.key.run_id != old.run_id && runtime_preview(mut r, second.key, "new")
+            let count = r.events.len()
+            let before = r.session.history.len()
+            assert !runtime_interrupt(mut r, "active", old.run_id)
+            assert !runtime_preview(mut r, old, "late")
+            assert !runtime_collect(mut r, Finished { key: old, index: 0, duration_ms: 0, reply: request_error(.Timeout) })
+            assert r.events.len() == count && r.session.history.len() == before && r.streaming == "new"
+            answer(mut r, project, move second, ai.Completion { text: "done", usage: .None })
+            confirm_next(mut r, project)
+            assert runtime_advance(mut r, project, 0) is .Wait && !r.running
+        }?
+    }
+}
+
+test "only the failed model request retries at its deadline and old attempts cannot finish it" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-backoff") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            let r = offline_session()?
+            assert runtime_submit(mut r, "original", false)
+            let batch = next_batch(mut r, project)?
+            let key = batch.key.clone()
+            return_item(mut r, batch, request_error(.Timeout))
+            join_group(mut r, project, move batch)
+            assert runtime_advance(mut r, project, 7) is .Wait
+            assert runtime_submit(mut r, "pending", false)
+            confirm_next(mut r, project, 8)
+            assert runtime_advance(mut r, project, 2_000_000_006) is .Wait
+            let retry = next_batch(mut r, project, 2_000_000_007)?
+            assert retry.key.turn_id == key.turn_id && retry.key.operation_id != key.operation_id
+            assert retry.jobs[0] is .Model { input, .. } && input.len() == 2
+            assert !runtime_collect(mut r, Finished { key, index: 0, reply: request_error(.Timeout), duration_ms: 0 })
+            answer(mut r, project, move retry, ai.Completion { text: "answer", usage: .None })
+            let next = next_batch(mut r, project)?
+            assert next.key.turn_id == 2 && next.jobs[0] is .Model { input, .. } &&
+                input[3] is .Message(m) && m.content == "pending"
+        }?
+    }
+}
+
+test "failed commits never admit input, run a tool, continue a model or publish success" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bd-commit") { root =>
+            let project = std.sys.Fs.open(root, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            for fail_at in 0..4 {
+                let r = offline_session()?
+                assert runtime_submit(mut r, "start", false)
+                for i in 0..fail_at {
+                    let batch = next_batch(mut r, project)?
+                    if i == 0 {
+                        let call = ai.Call { name: "read", call_id: "a", arguments: r#"{"path":"note"}"# }
+                        answer(mut r, project, move batch, ai.Completion { text: "", calls: [call], usage: .None })
+                    } else if i == 1 {
+                        return_item(mut r, batch, .Tool(ToolResult { output: "result" }))
+                        join_group(mut r, project, move batch)
+                    } else { answer(mut r, project, move batch, ai.Completion { text: "done", usage: .None }) }
+                }
+                let .Commit(key) = runtime_advance(mut r, project, 0) else { assert false; return }
+                let stale = key.clone()
+                stale.runtime_id = "old"
+                assert !runtime_confirm(mut r, stale, true) && runtime_advance(mut r, project, 0) is .Wait
+                assert runtime_confirm(mut r, key, false) && !runtime_confirm(mut r, key, true)
+                assert r.storage_error && runtime_advance(mut r, project, 0) is .Wait
+                assert !runtime_submit(mut r, "more", false)
+                for event in r.events {
+                    assert !(event.kind is .RunCompleted(.Success))
+                    if fail_at == 0 { assert !(event.kind is .Accepted | .RunStarted) }
+                }
+            }
+        }?
+    }
+}

@@ -1,0 +1,213 @@
+namespace coding_agent
+
+priv struct ReadJob {
+    client: u64
+    request: protocol.Request
+    guards: Vec<RecoveryGuard>
+    loaded: Vec<protocol.Session>
+}
+
+priv struct ReadResult {
+    client: u64
+    data: Result<str, protocol.Error>
+    review: bool
+    resolved: bool
+}
+
+priv fn read_reply(dir: str, job: ReadJob) -> protocol.Reply
+    needs { std.sys.Fs, std.os.Libc } fails { protocol.Error } {
+    let method = job.request.method
+    if method is .RecoveryReview(_) | .RecoveryResolve(_) {
+        for guard in job.guards {
+            if method is .RecoveryReview(p) && guard.root_agent_id == p.root_agent_id {
+                return .Recovery(inspect_recovery(dir, dir, guard) catch { e => fail live_error(e) })
+            }
+            if method is .RecoveryResolve(p) && guard.root_agent_id == p.root_agent_id {
+                resolve_recovery(dir, dir, guard, p) catch {
+                    StorageError.ConfigChanged => fail .StaleReview
+                    e => fail live_error(e)
+                }
+                return .Done
+            }
+        }
+        fail .NotFound
+    }
+    if method is .SessionLoadedList { return .Sessions(protocol.Sessions { sessions: job.loaded.clone() }) }
+    let reply = catalog_reply(dir, dir, job.guards, job.request.id, method)?
+    match move reply {
+        .Sessions(list) => {
+            for item in mut list.sessions {
+                for loaded in job.loaded {
+                    if loaded.session_id == item.session_id { item = loaded.clone(); break }
+                }
+            }
+            .Sessions(move list)
+        }
+        rest => move rest
+    }
+}
+
+priv fn service_read(dir: str, move job: ReadJob) -> ServerResult needs { std.sys.Fs, std.os.Libc } {
+    let reply = try read_reply(dir, job)
+    let resolved = reply.is_ok() && job.request.method is .RecoveryResolve(_)
+    let review = job.request.method is .RecoveryReview(_) | .RecoveryResolve(_)
+    .Read(ReadResult { client: job.client, review, resolved, data: try encode_daemon_reply(job.request.id, move reply) })
+}
+
+priv fn serve_connections(mut host: AgentHost, endpoint: DaemonEndpoint, watch: std.sys.SignalWatcher, version: str, capacity: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Clock,
+        std.os.Libc, std.tasks.Tasks, std.sys.Random, codemode.host.ScriptEngine, ModelWork, SubmissionStore }
+    fails { std.sys.IoError, std.tasks.Cancelled, StorageError } {
+    if capacity > 0 && endpoint.lease.execution.is_none() { fail StorageError.StorageBusy }
+    let reads = std.sync.Channel.new<ReadJob>(4)
+    defer std.sync.Channel.release(move reads)
+    let completions = std.sync.Channel.new<ServerResult>(8)
+    defer std.sync.Channel.release(move completions)
+    let boxes = new_inboxes(capacity)
+    defer release_inboxes(move boxes)
+    let gate = login_gate()
+    defer std.sync.Channel.release(move gate)
+    let home = host.home.clone()
+    let dir = host.dir.clone()
+    let instance_id = host.instance_id.clone()
+    let reactor = new_reactor(endpoint, watch, completions)?
+    defer close_reactor(move reactor)
+    let slots = boxes.view_linear()
+    scope {
+        let workers = fork {
+            std.tasks.for_n_unordered(2, 2) { _ =>
+                reactor_worker(reads, completions) { move job => service_read(dir, move job) }
+            }
+        }
+        errdefer workers.cancel()
+        let owners = fork {
+            if capacity > 0 {
+                let _ = std.tasks.for_n_bounded(capacity, capacity) { i =>
+                    tree_service(i, slots[i], completions, gate, home, dir, instance_id)
+                }
+            }
+        }
+        errdefer owners.cancel()
+        run_reactor(mut reactor, endpoint, watch, reads, slots, mut host, version)?
+        for i in 0..slots.len() { slots[i].requests.close() }
+        reads.close()
+        completions.close()
+        owners.join_ok()
+        workers.join_ok()
+    }
+    drain_host(mut host)?
+}
+
+priv fn run_reactor(mut reactor: Reactor<ServerResult>, endpoint: DaemonEndpoint, watch: std.sys.SignalWatcher,
+    reads: std.sync.Channel<ReadJob>, boxes: [TreeInbox], mut host: AgentHost, version: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Clock,
+        std.os.Libc } fails { std.sys.IoError, std.tasks.Cancelled, StorageError } {
+    let state = DaemonState { version: version.clone(), instance_id: host.instance_id.clone() }
+    for _ in 0..boxes.len() { state.slots.push(ActiveTree {}) }
+    let pending = Set.new<u64>()
+    let capabilities: Vec<str> = ["history", "recovery"]
+    if !boxes.is_empty() { capabilities = protocol.capabilities() }
+    loop {
+        let now = std.sync.wait_clock_ns()
+        if state.closing {
+            if !state.draining {
+                for i in 0..boxes.len() {
+                    if state.slots[i].route.is_none() { continue }
+                    if !send_tree(boxes[i], .Drain) { fail StorageError.StorageBusy }
+                    break
+                }
+                state.draining = true
+            }
+            if !(state.slots.any { slot => slot.route.is_some() }) && (!reactor_pending(reactor) || now >= state.drain_until) { break }
+        }
+        let deadline: Option<u64> = if !state.closing { daemon_timeouts(mut host, now)? }
+            else if now < state.drain_until { .Some(state.drain_until) } else { .None }
+        let events = reactor_poll(mut reactor, endpoint, deadline)?
+        for event in move events {
+            match move event {
+                .Connected(client) => {
+                    if state.closing { reactor_disconnect(mut reactor, client) }
+                    else {
+                        state.clients.insert(client, protocol.Connection.new(version, host.instance_id, capabilities))
+                        let at = std.sys.Clock.now()
+                        for slot in 0..boxes.len() { boxes[slot].clients.with { mut live => live.insert(client, at) } }
+                    }
+                }
+                .Disconnected(client) => {
+                    let _ = state.clients.remove(client)
+                    for slot in 0..boxes.len() {
+                        boxes[slot].clients.with { mut live => let _ = live.remove(client) }
+                        let _ = boxes[slot].wake.try_send(true)
+                    }
+                }
+                .Received { client, object } => {
+                    if state.closing { continue }
+                    let reply = try daemon_message(mut state, host.registry, client, object, std.sync.wait_clock_ns())
+                    match move reply {
+                        .Ok(.Immediate(text)) => reactor_send(mut reactor, client, move text)
+                        .Ok(.Heartbeat(text)) => {
+                            let at = std.sys.Clock.now()
+                            for slot in 0..boxes.len() { boxes[slot].clients.with { mut live => live.insert(client, at) } }
+                            reactor_send(mut reactor, client, move text)
+                        }
+                        .Ok(.Read(request)) => {
+                            let id = request.id
+                            let result: Result<(), protocol.Error> = if pending.contains(client) { .Err(.Busy) } else {
+                                try route_request(mut state, host.registry, boxes, reads, client, move request)
+                            }
+                            if result is .Err(e) {
+                                let text = protocol.encode_error(.Some(id), e) ?? fail StorageError.StorageBusy
+                                reactor_send(mut reactor, client, move text)
+                            } else { let _ = pending.insert(client) }
+                        }
+                        .Err(_) => reactor_disconnect(mut reactor, client)
+                    }
+                }
+                .Signals => {
+                    while std.sys.Signals.try_recv(watch)? is .Some(_) {
+                        let _ = stop_daemon(mut state, host.registry, std.sync.wait_clock_ns())
+                    }
+                }
+                .CompletionReady => {
+                    while reactor_completion(mut reactor) is .Some(result) {
+                        handle_report(mut state, mut host.registry, mut reactor, move result, mut pending, boxes)?
+                    }
+                }
+                .Timer => {}
+            }
+        }
+    }
+}
+
+priv fn serve_local(home: str, version: str, watch: std.sys.SignalWatcher, capacity: u64) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Clock,
+    std.sys.Random, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine, ModelWork
+} fails { std.sys.IoError, std.tasks.Cancelled, StorageError } {
+    let dir = open_dir(home)?
+    let endpoint = bind_daemon_endpoint(dir, capacity > 0)?
+    {
+        errdefer { let _ = try close_daemon_endpoint(move endpoint) }
+        let id = std.Uuid.v7() ?? fail StorageError.StorageUnavailable
+        let host = start_agent_host(home, id.text())?
+        defer close_agent_host(move host)
+        provide { DurableInput } { serve_connections(mut host, endpoint, watch, version, capacity)? }
+    }
+    close_daemon_endpoint(move endpoint)?
+}
+
+pub fn daemon_cli(args: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc
+} {
+    if !args.is_empty() && args[0] == "daemon" { return daemon_management(args[1..args.len()]) }
+    if !args.is_empty() && args[0] == "recover" { return daemon_recovery(args) }
+    daemon_history(args)
+}
+
+pub fn serve_daemon(version: str, watch: std.sys.SignalWatcher) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals,
+    std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine
+} {
+    let home = std.sys.Env.var_non_empty("HOME") ?? return 1
+    provide { ProviderWork } { serve_local(home, version, watch, 0) ?? return 1 }
+    0
+}

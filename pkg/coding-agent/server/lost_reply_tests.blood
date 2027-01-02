@@ -1,0 +1,175 @@
+namespace coding_agent
+
+priv fn switch_notification(mut watcher: DaemonClient) -> protocol.Notification
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let frames = receive_daemon_frames(mut watcher, std.sync.wait_clock_ns() + DAEMON_RPC_NS)?
+    if frames.len() != 1 { fail .InvalidResponse }
+    protocol.decode_notification(frames[0])?
+}
+
+priv fn switch_rejection(mut client: DaemonClient, mut view: ConversationView, method: protocol.Method) -> protocol.Error
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let _ = conversation_rpc(mut client, mut view, method) catch {
+        std.sys.IoError { path, kind } => fail std.sys.io(kind, path)
+        e => return e
+    }
+    fail .InvalidResponse
+}
+
+priv fn lost_child_switch(forked: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random,
+        std.os.Libc, std.tasks.Tasks, codemode.host.ScriptEngine }
+    fails { std.sys.IoError, std.Malformed, StorageError, protocol.Error } {
+    std.r#test.with_temp_dir_in("/tmp", "bd-lost-switch") { home =>
+        let project = live_project(fixture_project(home)?)
+        project.confirmed_project = true
+        let dir = open_dir(home)?
+        let expected = nested_lineage()?
+        expected.sessions[2].has_history = true
+        write_agent_tree(dir, dir, .None, expected)?
+        let original = expected.agents[2].current_session_id.clone()
+        let child = expected.agents[2].agent_id.clone()
+        let root = expected.root_agent_id.clone()
+        let source = catalog_fixture(dir, history_journal(6, 1, 5), [
+            .Message { role: .User, content: "first", images: [] }
+            .Message { role: .Assistant, content: "answer", images: [] }
+            .Message { role: .User, content: "edit me", images: [] }
+            .Message { role: .Assistant, content: "later", images: [] }
+        ])?
+        assert decode_journal(source)?.len() == 5 && std.sys.Fs.list("$dir/sessions")?.len() == 1
+
+        let ready = std.sync.WaitFlag.new()
+        provide { std.sys.Process.Test, BlockedModel, DurableInput } {
+            scope {
+                let server = fork { live_server(home, dir, ready) }
+                errdefer server.cancel()
+                assert ready.wait_timeout(DAEMON_RPC_NS)
+                let (watcher, observer) = live_client(dir)?
+                defer close_daemon_client(move watcher)
+
+                let (old, request, replacement) = {
+                    let (first, state) = live_client(dir)?
+                    defer close_daemon_client(move first)
+                    let open = protocol.Resume { session_id: original.clone(), project: .Some(project) }
+                    let .Snapshot(initial) = conversation_rpc(mut first, mut state, .SessionResume(move open))?
+                        else { fail .InvalidResponse }
+                    assert initial.agent.agent_id == child && !initial.agent.writer && initial.control.controller == .Some(state.client_id)
+                    view_select(mut state, original)?
+                    let old = view_reconnect(state, original)?
+                    let watch = protocol.Resume { session_id: original.clone(), project: .None, observe: true }
+                    let .Snapshot(copy) = conversation_rpc(mut watcher, mut observer, .SessionResume(move watch))?
+                        else { fail .InvalidResponse }
+                    assert copy.runtime_id == old.runtime_id && copy.control == initial.control
+                    view_select(mut observer, original)?
+                    view_draft(mut observer, original, "observer draft")?
+
+                    let command = view_command(state, old, 1)?
+                    let request: protocol.Method = if forked {
+                        conversation_history(mut first, mut state, original, false)?
+                        let rows = state.sessions[0].history
+                        assert rows.len() == 4 && rows[2].data == "user: edit me"
+                        .SessionFork(protocol.Position { command, item_id: rows[2].item_id })
+                    } else { .SessionNew(command) }
+                    let _ = send_daemon_request(mut first, request, std.sync.wait_clock_ns() + DAEMON_RPC_NS)?
+
+                    let event = switch_notification(mut watcher)?
+                    let .AgentChanged(change) = event else { fail .InvalidResponse }
+                    assert change.previous_session_id == original && change.agent.agent_id == child
+                    assert view_notify(mut observer, event) == .Retired && observer.sessions.len() == 1
+                    let next = change.agent.current_session_id
+                    assert next != original && observer.selected == .Some(original.clone())
+                    expected.agents[2].current_session_id = next.clone()
+                    expected.sessions.push(SessionBinding {
+                        session_id: next.clone(), agent_id: child.clone(), has_history: forked
+                        forked_from_session_id: if forked { .Some(original.clone()) } else { .None }
+                        inherited_choice: if forked { .None } else { .Some(ModelChoice { model: "initial" }) }
+                    })
+                    assert read_agent_tree(dir, dir, root)? == expected
+                    let guards = scan_guards(dir, dir)?
+                    assert guards.len() == 1 && guards[0].sessions.contains(next)
+                    let inspect = protocol.Resume { session_id: next.clone(), project: .None, observe: true }
+                    let .Snapshot(current) = conversation_rpc(mut watcher, mut observer, .SessionResume(move inspect))?
+                        else { fail .InvalidResponse }
+                    assert current.agent == change.agent && current.control == initial.control && current.runtime_id != old.runtime_id
+                    assert current.model.is_none() && initial.model.is_none()
+                    let replacement = view_reconnect(observer, next)?
+                    (move old, move request, move replacement)
+                }
+                let released = switch_notification(mut watcher)?
+                assert released is .ControlChanged(c) && c.control.controller.is_none()
+                assert view_notify(mut observer, released) == .Applied
+                let command = request.command() ?? fail .InvalidParams
+                let lookup = protocol.CommandLookup { root_agent_id: root.clone(), command_id: command.command_id.clone() }
+                let status = protocol.Method.CommandStatus(move lookup)
+                assert switch_rejection(mut watcher, mut observer, status)? == .NotController
+
+                let (second, resumed) = live_client(dir)?
+                defer close_daemon_client(move second)
+                assert switch_rejection(mut second, mut resumed, .SessionReconnect(old.clone()))? == .RuntimeGone
+                assert resumed.sessions.is_empty() && resumed.selected.is_none()
+                let .Agents(list) = conversation_rpc(mut second, mut resumed, .AgentList)? else { fail .InvalidResponse }
+                let i = list.agents.find_index { a => a.agent_id == child } ?? fail .InvalidResponse
+                let bound = list.agents[i].current_session_id
+                assert list.agents.len() == 3 && bound == replacement.session_id
+                let watch = protocol.Resume { session_id: bound.clone(), project: .None, observe: true }
+                let .Snapshot(current) = conversation_rpc(mut second, mut resumed, .SessionResume(move watch))?
+                    else { fail .InvalidResponse }
+                let subscription = view_reconnect(resumed, bound)?
+                assert current.control.controller.is_none() && subscription == replacement
+                assert current.activity == .Idle && current.run_id.is_none() && current.queue.is_empty()
+
+                let claim = protocol.Claim { root_agent_id: root.clone(), subscription, confirmed_project: true }
+                let .Control(grant) = conversation_rpc(mut second, mut resumed, .ControlClaim(move claim))?
+                    else { fail .InvalidResponse }
+                assert grant.controller == .Some(resumed.client_id) && grant.control_epoch > command.command_id.control_epoch
+                let .Receipt(receipt) = conversation_rpc(mut second, mut resumed, status)? else { fail .InvalidResponse }
+                assert receipt.command_id == command.command_id && receipt.outcome == .Switched {
+                    session_id: bound.clone(), runtime_id: replacement.runtime_id.clone()
+                    draft: if forked { .Some("edit me") } else { .None }
+                }
+                assert switch_rejection(mut second, mut resumed, request)? == .StaleEpoch
+                assert conversation_rpc(mut second, mut resumed, status)? == .Receipt(receipt)
+
+                let granted = switch_notification(mut watcher)?
+                assert granted is .ControlChanged(c) && c.control == grant && view_notify(mut observer, granted) == .Applied
+                assert observer.selected == .Some(original.clone()) && observer.sessions[0].status == .Retired
+                let draft = observer.sessions[view_slot(observer, original)?].draft
+                assert draft == "observer draft" && observer.sessions[view_slot(observer, bound)?].draft.is_empty()
+                assert (try view_start(observer, old, true, 1, draft)) is .Err(.RuntimeGone)
+                assert (try view_start(observer, replacement, true, 1, draft)) is .Err(.StaleBinding)
+
+                conversation_history(mut second, mut resumed, bound, false)?
+                let rows = resumed.sessions[view_slot(resumed, bound)?].history
+                if forked { assert rows.len() == 2 && rows[0].data == "user: first" && rows[1].data == "assistant: answer" }
+                else { assert rows.is_empty() }
+                let .Sessions(loaded) = conversation_rpc(mut second, mut resumed, .SessionLoadedList)?
+                    else { fail .InvalidResponse }
+                assert loaded.sessions.len() == 1 && loaded.sessions[0].session_id == bound && loaded.sessions[0].subscribers == 2
+                assert loaded.sessions[0].activity == .Idle && loaded.sessions[0].storage == .Healthy
+                let stop = conversation_rpc(mut second, mut resumed, .DaemonShutdown)?
+                assert stop is .DaemonShutdown(stopped) && stopped.stopping
+                assert server.join_ok()
+            }
+        }
+
+        assert scan_guards(dir, dir)?.is_empty() && !std.sys.Fs.exists("$dir/daemon.sock")?
+        let trees = list_agent_trees(dir, dir)?
+        assert trees.len() == 1 && trees[0].sessions.len() == 4 && trees[0] == expected
+        assert std.sys.Fs.read_text("$dir/sessions/$original.jsonl")? == source
+        let path = "$dir/sessions/${expected.agents[2].current_session_id}.jsonl"
+        if forked {
+            assert std.sys.Fs.list("$dir/sessions")?.len() == 2
+            let prefix = decode_journal(std.sys.Fs.read_text(path)?)?
+            assert prefix.len() == 3 && prefix[1] is .Message { role: .User, content: "first", .. }
+            assert prefix[2] is .Message { role: .Assistant, content: "answer", .. }
+        } else { assert std.sys.Fs.list("$dir/sessions")?.len() == 1 && !std.sys.Fs.exists(path)? }
+    }?
+}
+
+test "lost child /new reply over Unix IPC keeps the old draft and leaves exactly one blank replacement" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } { lost_child_switch(false)? }
+}
+
+test "lost interactive /fork reply over Unix IPC recovers the draft and copies only one committed prefix" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine } { lost_child_switch(true)? }
+}

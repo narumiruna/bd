@@ -20,20 +20,8 @@ priv struct McpState {
     wait_until: u64 = 0
 }
 
-priv fn mcp_direct(server: McpServer) -> bool {
-    if server.exposure == .Direct { return true }
-    for exposure in server.overrides.values_view() { if exposure == .Direct { return true } }
-    false
-}
-
 priv fn mcp_ready(app: App, now: u64) -> bool {
-    if !app.chat.writer || app.mcp.wait_until <= now { return true }
-    for server in app.mcp.settings.servers {
-        if server.enabled && server.problem.is_empty() && mcp_direct(server) && !app.mcp.versions.contains(server.name) {
-            return false
-        }
-    }
-    true
+    !app.chat.writer || app.mcp.wait_until <= now || !mcp_pending(app.mcp.settings, app.mcp.versions)
 }
 
 priv fn mcp_enabled(state: McpState) -> bool {
@@ -123,34 +111,19 @@ priv fn mcp_collect(mut app: App, links: [McpLink]) -> bool {
     } else { false }
     if !changed { return false }
     app.mcp.filtered = false
-    app.mcp.accounts.clear()
-    let catalog = McpCatalog {}
-    let names = Set.new<str>()
-    let collisions = Set.new<str>()
-    app.mcp.failures = Map.new()
-    app.mcp.unsupported = Map.new()
-    for i in 0..links.len() {
-        let report = links[i].report.with { mut item => item.refreshed = false; item.clone() }
-        if report.serial == 0 { continue }
-        let name = links[i].server.name
-        app.mcp.versions.insert(name.clone(), report.menu_version)
-        if !report.problem.is_empty() { app.mcp.failures.insert(name.clone(), move report.problem) }
-        if !report.catalog.tools.is_empty() && mcp_oauth_server(links[i].server) {
-            app.mcp.accounts.push(mcp_account(links[i].server, report.login_id))
-        }
+    let failures = Map.new<str, str>()
+    let unsupported = Map.new<str, McpSkipped>()
+    let reports = mcp_reports(links, true) { name, report =>
+        if !report.problem.is_empty() { failures.insert(name.clone(), report.problem.clone()) }
         if !report.catalog.rejected.is_empty() {
-            app.mcp.unsupported.insert(name.clone(), mcp_rejection_summary(report.catalog.rejected))
-        }
-        for entry in move report.catalog.tools {
-            entry.generation = report.serial
-            if !names.insert(entry.name.clone()) { let _ = collisions.insert(entry.name.clone()) }
-            catalog.tools.push(move entry)
+            unsupported.insert(name.clone(), mcp_rejection_summary(report.catalog.rejected))
         }
     }
-    if !collisions.is_empty() {
-        catalog.tools = catalog.tools.filter { entry => !collisions.contains(entry.name) }
-    }
-    app.mcp.catalog = move catalog
+    app.mcp.failures = move failures
+    app.mcp.unsupported = move unsupported
+    app.mcp.versions = move reports.versions
+    app.mcp.accounts = move reports.accounts
+    app.mcp.catalog = move reports.catalog
     mcp_refresh_writers(mut app)
     true
 }
@@ -163,13 +136,7 @@ priv fn mcp_prompt_summary(app: App) -> str {
     if !app.chat.writer || app.mcp.disabled { return "" }
     if !mcp_prompt_script(app) { return mcp_summary(app.mcp.catalog) }
     if app.mcp.prompt_stale || !mcp_location_ready(app) { return "" }
-    let connecting: Vec<str> = []
-    for server in app.mcp.settings.servers {
-        if app.mcp.versions.contains(server.name) || app.mcp.failures.contains(server.name) || !mcp_may_publish(server) { continue }
-        if (app.mcp.catalog.tools.any { entry => entry.server == server.name }) { continue }
-        connecting.push("mcp__${mcp_component(server.name, MCP_SOURCE_COMPONENT_LIMIT)}")
-    }
-    mcp_summary(app.mcp.catalog, true, connecting)
+    mcp_script_summary(app.mcp.settings, app.mcp.catalog, app.mcp.versions, app.mcp.failures)
 }
 
 priv fn mcp_disclosure(app: App) -> Option<McpDisclosure> {

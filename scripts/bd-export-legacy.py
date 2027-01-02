@@ -406,10 +406,32 @@ def check_destination(root, parent):
                 return
 
 
+def check_legacy_source(source, lease):
+    require(not exists(source, "daemon.sock"), "stop the daemon before exporting")
+    if lease is not None:
+        current = os.stat("daemon.lock", dir_fd=source, follow_symlinks=False)
+        require(os.path.samestat(lease, current), "daemon lock changed; retry with bd stopped")
+    else:
+        require(not exists(source, "daemon.lock"), "daemon started during export")
+    for name in ("agents", "recovery"):
+        if exists(source, name):
+            with directory(name, source) as folder:
+                private(folder, 0o700)
+                require(not os.listdir(folder),
+                        "legacy bd cannot preserve agent permissions or recovery guards; use a pre-daemon backup")
+
+
 def export(source_path, destination):
-    with directory(source_path) as source, directory(destination.parent) as parent:
+    with directory(source_path) as source, directory(destination.parent) as parent, ExitStack() as stack:
         root = private(source, 0o700)
         lock(source)
+        lease = None
+        if exists(source, "daemon.lock"):
+            fd = os.open("daemon.lock", READ, dir_fd=source)
+            stack.callback(os.close, fd)
+            lease = private(fd, 0o600)
+            lock(fd)
+        check_legacy_source(source, lease)
         require(destination.name not in ("", "..") and not exists(parent, destination.name),
                 "choose a new destination directory that does not exist")
         check_destination(root, parent)
@@ -418,6 +440,7 @@ def export(source_path, destination):
             created = private(target, 0o700)
             require(not os.listdir(target), "destination directory is no longer empty")
             dropped = copy_storage(source, target)
+            check_legacy_source(source, lease)
             os.fsync(target)
             current = os.stat(destination.name, dir_fd=parent, follow_symlinks=False)
             require(os.path.samestat(created, current), "destination directory changed")

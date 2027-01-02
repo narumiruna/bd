@@ -1,0 +1,370 @@
+namespace coding_agent
+
+priv fn recovery_fixture(home: str) -> (str, RecoveryGuard, str) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random }
+    fails { StorageError } {
+    let store = temp_store(home)?
+    let tree = nested_lineage()?
+    tree.sessions[2].has_history = true
+    tree_bind_new(mut tree, lineage_id(5), lineage_id(7), false)?
+    publish_tree(mut store, .None, tree)?
+    let header = journal_record(.Message {
+        role: .Developer, content: "private instructions", images: [], cwd: .Some(home.clone())
+        root_agent_id: .Some(tree.root_agent_id.clone()), agent_id: .Some(lineage_id(5))
+    })
+    let prompt = journal_record(.Message { role: .User, content: "private prompt", images: [] })
+    let call = journal_record(.Call { call_id: "private id", name: "bash", arguments: "private arguments" })
+    let queued = journal_record(.Queued { content: "private follow-up", follow: true })
+    let id = lineage_id(6)
+    let journal = Journal { name: "$id.jsonl", root_agent_id: .Some(tree.root_agent_id.clone()), agent_id: .Some(lineage_id(5)) }
+    let staged = stage_journal_tail(journal, "$header$prompt$call$queued")?
+    commit_journal(store.dir, store.config_path, mut staged)?
+    let guard = scan_guards(store.dir, store.config_path)?[0].clone()
+    let path = "${store.dir}/sessions/$id.jsonl"
+    (move store.dir, move guard, move path)
+}
+
+priv fn confirm_review(review: protocol.Recovery) -> protocol.Resolve {
+    protocol.Resolve { root_agent_id: review.root_agent_id.clone(), review_id: review.review_id.clone(), confirmed: true }
+}
+
+test "ownerless review reports all bindings and uncertain effects without exposing private history or replaying a tool" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recovery") { home =>
+            let (dir, guard, path) = recovery_fixture(home)?
+            let pin = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move pin)
+            let anchor = "${directory_path(pin)?}/."
+            let metadata = "$dir/agents/${guard.root_agent_id}.json"
+            let original = std.sys.Fs.read_text(path)?
+            let lineage = std.sys.Fs.read_text(metadata)?
+            let review = inspect_recovery(anchor, dir, guard)?
+            assert review.root_agent_id == guard.root_agent_id && review.agents == guard.agents && review.sessions == guard.sessions
+            assert review.review_id.len() == 64 && inspect_recovery(dir, dir, guard)? == review
+            let evidence = std.text.join(review.evidence, "\n")
+            assert evidence.contains("recovery/${guard.root_agent_id}.json") && evidence.contains("agents/${guard.root_agent_id}.json")
+            assert evidence.contains("processes") && evidence.contains("external effects") && evidence.contains("review")
+            assert evidence.contains("sessions/${lineage_id(6)}.jsonl") && evidence.contains("1 interrupted") && evidence.contains("1 unsent")
+            assert evidence.contains("outcomes unknown") && evidence.contains("sessions/${lineage_id(7)}.jsonl: blank")
+            assert !std.json.encode(review).contains("private") && !evidence.contains(home) && !evidence.contains("bash")
+            assert scan_guards(dir, dir)? == [guard.clone()]
+            let resolve = confirm_review(review)
+            resolve_recovery(anchor, dir, guard, resolve)?
+            assert scan_guards(dir, dir)?.is_empty() && std.sys.Fs.read_text(metadata)? == lineage
+            assert std.sys.Fs.read_text(path)? == original && std.sys.Fs.list("$dir/sessions")?.len() == 1
+            let restored = replay_chat("", session_path(decode_journal(original)?))?
+            assert restored.session.history[restored.saved] is .Output { output, .. } && output == agent.INTERRUPTED
+            assert !restored.recovery.inputs[0].resolved && restored.session.next() is .Idle
+            assert (try resolve_recovery(dir, dir, guard, resolve)).is_err()
+        }?
+    }
+}
+
+test "recovery retains known blank sessions without creating a sessions directory and requires exact confirmation" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recovery-blank") { home =>
+            let store = temp_store(home)?
+            let tree = nested_lineage()?
+            publish_tree(mut store, .None, tree)?
+            let dir = store.dir
+            let guard = tree_guard(store, tree)
+            let review = inspect_recovery(dir, dir, guard)?
+            assert !review.review_id.is_empty() && !std.sys.Fs.exists("$dir/sessions")?
+            for binding in tree.sessions {
+                assert std.text.join(review.evidence, "\n").contains("sessions/${binding.session_id}.jsonl: blank")
+            }
+            let valid = confirm_review(review)
+            let wrong = valid.clone()
+            wrong.confirmed = false
+            assert (try resolve_recovery(dir, dir, guard, wrong)).is_err()
+            wrong = valid.clone()
+            wrong.root_agent_id = lineage_id(4)
+            assert (try resolve_recovery(dir, dir, guard, wrong)).is_err()
+            wrong = valid.clone()
+            wrong.review_id = ""
+            assert (try resolve_recovery(dir, dir, guard, wrong)).is_err()
+            wrong.review_id = "not-the-reviewed-state"
+            assert (try resolve_recovery(dir, dir, guard, wrong)).is_err()
+            assert scan_guards(dir, dir)? == [guard.clone()]
+            resolve_recovery(dir, dir, guard, valid)?
+            assert !std.sys.Fs.exists("$dir/sessions")? && read_agent_tree(dir, dir, guard.root_agent_id)? == tree
+            assert scan_guards(dir, dir)?.is_empty()
+        }?
+    }
+}
+
+test "recovery refuses stale confirmation after in-place changes or replacement of identical files and directories" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recovery-changed") { home =>
+            let (dir, guard, path) = recovery_fixture(home)?
+            let metadata = "$dir/agents/${guard.root_agent_id}.json"
+            let marker = "$dir/recovery/${guard.root_agent_id}.json"
+            let old = confirm_review(inspect_recovery(dir, dir, guard)?)
+            let original = std.sys.Fs.read_text(path)?
+            let altered = original.replace("private prompt", "altered prompt")
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.write_at(fd, 0, altered)? == original.len()
+            assert (try resolve_recovery(dir, dir, guard, old)) is .Err(.ConfigChanged)
+            assert std.sys.Fs.read_text(path)? == altered
+            for target in [path.clone(), metadata.clone(), marker.clone()] {
+                let stale = confirm_review(inspect_recovery(dir, dir, guard)?)
+                write_private(target, std.sys.Fs.read_text(target)?)?
+                assert (try resolve_recovery(dir, dir, guard, stale)) is .Err(.ConfigChanged)
+            }
+            let stale = confirm_review(inspect_recovery(dir, dir, guard)?)
+            std.sys.Fs.rename("$dir/sessions", "$dir/before")?
+            std.sys.Fs.create_dir_mode("$dir/sessions", 0o700)?
+            std.sys.Fs.rename("$dir/before/${lineage_id(6)}.jsonl", path)?
+            assert (try resolve_recovery(dir, dir, guard, stale)) is .Err(.ConfigChanged)
+            let replaced = guard.clone()
+            replaced.instance_id = lineage_id(9)
+            write_private(marker, std.json.encode(replaced))?
+            assert (try inspect_recovery(dir, dir, guard)) is .Err(.ConfigChanged)
+            assert (try resolve_recovery(dir, dir, guard, stale)) is .Err(.ConfigChanged)
+            assert scan_guards(dir, dir)? == [replaced.clone()]
+            write_private(marker, "${std.json.encode(guard)} ")?
+            assert (try inspect_recovery(dir, dir, guard)) is .Err(.ConfigChanged)
+            assert std.sys.Fs.read_text(marker)? == "${std.json.encode(guard)} "
+        }?
+    }
+}
+
+test "ambiguous tails and missing, unsafe or misbound histories remain blocked with no usable review token" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recovery-ambiguous") { home =>
+            let (dir, guard, path) = recovery_fixture(home)?
+            let valid = confirm_review(inspect_recovery(dir, dir, guard)?)
+            let original = std.sys.Fs.read_text(path)?
+            let output = journal_record(.Output { call_id: "wrong", output: "private output" })
+            let duplicate = journal_record(.Call { call_id: "private id", name: "read", arguments: "{}" })
+            for text in [original[..original.len() - 1].clone(), "$original{", "$original$output", "$original$duplicate", "",
+                original.replace(lineage_id(5), lineage_id(3)), original.replace("\"role\":\"user\"", "\"role\":\"user\",\"agent_id\":\"other\"")] {
+                write_private(path, text)?
+                let blocked = inspect_recovery(dir, dir, guard)?
+                assert blocked.review_id.is_empty() && std.text.join(blocked.evidence, "\n").contains("sessions/${lineage_id(6)}.jsonl: blocked")
+                assert !std.json.encode(blocked).contains("private")
+                assert (try resolve_recovery(dir, dir, guard, confirm_review(blocked))).is_err()
+                assert (try resolve_recovery(dir, dir, guard, valid)).is_err()
+                assert std.sys.Fs.read_text(path)? == text && scan_guards(dir, dir)? == [guard.clone()]
+            }
+            std.sys.Fs.remove(path)?
+            assert inspect_recovery(dir, dir, guard)?.review_id.is_empty()
+            write_private(path, original)?
+            let blank = "$dir/sessions/${lineage_id(7)}.jsonl"
+            std.sys.Fs.symlink("$dir/absent", blank)?
+            assert inspect_recovery(dir, dir, guard)?.review_id.is_empty()
+            std.sys.Fs.remove(blank)?
+            write_private(blank, original)?
+            assert inspect_recovery(dir, dir, guard)?.review_id.is_empty()
+            std.sys.Fs.remove(blank)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$dir/alias"))?
+            assert inspect_recovery(dir, dir, guard)?.review_id.is_empty()
+            assert std.sys.Fs.read_text(path)? == original && scan_guards(dir, dir)? == [guard.clone()]
+        }?
+    }
+}
+
+test "recovery rejects unsafe permissions, redirected storage and a detached configuration anchor" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recovery-permissions") { home =>
+            let (dir, guard, path) = recovery_fixture(home)?
+            let valid = confirm_review(inspect_recovery(dir, dir, guard)?)
+            let pin = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move pin)
+            let anchor = "${directory_path(pin)?}/."
+            let saved = "$home/original"
+            std.sys.Fs.rename(path, saved)?
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o400)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.sys.Fs.read_text(saved)?)?
+            assert inspect_recovery(anchor, dir, guard)?.review_id.is_empty()
+            assert (try resolve_recovery(anchor, dir, guard, valid)).is_err()
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.rename(saved, path)?
+            std.sys.Fs.rename("$dir/sessions", "$home/sessions")?
+            std.sys.Fs.symlink("$home/sessions", "$dir/sessions")?
+            assert inspect_recovery(anchor, dir, guard)?.review_id.is_empty()
+            assert (try resolve_recovery(anchor, dir, guard, valid)).is_err()
+            std.sys.Fs.rename(dir, "$home/old")?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            assert (try inspect_recovery(anchor, dir, guard)) is .Err(.ConfigChanged)
+            assert (try resolve_recovery(anchor, dir, guard, valid)) is .Err(.ConfigChanged)
+            assert scan_guards("$home/old", "$home/old")? == [guard.clone()]
+        }?
+    }
+}
+
+test "recovery requires complete, canonical, unambiguous ownership metadata for every guarded binding" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recovery-lineage") { home =>
+            let (dir, guard, path) = recovery_fixture(home)?
+            let metadata = "$dir/agents/${guard.root_agent_id}.json"
+            let original = std.sys.Fs.read_text(metadata)?
+            let valid = confirm_review(inspect_recovery(dir, dir, guard)?)
+            let tree = read_agent_tree(dir, dir, guard.root_agent_id)?
+            tree_bind_new(mut tree, lineage_id(5), lineage_id(8), false)?
+            for text in ["{", "$original ", std.json.encode(nested_lineage()?), std.json.encode(tree)] {
+                write_private(metadata, text)?
+                let review = inspect_recovery(dir, dir, guard)?
+                assert review.review_id.is_empty() && std.text.join(review.evidence, "\n").contains("agents/${guard.root_agent_id}.json: blocked")
+                assert (try resolve_recovery(dir, dir, guard, valid)).is_err() && std.sys.Fs.read_text(metadata)? == text
+            }
+            std.sys.Fs.remove(metadata)?
+            assert inspect_recovery(dir, dir, guard)?.review_id.is_empty()
+            write_private(metadata, original)?
+            let collision = "$dir/sessions/${lineage_id(3)}.jsonl"
+            write_private(collision, std.sys.Fs.read_text(path)?)?
+            assert inspect_recovery(dir, dir, guard)?.review_id.is_empty()
+            std.sys.Fs.remove(collision)?
+            let conflict = new_agent_tree(lineage_id(10), lineage_id(6), false)?
+            write_agent_tree(dir, dir, .None, conflict)?
+            assert inspect_recovery(dir, dir, guard)?.review_id.is_empty()
+            assert std.sys.Fs.exists(path)? && scan_guards(dir, dir)? == [guard.clone()]
+        }?
+    }
+}
+
+test "legacy recovery checks inactive branches, respects queue resolution and leaves other unrelated roots guarded" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recovery-legacy") { home =>
+            let store = temp_store(home)?
+            let dir = store.dir.clone()
+            let id = "q3J9Xk_2mN8vL0aBcD-eFg"
+            let tree = legacy_agent_tree(lineage_id(1), id, false)?
+            publish_tree(mut store, .None, tree)?
+            let guard = tree_guard(store, tree)
+            std.sys.Fs.create_dir_mode("$dir/sessions", 0o700)?
+            let path = "$dir/sessions/$id.jsonl"
+            let history = journal_record(.Message { role: .Developer, content: "old", images: [] })
+            history.push(journal_record(.Message { role: .User, content: "original", images: [] }))
+            history.push(journal_record(.Call { call_id: "a", name: "read", arguments: "{}" }))
+            history.push(r#"{"type":"output","call_id":"a","output":"old"}"#)
+            history.push("\n")
+            history.push(journal_record(.Branch { parent: 1 }))
+            history.push(journal_record(.Queued { content: "changed", follow: false }))
+            history.push(journal_record(.Message { role: .User, content: "changed", images: [] }))
+            write_private(path, history.replace(r#""call_id":"a","output""#, r#""call_id":"b","output""#))?
+            assert inspect_recovery(dir, dir, guard)?.review_id.is_empty()
+            write_private(path, history)?
+            let other = temp_store(home)?
+            let sibling = new_agent_tree(lineage_id(11), lineage_id(12), false)?
+            publish_tree(mut other, .None, sibling)?
+            let sibling_guard = tree_guard(other, sibling)
+            let marker = "$dir/recovery/${sibling.root_agent_id}.json"
+            let conflict = sibling_guard.clone()
+            conflict.sessions.push(id.clone())
+            write_private(marker, std.json.encode(conflict))?
+            assert inspect_recovery(dir, dir, guard)?.review_id.is_empty()
+            write_private(marker, std.json.encode(sibling_guard))?
+            let review = inspect_recovery(dir, dir, guard)?
+            let evidence = std.text.join(review.evidence, "\n")
+            assert evidence.contains("0 unsent") && evidence.contains("0 interrupted") && evidence.contains("no recorded response")
+            resolve_recovery(dir, dir, guard, confirm_review(review))?
+            assert scan_guards(dir, dir)? == [sibling_guard.clone()] && std.sys.Fs.read_text(path)? == history
+        }?
+    }
+}
+
+priv layer FailRetainedSync(target: std.sys.FileId): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.file_id() == .Some(target) { fail std.sys.io(.Denied, "") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv layer ReplaceDuringRecovery(source: str, target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        if std.sys.Fs.exists(source)? { std.sys.Fs.rename(source, target)? }
+    }
+    ..
+}
+
+priv layer FailRecoveryUnlinkSync(marker: str, replacement: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if !std.sys.Fs.exists(marker)? {
+            if !replacement.is_empty() { std.sys.Fs.rename(replacement, marker)? }
+            fail std.sys.io(.Denied, "")
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a failed guard removal sync restores only a missing private guard and never overwrites a replacement" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recovery-unlink") { home =>
+            let (dir, guard, path) = recovery_fixture(home)?
+            let marker = "$dir/recovery/${guard.root_agent_id}.json"
+            let original = std.sys.Fs.read_text(path)?
+            let valid = confirm_review(inspect_recovery(dir, dir, guard)?)
+            provide { FailRecoveryUnlinkSync(marker, "") } {
+                assert (try resolve_recovery(dir, dir, guard, valid)) is .Err(.StorageUnavailable)
+            }
+            assert scan_guards(dir, dir)? == [guard.clone()] && std.sys.Fs.read_text(marker)? == std.json.encode(guard)
+            check_private(std.sys.Fs.lstat(marker)?)?
+            let fresh = confirm_review(inspect_recovery(dir, dir, guard)?)
+            assert fresh.review_id != valid.review_id
+            let replacement = "$home/replacement"
+            write_private(replacement, "untouched")?
+            provide { FailRecoveryUnlinkSync(marker, replacement) } {
+                assert (try resolve_recovery(dir, dir, guard, fresh)) is .Err(.StorageUnavailable)
+            }
+            assert std.sys.Fs.read_text(marker)? == "untouched" && std.sys.Fs.read_text(path)? == original
+        }?
+    }
+}
+
+test "recovery catches replacement of a journal or guard even during the last directory sync" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recovery-replace") { home =>
+            let (dir, guard, path) = recovery_fixture(home)?
+            let marker = "$dir/recovery/${guard.root_agent_id}.json"
+            for target in [path.clone(), marker.clone()] {
+                let staged = "$home/staged"
+                write_private(staged, std.sys.Fs.read_text(target)?)?
+                let valid = confirm_review(inspect_recovery(dir, dir, guard)?)
+                provide { ReplaceDuringRecovery(staged, target) } {
+                    assert (try resolve_recovery(dir, dir, guard, valid)) is .Err(.ConfigChanged)
+                }
+                assert !std.sys.Fs.exists(staged)? && scan_guards(dir, dir)? == [guard.clone()]
+            }
+        }?
+    }
+}
+
+test "recovery locks retained files exclusively, respects directory writers and retains the guard on sync failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-recovery-sync") { home =>
+            let (dir, guard, path) = recovery_fixture(home)?
+            let original = std.sys.Fs.read_text(path)?
+            let valid = confirm_review(inspect_recovery(dir, dir, guard)?)
+            for target in [path.clone(), "$dir/agents/${guard.root_agent_id}.json", "$dir/recovery/${guard.root_agent_id}.json"] {
+                let fd = std.sys.Fs.open(target, .ReadNonBlockNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.lock(fd, .SharedNonBlocking)?
+                assert inspect_recovery(dir, dir, guard)?.review_id == valid.review_id
+                assert (try resolve_recovery(dir, dir, guard, valid)) is .Err(.StorageBusy)
+            }
+            for target in [dir.clone(), "$dir/agents", "$dir/sessions", "$dir/recovery"] {
+                let locked = lock_dir(target, .ExclusiveNonBlocking)?
+                defer std.sys.Fs.close_quiet(move locked)
+                assert (try inspect_recovery(dir, dir, guard)) is .Err(.StorageBusy)
+                assert (try resolve_recovery(dir, dir, guard, valid)) is .Err(.StorageBusy)
+            }
+            for target in [path.clone(), "$dir/agents/${guard.root_agent_id}.json"] {
+                let id = std.sys.Fs.lstat(target)?.file_id() ?? fail StorageError.StorageUnavailable
+                provide { FailRetainedSync(id) } {
+                    assert (try resolve_recovery(dir, dir, guard, valid)) is .Err(.StorageUnavailable)
+                }
+            }
+            provide { FailDirectorySync } {
+                assert (try resolve_recovery(dir, dir, guard, valid)) is .Err(.StorageUnavailable)
+            }
+            assert scan_guards(dir, dir)? == [guard.clone()] && std.sys.Fs.read_text(path)? == original
+            resolve_recovery(dir, dir, guard, valid)?
+            assert scan_guards(dir, dir)?.is_empty() && std.sys.Fs.read_text(path)? == original
+        }?
+    }
+}

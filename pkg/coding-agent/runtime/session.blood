@@ -1,0 +1,327 @@
+namespace coding_agent
+
+@derive(Copy)
+priv enum RunOutcome { Success, Interrupted, Failed }
+
+priv enum SessionChange {
+    Accepted
+    RunStarted
+    TurnStarted
+    Delta(str)
+    History { end: u64 }
+    ToolStarted(str)
+    ToolCompleted { id: str, status: ToolStatus }
+    Retrying { at: u64 }
+    TurnCompleted
+    RunCompleted(RunOutcome)
+    StorageFailed
+}
+
+priv struct RuntimeEvent {
+    key: WorkKey
+    kind: SessionChange
+}
+
+priv enum RuntimeAction {
+    Wait
+    Commit(WorkKey)
+    Dispatch(Batch)
+    Join { key: WorkKey, cancel: bool }
+    Summarize(Snapshot)
+}
+
+priv struct SessionFlight {
+    key: WorkKey
+    count: u64
+    model: bool
+    done: Map<u64, Finished> = Map.new()
+    joining: bool = false
+    returned: Option<Batch> = .None
+}
+
+priv struct PendingImage {
+    key: WorkKey
+    call: ai.Call
+    review: ImageReview
+    approved: bool = false
+}
+
+priv struct SessionRuntime {
+    key: WorkKey
+    session: agent.Session
+    journal: Journal = Journal {}
+    review: Vec<ReviewInput> = []
+    commands: Map<u64, str> = Map.new()
+    model: ai.Model
+    effort: Option<ai.Effort> = .None
+    binding: Option<[u8; 32]> = .None
+    approval: Approval
+    writer: bool
+    model_required: bool = false
+    offers: RuntimeOffers = RuntimeOffers {}
+    image_check_id: u64 = 0
+    image_valid_through: u64 = 0
+    image: Option<PendingImage> = .None
+    mcp_wait_until: u64 = 0
+    files: ScriptFiles = ScriptFiles {}
+    threshold: u64 = 0
+    compact: Compaction = Compaction {}
+    summary: Option<Summary> = .None
+    running: bool = false
+    paused: bool = false
+    turn_open: bool = false
+    action_failed: bool = false
+    stopping: Option<RunOutcome> = .None
+    flight: Option<SessionFlight> = .None
+    retries: u64 = 0
+    retry_at: u64 = 0
+    retry: Option<Batch> = .None
+    prepared: Option<Job> = .None
+    streaming: str = ""
+    revision: u64 = 0
+    storage_error: bool = false
+    commit: Option<WorkKey> = .None
+    staged: Vec<RuntimeEvent> = []
+    events: Vec<RuntimeEvent> = []
+}
+
+priv fn runtime_operation(mut r: SessionRuntime) -> WorkKey {
+    r.key.operation_id += 1
+    r.key.clone()
+}
+
+priv fn runtime_emit(mut r: SessionRuntime, move kind: SessionChange) {
+    r.events.push(RuntimeEvent { key: r.key.clone(), kind })
+}
+
+priv fn runtime_stage(mut r: SessionRuntime, move kind: SessionChange) {
+    r.staged.push(RuntimeEvent { key: r.key.clone(), kind })
+}
+
+priv fn SessionRuntime.begin_run(mut r: SessionRuntime) {
+    if r.compact.active.is_some() { reset_compaction(mut r.compact); r.summary = .None }
+    r.key.run_id += 1
+    r.key.turn_id = 0
+    r.running = true
+    r.paused = false
+    runtime_stage(mut r, .RunStarted)
+}
+
+priv fn SessionRuntime.can_submit(r: SessionRuntime) -> bool {
+    !r.model_required && !r.storage_error && r.stopping.is_none() && r.commit.is_none() && r.staged.is_empty() &&
+        r.session.queued() < 64
+}
+
+priv fn runtime_submit(mut r: SessionRuntime, move text: str, follow: bool) -> bool {
+    if !r.can_submit() || text.trim().is_empty() { return false }
+    if !r.running { r.begin_run() }
+    if r.session.busy() {
+        r.journal.unsaved.push(QueueEvent {
+            at: r.session.history.len(), entry: .Queued { content: text.clone(), follow }
+        })
+    }
+    let _ = r.session.submit(move text, follow)
+    runtime_stage(mut r, .Accepted)
+    true
+}
+
+priv fn runtime_peer(mut r: SessionRuntime, letter: Letter) -> bool {
+    if r.paused || !r.can_submit() { return false }
+    let content = "$PEER_PREFIX${std.json.encode(letter)}"
+    if (try decode_letter(content)).is_err() || letter.message.trim().is_empty() { return false }
+    r.session.receive_peer(move content)
+    if !r.running {
+        r.begin_run()
+        let next = schedule_step(mut r.session, mut r.commands)
+        if next.dispatched is .Some(at) { let _ = r.journal.received.insert(at) }
+        runtime_stage(mut r, .History { end: r.session.history.len() })
+    }
+    true
+}
+
+priv fn runtime_interrupt(mut r: SessionRuntime, runtime_id: str, run_id: u64, by_agent: bool = false) -> bool {
+    if !r.running || r.key.runtime_id != runtime_id || r.key.run_id != run_id || r.stopping.is_some() { return false }
+    r.paused = !by_agent
+    r.stopping = .Some(.Interrupted)
+    r.streaming = ""
+    r.retry = .None
+    true
+}
+
+priv fn runtime_confirm(mut r: SessionRuntime, key: WorkKey, success: bool) -> bool {
+    if !(r.commit is .Some(pending) && pending == key) { return false }
+    r.commit = .None
+    if !success {
+        r.storage_error = true
+        if r.flight.is_some() && r.stopping.is_none() { r.stopping = .Some(.Failed) }
+        runtime_emit(mut r, .StorageFailed)
+        return true
+    }
+    r.revision += 1
+    if r.image_check_id != 0 && key.operation_id == r.image_valid_through + 1 {
+        r.image_valid_through = key.operation_id
+    }
+    for event in move std.mem.take(mut r.staged) { r.events.push(move event) }
+    true
+}
+
+priv fn runtime_preview(mut r: SessionRuntime, key: WorkKey, delta: str) -> bool {
+    let .Some(f) = r.flight else { return false }
+    if f.key != key || !f.model || f.joining || r.stopping.is_some() || r.storage_error { return false }
+    r.streaming.push(delta)
+    r.events.push(RuntimeEvent { key: key.clone(), kind: .Delta(delta.clone()) })
+    true
+}
+
+priv fn runtime_collect(mut r: SessionRuntime, move item: Finished) -> bool {
+    let .Some(f) = r.flight.take() else { return false }
+    let accepted = !f.joining && r.stopping.is_none() && record_reply(mut f.done, f.key, f.count, move item)
+    r.flight = .Some(move f)
+    accepted
+}
+
+priv fn runtime_joined(mut r: SessionRuntime, move batch: Batch) -> bool {
+    let .Some(f) = r.flight.take() else { return false }
+    let valid = f.joining && f.returned.is_none() && batch.key == f.key && batch.jobs.len() == f.count
+    if valid { f.returned = .Some(move batch) }
+    r.flight = .Some(move f)
+    valid
+}
+
+priv fn SessionRuntime.start_group(mut r: SessionRuntime, move batch: Batch) -> RuntimeAction {
+    batch.key = runtime_operation(mut r)
+    r.image_check_id = if batch.jobs[0] is .CheckImage { .. } { batch.key.operation_id } else { 0 }
+    r.image_valid_through = r.image_check_id
+    let model = batch.jobs[0] is .Model { .. }
+    if !model {
+        prepare_runtime_tools(mut r, mut batch)
+        for job in batch.jobs {
+            if job is .Tool { call, .. } | .CheckImage { call, .. } { runtime_emit(mut r, .ToolStarted(call.call_id.clone())) }
+        }
+    }
+    r.flight = .Some(SessionFlight { key: batch.key.clone(), count: batch.jobs.len(), model })
+    .Dispatch(move batch)
+}
+
+priv fn SessionRuntime.start_model(mut r: SessionRuntime, move job: Job) -> RuntimeAction {
+    r.key.turn_id += 1
+    r.turn_open = true
+    r.action_failed = false
+    runtime_emit(mut r, .TurnStarted)
+    r.start_group(Batch { jobs: [move job], grants: [], read_only: !r.writer })
+}
+
+priv fn runtime_end_turn(mut r: SessionRuntime) {
+    if !r.turn_open { return }
+    r.turn_open = false
+    runtime_stage(mut r, .TurnCompleted)
+}
+
+priv fn SessionRuntime.stop_run(mut r: SessionRuntime, outcome: RunOutcome) {
+    if outcome is .Failed { r.paused = true }
+    if r.image.take() is .Some(pending) {
+        runtime_stage(mut r, .ToolCompleted { id: move pending.call.call_id, status: .Interrupted })
+    }
+    let _ = r.session.stop_inputs(r.paused)
+    r.streaming = ""
+    r.retry = .None
+    r.prepared = .None
+    r.retries = 0
+    r.action_failed = false
+    r.summary = .None
+    reset_compaction(mut r.compact)
+    runtime_end_turn(mut r)
+    runtime_stage(mut r, .History { end: r.session.history.len() })
+    runtime_stage(mut r, .RunCompleted(outcome))
+    r.running = false
+}
+
+priv fn runtime_advance(mut r: SessionRuntime, project: std.os.Fd, now: u64, review: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
+    -> RuntimeAction needs { std.sys.Fs } {
+    if r.flight.take() is .Some(f) {
+        let cancel = r.stopping.is_some() || r.storage_error
+        if !f.joining && (cancel || f.done.len() == f.count) {
+            f.joining = true
+            let key = f.key.clone()
+            r.flight = .Some(move f)
+            return .Join { key, cancel }
+        }
+        if !r.storage_error && r.commit.is_none() && r.staged.is_empty() && f.returned.take() is .Some(batch) {
+            runtime_finish_group(mut r, move batch, move f.done, now)
+        } else { r.flight = .Some(move f) }
+    }
+    if r.storage_error || r.commit.is_some() { return .Wait }
+    loop {
+        if !r.staged.is_empty() {
+            let key = runtime_operation(mut r)
+            r.commit = .Some(key.clone())
+            return .Commit(move key)
+        }
+        if r.stopping.is_some() {
+            if r.flight.is_some() { return .Wait }
+            if r.stopping.take() is .Some(outcome) { r.stop_run(outcome) }
+            continue
+        }
+        if review.load(.Acquire) { return .Wait }
+        if r.image is .Some(pending) {
+            if !pending.approved { return .Wait }
+            if !runtime_image_current(r, pending) {
+                runtime_image_result(mut r, message_error(IMAGE_DISABLED))
+                continue
+            }
+            let .Some(approved) = r.image.take() else { return .Wait }
+            return r.start_group(Batch { jobs: [.GenerateImage(move approved.review)], grants: [], read_only: !r.writer })
+        }
+        if r.summary.take() is .Some(result) {
+            runtime_finish_summary(mut r, move result, now)
+            continue
+        }
+        if r.compact.queued.take() is .Some(snapshot) { return .Summarize(move snapshot) }
+        if r.flight.is_some() || !r.running || (r.compact.waiting && r.compact.active.is_some()) { return .Wait }
+        if r.retry.is_some() && now < r.retry_at { return .Wait }
+        if r.retry.take() is .Some(batch) { return r.start_group(move batch) }
+        if r.prepared.take() is .Some(job) {
+            return r.start_model(move job)
+        }
+        let before = r.session.history.len()
+        skip_failed_actions(mut r.session, r.action_failed)
+        if r.session.history.len() != before {
+            runtime_stage(mut r, .History { end: r.session.history.len() })
+            if r.session.pending_call(0).is_none() { runtime_end_turn(mut r) }
+            continue
+        }
+        let steer = r.session.peek_steer().is_some()
+        let next = if steer { ScheduledStep { step: .Model } } else { schedule_step(mut r.session, mut r.commands) }
+        if next.dispatched.is_some() {
+            if next.boundary {
+                runtime_stage(mut r, .RunCompleted(.Success))
+                r.begin_run()
+            }
+            runtime_stage(mut r, .History { end: r.session.history.len() })
+            continue
+        }
+        match move next.step {
+            .Idle => {
+                r.running = false
+                runtime_emit(mut r, .RunCompleted(.Success))
+                return .Wait
+            }
+            .Tool(call) => {
+                if call.name == "codex_imagegen" {
+                    let access = r.offers.image.clone() ?? ImageAccess { binding: .None, config: "" }
+                    return r.start_group(Batch { jobs: [.CheckImage { call, access }], grants: [], read_only: !r.writer })
+                }
+                let jobs = dispatch(r.session, .Tool { call, approval: r.approval }, project)
+                if review.load(.Acquire) { return .Wait }
+                return r.start_group(Batch { jobs, grants: [], read_only: !r.writer })
+            }
+            .Model => {
+                if r.writer && r.offers.waiting && now < r.mcp_wait_until { return .Wait }
+                if runtime_plan_model(mut r, now, steer) is .Some(job) {
+                    if review.load(.Acquire) { return .Wait }
+                    return r.start_model(move job)
+                }
+            }
+        }
+    }
+}
