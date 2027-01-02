@@ -412,6 +412,17 @@ def production_run(home, router):
             respond('/props', {})
             cycling.chat_frame('❯ first middle last', timeout=TIMEOUT)
             leave(cycling, b'\x03\x04')
+        with terminal(home) as cycling:
+            cycling.chat_frame('Ask bd to work', timeout=TIMEOUT)
+            cycling.send(b'\x10')
+            cycling.chat_frame('Loading llama.cpp models', timeout=TIMEOUT)
+            cycling.send('/control\r')
+            cycling.read(0.1)
+            cycling.send('next draft')
+            respond('/models', {'data': [{'id': 'smoke', 'status': {'value': 'loaded'}}]})
+            respond('/props', {})
+            cycling.chat_frame('❯ next draft', timeout=TIMEOUT)
+            leave(cycling, b'\x03\x04')
         with terminal(home, '-p', 'check background') as first:
             session = header(first, 'controller', activity='running')
             assert select.select([router], [], [], TIMEOUT)[0]
@@ -464,6 +475,14 @@ def production_run(home, router):
             setup.send('/model llama.cpp smoke\r')
             setup.chat_frame('llama.cpp · smoke', 'Ask bd to work', timeout=TIMEOUT)
             leave(setup, b'\x04')
+        with terminal(home) as cancelled:
+            cancelled.chat_frame('Ask bd to work', timeout=TIMEOUT)
+            cancelled.send(b'/detach\x0c\r')
+            cancelled.chat_frame('Loading llama.cpp models', timeout=TIMEOUT)
+            assert select.select([router], [], [], TIMEOUT)[0]
+            cancelled.send(b'\x1b')
+            cancelled.chat_frame('❯ /detach', 'Enter runs', timeout=TIMEOUT)
+            leave(cancelled, b'\x03\x04')
     finally:
         daemon['command'](home, 'stop')
     with terminal(home, '--no-daemon', '-r', journal.stem) as local:

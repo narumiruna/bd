@@ -2,10 +2,8 @@ namespace coding_agent
 
 priv fn client_read_keys(mut app: App, mut terminal: tui.Terminal, busy: bool, review: bool = false) -> Vec<tui.Key>
     needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
-    if !app.catalog_keys.is_empty() {
-        let keys = std.mem.take(mut app.catalog_keys)
-        if !review && app.chat.screen == app.catalog_target { return move keys }
-    }
+    if review || app.chat.screen != app.catalog_target { app.catalog_keys.clear() }
+    else if app.catalog_keys.pop_front() is .Some(keys) { return move keys }
     terminal.read(busy)?
 }
 
@@ -32,25 +30,29 @@ priv fn client_load_catalog(mut app: App, mut terminal: tui.Terminal, mut client
 }
 
 priv fn client_chat_key(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView, key: tui.Key)
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
+    -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
         std.sys.Random, std.os.Libc } fails { std.sys.IoError, StorageError, protocol.Error } {
     let picker = (app.chat.screen == .Chat && key is .Shortcut("select_model") | .Shortcut("cycle_model") | .Shortcut("cycle_model_back")) ||
         (app.chat.screen == .Settings && key is .Enter && app.options.rows.get_cloned(app.menu.index) == .Some(0))
-    if picker && !chat_busy(app.chat) {
+    if picker {
         let target = if key is .Shortcut("cycle_model") | .Shortcut("cycle_model_back") { Screen.Chat } else { Screen.Models }
-        if !client_load_catalog(mut app, mut terminal, mut client, mut state, target)? { return }
+        if !chat_busy(app.chat) && !client_load_catalog(mut app, mut terminal, mut client, mut state, target)? { return false }
+        client_key(mut app, key)
+        return app.chat.screen == target
     }
     client_key(mut app, key)
-    if app.remote_submit.is_none() || literal_input(app) || chat_busy(app.chat) { return }
+    if app.remote_submit.is_none() || literal_input(app) || chat_busy(app.chat) { return true }
     let text = terminal_command(app.chat.editor)
-    if !text.starts_with("/") { return }
+    if !text.starts_with("/") { return true }
     let end = command_end(text)
-    if std.text.lower(text[..end]) != "/model" { return }
+    if std.text.lower(text[..end]) != "/model" { return true }
     let arg = text[end..].trim()
     if command_end(arg) == arg.len() && !skill_credentials(arg) && !client_load_catalog(mut app, mut terminal, mut client, mut state)? {
         app.remote_submit = .None
         client_clear(mut app)
+        return false
     }
+    true
 }
 
 priv fn client_model_command(mut app: App, choice: ModelChoice) {
