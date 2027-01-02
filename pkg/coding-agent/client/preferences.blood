@@ -1,5 +1,60 @@
 namespace coding_agent
 
+priv fn client_read_keys(mut app: App, mut terminal: tui.Terminal, busy: bool, review: bool = false) -> Vec<tui.Key>
+    needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    if review || app.chat.screen != app.catalog_target { app.catalog_keys.clear() }
+    else if app.catalog_keys.pop_front() is .Some(keys) { return move keys }
+    terminal.read(busy)?
+}
+
+priv fn client_load_catalog(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    target: Screen = .Models) -> bool
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, StorageError, protocol.Error } {
+    let binding = saved_identity(app.dir, "llama.cpp") ?? return true
+    if binding.is_none() || (binding == app.local_binding && !app.local_models.is_empty()) { return true }
+    app.local_models.clear()
+    app.local_binding = .None
+    let credential = bound_login(app.dir, .LlamaCpp, binding) ?? return true
+    let job = Job.Router(.Local { credential, action: .List })
+    app.catalog_target = target
+    app.chat.notice = "Loading llama.cpp models · Esc cancel"
+    let reply = client_provider_exchange(mut terminal, mut client, mut state, mut app, job)?
+    app.chat.notice = ""
+    let .Some(result) = move reply else { return false }
+    if result is .Router(.Ok(.Catalog(catalog))) && (saved_identity(app.dir, "llama.cpp") ?? .None) == binding {
+        app.local_models = move catalog.models
+        app.local_binding = binding
+    }
+    true
+}
+
+priv fn client_chat_key(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView, key: tui.Key)
+    -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
+        std.sys.Random, std.os.Libc } fails { std.sys.IoError, StorageError, protocol.Error } {
+    let picker = (app.chat.screen == .Chat && key is .Shortcut("select_model") | .Shortcut("cycle_model") | .Shortcut("cycle_model_back")) ||
+        (app.chat.screen == .Settings && key is .Enter && app.options.rows.get_cloned(app.menu.index) == .Some(0))
+    if picker && !chat_busy(app.chat) {
+        let target = if key is .Shortcut("cycle_model") | .Shortcut("cycle_model_back") { Screen.Chat } else { Screen.Models }
+        if !client_load_catalog(mut app, mut terminal, mut client, mut state, target)? { return false }
+        client_key(mut app, key)
+        return app.chat.screen == target
+    }
+    client_key(mut app, key)
+    if app.remote_submit.is_none() || literal_input(app) || chat_busy(app.chat) { return true }
+    let text = terminal_command(app.chat.editor)
+    if !text.starts_with("/") { return true }
+    let end = command_end(text)
+    if std.text.lower(text[..end]) != "/model" { return true }
+    let arg = text[end..].trim()
+    if command_end(arg) == arg.len() && !skill_credentials(arg) && !client_load_catalog(mut app, mut terminal, mut client, mut state)? {
+        app.remote_submit = .None
+        client_clear(mut app)
+        return false
+    }
+    true
+}
+
 priv fn client_model_command(mut app: App, choice: ModelChoice) {
     if !safe_choice_id(choice.model) || choice.model.contains(" ") {
         app.chat.notice = "Model unavailable. Use /model to select another."
@@ -30,8 +85,10 @@ priv fn client_preferences(mut app: App, text: str) -> bool needs { std.sys.Fs }
     if (name == "/settings" && !arg.is_empty()) || (name == "/model" && command_end(arg) < arg.len()) { return false }
     if chat_busy(app.chat) { app.chat.notice = BUSY_COMMAND.clone(); return true }
     app.chat.notice = ""
-    if name == "/model" { select_model(mut app, arg) }
-    else if name == "/thinking" { thinking_command(mut app, arg) }
+    if name == "/model" {
+        select_model(mut app, arg)
+        if !app.remote_command.is_empty() { app.catalog_target = .Chat }
+    } else if name == "/thinking" { thinking_command(mut app, arg) }
     else { client_settings_menu(mut app) }
     true
 }

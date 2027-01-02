@@ -50,37 +50,41 @@ priv fn client_login_keys(mut app: App, keys: [tui.Key]) -> bool
     false
 }
 
-priv fn client_login_work(job: Job) -> Reply needs { std.sys.Process, std.sys.Clock } {
+priv fn client_provider_work(job: Job) -> Reply needs { std.sys.Process, std.sys.Clock } {
     match job {
         .Login { target, login, callback } => .Login { target, result: try ai.finish_login(login, callback) }
-        .Router(task) if task is .Validate { .. } => .Router(try llama_work(task))
+        .Router(task) if task is .Validate { .. } | .Local { action: .List, .. } => .Router(try llama_work(task))
         _ => .Storage(.StorageUnavailable)
     }
 }
 
-priv fn client_login_exchange(mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView, mut app: App, job: Job)
-    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+priv fn client_provider_exchange(mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView, mut app: App, job: Job)
+    -> Option<Reply> needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
     fails { std.sys.IoError, StorageError, protocol.Error } {
     check_config(app)?
-    app.chat.working = "Signing in"
     render(mut app, mut terminal)?
+    let catalog = job is .Router(.Local { action: .List, .. })
     let replies = std.sync.Channel.new<Reply>(1)
     defer std.sync.Channel.release(move replies)
     scope {
-        let worker = fork { let _ = replies.try_send(client_login_work(job)) }
+        let worker = fork { let _ = replies.try_send(client_provider_work(job)) }
         defer worker.cancel()
         loop {
             conversation_heartbeat(mut client, mut state)?
             if replies.try_recv() is .Ok(reply) {
                 check_config(app)?
-                if !(receive(mut app, move reply) is .Ok) { app.chat.foreground = .Error }
-                break
+                return .Some(move reply)
             }
             let keys = terminal.read(true)?
-            if keys.contains(.Eof) || keys.contains(.Escape) || keys.contains(.Interrupt) {
-                cancel_provider_job(mut app)
-                if keys.contains(.Eof) { app.lifecycle = .Quit }
-                break
+            let cancel = keys.contains(.Eof) || keys.contains(.Escape) || keys.contains(.Interrupt)
+            if keys.contains(.Eof) { app.lifecycle = .Quit }
+            if cancel {
+                if catalog { app.catalog_keys.clear() }
+                return .None
+            }
+            if catalog {
+                keys.retain { key => !(key is .Click { .. }) }
+                if !keys.is_empty() { app.catalog_keys.push_back(move keys) }
             }
             if terminal.size() != (app.cols, app.rows) { render(mut app, mut terminal)? }
         }
@@ -107,7 +111,10 @@ priv fn client_login(mut terminal: tui.Terminal, mut client: DaemonClient, mut s
             redraw = true
         }
         if app.chat.job.take() is .Some(job) {
-            client_login_exchange(mut terminal, mut client, mut state, mut app, job)?
+            app.chat.working = "Signing in"
+            if client_provider_exchange(mut terminal, mut client, mut state, mut app, job)? is .Some(reply) {
+                if !(receive(mut app, move reply) is .Ok) { app.chat.foreground = .Error }
+            } else { cancel_provider_job(mut app) }
             redraw = true
         }
         if app.chat.foreground is .Error { login_menu(mut app) }
