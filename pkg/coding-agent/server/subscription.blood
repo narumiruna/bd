@@ -8,6 +8,7 @@ priv struct PublishedView {
     rows: Vec<protocol.SerializedRow> = []
     preview: Vec<protocol.SerializedRow> = []
     queue: Vec<protocol.QueueItem> = []
+    queue_count: u64 = 0
     activity: protocol.Activity = .Idle
     run_id: Option<u64> = .None
     turn_id: Option<u64> = .None
@@ -55,8 +56,10 @@ priv fn capture_snapshot(owner: SessionOwner, agent: protocol.Agent, control: pr
     snapshot.agent.paused = v.paused
     if owner.question is .Some(d) { snapshot.decisions.push(published_decision(d)) }
     if !v.preview.is_empty() {
-        if v.preview[0].data.len() > protocol.LIMIT / 8 { snapshot.preview_cursor = .Some(preview_cursor(v)) }
-        else { snapshot.partial = v.preview[0].data.clone() }
+        let data: view str = v.preview[0].data
+        if data.len() > PREVIEW_BUDGET || std.json.str_encoded_len(data) > PREVIEW_BUDGET {
+            snapshot.preview_cursor = .Some(preview_cursor(v))
+        } else { snapshot.partial = data.to_owned() }
     }
     move snapshot
 }
@@ -122,15 +125,47 @@ priv fn publish_events(mut owner: SessionOwner) -> Vec<protocol.Notification> {
     std.mem.take(mut owner.view.pending)
 }
 
+priv const PREVIEW_BUDGET: u64 = protocol.LIMIT / 8
+priv const QUEUE_BUDGET: u64 = protocol.LIMIT * 3 / 4
+
+priv fn queue_item_bound(text: str) -> u64 {
+    let item = protocol.QueueItem { text: "", follow_up: false, sender_agent_id: .None }
+    let bytes = std.num.max(std.json.str_encoded_len(text) - 2, "[redacted]".len())
+    protocol.json_size(item) + bytes + 1
+}
+
+priv fn queue_text(move input: agent.QueuedInput) -> str {
+    if !input.peer { return move input.text }
+    if (try decode_letter(input.text)) is .Ok(letter) { "peer ${letter.sender}: ${letter.message}" }
+    else { "[redacted]" }
+}
+
+priv fn check_queue_budget(r: SessionRuntime, text: str) fails { protocol.Error } {
+    let size = 2 + queue_item_bound(text)
+    if size > QUEUE_BUDGET { fail .TooLarge }
+    for i in 0..r.session.queued() {
+        let .Some(input) = r.session.queued_input(i) else { continue }
+        size += queue_item_bound(queue_text(move input))
+        if size > QUEUE_BUDGET { fail .TooLarge }
+    }
+}
+
 priv fn published_queue(session: agent.Session) -> Vec<protocol.QueueItem> {
     let queue: Vec<protocol.QueueItem> = []
+    let remaining = QUEUE_BUDGET - 2
     for i in 0..session.queued() {
         let .Some(input) = session.queued_input(i) else { continue }
-        let text = if !input.peer { move input.text }
-            else if (try decode_letter(input.text)) is .Ok(letter) { "peer ${letter.sender}: ${letter.message}" }
-            else { "[redacted]" }
+        let follow_up = input.follow
+        let text = queue_text(move input)
         if !catalog_visible(text) { text = "[redacted]" }
-        queue.push(protocol.QueueItem { text, follow_up: input.follow, sender_agent_id: .None })
+        let cost = queue_item_bound(text)
+        if cost > remaining {
+            text = "[omitted]"
+            cost = queue_item_bound(text)
+            if cost > remaining { break }
+        }
+        remaining -= cost
+        queue.push(protocol.QueueItem { text, follow_up, sender_agent_id: .None })
     }
     move queue
 }
@@ -268,10 +303,13 @@ priv fn project_runtime(mut owner: SessionOwner, decision_change: bool = false) 
         let revision = initial || r.revision != owner.view.revision
         if revision { publish_history(mut owner.view, r, r.session.history.len()) }
         let activity = published_activity(r, owner.question.is_some())
-        let queue = revision || r.session.queued() != owner.view.queue.len()
+        let queue = revision || r.session.queued() != owner.view.queue_count
         let activity_event = activity != owner.view.activity && (!decision_change || activity == .Cancelling)
         changed = !initial && (queue || activity_event)
-        if queue { owner.view.queue = published_queue(r.session) }
+        if queue {
+            owner.view.queue = published_queue(r.session)
+            owner.view.queue_count = r.session.queued()
+        }
         owner.view.paused = r.paused
         owner.view.run_id = if r.running { .Some(r.key.run_id) } else { .None }
         owner.view.turn_id = if r.turn_open { .Some(r.key.turn_id) } else { .None }

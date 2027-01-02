@@ -82,9 +82,32 @@ priv fn detach_text(state: ConversationView) -> str {
     move text
 }
 
+priv fn terminal_draft(mut session: SessionView) -> tui.Editor {
+    let editor = tui.Editor.new()
+    editor.text = std.mem.take(mut session.draft)
+    editor.literal = std.mem.replace(mut session.draft_literal, false)
+    move editor
+}
+
+priv fn terminal_command(editor: tui.Editor) -> view str {
+    if editor.literal { return "" }
+    editor.text
+}
+
+priv fn terminal_interrupt(mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription,
+    run_id: u64, mut notice: str) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let receipt = interrupt_selected(mut client, mut state, target, run_id)?
+    if receipt.outcome is .Rejected { error } {
+        notice = "Interrupt rejected: ${std.json.encode(error)}"
+        let i = view_slot(state, target.session_id)?
+        if error == .StaleRevision && state.sessions[i].status == .Live { state.sessions[i].status = .OutOfSync }
+    }
+}
+
 priv fn terminal_submit(mut client: DaemonClient, mut state: ConversationView, project: protocol.Project,
-    target: protocol.Subscription, text: str, follow: bool, visible: bool, mut notice: str) -> protocol.Subscription
+    target: protocol.Subscription, editor: tui.Editor, follow: bool, visible: bool, mut notice: str) -> protocol.Subscription
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let text = terminal_command(editor)
     if text.starts_with("/resume ") {
         let id = text[8..].trim()
         if !valid_session_id(id) { fail .InvalidParams }
@@ -134,17 +157,18 @@ priv fn terminal_submit(mut client: DaemonClient, mut state: ConversationView, p
         else if text == "/agent close" { .AgentClose(command) }
         else if text.starts_with("/recover ") { terminal_storage(snapshot, move command, text)? }
         else if text.starts_with("/allow ") || text.starts_with("/deny ") { terminal_decision(state, target, text, visible)? }
-        else if text.starts_with("/") { .SessionAction(protocol.SessionAction { command, action: terminal_action(text)? }) }
-        else if text.starts_with("!") || text.starts_with("@") || skill_credentials(text) { fail .InvalidParams }
+        else if text.starts_with("/") { .SessionAction(protocol.SessionAction { command, action: terminal_action(editor.text)? }) }
+        else if text.starts_with("!") || text.starts_with("@") || skill_credentials(editor.text) { fail .InvalidParams }
         else if snapshot.run_id is .Some(run_id) {
-            let input = protocol.Input { command, run_id, text: text.clone() }
+            let input = protocol.Input { command, run_id, text: editor.text.clone() }
             if follow { .RunEnqueue(input) } else { .RunSteer(input) }
         }
-        else { client_project_start(state, target, project, false, command.command_id.counter, text)? }
+        else { client_project_start(state, target, project, false, command.command_id.counter, editor.text)? }
     let receipt = issue_command(mut client, mut state, method)?
     if receipt.outcome is .Rejected { error } { fail error }
     if receipt.outcome is .Switched { .. } { return follow_switch(mut client, mut state, receipt)? }
     if receipt.outcome is .Pending { fail .OutcomeUnknown }
+    if receipt.outcome is .RefreshRequired { notice = "Preference update not confirmed. Check the saved setting and use /reload before continuing." }
     if receipt.outcome is .Exported { path } { notice = "Private export: $path" }
     if method is .StorageAbandon(_) { notice = "Unsaved state abandoned. Review with bd recover $root." }
     if receipt.outcome is .Spawned { session_id, .. } {
@@ -173,8 +197,9 @@ priv fn run_terminal_client(mut terminal: tui.Terminal, mut client: DaemonClient
         let keys = terminal.read(true)?
         for key in move keys {
             notice = ""
-            if key is .Eof { view_draft(mut state, target.session_id, editor.take())?; return }
-            if key is .CtrlD || (key is .Enter && editor.text == "/exit") {
+            if key is .Eof { view_draft(mut state, target.session_id, move editor.text, editor.literal)?; return }
+            let command = terminal_command(editor)
+            if key is .CtrlD || (key is .Enter && command == "/exit") {
                 if (key is .CtrlD && !editor.text.is_empty()) ||
                     (state.sessions.any { s => s.status == .Live && (s.snapshot.activity != .Idle ||
                         !s.snapshot.decisions.is_empty() || s.snapshot.storage != .Healthy || !s.draft.is_empty()) }) {
@@ -185,26 +210,26 @@ priv fn run_terminal_client(mut terminal: tui.Terminal, mut client: DaemonClient
             }
             if key is .Escape || key is .Interrupt {
                 if state.sessions[i].snapshot.run_id is .Some(id) && control {
-                    let _ = interrupt_selected(mut client, mut state, target, id)?
+                    terminal_interrupt(mut client, mut state, target, id, mut notice)?
                 } else { editor = tui.Editor.new() }
                 break
             }
             if key is .Enter | .AltEnter {
                 if editor.text.trim().is_empty() { continue }
-                if editor.text == "/detach" { return }
-                if editor.text == "/recover" {
+                if command == "/detach" { return }
+                if command == "/recover" {
                     let snap = state.sessions[i].snapshot
                     notice = if snap.storage == .Healthy { "Storage is healthy." } else { "Use /recover recheck, /recover export or /recover abandon." }
                     editor = tui.Editor.new()
                     break
                 }
-                if editor.text == "/recover abandon" {
+                if command == "/recover abandon" {
                     notice = "Discard unsaved work in this tree: /recover abandon ${target.runtime_id}"
                     editor = tui.Editor.new()
                     break
                 }
                 let visible = !review_lines(state.sessions[i].snapshot, cols, rows).is_empty()
-                let updated = terminal_submit(mut client, mut state, project, target, editor.text, key is .AltEnter, visible, mut notice) catch {
+                let updated = terminal_submit(mut client, mut state, project, target, editor, key is .AltEnter, visible, mut notice) catch {
                     std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
                     error => {
                         if client.failed { fail error }
@@ -215,8 +240,7 @@ priv fn run_terminal_client(mut terminal: tui.Terminal, mut client: DaemonClient
                 }
                 target = move updated
                 let index = view_slot(state, target.session_id)?
-                editor = tui.Editor.new()
-                editor.text = std.mem.take(mut state.sessions[index].draft)
+                editor = terminal_draft(mut state.sessions[index])
                 break
             }
             editor.apply(key)

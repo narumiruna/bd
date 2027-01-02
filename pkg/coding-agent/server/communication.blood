@@ -124,13 +124,20 @@ priv fn control_peers(mut root: RootRegistry, targets: [AgentRecord], close: boo
 priv fn queue_peer_message(mut root: RootRegistry, mut ids: std.uuid.Sequence, ctx: ExecutionContext, sender: AgentRecord,
     targets: [AgentRecord], message: str, spawn: bool) -> u64
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { StorageError } {
+    let source = root.owners.find_index { o => o.runtime.key.agent_id == sender.agent_id } ?? fail .StorageUnavailable
     let deliveries: Vec<Delivery> = []
     let waking: Vec<u64> = []
     errdefer {
-        if targets.len() > 1 && !waking.is_empty() { root.store.blocked = true }
+        let group: Option<u64> = .None
+        if targets.len() > 1 && !waking.is_empty() {
+            root.store.blocked = true
+            group = .Some(deliveries[0].id)
+            waking.push(source)
+        }
         for n in 0..deliveries.len() { let _ = try settle_delivery(mut root, deliveries[n], .None) }
         for n in 0..waking.len() {
             let i = waking[n]
+            root.owners[i].failed_peer_group = group
             if !root.owners[i].runtime.storage_error {
                 root.owners[i].runtime.storage_error = true
                 runtime_emit(mut root.owners[i].runtime, .StorageFailed)
@@ -141,10 +148,9 @@ priv fn queue_peer_message(mut root: RootRegistry, mut ids: std.uuid.Sequence, c
         let key = load_current(mut root, mut ids, ctx, target.current_session_id, true)?
         let i = owner_slot(root, key)?
         if spawn {
-            let parent = root.owners.find_index { o => o.runtime.key.agent_id == sender.agent_id } ?? fail .StorageUnavailable
-            root.owners[i].runtime.model = root.owners[parent].runtime.model.clone()
-            root.owners[i].runtime.effort = root.owners[parent].runtime.effort
-            root.owners[i].runtime.binding = root.owners[parent].runtime.binding
+            root.owners[i].runtime.model = root.owners[source].runtime.model.clone()
+            root.owners[i].runtime.effort = root.owners[source].runtime.effort
+            root.owners[i].runtime.binding = root.owners[source].runtime.binding
         }
         let r = root.owners[i].runtime
         if r.journal.failed || (!r.running && !owner_idle(root.owners[i])) { fail .StorageBusy }

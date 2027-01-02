@@ -51,6 +51,8 @@ bd watch 017f22e2-79b0-7cc3-98c4-dc0c0c07398f
 
 Use the full Session ID from `bd ls`. For an inactive Session, `bd watch ID` prints the saved conversation on its selected branch and exits. If the daemon supports live Sessions and the Session is loaded, it follows committed history without requesting control. Press Ctrl+C to stop watching. The production chat loop still runs in the terminal, so those chats use the saved-history path. Neither command resumes work, changes the selected branch or loads project tools. Both commands can start the daemon if it is not running. If the saved file changes between pages, run `bd watch ID` again to read the new revision.
 
+The list ignores files without a valid Session ID. If a reader holds the journal lock, the terminal keeps pending records in memory and retries the save. Wait for the save before exiting. If a write fails after it starts, the terminal warns you and stops saving that conversation. It does not retry a possibly partial write.
+
 ```sh
 bd daemon start
 bd daemon status

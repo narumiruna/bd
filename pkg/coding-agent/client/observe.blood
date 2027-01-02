@@ -20,6 +20,14 @@ priv fn watch_rows(mut prior: Vec<protocol.SerializedRow>, rows: [protocol.Seria
     }
 }
 
+priv fn watch_ended(view: SessionView) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if view.status != .Retired { return false }
+    if view.snapshot.storage == .ReviewRequired {
+        std.sys.Stdio.write_out("Session stopped. Review the recovery guard with bd recover.\n")?
+    }
+    true
+}
+
 priv fn observe_history(mut client: DaemonClient, client_id: u64, id: str)
     needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
     let .Sessions(list) = daemon_rpc(mut client, .SessionLoadedList)? else { fail .InvalidResponse }
@@ -30,13 +38,14 @@ priv fn observe_history(mut client: DaemonClient, client_id: u64, id: str)
     let state = ConversationView { client_id }
     let .Snapshot(snap) = conversation_rpc(mut client, mut state, .SessionResume(move request))? else { fail .InvalidResponse }
     if snap.control.controller == .Some(client_id) { fail .InvalidResponse }
+    if watch_ended(state.sessions[0])? { return }
     let target = view_reconnect(state, id)?
     let prior: Vec<protocol.SerializedRow> = []
     let revision: Option<u64> = .None
     loop {
         terminal_events(mut client, mut state, target)?
         let view: view SessionView = state.sessions[0]
-        if view.status == .Retired { return }
+        if watch_ended(view)? { return }
         if revision != .Some(view.snapshot.revision) {
             watch_rows(mut prior, view.history)?
             revision = .Some(view.snapshot.revision)

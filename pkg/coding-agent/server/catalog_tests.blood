@@ -17,6 +17,51 @@ priv fn catalog_page(dir: str, session_id: str, cursor: Option<protocol.PageCurs
     move page
 }
 
+priv layer HoldCatalogLock: std.sys.Fs needs { std.sys.Fs, ReactorSyncGate } {
+    fn lock(fd: std.os.Fd, mode: std.os.FlockMode) fails { std.sys.IoError } {
+        std.sys.Fs.lock(fd, mode)?
+        if mode is .SharedNonBlocking && std.sys.Fs.stat_fd(fd)?.kind == .File && !ReactorSyncGate.hold() {
+            fail std.sys.io(.TimedOut, "catalog")
+        }
+    }
+    ..
+}
+
+test "a concurrent catalog read only defers a terminal save and never drops or duplicates a record" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ReactorBarrier } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let app = sample_app()
+        let dir = open_dir(home.path())?
+        app.dir = dir.clone()
+        app.config_path = dir.clone()
+        submit(mut app, "hello", false)
+        save_session(mut app)
+        let id = app.chat.journal.name.strip_suffix(".jsonl")?.clone()
+        let bytes = app.chat.journal.bytes
+        app.chat.session.reply(ai.Completion { text: "answer", usage: .None })
+        let first = scope {
+            let reader = fork {
+                provide { HoldCatalogLock } { try catalog_page(dir, id) }
+            }
+            errdefer { ReactorSyncGate.release(); reader.cancel() }
+            assert ReactorSyncGate.entered()
+            save_session(mut app)
+            assert app.chat.journal.deferred && !app.chat.journal.failed && app.chat.journal.bytes == bytes
+            assert polling(app) && resume_command(app).is_none() && !exit_blocker(app).is_empty()
+            ReactorSyncGate.release()
+            reader.join_ok()
+        }
+        assert first is .Ok(page) && page.rows.len() == 1 && page.rows[0].data == "user: hello"
+        save_session(mut app)
+        assert !app.chat.journal.deferred && !app.chat.journal.failed && app.chat.journal.saved == 3
+        assert resume_command(app) == .Some("bd -r $id")
+        save_session(mut app)
+        let page = catalog_page(dir, id)?
+        assert page.rows.len() == 2 && page.rows[1].data == "assistant: answer"
+    }
+}
+
 test "catalog lists empty bindings, previous sessions and unowned legacy journals without activating or switching" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-catalog-list") { home =>
@@ -103,6 +148,10 @@ test "catalog rechecks the journal bytes, file identity and UTF-8 cursor on ever
             let dir = open_dir(home)?
             let journal = Journal { name: "$CATALOG_LEGACY.jsonl" }
             let text = catalog_fixture(dir, journal, [.Message { role: .User, content: "🌏 hello", images: [] }])?
+            write_private("$dir/sessions/backup.jsonl", "unrelated")?
+            let .Sessions(list) = catalog_reply(dir, dir, [], 1, .SessionList)? else { fail protocol.Error.InvalidResponse }
+            assert list.sessions.len() == 1 && list.sessions[0].session_id == CATALOG_LEGACY
+            assert (try catalog_page(dir, "backup")) is .Err(.InvalidParams)
             let first = catalog_page(dir, CATALOG_LEGACY)?
             let cursor = protocol.PageCursor { revision: first.revision, item_id: first.rows[0].item_id, offset: 10 }
             let last = catalog_page(dir, CATALOG_LEGACY, .Some(cursor))?

@@ -37,13 +37,30 @@ priv fn remove_drained(mut host: AgentHost, i: u64)
     let root = host.registry.roots.swap_remove(i) ?? fail .StorageUnavailable
     host.contexts.swap(i, host.contexts.len_linear() - 1)
     let ctx = host.contexts.pop_linear() ?? fail .StorageUnavailable
-    let checked = try validate_context(ctx)
+    let guard = tree_guard(root.store, root.tree)
+    let checked: Result<(), StorageError> = try {
+        check_project(ctx.project, ctx.cwd, ctx.id)?
+        check_config_path(ctx.dir, ctx.config_path)?
+        if root.store.project != ctx.id || root.store.dir != ctx.dir || root.store.config_path != ctx.config_path ||
+            root.store.instance_id != host.instance_id || root.store.guard != .Some(guard.clone()) { fail .ConfigChanged }
+    }
     let pin = close_project(move ctx)
     defer std.sys.Fs.close_quiet(move pin)
-    if root.store.guard is .Some(guard) { host.registry.recovery.push(guard.clone()) }
+    host.registry.recovery.push(guard.clone())
     checked?
-    clear_drained_guard(mut root.store)?
+    clear_retired_guard(mut root.store, guard)?
     host.registry.recovery.retain { guard => guard.root_agent_id != root.tree.root_agent_id }
+}
+
+priv fn clear_retired_guard(mut store: TreeStore, guard: RecoveryGuard) needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let folder = std.sys.Fs.open("${store.dir}/recovery", .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move folder)
+    if (try clear_drained_guard(mut store)) is .Err(error) {
+        if error is .StorageUnavailable && recovery_absent("${directory_path(folder)?}/${guard.root_agent_id}.json")? {
+            restore_recovery_guard(store.dir, store.config_path, folder, guard)?
+        }
+        fail error
+    }
 }
 
 priv fn open_root(mut host: AgentHost, project: ProjectRequest, intent: RootIntent, writer: bool) -> WorkKey

@@ -116,6 +116,54 @@ test "Codex Imagegen waits through disconnect and dispatches the exact reviewed 
     }
 }
 
+test "Codex Imagegen keeps the check operation across follow-up commits and rejects the queue operation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        image_decision_fixture { mut root, mut ids, ctx =>
+            let batch = image_check_fixture(mut root, ctx, [picture_call()])?
+            let key = batch.key.clone()
+            let frames: Vec<DeliveryFrame> = []
+            let input = protocol.Input { command: test_command(root, 1), run_id: key.run_id, text: "follow up" }
+            let queued = live_command(mut root, mut ids, ctx, 10, .RunEnqueue(input), mut frames)?
+            assert queued.outcome == .Accepted { run_id: .Some(key.run_id) }
+            let commit = root.owners[0].runtime.key.clone()
+            assert commit.operation_id > key.operation_id && root.owners[0].runtime.session.queued() == 1
+            assert !runtime_collect(mut root.owners[0].runtime, Finished {
+                key: commit.clone(), index: 0, reply: .Tool(message_error(IMAGE_DISABLED)), duration_ms: 1
+            })
+            let question = image_request_fixture(mut root, mut ids, ctx, move batch)? ?? fail protocol.Error.Internal
+            assert question.operation_id == key.operation_id && root.owners[0].decision == .Some(key.clone())
+            let wrong = decision_response(root, question, 2)
+            wrong.operation_id = commit.operation_id
+            assert respond_image_decision(mut root, 10, wrong, ctx)?.outcome == .Rejected { error: .StaleDecision }
+            root.owners[0].runtime.key.turn_id += 1
+            let stale = decision_response(root, question, 3)
+            assert respond_image_decision(mut root, 10, stale, ctx)?.outcome == .Rejected { error: .StaleDecision }
+            root.owners[0].runtime.key.turn_id = key.turn_id
+            let allow = decision_response(root, question, 4)
+            assert respond_image_decision(mut root, 10, allow, ctx)?.outcome == .Accepted { run_id: .Some(key.run_id) }
+            let next = protocol.Input { command: test_command(root, 5), run_id: key.run_id, text: "another follow up" }
+            assert live_command(mut root, mut ids, ctx, 10, .RunEnqueue(next), mut frames)?.outcome == queued.outcome
+            let job = peer_dispatch(mut root, ctx, 0)?
+            assert job.key.operation_id > commit.operation_id && job.jobs[0] is .GenerateImage(review) && review.path == "out.png"
+            assert root.owners[0].runtime.session.queued() == 2
+        }?
+    }
+}
+
+test "Codex Imagegen does not treat an unrelated operation as a confirmed queue commit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        image_decision_fixture { mut root, mut ids, ctx =>
+            let batch = image_check_fixture(mut root, ctx, [picture_call()])?
+            let question = image_request_fixture(mut root, mut ids, ctx, move batch)? ?? fail protocol.Error.Internal
+            let _ = runtime_operation(mut root.owners[0].runtime)
+            let allow = decision_response(root, question, 1)
+            assert respond_image_decision(mut root, 10, allow, ctx)?.outcome == .Rejected { error: .StaleDecision }
+            assert root.owners[0].runtime.image is .Some(pending) && !pending.approved
+            assert advance_owner(mut root.owners[0], ctx.project, 2) is .Wait
+        }?
+    }
+}
+
 test "Codex Imagegen rejects mismatched decisions and a denial skips following actions without dispatch" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
         image_decision_fixture { mut root, mut ids, ctx =>

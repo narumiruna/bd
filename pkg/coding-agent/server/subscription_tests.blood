@@ -167,6 +167,58 @@ test "live history uses catalog display rows and rejects a stale revision, offse
     assert fresh.event_seq == 0 && fresh.runtime_id == "next" && fresh.cursor.is_none()
 }
 
+test "a blocked run rejects the second 9 MiB prompt before saving and stays reconnectable" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            assert runtime_submit(mut root.owners[0].runtime, "start", false)
+            let batch = peer_dispatch(mut root, ctx, 0)?
+            let target = subscription_key(batch.key)
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, target, Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let run_id = batch.key.run_id
+            let text = std.text.repeat("x", 9 * 1024 * 1024)
+            let first = protocol.Method.RunEnqueue(protocol.Input { command: test_command(root, 1), run_id, text: text.clone() })
+            assert live_command(mut root, mut ids, ctx, 10, first, mut frames)?.outcome is .Accepted { .. }
+            flush_root(mut root, mut frames)
+            assert frames.len() == 1 && frame_event(frames[0])? is .SessionChanged(p) && p.queue[0].text == text
+            frames.clear()
+            let revision = root.owners[0].runtime.revision
+            let bytes = root.owners[0].runtime.journal.bytes
+            let second = protocol.Method.RunSteer(protocol.Input { command: test_command(root, 2), run_id, text: text.clone() })
+            assert live_command(mut root, mut ids, ctx, 10, second, mut frames)?.outcome is .Rejected { error: .TooLarge }
+            let r = root.owners[0].runtime
+            assert r.session.queued() == 1 && r.revision == revision && r.journal.bytes == bytes && r.journal.unsaved.is_empty()
+            let request = protocol.Request { id: 3, method: .SessionReconnect(target) }
+            let reply = live_request(mut root, mut ids, ctx, 10, request, 2, mut frames)?
+            assert frames.is_empty() && reply is .Snapshot(s) && s.control.controller == .Some(10) &&
+                s.queue.len() == 1 && s.queue[0].follow_up && s.queue[0].text == text
+            assert protocol.decode_response(protocol.encode_response(3, reply)?, 3, request.method)? == reply
+        }?
+    }
+}
+
+test "escaped queue and preview text cannot overflow snapshots or events for an oversized existing queue" {
+    let owner = SessionOwner { runtime: offline_session()? }
+    let _ = owner.runtime.session.submit("start", false)
+    let escaped = std.text.repeat("\x01", 1536 * 1024)
+    check_queue_budget(owner.runtime, escaped)?
+    let _ = owner.runtime.session.submit(escaped.clone(), true)
+    let fills_budget = std.text.repeat("\x01", 512 * 1024)
+    assert (try check_queue_budget(owner.runtime, fills_budget)) is .Err(.TooLarge)
+    let _ = owner.runtime.session.submit(escaped.clone(), false)
+    owner.runtime.streaming = escaped.clone()
+    runtime_emit(mut owner.runtime, .Accepted)
+    let changes = publish_events(mut owner)
+    let snapshot = subscription_snapshot(owner)
+    assert snapshot.partial.is_empty() && snapshot.preview_cursor.is_some()
+    assert snapshot.queue.len() == 2 && snapshot.queue[0].text == escaped && snapshot.queue[1].text == "[omitted]"
+    assert owner.runtime.session.queued_input(1) is .Some(input) && input.text == escaped
+    assert changes.len() == 1 && changes[0] is .SessionChanged(p) && p.queue == snapshot.queue
+    assert protocol.encode_notification(changes[0])?.len() <= protocol.LIMIT
+    assert protocol.encode_response(std.i64.MAX.to_u64(), .Snapshot(move snapshot))?.len() <= protocol.LIMIT
+    assert publish_events(mut owner).is_empty()
+}
+
 test "oversized live preview pages one full row at the event sequence without copying it into the snapshot" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.new()?

@@ -217,9 +217,22 @@ priv fn tree_scope(mut host: AgentHost, inbox: TreeInbox, output: std.sync.Chann
         let report = finish_refresh(mut host, call, slot)?
         if output.send(.Tree(move report)).is_err() { fail .StorageUnavailable }
     }
+}
+
+priv fn retire_tree(mut host: AgentHost, slot: u64) -> TreeReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let report = TreeReport { slot, retired: true }
     if host.registry.roots[0].abandoned {
         for owner in mut host.registry.roots[0].owners { script_clear(mut owner.runtime.files) }
-    } else { drain_host(mut host)? }
+    } else {
+        let root = host.registry.roots[0].tree.root_agent_id.clone()
+        if (try drain_host(mut host)).is_err() {
+            if host.registry.roots.is_empty() && (try host.registry.recovery.pop()) is .Ok(guard) && guard.root_agent_id == root {
+                report.leftover = .Some(move guard)
+            } else { report.failure = true }
+        }
+    }
+    move report
 }
 
 priv fn tree_service(slot: u64, inbox: TreeInbox, output: std.sync.Channel<ServerResult>, gate: std.sync.Channel<bool>,
@@ -246,7 +259,8 @@ priv fn tree_service(slot: u64, inbox: TreeInbox, output: std.sync.Channel<Serve
                     report.route = .Some(tree_route(host.registry.roots[0], contexts[0]))
                     if output.send(.Tree(move report)).is_err() { return }
                     let finished = try tree_scope(mut host, inbox, output, slot, gate)
-                    report = TreeReport { slot, retired: true, failure: finished.is_err() }
+                    report = if finished.is_err() { TreeReport { slot, retired: true, failure: true } }
+                        else { retire_tree(mut host, slot) }
                 }
             }
             .Call(call) => tree_reply(mut report, call, .Err(.RuntimeGone))

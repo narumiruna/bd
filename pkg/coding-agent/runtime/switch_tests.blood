@@ -95,6 +95,67 @@ test "both root and child fork restore only the chosen prefix, branch in place a
     }
 }
 
+test "resume preserves both interrupted playback and an existing pause against peer wake" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bd-resume-pause") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let source = load_owner(mut root, mut ids, lineage_id(6))?
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            saved_exchange(mut root, project, home, "first")?
+            let queued = journal_record(.Queued { content: "pending", follow: true })
+            let pending = stage_journal_tail(root.owners[0].runtime.journal, move queued)?
+            let alternate = transition(mut root, mut ids, .New, home)?
+            commit_journal(root.store.dir, root.store.config_path, mut pending)?
+            assert !root.owners[0].runtime.paused
+            let _ = transition(mut root, mut ids, .Resume(source.session_id.clone()), home)?
+            assert playback_was_interrupted(root.owners[0].runtime) && root.owners[0].runtime.paused
+            assert (try reserve_delivery(mut root, lineage_id(1), root.tree.agents[2].handle)) is .Err(.StorageBusy)
+            let _ = transition(mut root, mut ids, .Resume(alternate.current.session_id.clone()), home)?
+            assert !playback_was_interrupted(root.owners[0].runtime) && root.owners[0].runtime.paused
+        }?
+    }
+}
+
+test "a first-prompt fork saves its inherited model and effort on the first submission or peer message" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for peer in [false, true] {
+            communication_fixture { mut root, mut ids, ctx =>
+                let source = root.owners[0].runtime.key.clone()
+                attach_owner(mut root, source, 10)?
+                assert claim_controller(mut root, 10)
+                let _ = model_action(mut root, 0, ctx, "openai", "gpt-5.4", .Some(.High))?
+                let expected = runtime_choice(root.owners[0].runtime)
+                saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+                let target = at_owner(root)
+                let job = begin_switch(mut root, mut ids, target, .Fork(1))?
+                let result = try run_context_switch(mut job, ctx)
+                let fork = finish_switch(mut root, move job, move result)?
+                let path = "${ctx.dir}/sessions/${fork.current.session_id}.jsonl"
+                assert !std.sys.Fs.exists(path)? && runtime_choice(root.owners[0].runtime) == expected
+                if peer {
+                    assert runtime_peer(mut root.owners[0].runtime, Letter { id: 1, sender: "peer", message: "check" })
+                } else {
+                    let frames: Vec<DeliveryFrame> = []
+                    let start = protocol.Method.RunStart(protocol.Submit { command: test_command(root, 1), text: "edited" })
+                    let receipt = live_command(mut root, mut ids, ctx, 10, start, mut frames)?
+                    assert receipt.outcome is .Accepted { .. }
+                }
+                let batch = peer_dispatch(mut root, ctx, 0)?
+                let entries = decode_journal(std.sys.Fs.read_text(path)?)?
+                assert entries[0] is .Message { choice: .Some(choice), .. } && choice == expected
+                answer(mut root.owners[0].runtime, ctx.project, move batch, ai.Completion { text: "done", usage: .None })
+                save_step(mut root, ctx.project, ctx.cwd)?
+                assert advance_owner(mut root.owners[0], ctx.project, 3) is .Wait
+                evict_idle(mut root, 0)?
+                let _ = load_current(mut root, mut ids, ctx, fork.current.session_id, true)?
+                assert runtime_choice(root.owners[0].runtime) == expected
+            }?
+        }
+    }
+}
+
 test "switch rejects obsolete control and pending decisions, and keeps the old binding on persistence failure" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-switch-fail") { home =>

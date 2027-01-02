@@ -114,9 +114,16 @@ priv fn subscribe(mut root: RootRegistry, target: protocol.Subscription, caller:
     capture_snapshot(root.owners[i], agent, control_state(root), cwd, caller.restored)
 }
 
+priv fn decision_current(r: SessionRuntime, key: WorkKey) -> bool {
+    if r.image is .Some(pending) {
+        return !pending.approved && pending.key == key && runtime_image_current(r, pending)
+    }
+    r.key == key
+}
+
 priv fn ask_decision(mut owner: SessionOwner, key: WorkKey, move reason: str, move allowed: Vec<protocol.Answer>)
     -> protocol.Decision fails { protocol.Error } {
-    if key != owner.runtime.key || key.operation_id == 0 || !owner.runtime.running || owner.runtime.stopping.is_some() ||
+    if !decision_current(owner.runtime, key) || key.operation_id == 0 || !owner.runtime.running || owner.runtime.stopping.is_some() ||
         owner.runtime.storage_error || owner.closing || owner.decision.is_some() || allowed.is_empty() { fail .Busy }
     owner.next_question += 1
     let question = protocol.Decision {
@@ -146,7 +153,8 @@ priv fn respond_decision(mut root: RootRegistry, client: u64, answer: protocol.R
 priv fn finish_decision(mut root: RootRegistry, owner: u64, id: protocol.CommandId, answer: protocol.Respond,
     policy_current: bool) -> (protocol.Receipt, Option<protocol.Answer>) fails { protocol.Error } {
     let r = root.owners[owner].runtime
-    if !policy_current || r.stopping.is_some() || !(root.owners[owner].decision is .Some(key) && r.key == key) {
+    if !policy_current || r.stopping.is_some() || !(root.owners[owner].decision is .Some(key) &&
+        key.operation_id == answer.operation_id && decision_current(r, key)) {
         return (settle_command(mut root, id, .Rejected { error: .StaleDecision })?, .None)
     }
     end_decision(mut root.owners[owner], answer.answer)

@@ -242,6 +242,8 @@ def termination(home):
 
 
 if __name__ == '__main__':
+    if not __debug__:
+        raise SystemExit('bd daemon test requires Python assertions')
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-daemon-') as tmp:
         home = pathlib.Path(tmp).resolve()
         lifecycle(home)

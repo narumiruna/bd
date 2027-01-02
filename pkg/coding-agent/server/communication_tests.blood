@@ -243,26 +243,49 @@ test "peer cancellation targets the active run without pausing it and close reti
     }
 }
 
-test "a partial peer journal commit holds both wakeups without reporting success or leaking reservations" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+test "a partial peer commit holds the sender and wakeups until confirmed abandon after drain" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
         communication_fixture { mut root, mut ids, ctx =>
             let parent = root.owners[0].runtime.key.clone()
             let first = child_session(mut root, mut ids, parent, true, "one")?
             let second = child_session(mut root, mut ids, parent, true, "two")?
             let _ = load_current(mut root, mut ids, ctx, first.current_session_id, true)?
             let _ = load_current(mut root, mut ids, ctx, second.current_session_id, true)?
+            let other = child_session(mut root, mut ids, parent, true, "other")?
+            let _ = load_current(mut root, mut ids, ctx, other.current_session_id, true)?
+            let pending = reserve_delivery(mut root, parent.agent_id, other.handle)?
             let batch = peer_request(mut root, ctx, 0, send_to([first.handle, second.handle], "pair"))?
             let path = "${ctx.dir}/sessions/${second.current_session_id}.jsonl"
             write_private(path, "conflict")?
-            let done = run_communication(mut root, mut ids, ctx, batch)
-            assert done[0].key == batch.key && done[0].reply is .Tool(error) && error.status == .Error
+            let pool = session_workers()
+            defer release_workers(move pool)
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let key = batch.key.clone()
+            dispatch_group(mut root, mut ids, ctx, pool.lanes.view_linear(), move batch)?
+            assert root.owners[0].runtime.flight is .Some(f) && f.returned.is_some() && f.done.get_view(0) is .Some(done) &&
+                done.key == key && done.reply is .Tool(error) && error.status == .Error
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
             assert peer_letter(ctx, root.owners[1])?.message == "pair" && std.sys.Fs.read_text(path)? == "conflict"
             assert root.store.blocked && root.owners[2].unsaved.is_some() && root.saving.is_none() && root.messages == 0
-            for i in 1..3 {
+            for i in 0..3 {
                 assert root.owners[i].deliveries.is_empty() && root.owners[i].runtime.storage_error
                 assert (try prepare_recheck(mut root, i)).is_err()
                 assert advance_owner(mut root.owners[i], ctx.project, 3) is .Wait && !owner_idle(root.owners[i])
             }
+            assert (try abandon_storage(mut root, 2, mut frames)) is .Err(.Busy)
+            settle_delivery(mut root, pending, .None)?
+            assert owner_idle(root.owners[3])
+            let request = protocol.Abandon { command: test_command(root, 1), confirmed: false }
+            assert (try live_command(mut root, mut ids, ctx, 10, .StorageAbandon(request.clone()), mut frames)) is .Err(.InvalidParams)
+            assert !root.abandoned && root.store.blocked
+            request.confirmed = true
+            let receipt = live_command(mut root, mut ids, ctx, 10, .StorageAbandon(request), mut frames)?
+            assert receipt.outcome is .Accepted { .. } && root.abandoned && root.store.blocked
+            let guards = scan_guards(ctx.dir, ctx.config_path)?
+            assert guards.len() == 1 && root.store.guard == .Some(guards[0].clone())
+            assert review_only(guards, ctx.id, "", "") && inspect_recovery(ctx.dir, ctx.config_path, guards[0])?.review_id.is_empty()
+            assert peer_letter(ctx, root.owners[1])?.message == "pair" && std.sys.Fs.read_text(path)? == "conflict"
         }?
     }
 }

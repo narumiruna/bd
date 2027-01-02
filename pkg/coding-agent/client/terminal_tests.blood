@@ -1,0 +1,70 @@
+namespace coding_agent
+
+test "a switched literal exit draft sends text once while an ordinary exit remains a command" {
+    provide { std.sys.Host } {
+        let (cwd, id) = client_project_pin(".")?
+        let project = protocol.Project { cwd, dev: id.dev, inode: id.low, env: [] }
+        for literal in [true, false] {
+            let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            let client = DaemonClient { socket: move socket }
+            defer close_daemon_client(move client)
+            let state = ConversationView { client_id: 1 }
+            let snapshot = view_fixture()
+            snapshot.cwd = project.cwd.clone()
+            let switched = protocol.Receipt {
+                command_id: protocol.CommandId { runtime_id: "old", control_epoch: 3, counter: 1 }
+                outcome: .Switched { session_id: "s", runtime_id: "rt", draft: .Some("/exit"), literal }
+            }
+            std.sys.Net.send(peer, "${protocol.encode_response(1, .Snapshot(snapshot.clone()))?}\n")?
+            let receipt = std.json.decode<protocol.Receipt>(std.json.encode(switched))?
+            let target = follow_switch(mut client, mut state, receipt)?
+            assert expect_daemon_bytes(peer, "${protocol.encode_request(1, .SessionReconnect(target.clone()))?}\n")
+            view_snapshot(mut state, move snapshot)?
+            let editor = terminal_draft(mut state.sessions[0])
+            assert editor.text == "/exit" && editor.literal == literal
+            assert state.sessions[0].draft.is_empty() && !state.sessions[0].draft_literal
+            if !literal {
+                assert terminal_command(editor) == "/exit"
+                continue
+            }
+            assert terminal_command(editor).is_empty()
+            let command = next_command(state, target)?
+            let accepted = protocol.Receipt { command_id: command.command_id.clone(), outcome: .Accepted { run_id: .Some(1) } }
+            std.sys.Net.send(peer, "${protocol.encode_response(2, .Receipt(move accepted))?}\n")?
+            let notice = ""
+            assert terminal_submit(mut client, mut state, project, target, editor, false, false, mut notice)? == target
+            let start = protocol.Method.RunStart(protocol.Submit { command, text: "/exit" })
+            assert expect_daemon_bytes(peer, "${protocol.encode_request(2, start)?}\n")
+        }
+    }
+}
+
+test "a rejected stale interrupt shows the error and refreshes without replaying against the new run" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let state = ConversationView { client_id: 1 }
+        view_snapshot(mut state, streaming_fixture())?
+        view_select(mut state, "s")?
+        let target = view_reconnect(state, "s")?
+        let command = next_command(state, target)?
+        let rejected = protocol.Receipt { command_id: command.command_id.clone(), outcome: .Rejected { error: .StaleRevision } }
+        std.sys.Net.send(peer, "${protocol.encode_response(1, .Receipt(move rejected))?}\n")?
+        let notice = ""
+        terminal_interrupt(mut client, mut state, target, 5, mut notice)?
+        let interrupt = protocol.Method.RunInterrupt(protocol.RunTarget { command, run_id: 5 })
+        assert expect_daemon_bytes(peer, "${protocol.encode_request(1, interrupt)?}\n")
+        assert notice.contains(std.json.encode(protocol.Error.StaleRevision)) && state.uncertain.is_none()
+        let fresh = streaming_fixture()
+        fresh.run_id = .Some(6)
+        fresh.revision += 1
+        std.sys.Net.send(peer, "${protocol.encode_response(2, .Snapshot(move fresh))?}\n")?
+        refresh_session(mut client, mut state, target)?
+        assert expect_daemon_bytes(peer, "${protocol.encode_request(2, .SessionReconnect(target.clone()))?}\n")
+        assert state.sessions[0].snapshot.run_id == .Some(6) && state.sessions[0].status == .Live
+        assert next_command(state, target)?.command_id.counter == 2 && client.next_id == 3
+    }
+}

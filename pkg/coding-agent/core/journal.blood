@@ -55,6 +55,7 @@ priv struct Journal {
     generation: u64 = 0
     bytes: u64 = 0
     failed: bool = false
+    deferred: bool = false
     unsaved: Vec<QueueEvent> = []
 }
 
@@ -165,10 +166,23 @@ priv fn reserve_journal(mut ids: std.uuid.Sequence, mut journal: Journal)
     check_journal_name(journal.name)?
 }
 
+priv fn lock_journal_append(fd: std.os.Fd) needs { std.sys.Fs } fails { StorageError } {
+    let delay = 1_000_000u64
+    while (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(e) {
+        if e.kind != .WouldBlock { fail .StorageUnavailable }
+        std.sys.Fs.lock(fd, .SharedNonBlocking) ?? fail .StorageUnavailable
+        std.sys.Fs.lock(fd, .Unlock) ?? fail .StorageUnavailable
+        if delay > 64_000_000 || std.tasks.scope_cancelled() { fail .StorageBusy }
+        let _ = std.sync.WaitFlag.new().wait_cancel(.Some(delay))
+        delay *= 2
+    }
+}
+
 priv fn journal_writer(config_dir: str, config_path: str, mut ids: std.uuid.Sequence, mut journal: Journal) -> std.os.Fd
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StorageError } {
     if journal.failed { fail .StorageUnavailable }
-    errdefer { journal.failed = true }
+    journal.deferred = false
+    errdefer { journal.failed = !journal.deferred }
     check_config_path(config_dir, config_path)?
     let root = "$config_dir/sessions"
     if journal.file.is_none() {
@@ -188,14 +202,21 @@ priv fn journal_writer(config_dir: str, config_path: str, mut ids: std.uuid.Sequ
     let fd = private_append_fd(path, pin)?
     errdefer std.sys.Fs.close_quiet(move fd)
     // Two processes can resume the same chat. Never interleave their histories.
-    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail .StorageUnavailable
-    let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
-    if st.len != journal.bytes { fail .StorageUnavailable }
-    let id = st.file_id() ?? fail .UnsafePermissions
-    if journal.file is .Some(previous) {
-        if previous != id { fail .UnsafePermissions }
+    if journal.file.is_none() {
+        let id = (std.sys.Fs.stat_fd(pin) ?? fail .StorageUnavailable).file_id() ?? fail .UnsafePermissions
+        journal.file = .Some(id)
     }
-    journal.file = .Some(id)
+    lock_journal_append(fd) catch {
+        StorageError.StorageBusy => { journal.deferred = true; fail .StorageBusy }
+        e => fail e
+    }
+    check_config_path(config_dir, config_path)?
+    check_config_path("${directory_path(dir)?}/.", root)?
+    let st = std.sys.Fs.stat_fd(fd) ?? fail .StorageUnavailable
+    check_private(st)?
+    if st.len != journal.bytes || (std.sys.Fs.lstat(path) ?? fail .StorageUnavailable) != st { fail .StorageUnavailable }
+    let id = st.file_id() ?? fail .UnsafePermissions
+    if journal.file != .Some(id) { fail .UnsafePermissions }
     move fd
 }
 

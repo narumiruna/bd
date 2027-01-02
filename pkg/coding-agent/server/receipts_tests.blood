@@ -72,6 +72,43 @@ test "lost new and fork replies keep a receipt on the retired activation without
     }
 }
 
+test "oversized switched drafts reject before persisting a fork or branch and return a replayable receipt" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let key = root.owners[0].runtime.key.clone()
+            let content = std.text.repeat("\n", protocol.LIMIT / 2)
+            let text = catalog_fixture(ctx.dir, root.owners[0].runtime.journal, [
+                .Message { role: .User, content: "x$content", images: [] }
+                .Message { role: .Assistant, content: "done", images: [] }
+            ])?
+            let tree = root.tree.clone()
+            root.tree.sessions[0].has_history = true
+            write_agent_tree(ctx.dir, ctx.config_path, .Some(tree), root.tree)?
+            let chat = saved_chat(ctx.dir, ctx.config_path, root.owners[0].runtime.journal.name.clone())?
+            let journal = existing_journal(chat)
+            journal.agent_id = .Some(key.agent_id.clone())
+            journal.root_agent_id = .Some(root.tree.root_agent_id.clone())
+            bind_journal_prefix(mut journal, text)?
+            root.owners[0].runtime.journal = move journal
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(key), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let before = root.tree.clone()
+            for counter in [1u64, 2] {
+                let command = test_command(root, counter)
+                let pos = protocol.Position { command: command.clone(), item_id: 1 }
+                let method: protocol.Method = if counter == 1 { .SessionFork(move pos) } else { .SessionBranch(move pos) }
+                let receipt = live_command(mut root, mut ids, ctx, 10, method, mut frames)?
+                assert receipt.outcome is .Rejected { error: .TooLarge }
+                assert receipt_status(root, command.command_id)? == receipt
+                assert protocol.encode_response(std.i64.MAX.to_u64(), .Receipt(receipt))?.len() < 1024
+                assert root.tree == before && !root.store.blocked && owner_idle(root.owners[0])
+            }
+            assert read_agent_tree(ctx.dir, ctx.config_path, before.root_agent_id)? == before
+            assert std.sys.Fs.read_text("${ctx.dir}/sessions/${key.session_id}.jsonl")? == text
+        }?
+    }
+}
+
 test "cache rejected commands, preserve counter high water and never replay evicted or out-of-order input" {
     provide { std.sys.Host, std.os.Libc } {
         std.r#test.with_temp_dir("bd-receipt") { home =>

@@ -50,6 +50,8 @@ The integration tests launch `./bin/codemode-worker` and `./bin/host` and inspec
 
 On both platforms, run `uv run --no-project scripts/test-bd-daemon.py` after building `bin/bd`. It checks concurrent startup, protocol negotiation, read-only history, recovery after SIGKILL, restart, stop, SIGTERM and cleanup in a temporary home.
 
+Both daemon scripts require Python assertions. Do not run them with `-O` or `PYTHONOPTIMIZE`.
+
 Test the daemon conversation path separately, without changing the production chat entry point:
 
 ```bash
@@ -58,6 +60,8 @@ uv run --no-project scripts/test-bd-terminal.py
 ```
 
 The fixture uses the same socket, Session runtime, file tools and client adapter as the native integration tests. It runs an offline scripted model and a separate test terminal loop. The script creates a private temporary home, starts a foreground server and opens two pseudoterminals. Both clients detach before the model can finish. While the first request is blocked, the test checks that SIGTERM and a stop request do not discard it. A third client checks the result. The script then stops the server and reads the history after a restart.
+
+The fixture limits each JSON-RPC message to 16 MiB before the newline. Use `protocol.json_size(value)` to count bytes in an encoded JSON value, excluding the JSON-RPC envelope. It reserves 12 MiB for the encoded input queue and 2 MiB for an inline preview. Larger previews use pages. A branch or fork that cannot return its draft in a receipt fails before changing history. A tool row selects the end of its completed group. If a preference changed but the daemon could not confirm the save or reload, check the setting and use `/reload`.
 
 A separate crash test uses the fixture's `serve-managed` mode to run a fixed Bash command in the temporary project. The test kills the server, checks that the child still answers through a private pipe, and verifies that the replacement server blocks a prompt. It lets the child exit before it confirms recovery. The resumed history must show an interrupted call without a replay. A second pair of terminals tests an image approval with a dummy account. The observer claims control after the first terminal detaches. It checks that the old approval is rejected and denies the current request. The test never generates an image. These offline checks do not replace the production TUI smoke tests.
 
