@@ -31,28 +31,50 @@ priv fn write_branch(config_dir: str, config_path: str, mut ids: std.uuid.Sequen
 
 priv fn fork_prefix(first: SessionEntry, mut path: Vec<SessionEntry>) -> str {
     let .Message { role, content, cwd, .. } = first else { return "" }
-    fork_records(.Message { role, content: content.clone(), images: [], cwd: cwd.clone() }, mut path, false)
+    fork_records(.Message { role, content: content.clone(), images: [], cwd: cwd.clone() }, mut path, false) ?? ""
 }
 
-priv fn fork_records(first: SessionEntry, mut path: Vec<SessionEntry>, all_branches: bool) -> str {
+priv struct ForkChoice {
+    choice: Option<ModelChoice>
+    line: u64 = 0
+}
+
+priv fn fork_records(first: SessionEntry, mut path: Vec<SessionEntry>, all_branches: bool) -> str fails { StorageError } {
     let .Message { role, content, cwd, root_agent_id, agent_id, choice: model, .. } = first else { return "" }
     let text = ""
-    let choice = model.clone()
+    let choices: Vec<ForkChoice> = [ForkChoice { choice: model.clone() }]
+    let header_choice = 0u64
     let leading_stops: u64 = 0
-    let positions: Vec<(u64, u64)> = []
+    let positions: Vec<(u64, u64, u64)> = []
     for entry in move std.mem.take(mut path) {
-        if all_branches { positions.push((if path.is_empty() { 0 } else { path.len() - 1 }, leading_stops)) }
+        if all_branches { positions.push((if path.is_empty() { 0 } else { path.len() - 1 }, leading_stops, header_choice)) }
         let copied = match move entry {
             .Branch { parent } if all_branches => {
-                let (line, stops) = positions[parent]
+                let (line, stops, inherited) = positions[parent]
                 leading_stops = stops
-                if text.is_empty() { continue }
-                SessionEntry.Branch { parent: line }
+                if text.is_empty() { header_choice = inherited; continue }
+                if line != 0 || inherited == header_choice {
+                    SessionEntry.Branch { parent: line }
+                } else if choices[inherited].line != 0 {
+                    SessionEntry.Branch { parent: choices[inherited].line }
+                } else {
+                    let choice = choices[inherited].choice.take() ?? fail .StorageUnavailable
+                    let root = SessionEntry.Branch { parent: 0 }
+                    text.push(journal_record(root))
+                    path.push(move root)
+                    choices[inherited].line = path.len()
+                    SessionEntry.Selection { choice }
+                }
             }
             .Queued { .. } | .Discard {} | .Branch { .. } => continue
             .Selection { choice: initial } if text.is_empty() => {
-                choice = .Some(initial.clone())
-                if !all_branches { path.push(.Selection { choice: initial }) }
+                if all_branches {
+                    header_choice = choices.len()
+                    choices.push(ForkChoice { choice: .Some(move initial) })
+                } else {
+                    choices[0].choice = .Some(initial.clone())
+                    path.push(.Selection { choice: initial })
+                }
                 continue
             }
             .Message { role: .Developer, .. } if text.is_empty() => { leading_stops += 1; continue }
@@ -66,7 +88,7 @@ priv fn fork_records(first: SessionEntry, mut path: Vec<SessionEntry>, all_branc
         }
         if text.is_empty() {
             let header = SessionEntry.Message {
-                role, content: content.clone(), images: [], cwd: cwd.clone(), choice: choice.take()
+                role, content: content.clone(), images: [], cwd: cwd.clone(), choice: choices[header_choice].choice.take()
                 root_agent_id: root_agent_id.clone(), agent_id: agent_id.clone()
             }
             text.push(journal_record(header))

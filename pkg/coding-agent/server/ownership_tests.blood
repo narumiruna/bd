@@ -1,0 +1,75 @@
+namespace coding_agent
+
+priv const LEGACY_EXACT: str = "AAAAAAAAAAAAAAAAAAAAAA"
+priv const LEGACY_ALT: str = "aAAAAAAAAAAAAAAAAAAAAA"
+
+priv fn legacy_fixture(dir: str, cwd: str, id: str) needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
+    let session = agent.Session.new("legacy")
+    let _ = session.submit("existing", false)
+    let staged = stage_journal(Journal { name: "$id.jsonl" }, session, Map.new(), cwd)?
+    commit_journal(dir, dir, mut staged)?
+}
+
+test "a second Unix client cannot acquire a legacy journal through a different spelling" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine, BlockedModel, DurableInput } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-owner") { home =>
+            let project = live_project(fixture_project(home)?)
+            let dir = open_dir(home)?
+            legacy_fixture(dir, project.cwd, LEGACY_EXACT)?
+            let ready = std.sync.WaitFlag.new()
+            provide { std.sys.Process.Test } {
+                scope {
+                    let server = fork { live_server(home, dir, ready) }
+                    errdefer server.cancel()
+                    assert ready.wait_timeout(DAEMON_RPC_NS)
+                    let (first, state) = live_client(dir)?
+                    defer close_daemon_client(move first)
+                    let (second, other) = live_client(dir)?
+                    defer close_daemon_client(move second)
+                    let open = protocol.Resume { session_id: LEGACY_EXACT, project: .Some(project.clone()) }
+                    let .Snapshot(current) = conversation_rpc(mut first, mut state, .SessionResume(open.clone()))?
+                        else { fail protocol.Error.InvalidResponse }
+                    assert current.control.controller == .Some(state.client_id)
+                    let alias = protocol.Resume { session_id: LEGACY_ALT, project: .Some(project) }
+                    assert switch_rejection(mut second, mut other, .SessionResume(alias))? == .StorageError
+                    let .Snapshot(shared) = conversation_rpc(mut second, mut other, .SessionResume(move open))?
+                        else { fail protocol.Error.InvalidResponse }
+                    assert shared.runtime_id == current.runtime_id && shared.control == current.control
+                    assert shared.agent == current.agent && list_agent_trees(dir, dir)?.len() == 1
+                    let guards = scan_guards(dir, dir)?
+                    assert guards.len() == 1 && guards[0].sessions == [LEGACY_EXACT]
+                    assert daemon_rpc(mut second, .DaemonShutdown)? is .DaemonShutdown(response) && response.stopping
+                    assert server.join_ok()
+                }
+            }
+            assert scan_guards(dir, dir)?.is_empty()
+        }?
+    }
+}
+
+test "a legacy binding cannot be duplicated by a case-only rename but distinct files keep distinct owners" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-claims") { home =>
+            let project = fixture_project(home)?
+            let host = start_agent_host(home, lineage_id(10))?
+            defer close_agent_host(move host)
+            let dir = host.dir.clone()
+            legacy_fixture(dir, project.cwd, LEGACY_EXACT)?
+            let first = open_root(mut host, project, .Open(LEGACY_EXACT), true)?
+            drain_host(mut host)?
+            let original = "$dir/sessions/$LEGACY_EXACT.jsonl"
+            let other = "$dir/sessions/$LEGACY_ALT.jsonl"
+            if std.sys.Fs.exists(other)? {
+                std.sys.Fs.rename(original, "$dir/temporary")?
+                std.sys.Fs.rename("$dir/temporary", other)?
+                assert (try open_root(mut host, project, .Open(LEGACY_ALT), true)) is .Err(.StorageUnavailable)
+                assert list_agent_trees(dir, dir)?.len() == 1 && scan_guards(dir, dir)?.is_empty()
+            } else {
+                legacy_fixture(dir, project.cwd, LEGACY_ALT)?
+                let next = open_root(mut host, project, .Open(LEGACY_ALT), true)?
+                assert next.agent_id != first.agent_id && list_agent_trees(dir, dir)?.len() == 2
+                drain_host(mut host)?
+            }
+        }?
+    }
+}

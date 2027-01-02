@@ -286,6 +286,75 @@ test "worker spawn and close conflicts hold only the sender through join and con
     }
 }
 
+test "blocked wake metadata holds the joined sender and its single peer for confirmed abandon" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        communication_fixture { mut root, mut ids, ctx =>
+            let parent = root.owners[0].runtime.key.clone()
+            let previous = tree_guard(root.store, root.tree)
+            let peer = child_session(mut root, mut ids, parent, false, "peer")?
+            let _ = load_current(mut root, mut ids, ctx, peer.current_session_id, true)?
+            let batch = peer_request(mut root, ctx, 0, direct(peer.handle, "inspect"))?
+            let pool = session_workers()
+            defer release_workers(move pool)
+            let frames: Vec<DeliveryFrame> = []
+            let _ = subscribe(mut root, subscription_key(parent), Subscriber { client: 10, eligible: true }, ctx.cwd, 1, mut frames)?
+            let lock = lock_dir("${ctx.dir}/agents", .ExclusiveNonBlocking)?
+            let result = try dispatch_group(mut root, mut ids, ctx, pool.lanes.view_linear(), move batch)
+            std.sys.Fs.close_quiet(move lock)
+            result?
+            assert root.store.blocked && root.saving.is_none() && root.owners[1].unsaved.is_some()
+            assert root.owners[0].runtime.flight is .Some(f) && f.returned.is_some() && f.done.len() == 1 &&
+                f.done.get_view(0) is .Some(done) && done.reply is .Tool(t) && t.status == .Error
+            assert !drive_tree(mut root, mut ids, ctx, pool, mut frames)?
+            for i in 0..2 {
+                assert root.owners[i].failed_peer_group == .Some(1) && root.owners[i].view.storage == .StorageError
+                assert root.owners[i].mailbox.is_empty() && root.owners[i].deliveries.is_empty() && root.owners[i].lane.is_none()
+                assert (try prepare_recheck(mut root, i)).is_err()
+            }
+            let guards = scan_guards(ctx.dir, ctx.config_path)?
+            assert guards == [tree_guard(root.store, root.tree)]
+            let path = "${ctx.dir}/recovery/${parent.agent_id}.json"
+            write_private(path, std.json.encode(previous))?
+            root.store.guard = .Some(previous)
+            assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+            write_private(path, std.json.encode(guards[0]))?
+            root.store.guard = .Some(guards[0].clone())
+            let request = protocol.Abandon { command: test_command(root, 1), confirmed: true }
+            let receipt = live_command(mut root, mut ids, ctx, 10, .StorageAbandon(request), mut frames)?
+            assert receipt.outcome is .Accepted { .. } && root.abandoned && root.store.blocked
+            assert scan_guards(ctx.dir, ctx.config_path)? == guards && root.messages == 0 && root.next_delivery == 1
+            assert !std.sys.Fs.exists("${ctx.dir}/sessions/${peer.current_session_id}.jsonl")?
+        }?
+    }
+}
+
+test "a single journal lock failure leaves only the peer to recheck without replaying delivery" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
+        for spawn in [false, true] {
+            communication_fixture { mut root, mut ids, ctx =>
+                let parent = root.owners[0].runtime.key.clone()
+                let call = if spawn { spawn_call("peer", "inspect") } else {
+                    let peer = child_session(mut root, mut ids, parent, false, "peer")?
+                    direct(peer.handle, "inspect")
+                }
+                let batch = peer_request(mut root, ctx, 0, move call)?
+                let lock = lock_dir("${ctx.dir}/sessions", .ExclusiveNonBlocking)?
+                let done = run_communication(mut root, mut ids, ctx, batch)
+                std.sys.Fs.close_quiet(move lock)
+                assert done[0].reply is .Tool(error) && error.status == .Error
+                assert runtime_collect(mut root.owners[0].runtime, done.pop()?)
+                join_group(mut root.owners[0].runtime, ctx.project, move batch)
+                assert !root.store.blocked && !root.owners[0].runtime.storage_error && root.owners[1].runtime.storage_error
+                for owner in root.owners { assert owner.failed_peer_group.is_none() && owner.deliveries.is_empty() }
+                let retry = prepare_recheck(mut root, 1)?
+                finish_recheck(mut root, run_recheck(move retry))?
+                assert peer_letter(ctx, root.owners[1])?.message == "inspect" && root.messages == 0 && root.next_delivery == 1
+                assert (try prepare_recheck(mut root, 1)).is_err()
+            }?
+        }
+    }
+}
+
 test "a partial peer commit holds the sender and wakeups until confirmed abandon after drain" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
         communication_fixture { mut root, mut ids, ctx =>

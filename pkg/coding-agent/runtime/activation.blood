@@ -25,7 +25,22 @@ priv fn saved_revision(journal: Journal, binding: SessionBinding) -> u64 fails {
     history_revision(file, prefix, binding)
 }
 
-priv fn identify_source(store: TreeStore, id: str, cwd: str, confirmed: bool) -> Journal
+priv fn check_legacy_claims(folder: std.os.Fd, id: str, file: std.sys.FileId, trees: [AgentTree])
+    needs { std.sys.Fs } fails { StorageError } {
+    let base = directory_path(folder)?
+    for tree in trees {
+        for binding in tree.sessions {
+            if binding.session_id == id { continue }
+            let other = std.sys.Fs.lstat("$base/${binding.session_id}.jsonl") catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue
+                _ => fail .StorageUnavailable
+            }
+            if other.file_id() == .Some(file) { fail .StorageUnavailable }
+        }
+    }
+}
+
+priv fn identify_source(store: TreeStore, id: str, cwd: str, confirmed: bool, trees: [AgentTree]) -> Journal
     needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
     if !valid_session_id(id) { fail .StorageUnavailable }
     let chat = saved_chat(store.dir, store.config_path, "$id.jsonl")?
@@ -41,6 +56,9 @@ priv fn identify_source(store: TreeStore, id: str, cwd: str, confirmed: bool) ->
     let .Message { root_agent_id, agent_id, cwd: label, .. } = entries[0] else { fail .StorageUnavailable }
     if !confirmed && label != .Some(cwd.clone()) { fail .ConfigChanged }
     let journal = existing_journal(chat)
+    if root_agent_id.is_none() && agent_id.is_none() {
+        check_legacy_claims(folder, id, journal.file ?? fail .StorageUnavailable, trees)?
+    }
     journal.root_agent_id = root_agent_id.clone()
     journal.agent_id = agent_id.clone()
     bind_journal_prefix(mut journal, text)?
@@ -79,7 +97,8 @@ priv fn plan_root(mut registry: AgentRegistry, move store: TreeStore, intent: Ro
     let revision = 0u64
     if intent is .Open(id) | .Copy(id) {
         if !valid_session_id(id) || review_only(registry.recovery, store.project, "", id) { fail .StorageUnavailable }
-        let previous = lookup_tree(list_agent_trees(store.dir, store.config_path)?, id)?
+        let trees = list_agent_trees(store.dir, store.config_path)?
+        let previous = lookup_tree(trees, id)?
         if previous is .Some(tree) {
             if review_only(registry.recovery, store.project, tree.root_agent_id, id) { fail .StorageUnavailable }
             for active in registry.roots {
@@ -90,7 +109,7 @@ priv fn plan_root(mut registry: AgentRegistry, move store: TreeStore, intent: Ro
             if !binding.has_history {
                 if !confirmed || intent is .Copy(_) { fail .ConfigChanged }
             } else {
-                let journal = identify_source(store, id, cwd, confirmed)?
+                let journal = identify_source(store, id, cwd, confirmed, trees)?
                 tree_check_owner(tree, id, journal.root_agent_id, journal.agent_id)?
                 revision = saved_revision(journal, binding)?
                 source = .Some(move journal)
@@ -101,7 +120,7 @@ priv fn plan_root(mut registry: AgentRegistry, move store: TreeStore, intent: Ro
                 return RootPlan { store, previous, tree: next, session_id: id.clone(), history: source, revision }
             }
         } else {
-            let journal = identify_source(store, id, cwd, confirmed)?
+            let journal = identify_source(store, id, cwd, confirmed, trees)?
             if journal.root_agent_id.is_some() || journal.agent_id.is_some() { fail .StorageUnavailable }
             revision = saved_revision(journal, SessionBinding { session_id: id.clone(), agent_id: "", has_history: true, legacy: true })?
             if intent is .Open(_) {
