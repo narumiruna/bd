@@ -1,3 +1,21 @@
+## 0.0.19
+
+### Patch Changes
+
+- Keep the conversation visible during /login and /logout. Cancel account changes if the shared session or controller changes.
+
+- Keep /agent, /session and /tool in the shared chat. Show usage, estimated costs and tool counts for the current branch.
+
+- Use /compact in an idle shared chat to request a summary or review local recovery for oversized requests.
+
+- Use /mcp in shared chats to browse registered tools, manage server exposure and sign in or out of HTTP servers.
+
+- Use /scoped-models in shared chats to set a model order per tab. Press Ctrl+S to save it for new tabs.
+
+- Review folder and parent trust with /trust in shared chats. Save and reload from the idle root controller.
+
+- Use /llama in shared chats to manage a saved local router and review model changes before confirming.
+
 ## 0.0.18
 
 ### Patch Changes
