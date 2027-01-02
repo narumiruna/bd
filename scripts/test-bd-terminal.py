@@ -264,7 +264,10 @@ def shared_ui(home):
             tty.chat_frame('Thinking level', 'Type to filter')
             tty.send('high\r')
             tty.chat_frame('Thinking: high', 'Ask bd to work')
-            tty.send('/settings\r')
+            tty.send(b'\x1b[Znext draft')
+            frame = tty.chat_frame('next draft', 'Thinking:')
+            assert 'Thinking: high' not in frame
+            tty.send(b'\x03/settings\r')
             tty.chat_frame('Auto compact', '60%', 'Approval')
             tty.send('compact\r')
             tty.chat_frame('Auto compact', '→ 60%')
@@ -290,6 +293,10 @@ def shared_ui(home):
             tty.send(b'\x1b')
             tty.chat_frame('Ask bd to work', cursor=(3, 11))
             leave(tty, b'\x04')
+        bindings.write_text('{"unknown":"Ctrl+R"}')
+        with terminal(home) as tty:
+            tty.expect('Invalid ~/.bd/keybindings.json', raw=True, timeout=TIMEOUT)
+            assert tty.proc.wait(timeout=TIMEOUT) == 1
     finally:
         daemon['command'](home, 'stop')
 
@@ -362,6 +369,8 @@ def production_run(home, router):
             respond('/models', {'data': [{'id': 'smoke', 'status': {'value': 'loaded'}}]})
             respond('/props', {})
             setup.chat_frame('/model PROVIDER MODEL', timeout=TIMEOUT)
+            setup.send('/model llama.cpp smoke high\r')
+            setup.chat_frame('Use /thinking in chat to set effort.', timeout=TIMEOUT)
             setup.send(b'first draft\x1b[D\x0c')
             setup.chat_frame('Type to filter', 'smoke', timeout=TIMEOUT)
             setup.send('\r')
@@ -473,7 +482,8 @@ def detached_run(fixture):
         path = fixture.root / 'sessions' / f'{session}.jsonl'
         with fixture.client(session, binary=BD) as second:
             header(second, 'observer', session)
-            header(first, 'controller', session, details=(f'Live: {fixture.home}', 'openai · gpt-5.4-mini'))
+            header(first, 'controller', session, details=(f'Live: {fixture.home}', 'openai · gpt-5.4-mini',
+                                                          f'Resume with bd --no-approve --no-mcp -r {session}'))
             first.send('/control release\r')
             header(first, 'observer', session)
             first.send('/control claim\r')
@@ -565,6 +575,45 @@ def fork_and_restore(fixture, session):
         first.chat_frame('◆ Agent root', 'Updated.', timeout=TIMEOUT)
         header(first, 'controller', session)
         leave(first, b'\x04')
+
+
+def agent_catalog_failure(fixture):
+    with fixture.client() as owner:
+        root = header(owner, 'controller')
+        backup = fixture.root / 'agents' / 'backup.txt'
+        backup.write_text('unrelated')
+        try:
+            with fixture.client(root, binary=BD) as observer:
+                observer.chat_frame('Cannot load agent tabs', 'Ask bd to work', timeout=TIMEOUT)
+                header(observer, 'observer', root)
+                leave(observer, b'\x04')
+        finally:
+            backup.unlink()
+        leave(owner, b'\x04')
+
+
+def edited_recall(fixture):
+    with fixture.client(binary=BD) as tty:
+        root = header(tty, 'controller')
+        tty.send('/agent new Bob\r')
+        child = header(tty, 'controller', name='Bob')
+        tty.send('prior question\r')
+        fixture.turns(b'turn 1\n')
+        tty.send(b'\x1b')
+        header(tty, 'controller', child, name='Bob')
+        tty.send(b'original draft\x1b[A\x03edited recall')
+        tty.chat_frame('edited recall')
+        tty.send(b'\x1b1')
+        header(tty, 'controller', root)
+        tty.send('@Bob another task\r')
+        fixture.turns(b'turn 1\n')
+        tty.send(b'\x1b2')
+        tty.chat_frame('edited recall', 'Earlier draft available', timeout=TIMEOUT)
+        tty.send(b'\x03/draft\r')
+        tty.chat_frame('original draft', 'Draft from Bob', timeout=TIMEOUT)
+        tty.send(b'\x03')
+        tty.chat_frame('Ask bd to work', timeout=TIMEOUT)
+        leave(tty, b'\x04')
 
 
 def closed_tab_draft(fixture):
@@ -814,6 +863,9 @@ if __name__ == '__main__':
             fork_and_restore(fixture, session)
         assert path.read_bytes() == journal
         assert fixture.note.read_bytes() == b'new'
+        with fixture.serve():
+            agent_catalog_failure(fixture)
+            edited_recall(fixture)
         with fixture.serve():
             closed_tab_draft(fixture)
             closed_selected_tab(fixture)

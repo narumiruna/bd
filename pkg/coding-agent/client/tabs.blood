@@ -66,12 +66,13 @@ priv fn client_tab_roster(mut app: App, mut state: ConversationView, slot: u64, 
     }
     if app.chat.id == 0 { app.chat.id = app.next_id; app.next_id += 1 }
     for peer in move old {
-        if !peer.draft.text.is_empty() {
-            view_draft(mut state, peer.remote_id, move peer.draft.text, peer.draft.literal)?
-        } else if !peer.editor.text.is_empty() {
-            let recalled = peer.history_offset > 0 && peer.history_offset <= peer.sent.len() &&
-                peer.literal_sent.contains(peer.sent.len() - peer.history_offset)
-            view_draft(mut state, peer.remote_id, move peer.editor.text, peer.editor.literal || recalled)?
+        if !has_draft(peer) { continue }
+        let i = view_slot(state, peer.remote_id)?
+        client_finish_recall(mut peer, mut state.sessions[i])
+        if !peer.editor.text.is_empty() {
+            if state.sessions[i].status == .Retired {
+                state.sessions[i].recovered.push(move peer.editor)
+            } else { view_draft(mut state, peer.remote_id, move peer.editor.text, peer.editor.literal)? }
         }
     }
 }
@@ -87,12 +88,15 @@ priv fn client_tab_status(mut chat: Chat, session: SessionView) {
     }
 }
 
+priv const ROSTER_WARNING: str = "Cannot load agent tabs. Check ~/.bd/agents. Retrying."
+
 priv fn client_roster(mut app: App, mut client: DaemonClient, mut state: ConversationView, slot: u64)
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
     state.sessions[slot].tabs_dirty = false
     errdefer { state.sessions[slot].tabs_dirty = true }
     let .Agents(list) = conversation_rpc(mut client, mut state, .AgentList)? else { fail .InvalidResponse }
     client_tab_roster(mut app, mut state, slot, list.agents)?
+    if app.chat.notice == ROSTER_WARNING { app.chat.notice = "" }
     state.sessions[slot].next_tab_poll = 0
 }
 
@@ -120,9 +124,14 @@ priv fn client_tabs(mut app: App, mut client: DaemonClient, mut state: Conversat
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
     let slot = view_slot(state, target.session_id)?
     let attached = app.chat.remote_id != target.session_id && client_focus_tab(mut app, mut state, slot)
-    if attached || state.sessions[slot].tabs_dirty {
+    if attached || (state.sessions[slot].tabs_dirty && std.sync.wait_clock_ns() >= state.sessions[slot].next_tab_poll) {
         client_roster(mut app, mut client, mut state, slot) catch {
             protocol.Error.Busy => { if attached { client_tab_roster(mut app, mut state, slot, [])? } }
+            protocol.Error.StorageError | protocol.Error.TooLarge if !client.failed => {
+                if attached { client_tab_roster(mut app, mut state, slot, [])? }
+                state.sessions[slot].next_tab_poll = std.sync.wait_clock_ns() + 5_000_000_000
+                if app.chat.notice.is_empty() { app.chat.notice = ROSTER_WARNING.clone() }
+            }
             e => fail e
         }
     }

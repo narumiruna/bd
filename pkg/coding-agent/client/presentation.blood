@@ -23,7 +23,21 @@ priv fn client_row(mut chat: Chat, data: str, options: tui.MarkdownOptions) {
     } else { chat.transcript.push("  · ", data) }
 }
 
-priv fn client_transcript(mut app: App, s: SessionView) {
+priv fn client_finish_recall(mut chat: Chat, mut session: SessionView) {
+    if chat.history_offset == 0 || chat.history_offset > chat.sent.len() { return }
+    let index = chat.sent.len() - chat.history_offset
+    chat.editor.literal = chat.editor.literal || chat.literal_sent.contains(index)
+    if chat.draft.text.is_empty() { return }
+    let original = if chat.literal_sent.contains(index) { chat.sent[index].clone() } else { chat_literal(chat.sent[index].clone()) }
+    let parked = std.mem.replace(mut chat.draft, tui.Editor.new())
+    if chat.editor.text.is_empty() || chat.editor.text == original { chat.editor = move parked }
+    else {
+        session.recovered.push(move parked)
+        chat.notice = "Earlier draft available with /draft."
+    }
+}
+
+priv fn client_transcript(mut app: App, mut s: SessionView) {
     let reset = app.chat.remote_runtime != s.snapshot.runtime_id || app.chat.remote_generation != s.generation ||
         app.chat.remote_rows > s.history.len() ||
         (app.chat.remote_rows > 0 && s.history[app.chat.remote_rows - 1].item_id != app.chat.remote_tip)
@@ -33,8 +47,7 @@ priv fn client_transcript(mut app: App, s: SessionView) {
         if details { app.chat.transcript.toggle_tools() }
         app.chat.remote_rows = 0
         if app.chat.history_offset > 0 {
-            if !app.chat.draft.text.is_empty() { app.chat.editor = std.mem.replace(mut app.chat.draft, tui.Editor.new()) }
-            else { app.chat.editor.literal = literal_input(app) }
+            client_finish_recall(mut app.chat, mut s)
             dismiss_completion(mut app)
         }
         app.chat.sent.clear()
@@ -77,14 +90,15 @@ priv fn client_model(mut app: App, model: Option<protocol.ActiveModel>) needs { 
     app.settings.compaction_threshold = m.compaction_threshold
 }
 
-priv fn client_present(mut app: App, s: SessionView, controller: bool) needs { std.sys.Fs, std.sys.Clock } {
+priv fn client_present(mut app: App, mut s: SessionView, controller: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let changed = app.chat.remote_generation != s.generation || app.chat.remote_revision != s.snapshot.revision ||
+        app.chat.remote_event != s.snapshot.event_seq || app.chat.remote_runtime != s.snapshot.runtime_id
+    let refresh = changed || app.chat.remote_rows != s.history.len()
+    if refresh && s.history_done { client_transcript(mut app, mut s) }
     let snap = s.snapshot
-    let changed = app.chat.remote_generation != s.generation || app.chat.remote_revision != snap.revision || app.chat.remote_event != snap.event_seq ||
-        app.chat.remote_runtime != snap.runtime_id
     app.cwd = snap.cwd.clone()
     client_model(mut app, snap.model)
-    if changed || app.chat.remote_rows != s.history.len() {
-        if s.history_done { client_transcript(mut app, s) }
+    if refresh {
         app.chat.remote_event = snap.event_seq
         if app.chat.remote_queue != snap.queue { app.chat.remote_queue = snap.queue.clone() }
     }
@@ -115,7 +129,7 @@ priv fn client_present(mut app: App, s: SessionView, controller: bool) needs { s
         else { "" }
 }
 
-priv fn client_info(mut app: App, s: protocol.Snapshot, controller: bool) {
+priv fn client_info(mut app: App, s: protocol.Snapshot, controller: bool, project: protocol.Project) {
     let role = if controller { "controller" } else { "observer" }
     let source = if s.restored { "Restored" } else { "Live" }
     let lines: Vec<str> = [
@@ -126,6 +140,6 @@ priv fn client_info(mut app: App, s: protocol.Snapshot, controller: bool) {
         lines.push("Bash: ${approval_name(app.settings.approval)} · Auto compact threshold ${m.compaction_threshold}%")
     }
     lines.push("/control claim or release · /detach leaves work running")
-    lines.push("Resume with bd -r ${s.session_id}")
+    lines.push("Resume with ${client_resume_command(s.session_id, project.trust, project.no_mcp, project.dialect == .Blood)}")
     choose(mut app, .Help, "bd session", move lines, 0)
 }

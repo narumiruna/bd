@@ -32,7 +32,7 @@ test "daemon history, queued inputs and streaming use chat widgets without start
         let app = sample_app()
         app.shared = true
         app.chat.remote_id = "s"
-        client_present(mut app, state.sessions[0], true)
+        client_present(mut app, mut state.sessions[0], true)
         assert app.settings.model == "gpt-5.4-mini" && app.settings.thinking == .Some(.High)
         assert app.settings.approval == .Auto && app.settings.compaction_threshold == 45
         assert program_status(app) == .Working && !app.chat.session.busy() && app.chat.job.is_none()
@@ -40,10 +40,10 @@ test "daemon history, queued inputs and streaming use chat widgets without start
         assert page.contains("◆ Agent root") && page.contains("answer") && !page.contains("**answer**")
         assert page.contains("Steer the current task") && page.contains("next task") && !page.contains("retrieve")
         assert view_notify(mut state, client_delta(8, "stream")) == .Applied
-        client_present(mut app, state.sessions[0], true)
+        client_present(mut app, mut state.sessions[0], true)
         client_key(mut app, .Text("draft"))
         assert view_notify(mut state, client_delta(9, "ing")) == .Applied
-        client_present(mut app, state.sessions[0], true)
+        client_present(mut app, mut state.sessions[0], true)
         assert app.chat.transcript.contains("streaming") && app.chat.sent == ["question", "/exit"]
         assert app.chat.editor.text == "draft" && app.chat.remote_rows == 3
         client_key(mut app, .Up)
@@ -57,7 +57,7 @@ test "daemon history, queued inputs and streaming use chat widgets without start
         reset.control.controller = .Some(2)
         reset.control.control_epoch += 1
         view_snapshot(mut state, move reset)?
-        client_present(mut app, state.sessions[0], false)
+        client_present(mut app, mut state.sessions[0], false)
         assert app.chat.transcript.is_empty() && app.chat.sent.is_empty() && app.chat.remote_queue.is_empty()
         assert !chat_busy(app.chat) && app.chat.editor.text == "draft" && app.remote_hint.contains("Read only")
     }
@@ -70,21 +70,64 @@ test "daemon history replaces diverged branches and preserves parked drafts and 
             protocol.SerializedRow { item_id: 1, data: "user: first" }
             protocol.SerializedRow { item_id: 2, data: "user: obsolete" }
         ]
-        client_present(mut app, state.sessions[0], false)
+        client_present(mut app, mut state.sessions[0], false)
         client_key(mut app, .Text("unfinished"))
         client_key(mut app, .Left)
         client_key(mut app, .Up)
         assert app.chat.editor.text == "obsolete"
         state.sessions[0].snapshot.revision += 1
         state.sessions[0].history[1] = protocol.SerializedRow { item_id: 4, data: "user: /exit" }
-        client_present(mut app, state.sessions[0], false)
+        client_present(mut app, mut state.sessions[0], false)
         assert app.chat.sent == ["first", "/exit"] && !app.chat.transcript.contains("obsolete")
         assert app.chat.history_offset == 0 && app.chat.editor.text == "unfinished" && app.chat.editor.position() == 9
         client_clear(mut app)
         client_key(mut app, .Up)
         state.sessions[0].generation += 1
-        client_present(mut app, state.sessions[0], false)
+        client_present(mut app, mut state.sessions[0], false)
         assert app.chat.editor.text == "/exit" && literal_input(app)
+    }
+}
+
+test "refresh and retirement retain edited recall, its undo history and the earlier draft" {
+    provide { std.sys.Host, std.os.Libc } {
+        for retire in [false, true] {
+            let (app, state, target) = client_picker_fixture()?
+            let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            let client = DaemonClient { socket: move socket }
+            defer close_daemon_client(move client)
+            let project = protocol.Project { cwd: "/fixture", dev: 1, inode: 1, env: [] }
+            app.chat.sent.push("previous")
+            client_key(mut app, .Text("original draft"))
+            client_key(mut app, .Up)
+            client_key(mut app, .Interrupt)
+            client_key(mut app, .Text("edited recall"))
+            if retire {
+                let child = view_fixture("c", "child", "rt2")
+                view_snapshot(mut state, move child)?
+                state.sessions[1].status = .Retired
+                app.chat.remote_id = "c"
+                app.peers.push(std.mem.replace(mut app.chat, Chat { remote_id: target.session_id.clone() }))
+                client_tab_roster(mut app, mut state, 0, [])?
+                app.chat.editor.apply(.Text("/draft"))
+                app.remote_submit = .Some(false)
+                let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+            } else {
+                state.sessions[0].generation += 1
+                client_present(mut app, mut state.sessions[0], true)
+                let refresh = state.sessions[0].snapshot.clone()
+                view_snapshot(mut state, move refresh)?
+            }
+            assert app.chat.editor.text == "edited recall" && !client_may_exit(app, state)
+            client_key(mut app, .Undo)
+            assert app.chat.editor.text.is_empty()
+            client_key(mut app, .Text("/draft"))
+            client_key(mut app, .Enter)
+            let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+            assert app.chat.editor.text == "original draft" && app.chat.editor.literal
+            client_key(mut app, .Interrupt)
+            assert client_may_exit(app, state) && client.next_id == 1
+        }
     }
 }
 

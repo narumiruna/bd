@@ -50,17 +50,23 @@ priv fn terminal_events(mut client: DaemonClient, mut state: ConversationView, t
     if state.sessions[i].status != .Retired { refresh_session(mut client, mut state, target)? }
 }
 
-priv fn detach_text(state: ConversationView, opts: Options = Options {}) -> str {
+priv fn client_resume_command(id: str, trust: Option<bool>, no_mcp: bool, blood: bool) -> str {
     let prefix = "bd"
-    if opts.trust_override is .Some(allow) { prefix.push(if allow { " --approve" } else { " --no-approve" }) }
-    if opts.no_mcp { prefix.push(" --no-mcp") }
-    if opts.dialect == .Blood { prefix.push(" --codemode blood") }
+    if trust is .Some(allow) { prefix.push(if allow { " --approve" } else { " --no-approve" }) }
+    if no_mcp { prefix.push(" --no-mcp") }
+    if blood { prefix.push(" --codemode blood") }
+    "$prefix -r $id"
+}
+
+priv fn detach_text(state: ConversationView, opts: Options = Options {}) -> str {
     let text = ""
     for s in state.sessions {
-        if !s.draft.is_empty() { text.push("An unsent draft was not saved.\n") }
+        if !s.draft.is_empty() || !s.recovered.is_empty() { text.push("An unsent draft was not saved.\n") }
         if s.status != .Live { continue }
         if s.snapshot.activity != .Idle { text.push("Work continues and may incur charges.\n") }
-        if valid_session_id(s.snapshot.session_id) { text.push("Resume with $prefix -r ${s.snapshot.session_id}\n") }
+        if valid_session_id(s.snapshot.session_id) {
+            text.push("Resume with ${client_resume_command(s.snapshot.session_id, opts.trust_override, opts.no_mcp, opts.dialect == .Blood)}\n")
+        }
     }
     if state.uncertain.is_some() { text.push("A command outcome is unknown. Check it before retrying.\n") }
     move text
@@ -182,7 +188,7 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
         client_tabs(mut app, mut client, mut state, target)?
         let i = view_slot(state, target.session_id)?
         let control = state.sessions[i].snapshot.control.controller == .Some(state.client_id)
-        client_present(mut app, state.sessions[i], control)
+        client_present(mut app, mut state.sessions[i], control)
         let _ = poll_paths(mut app, mut scan)
         report_status(mut app)
         let review = !state.sessions[i].snapshot.decisions.is_empty()
@@ -230,7 +236,7 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
                 local(mut app, mut terminal, mut client, mut state, target, .Account)?
                 break
             }
-            let switching = app.remote_submit.is_none() && app.remote_command.starts_with("/agent use ")
+            let shortcut = app.remote_submit.is_none() && (key is .Shortcut(_) | .AltDigit(_) | .Click { .. })
             target = client_send(mut app, mut client, mut state, project, target, review, visible && !resized) catch {
                 std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
                 error => {
@@ -240,7 +246,7 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
                     break
                 }
             }
-            if switching { pending = keys.slice(index + 1, keys.len()) }
+            if shortcut { pending = keys.slice(index + 1, keys.len()) }
             break
         }
     }

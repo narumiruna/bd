@@ -196,6 +196,41 @@ test "daemon roster retries Busy without losing drafts and tracks agents before 
     }
 }
 
+test "a failed catalog read preserves working tabs, retries and still propagates protocol errors" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let app = sample_app()
+        let state = ConversationView { client_id: 1 }
+        let root = view_fixture()
+        let child = view_fixture("c", "child", "rt2")
+        view_snapshot(mut state, root.clone())?
+        view_snapshot(mut state, child.clone())?
+        view_select(mut state, "s")?
+        let target = view_reconnect(state, "s")?
+        let agents: Vec<protocol.Agent> = [root.agent, child.agent]
+        tab_list_reply(peer, 1, agents.clone())?
+        client_tabs(mut app, mut client, mut state, target)?
+        app.peers[0].editor.apply(.Text("unfinished"))
+        state.sessions[0].tabs_dirty = true
+        std.sys.Net.send(peer, "${protocol.encode_error(.Some(2), .StorageError)?}\n")?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert app.chat.notice == ROSTER_WARNING && state.sessions[0].tabs_dirty && !client.failed
+        client_tabs(mut app, mut client, mut state, target)?
+        assert client.next_id == 3 && app.peers[0].editor.text == "unfinished"
+        state.sessions[0].next_tab_poll = 0
+        tab_list_reply(peer, 3, move agents)?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert app.chat.notice.is_empty() && !state.sessions[0].tabs_dirty && app.peers[0].editor.text == "unfinished"
+        state.sessions[0].tabs_dirty = true
+        std.sys.Net.send(peer, "${protocol.encode_response(4, .Pong)?}\n")?
+        let result: Option<()> = try client_tabs(mut app, mut client, mut state, target)
+        assert result.is_none() && client.failed
+    }
+}
+
 test "daemon agent command aliases choose an unused valid name and preserve other commands" {
     provide { std.sys.Random.Fixed } {
         let app = sample_app()

@@ -21,14 +21,14 @@ priv fn client_clear(mut app: App) {
     if !app.chat.editor.text.is_empty() { complete(mut app) }
 }
 
-priv fn client_local(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription, text: str)
+priv fn client_local(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription, project: protocol.Project, text: str)
     -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
     if !text.starts_with("/") { return false }
     if text == "/help" || text == "/" { show_help(mut app); return true }
     let i = view_slot(state, target.session_id)?
     let snap = state.sessions[i].snapshot
     if text == "/session" {
-        client_info(mut app, snap, snap.control.controller == .Some(state.client_id))
+        client_info(mut app, snap, snap.control.controller == .Some(state.client_id), project)
         return true
     }
     if text == "/agent" || text == "/agent list" {
@@ -54,19 +54,19 @@ priv fn client_local(mut app: App, mut client: DaemonClient, mut state: Conversa
     client_picker(mut app, mut client, mut state, target, text)?
 }
 
-priv fn retired_draft(state: ConversationView) -> Option<u64> {
-    state.sessions.find_index { s => s.status == .Retired && !s.draft.is_empty() }
+priv fn recoverable_draft(state: ConversationView) -> Option<u64> {
+    state.sessions.find_index { s => !s.recovered.is_empty() || (s.status == .Retired && !s.draft.is_empty()) }
 }
 
 priv fn client_exit_hint(state: ConversationView) -> str {
-    if retired_draft(state).is_some() { return "Use /draft to retrieve a draft from a closed tab." }
+    if recoverable_draft(state).is_some() { return "Use /draft to retrieve an unsent draft." }
     "Work or drafts remain. Use /detach to leave work running."
 }
 
 priv fn client_may_exit(app: App, state: ConversationView) -> bool {
     if !app.chat.draft.text.is_empty() || peers_busy(app) || (app.peers.any { peer => has_draft(peer) }) { return false }
     for s in state.sessions {
-        if !s.draft.is_empty() || (s.status == .Live && (s.snapshot.activity != .Idle ||
+        if !s.draft.is_empty() || !s.recovered.is_empty() || (s.status == .Live && (s.snapshot.activity != .Idle ||
             !s.snapshot.decisions.is_empty() || s.snapshot.storage != .Healthy)) { return false }
     }
     true
@@ -115,7 +115,10 @@ priv fn client_account(mut app: App, mut terminal: tui.Terminal, mut client: Dae
 }
 
 priv fn client_reload(mut app: App) needs { std.sys.Fs } fails { StorageError } {
-    let keys = reload_keys(app)?
+    let keys = reload_keys(app) catch {
+        StorageError.InvalidSettings => fail StorageError.InvalidKeybindings
+        e => fail e
+    }
     let settings = load_settings(app.dir)?
     app.binding = saved_identity(app.dir, settings.provider)?
     app.keys = move keys
@@ -144,14 +147,14 @@ priv fn client_send(mut app: App, mut client: DaemonClient, mut state: Conversat
     }
     if !review && text == "/draft" {
         client_clear(mut app)
-        if retired_draft(state) is .Some(i) {
-            app.chat.editor = terminal_draft(mut state.sessions[i])
+        if recoverable_draft(state) is .Some(i) {
+            app.chat.editor = state.sessions[i].recovered.pop() ?? terminal_draft(mut state.sessions[i])
             app.chat.editor.literal = true
             app.chat.notice = "Draft from ${state.sessions[i].snapshot.agent.name} · not sent · Ctrl+C clear"
-        } else { app.chat.notice = "No drafts from closed tabs." }
+        } else { app.chat.notice = "No drafts to retrieve." }
         return target.clone()
     }
-    if !review && client_local(mut app, mut client, mut state, target, text)? && app.remote_command.is_empty() {
+    if !review && client_local(mut app, mut client, mut state, target, project, text)? && app.remote_command.is_empty() {
         client_clear(mut app)
         return target.clone()
     }

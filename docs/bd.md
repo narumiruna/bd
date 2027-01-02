@@ -47,18 +47,20 @@ A daemon is a background process. All terminals with the same user and verified 
 | Task | Command |
 | --- | --- |
 | Find commands | Type `/` to browse suggestions. Press **Tab** to complete or **Enter** to run the selection. Enter `/help` to see shortcuts. |
-| Inspect the shared chat | Enter `/session` for the Session ID, project, model, activity and controller or observer role. |
+| Inspect the shared chat | Enter `/session` for the Session ID, project, model, activity, controller or observer role and the reconnect command with your startup options. |
 | Sign in locally | Enter `/login` or `/login PROVIDER`. Use only the hidden field for credentials. If you change the active account, use `/new` before sending. |
-| Select a model | Enter `/model` or press **Ctrl+L**. Type to filter and press **Enter** to select. You can also use `/model PROVIDER MODEL [EFFORT]`. If there is no startup model, selecting one saves the first default. After `/login llama.cpp`, the picker includes the models reported by the router. |
+| Select a model | Enter `/model` or press **Ctrl+L**. Type to filter and press **Enter** to select. In chat, you can also use `/model PROVIDER MODEL [EFFORT]`. If there is no startup model, use the picker or `/model PROVIDER MODEL` without an effort to save the first default. Then use `/thinking` in chat. After `/login llama.cpp`, the picker includes the models reported by the router. |
 | Change settings | Use `/thinking` or **Shift+Tab** for reasoning effort. Use `/settings` to select a model, effort, Bash approval mode or auto-compaction threshold. |
 | Manage project resources | Use `/trust accept` or `/trust deny`, `/mcp enable NAME`, `/mcp disable NAME` or `/reload`. |
 | Work with another Agent | Use `/agent new Bob` and `@Bob MESSAGE`. Click a tab, press **Alt+1–9** or enter `/agent use root` to switch. Each tab keeps its draft. If another terminal closes the selected tab, switch to an open tab before you sign in or send a message. Enter `/agent` to list agents. |
-| Recover a draft | If another terminal closes a background tab, use `/draft` to put its unsent text into the current editor. Review the text before sending it to the current agent, or press **Ctrl+C** to clear it. Repeat for other closed tabs. |
+| Recover a draft | Use `/draft` to retrieve text from a tab another terminal closed. If a refresh happens while you edit a recalled prompt, your edits stay in the editor and `/draft` retrieves the earlier draft. Review the text before sending it to the current agent, or press **Ctrl+C** to clear it. Repeat for other drafts. |
 | Edit and send | Use **Shift+Enter** for a new line, **Ctrl+G** for an external editor when idle and **Ctrl+C** to clear the input. While working, **Enter** steers and **Alt+Enter** queues a follow-up. |
 | Read replies | Use **PgUp/PgDn** to scroll, **End** to follow new output and **Ctrl+O** to toggle details. The daemon sends tool summaries, not raw tool output. |
 | Interrupt or detach | Press **Esc** to close a menu or suggestions first, then **Esc** to interrupt. Use `/exit` or press **Ctrl+D** at an empty prompt to quit. If work or drafts remain, the terminal stays open. Use `/detach` to leave work running. **Closing the terminal does not cancel work.** Tools can still change files and requests can incur charges. Unsent drafts are local and are not saved. |
 | Resume or observe | Enter `/resume` to filter by Session ID, Agent ID, path or activity. Press **Tab** for all projects. You can also run `bd -r ID` in the original project with the same startup options, or enter `/resume ID`. A second client observes. Use `/control release` on the controller and `/control claim` on the observer to transfer control. |
 | Branch or copy | Use `/tree` to select an item on the current branch, or `/fork` to select a prompt. If you recalled a prompt over a draft, `/tree` restores the draft first. Send or clear it before you change branches. The pickers show item numbers for `/tree ITEM` and `/fork ITEM`. Run `bd --fork ID` to copy all saved branches into a separate conversation. |
+
+If `bd` cannot load the agent list, the current chat stays open and `bd` retries. Check `~/.bd/agents/` for unrelated files such as backups. Keep backups outside that directory.
 
 If the saved startup model is no longer available, start `bd` without `-p` and use `/model PROVIDER MODEL` to select a new default. Sign in first if needed.
 
