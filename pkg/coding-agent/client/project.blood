@@ -19,6 +19,56 @@ priv fn client_project(opts: Options) -> protocol.Project needs { std.sys.Fs, st
     }
 }
 
+priv fn confirm_session_directory(mut terminal: tui.Terminal, cwd: str) -> bool
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+    let path = std.text.escape_term_hazards(std.json.encode(cwd))
+    let answer = tui.Editor.new()
+    loop {
+        let (cols, rows) = terminal.size()
+        let page = tui.Frame.new(cols, rows)
+        let fits = rows >= 5 && cols >= 58 && std.text.str_width(path) < cols
+        if fits {
+            terminal_line(mut page, 1, cols, "No saved project. Allow tools to run in this directory?")
+            page.push("\x1b[2;1H$path")
+            terminal_line(mut page, 3, cols, "Bash runs without a sandbox. Type yes or press Esc.")
+            page.push("\x1b[4;1H")
+            page.push(answer.field(false, cols - 1, "", ""))
+        } else if rows > 0 { terminal_line(mut page, 1, cols, "Enlarge the window to check the project or press Esc.") }
+        terminal.paint(move page)?
+        let keys = terminal.read(false)?
+        for key in move keys {
+            if key is .Escape | .Interrupt | .CtrlD | .Eof { return false }
+            if !fits { continue }
+            if key is .Enter { return answer.text == "yes" }
+            if key is .Text(_) | .Backspace { answer.apply(key) }
+        }
+    }
+}
+
+priv fn open_unlabeled_session(mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    opts: Options, project: protocol.Project) -> protocol.Subscription
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs } fails { protocol.Error, std.sys.IoError } {
+    let id = opts.resume.clone() ?? fail .ProjectMismatch
+    if !opts.prompt.is_empty() || !state.sessions.is_empty() || state.uncertain.is_some() { fail .ProjectMismatch }
+    let .Sessions(list) = conversation_rpc(mut client, mut state, .SessionList)? else { fail .InvalidResponse }
+    let i = list.sessions.find_index { s => s.session_id == id } ?? fail .NotFound
+    let session = list.sessions[i]
+    if session.residency != .Unloaded || !session.cwd.is_empty() || session.storage != .Healthy ||
+        (opts.fork_session && session.revision == 0) { fail .ProjectMismatch }
+    if !confirm_session_directory(mut terminal, project.cwd)? { fail .ProjectMismatch }
+    let (cwd, pin) = client_project_pin(".")?
+    if cwd != project.cwd || pin.dev != project.dev || pin.low != project.inode { fail .ProjectMismatch }
+    let confirmed = project.clone()
+    confirmed.confirmed_project = true
+    let method: protocol.Method = if opts.fork_session {
+        let history = protocol.History { session_id: id, revision: session.revision }
+        .SessionStart(protocol.Start { project: confirmed, fork: .Some(move history) })
+    } else {
+        .SessionResume(protocol.Resume { session_id: id, project: .Some(move confirmed), revision: .Some(session.revision) })
+    }
+    attach_conversation(mut client, mut state, method)?
+}
+
 priv fn client_project_matches(project: protocol.Project, snapshot: protocol.Snapshot, confirmation_pending: bool, path: str)
     -> bool needs { std.sys.Fs } {
     if confirmation_pending || project.confirmed_project || snapshot.cwd != project.cwd { return false }

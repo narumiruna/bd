@@ -4,14 +4,21 @@ priv fn account_input(text: str) -> bool {
     text == "/login" || text.starts_with("/login ") || text == "/logout"
 }
 
-priv fn client_setup(mut terminal: tui.Terminal, home: str, dir: str, settings: Settings) -> bool needs {
+priv fn startup_model_available(settings: Settings) -> bool {
+    let provider = settings_provider(settings) ?? return false
+    (try provider.model(settings.model)).is_ok()
+}
+
+priv fn client_setup(mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    home: str, dir: str, settings: Settings) -> bool needs {
     LoginCallbacks, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock,
-    std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks
-} fails { std.sys.IoError, StorageError } {
+    std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Net
+} fails { std.sys.IoError, StorageError, protocol.Error } {
     let app = bootstrap(dir, home, settings.clone(), .None)
     let (cwd, _) = client_project_pin(".") ?? fail StorageError.ConfigChanged
     app.cwd = move cwd
-    app.chat.notice = "Shared daemon · /login to sign in · Ctrl+D exit"
+    app.chat.notice = if settings.model.is_empty() { "Shared daemon · /login to sign in · Ctrl+D exit" }
+        else { "Startup model unavailable. Use /model PROVIDER MODEL to save a new default." }
     let help = false
     loop {
         if help {
@@ -33,7 +40,7 @@ priv fn client_setup(mut terminal: tui.Terminal, home: str, dir: str, settings: 
                 if text == "/help" || text == "/" { help = true; break }
                 check_config(app)?
                 if account_input(text) && !skill_credentials(text) {
-                    client_login(mut terminal, home, text) catch {
+                    client_login(mut terminal, mut client, mut state, home, text) catch {
                         StorageError.LoginRequired => { app.chat.notice = "No saved logins."; break }
                         e => fail e
                     }
@@ -42,7 +49,7 @@ priv fn client_setup(mut terminal: tui.Terminal, home: str, dir: str, settings: 
                     apply_choice(mut app, ModelChoice { provider, model }, true, expected)
                 }
                 check_config(app)?
-                if !load_settings(dir)?.model.is_empty() { return true }
+                if startup_model_available(load_settings(dir)?) { return true }
                 app.chat.notice = "Use /login to sign in, then /model PROVIDER MODEL to save a default."
                 break
             }
@@ -61,16 +68,19 @@ priv fn client_chat(mut client: DaemonClient, mut state: ConversationView, home:
     let settings = load_settings(dir)?
     let terminal = tui.Terminal.open(std.os.from_raw(0))?
     defer terminal.close()
-    if settings.model.is_empty() {
+    if !startup_model_available(settings) {
         if !opts.prompt.is_empty() { fail StorageError.LoginRequired }
-        if !client_setup(mut terminal, home, dir, settings)? { return }
+        if !client_setup(mut terminal, mut client, mut state, home, dir, settings)? { return }
     }
     check_config_path(dir, "$home/.bd")?
     let project = client_project(opts)?
-    let target = open_conversation(mut client, mut state, opts, project)?
-    run_terminal_client(mut terminal, mut client, mut state, project, move target) { mut tty, command =>
+    let target = open_conversation(mut client, mut state, opts, project) catch {
+        protocol.Error.ProjectMismatch => open_unlabeled_session(mut terminal, mut client, mut state, opts, project)?
+        e => fail e
+    }
+    run_terminal_client(mut terminal, mut client, mut state, project, move target) { mut tty, mut connection, mut view_state, command =>
         check_config_path(dir, "$home/.bd")?
-        client_login(mut tty, home, command) catch {
+        client_login(mut tty, mut connection, mut view_state, home, command) catch {
             StorageError.LoginRequired => return "No saved logins."
             e => fail e
         }
@@ -118,12 +128,12 @@ priv fn daemon_chat(home: str, opts: Options) -> u8 needs {
             1
         }
         protocol.Error.ProjectMismatch => {
-            std.sys.Stdio.eprintln("Project or settings changed. Resume from the original project with matching options.")
+            std.sys.Stdio.eprintln("Project not confirmed or settings changed. Resume without -p from the original project with matching options.")
             1
         }
         protocol.Error.Busy => { std.sys.Stdio.eprintln("Daemon busy. Check 'bd ls' before retrying."); 1 }
         protocol.Error.NotController => { std.sys.Stdio.eprintln("Not sent. Another client controls this session."); 1 }
-        StorageError.LoginRequired => { std.sys.Stdio.eprintln("No login available. Start bd and use /login."); 1 }
+        StorageError.LoginRequired => { std.sys.Stdio.eprintln("Not sent. Start bd without -p and use /login or /model PROVIDER MODEL."); 1 }
         StorageError.InvalidSettings => { std.sys.Stdio.eprintln(storage_message(.InvalidSettings)); 1 }
         StorageError.UnsafePermissions => { std.sys.Stdio.eprintln(storage_message(.UnsafePermissions)); 1 }
         StorageError.InvalidAuth => { std.sys.Stdio.eprintln(storage_message(.InvalidAuth)); 1 }

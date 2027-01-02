@@ -55,6 +55,10 @@ A daemon is a background process. All terminals with the same user and verified 
 | Resume or observe | Run `bd -r ID` in the original project with the same startup options, or enter `/resume ID`. A second client observes. Use `/control release` on the controller and `/control claim` on the observer to transfer control. |
 | Branch or copy | Use `/tree ITEM` or `/fork ITEM` with the number next to a message. Run `bd --fork ID` to copy all saved branches into a separate conversation. |
 
+If the saved startup model is no longer available, start `bd` without `-p` and use `/model PROVIDER MODEL` to select a new default. Sign in first if needed.
+
+If an older journal or an empty Session has no saved project, start `bd -r ID` without `-p`. Review the directory and type `yes` to let tools run there, or press **Esc** to cancel. The same check applies to `bd --fork ID` for older journals. A startup prompt cannot confirm a project.
+
 A live Session keeps its original project and tool environment. A startup prompt is sent only after the client has control of a compatible, idle Session. If the connection fails, check the Session before retrying. The client does not silently switch to standalone mode.
 
 To inspect conversations without resuming work:

@@ -226,6 +226,53 @@ def automatic_start(home):
     assert 'not running' in daemon['command'](home, 'status', 1)
 
 
+def upgrade_sessions(home):
+    root = home / '.bd'
+    configure_model(root)
+    (root / 'settings.json').write_text('{"provider":"openai","model":"retired-model"}')
+    auth = root / 'auth.json'
+    auth.touch(mode=0o600)
+    auth.write_text('{"openai":{"type":"api_key","key":"sk-FAKE"}}')
+    session = 'q3J9Xk_2mN8vL0aBcD-eFg'
+    journal = root / 'sessions' / (session + '.jsonl')
+    journal.parent.mkdir(mode=0o700)
+    journal.touch(mode=0o600)
+    original = b'{"type":"message","role":"developer","content":"old","images":[]}\n' \
+        b'{"type":"message","role":"user","content":"legacy question","images":[]}\n'
+    journal.write_bytes(original)
+    try:
+        with terminal(home, '-p', 'not sent') as rejected:
+            rejected.expect('Not sent.', raw=True, timeout=TIMEOUT)
+            assert rejected.proc.wait(timeout=TIMEOUT) == 1
+        with terminal(home) as setup:
+            setup.chat_frame('Startup model unavailable', timeout=TIMEOUT)
+            setup.send('/model openai still-retired\r')
+            setup.chat_frame('Model unavailable.', timeout=TIMEOUT)
+            setup.send('/model openai gpt-5.4-mini\r')
+            empty = header(setup, 'controller')
+            leave(setup, b'\x04')
+        daemon['command'](home, 'stop')
+        with terminal(home, '-r', session, '-p', 'not sent') as rejected:
+            rejected.expect('Resume without -p', raw=True, timeout=TIMEOUT)
+            assert rejected.proc.wait(timeout=TIMEOUT) == 1
+        with terminal(home, '-r', session) as cancelled:
+            cancelled.chat_frame('No saved project.', str(home), timeout=TIMEOUT)
+            cancelled.send(b'\x1b')
+            assert cancelled.proc.wait(timeout=TIMEOUT) == 1
+        for flag, target in (('-r', empty), ('--fork', session), ('-r', session)):
+            with terminal(home, flag, target) as client:
+                client.chat_frame('No saved project.', str(home), timeout=TIMEOUT)
+                client.send('yes\r')
+                opened = header(client, 'controller', target if flag == '-r' else None)
+                assert (opened == target) == (flag == '-r')
+                if target == session:
+                    client.chat_frame('legacy question', timeout=TIMEOUT)
+                leave(client, b'\x04')
+        assert journal.read_bytes() == original
+    finally:
+        daemon['command'](home, 'stop')
+
+
 def production_run(home, router):
     def respond(path, payload):
         router.mime = 'application/json' if isinstance(payload, dict) else 'text/event-stream'
@@ -603,6 +650,8 @@ if __name__ == '__main__':
         check_no_daemon(Path(tmp).resolve())
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-auto-') as tmp:
         automatic_start(Path(tmp).resolve())
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-upgrade-') as tmp:
+        upgrade_sessions(Path(tmp).resolve())
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-local-') as tmp:
         with HTTPServer(('127.0.0.1', 0), smoke['LocalRouter']) as router:
             production_run(Path(tmp).resolve(), router)
