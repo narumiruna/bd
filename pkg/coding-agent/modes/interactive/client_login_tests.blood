@@ -1,0 +1,87 @@
+namespace coding_agent
+
+test "client login isolates each picker and hidden field from later keys in the same read" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        save_preference(dir, .Debug(true))?
+        let app = client_login_app(dir, home.path(), "/login")?
+        assert app.chat.screen is .Login
+        assert client_login_keys(mut app, [.Down, .Enter, .Paste("ignored")])?
+        assert app.chat.screen is .Providers && app.accounts.query.text.is_empty()
+        assert client_login_keys(mut app, [.Text("openai"), .Enter, .Paste("ignored")])?
+        assert app.chat.screen is .ApiKey && app.chat.editor.text.is_empty()
+        assert !client_login_keys(mut app, [.Paste("sk-FAKE"), .External, .Undo])?
+        let screen = frame(mut app, 110, 32)
+        assert screen.contains("••") && !screen.contains("sk-FAKE")
+        assert client_login_keys(mut app, [.Enter, .Text("must not send"), .Enter])?
+        assert app.chat.screen is .Chat && app.chat.editor.text.is_empty()
+        assert !client_login_keys(mut app, [.Text("!echo ignored"), .Enter])?
+        assert app.chat.sent.is_empty() && app.local_shell.is_empty() && app.chat.job.is_none()
+        assert !app.chat.transcript.contains("sk-FAKE") && !std.sys.Fs.exists("$dir/debug.log")?
+        let settings = load_settings(dir)?
+        assert settings.debug && settings.provider == "openai" && !settings.model.is_empty()
+        assert saved_identity(dir, "openai")? == .Some(identity(fake_key()))
+    }
+}
+
+test "client login clears multi-step credentials on back, cancellation and EOF" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        for cancel in [tui.Key.Interrupt, .Eof] {
+            let app = client_login_app(dir, home.path(), "/login azure")?
+            assert client_login_keys(mut app, [.Paste("test-resource"), .Enter, .Paste("not-a-key"), .Enter])?
+            assert app.accounts.fields.step == .AzureKey && app.chat.editor.text.is_empty()
+            assert client_login_keys(mut app, [.Paste("private-key"), .Escape, .Enter])?
+            assert app.accounts.fields.step == .First && app.accounts.fields.scope.is_empty()
+            assert client_login_keys(mut app, [.Paste("private-text"), cancel.clone(), .Enter])?
+            assert app.chat.screen is .Chat || app.lifecycle is .Quit
+            assert app.chat.editor.text.is_empty() && app.chat.sent.is_empty() && app.chat.job.is_none()
+            assert !frame(mut app, 42, 12).contains("private-")
+        }
+        assert std.sys.Fs.list(dir)?.is_empty()
+    }
+}
+
+test "client logout compares the originally displayed account before removing a local login" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        assert (try client_login_app(dir, home.path(), "/logout")) is .Err(.LoginRequired)
+        save_login(dir, key_settings(), fake_key())?
+        let app = client_login_app(dir, home.path(), "/logout")?
+        let replacement = ai.Credential.ApiKey { key: "sk-REPLACEMENT" }
+        save_login(dir, key_settings(), replacement)?
+        assert (try client_login_keys(mut app, [.Enter])) is .Err(.LoginChanged)
+        assert saved_identity(dir, "openai")? == .Some(identity(replacement))
+        let current = client_login_app(dir, home.path(), "/logout")?
+        assert client_login_keys(mut current, [.Enter, .Text("ignored"), .Enter])?
+        assert current.chat.screen is .Chat && current.chat.sent.is_empty()
+        assert saved_identity(dir, "openai")?.is_none() && load_settings(dir)? == key_settings()
+    }
+}
+
+test "client login accepts only account commands and jobs, never chat or router management" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live, std.os.Libc, std.sys.Process.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = open_dir(home.path())?
+        for command in ["chat", "!false", "/new", "/logout openai", "/login sk-FAKE"] {
+            let app = client_login_app(dir, home.path(), command)?
+            assert !account_screen(app.chat.screen) && app.chat.job.is_none() && app.chat.sent.is_empty()
+        }
+        let app = client_login_app(dir, home.path(), "/login openai-codex")?
+        let callback = "http://localhost:1455/auth/callback?code=test-private&${login_state(app)}"
+        assert !client_login_keys(mut app, [.Paste(callback.clone())])?
+        assert !frame(mut app, 110, 32).contains("test-private")
+        assert client_login_keys(mut app, [.Enter, .Text("ignored"), .Enter])?
+        assert app.chat.job is .Some(.Login { callback: url, .. }) && url == callback
+        assert app.chat.editor.text.is_empty() && app.chat.sent.is_empty() && !app.chat.transcript.contains("test-private")
+        assert client_login_work(.Router(.Search("ignored"))) is .Storage(.StorageUnavailable)
+        assert std.sys.Fs.list(dir)?.is_empty()
+    }
+}

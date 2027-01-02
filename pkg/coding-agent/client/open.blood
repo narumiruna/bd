@@ -42,14 +42,32 @@ priv fn refresh_session(mut client: DaemonClient, mut state: ConversationView, t
     if state.sessions[i].status != .Live { fail .StaleRevision }
 }
 
+priv fn attach_conversation(mut client: DaemonClient, mut state: ConversationView, method: protocol.Method)
+    -> protocol.Subscription needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    let delay: u64 = 5_000_000
+    let snapshot = loop {
+        let reply = conversation_rpc(mut client, mut state, method) catch {
+            protocol.Error.Busy if delay <= 320_000_000 => {
+                let _ = std.sync.WaitFlag.new().wait_cancel(.Some(delay))
+                delay *= 2
+                continue
+            }
+            e => fail e
+        }
+        let .Snapshot(s) = move reply else { fail .InvalidResponse }
+        break move s
+    }
+    let target = view_reconnect(state, snapshot.session_id)?
+    view_select(mut state, snapshot.session_id)?
+    refresh_session(mut client, mut state, target)?
+    move target
+}
+
 priv fn open_conversation(mut client: DaemonClient, mut state: ConversationView, opts: Options, project: protocol.Project)
     -> protocol.Subscription needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
     if state.uncertain.is_some() { fail .OutcomeUnknown }
     let method = open_method(mut client, mut state, opts, project)?
-    let .Snapshot(snapshot) = conversation_rpc(mut client, mut state, method)? else { fail .InvalidResponse }
-    let target = view_reconnect(state, snapshot.session_id)?
-    view_select(mut state, snapshot.session_id)?
-    refresh_session(mut client, mut state, target)?
+    let target = attach_conversation(mut client, mut state, method)?
     if !opts.prompt.is_empty() {
         let cmd = next_command(state, target)?
         let start = client_project_start(state, target, project, false, cmd.command_id.counter, opts.prompt)?

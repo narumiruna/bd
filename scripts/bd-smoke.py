@@ -395,6 +395,11 @@ class Terminal:
             mounts.extend(["--setenv", "TERM", "xterm-kitty"])
         if wsl:
             mounts.extend(["--setenv", "WSL_DISTRO_NAME", "Mock"])
+        if stdin != subprocess.DEVNULL:
+            config = self.root / "home/.bd"
+            config.mkdir(mode=0o700, exist_ok=True)
+            (config / "sessions").mkdir(mode=0o700, exist_ok=True)
+            args = ("--no-daemon", *args)
         command = ["bd", *args]
         if desktop:
             tool = self.root / "desktop"
@@ -1337,7 +1342,7 @@ def recovery_round(t, images):
         t.respond(result(message(reply)))
         t.chat_frame(reply, "Ask bd to work")
         t.close()
-        assert f"bd -r {journal.stem}\r\n".encode() in t.pending
+        assert f"bd --no-daemon -r {journal.stem}\r\n".encode() in t.pending
         saved, (prompt, answer) = appended(saved)
         assert prompt["content"] == question and answer["content"] == reply
         tail.append(("assistant", reply))
@@ -3743,7 +3748,7 @@ def skills_round(t):
     t.chat_frame(RELOADED, "Settings + skills · YOLO · Debug off", reloads=1)
     log = login_with_debug(t)
     t.close()
-    assert b"bd -r " not in t.pending
+    assert b"bd --no-daemon -r " not in t.pending
     trust = "Trust project folder?"
     assert trust.encode() not in t.transcript and b"sk-dummy-private" not in t.transcript
 
@@ -3800,7 +3805,7 @@ def skills_round(t):
     t.expect("Explicit turn complete")
     t.close()
     journal, = (home / ".bd/sessions").glob("*.jsonl")
-    hint = f"To resume this session:\r\nbd -r {journal.stem}\r\n".encode()
+    hint = f"To resume this session:\r\nbd --no-daemon -r {journal.stem}\r\n".encode()
     assert t.pending == hint
 
     # Declining in a fresh process must preserve history, not the old read grant.
@@ -6686,9 +6691,11 @@ class PackagedTerminal(Terminal):
         self.start_offset = len(self.transcript)
         termios.tcsetwinsize(self.slave, (48, 130))
         home = self.root / "home"
+        (home / ".bd").mkdir(mode=0o700, exist_ok=True)
+        (home / ".bd/sessions").mkdir(mode=0o700, exist_ok=True)
         args = ["--codemode", "blood"] if legacy else []
         self.proc = subprocess.Popen(
-            [home / ".local/bin/bd", *args], cwd=self.root / "project",
+            [home / ".local/bin/bd", "--no-daemon", *args], cwd=self.root / "project",
             env={"HOME": str(home), "PATH": str(self.root / "path")},
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
         )

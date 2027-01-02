@@ -2,6 +2,7 @@
 
 [`cmd/bd`](../cmd/bd/) installs runtime services, handles `bd update`, `bd --version`, `bd daemon`, `bd ls`, `bd watch` and `bd recover`, and passes other arguments to `coding_agent.run_with_callbacks`. [`pkg/coding-agent`](../pkg/coding-agent/) is the application. Its directories share the `coding_agent` namespace:
 
+- [`client/`](../pkg/coding-agent/client/) starts or connects to the per-home daemon and handles the shared terminal. [`server/`](../pkg/coding-agent/server/) owns the execution lock, Session routing and background work. `--no-daemon` selects the standalone event loop instead.
 - [`core/`](../pkg/coding-agent/core/) owns project tools, the MCP catalog and dispatch policy, prompts, skills, settings, trust, session storage and replay, teammate rules and worker scheduling. Pass it the data it needs, not the interactive state or terminal widgets.
 - [`runtime/`](../pkg/coding-agent/runtime/) contains the headless Session state machine, Agent ownership, project contexts and staged journal commits. [`server/`](../pkg/coding-agent/server/) and [`client/`](../pkg/coding-agent/client/) use [`protocol`](../pkg/protocol/) over a local Unix socket. The service negotiates read-only history access separately from conversation execution. The interactive client still owns execution.
 - [`modes/interactive/`](../pkg/coding-agent/modes/interactive/) owns `App` and `Chat`, the event loop, commands, tabs, pickers and terminal output. It maps application events to [TUI components](../pkg/tui/). The [picker layout](../pkg/coding-agent/modes/interactive/picker_view.blood) sets the visible page size for both rendering and keyboard navigation. `Menu.page_start` centers the selection where possible. `Menu.render_items` draws the visible choices without the title or key hints.
@@ -24,7 +25,7 @@ The offline [PTY suite](../scripts/bd-smoke.py) reconstructs the visible screen 
 
 The old dependency grant for project tools alone no longer covers the application. If your Blood workspace depends on `coding_agent`, add `.Env`, `.Net`, `.Scheduler`, `.Stdio` and `.Tty` to the existing `.Clock`, `.Fs`, `.Process` and `.Random` capabilities in both the caller's `caps` and its `Dep.caps`. Set `allow_ffi: true` on the dependency for the external editor's `bd_editor_interrupt` signal handler and the linked engine. Callers of `coding_agent.run` must also depend on `codemode.host` with `allow_ffi: true` and provide `codemode.host.ScriptEngine`. See [the CLI manifest](../cmd/bd/package.blood) for the complete grant.
 
-The existing `coding_agent.run` uses manual browser returns and needs no additional permissions. For automatic returns, call `coding_agent.run_with_callbacks` with a `coding_agent.LoginCallbacks` layer. The [bd layer](../cmd/bd/login_listener.blood) uses `.Net` in `cmd/bd`. The library uses it for daemon IPC. The model tools have no network grant. Start the listener before opening a browser. Return false if binding fails. Poll without blocking, return the full redirect URL, and release both sockets on stop and layer teardown.
+`coding_agent.run` and `coding_agent.run_with_callbacks` require `std.sys.Net` and `std.sys.Unix` for daemon IPC. `coding_agent.run` uses manual browser returns. For automatic returns, call `coding_agent.run_with_callbacks` with a `coding_agent.LoginCallbacks` layer. The [bd layer](../cmd/bd/login_listener.blood) uses `.Net` in `cmd/bd`. The library uses it for daemon IPC. The model tools have no network grant. Start the listener before opening a browser. Return false if binding fails. Poll without blocking, return the full redirect URL, and release both sockets on stop and layer teardown.
 
 These are package grants. They do not change the services required by individual tool functions or the permissions that `bd` gives to model tools. If you only run `bd`, no migration is needed.
 
@@ -52,14 +53,16 @@ On both platforms, run `uv run --no-project scripts/test-bd-daemon.py` after bui
 
 Both daemon scripts require Python assertions. Do not run them with `-O` or `PYTHONOPTIMIZE`.
 
-Test the daemon conversation path separately, without changing the production chat entry point:
+Test the default chat and the standalone opt-out with real pseudoterminals:
 
 ```bash
 blood build daemon_fixture.main -o bin/bd-daemon-fixture
 uv run --no-project scripts/test-bd-terminal.py
 ```
 
-The fixture uses the same socket, Session runtime, file tools and client adapter as the native integration tests. It runs an offline scripted model and a separate test terminal loop. The script creates a private temporary home, starts a foreground server and opens two pseudoterminals. The fixture server holds an exclusive lock on `~/.bd/execution.lock` until shutdown. The script checks both startup orders against the production terminal and verifies that the history service can still read the same journal. In the detached-run test, both clients detach before the model can finish. While the first request is blocked, the test checks that SIGTERM and a stop request do not discard it. A third client checks the result. The script then stops the server and reads the history after a restart.
+The script starts two production clients in a temporary home, checks the daemon instance ID and Session subscriptions, and tests `--no-daemon` against a listening socket. A local HTTP server on `127.0.0.1` simulates a llama.cpp router. The test signs in, submits a prompt, detaches before the response, resumes and forks the conversation. No external account is required.
+
+The fixture uses the same socket, Session runtime, file tools and client adapter with an offline scripted model. It checks legacy journal ownership, detach, reconnect and read-only access. While a request is blocked, neither SIGTERM nor a stop request can discard it. A third client checks the result after detach. The script also tests history after a restart.
 
 Both CodeMode dialects use the managed project's tool environment. Nested calls recheck the project directory, trust and approval settings. The compiled callback tests do not require the optional Linux runner.
 
@@ -152,7 +155,7 @@ To revert one feature, remove its controls and tool declarations before its work
 
 [`agent.Session`](../pkg/agent/) returns pending tools before queued input. `peek_steer()` borrows the next eligible message without removing it. `bd` uses that message to check the request size, then calls `next_named` to record it only after the worker accepts the request. A retry reuses the original input.
 
-After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. The offline terminal tests check the requests, file changes, queue and tab states for user and teammate messages. They also check the picker search fields, project labels after resizing `/resume`, and which messages reach the model after `/tree`, `/fork` and `bd --fork ID`.
+After building `bin/bd`, run `uv run --no-project scripts/bd-smoke.py` on Linux with Bubblewrap and user namespaces enabled. These tests use `--no-daemon` and a legacy sessions directory. They check the requests, file changes, queue and tab states for user and teammate messages. They also check the picker search fields, project labels after resizing `/resume`, and which messages reach the model after `/tree`, `/fork` and `bd --fork ID`.
 
 ## MCP client and offline tests
 
@@ -261,7 +264,7 @@ Start Pi in the repository root and trust the project if you have reviewed its e
 
 > Use bd_debug to open /help, resize to 42 columns by 12 rows, and check whether the scroll and exit hints still fit. Stop when done.
 
-The tool runs the real local binary in a [temporary terminal](../scripts/bd-debug.py) with an empty project, a separate home, a dummy login and debug logging on. The child has no network access. It cannot operate an existing bd session. Pi can still send tool inputs and results to its own provider. Do not enter secrets.
+The tool runs the real local binary with `--no-daemon` in a [temporary terminal](../scripts/bd-debug.py) with an empty project, a separate home, a dummy login and debug logging on. The child has no network access. It cannot operate an existing bd session. Pi can still send tool inputs and results to its own provider. Do not enter secrets.
 
 Each call controls the same terminal. For example, these are separate tool arguments, not shell commands:
 

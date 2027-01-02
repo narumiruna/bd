@@ -1,6 +1,6 @@
 # bd daemon architecture
 
-**Status: Proposed.** This document describes a local daemon for bd, not released functionality. See the [current bd guide](../bd.md) for commands that work today.
+**Status: Partially implemented.** The shared daemon is the default for interactive chats. This document also describes proposed behavior. See the [current bd guide](../bd.md#manage-the-local-daemon) for supported commands and the standalone option.
 
 ## System context
 
@@ -110,11 +110,12 @@ Directories inside `coding_agent` share a namespace. Their separation is a conve
 
 ## User interface
 
-All commands below describe the proposal. `ID` means a Session ID, including a saved ID from an earlier version of bd.
+The table describes the target behavior. `ID` means a Session ID, including a saved ID from an earlier version of bd.
 
 | Action | Result |
 | --- | --- |
 | `bd` | Start the daemon if necessary. Create a root Agent and an empty Session in the calling project. |
+| `bd --no-daemon` | Run the standalone terminal without starting or contacting the daemon. Do not open daemon-managed journals. |
 | `bd ls` | Group Agents and their current and saved Sessions by root. Show IDs, project, activity, subscribers, storage health and recovery warnings. Do not activate Sessions or start project tools. |
 | `bd -r ID`, `/resume` | Attach to or restore the selected Session. Show its Agent, actual execution directory and whether this is a live connection or restored history. |
 | `bd watch ID` | Observe without control. For an inactive Session, read saved history without changing the Agent's current Session. |

@@ -45,6 +45,29 @@ def rpc(stream, reader, request_id, method, params=None):
     return response
 
 
+def initialize(stream, reader, capabilities):
+    hello = {'major': 1, 'minor': 0, 'capabilities': capabilities}
+    reply = rpc(stream, reader, 1, 'initialize', hello)['result']
+    assert sorted(reply['capabilities']) == sorted(capabilities), reply
+    return reply['instance_id']
+
+
+def check_loaded(path, expected):
+    with connect(path) as stream, stream.makefile('rb') as reader:
+        instance = initialize(stream, reader, ['history', 'run'])
+        deadline = time.monotonic() + 5
+        request_id = 2
+        while True:
+            sessions = rpc(stream, reader, request_id, 'session/loaded/list')['result']['sessions']
+            counts = {s['session_id']: s['subscribers'] for s in sessions}
+            if counts == expected and len(sessions) == len(expected):
+                return instance
+            if time.monotonic() >= deadline:
+                raise AssertionError(f'expected subscribers {expected}, got {sessions}')
+            time.sleep(0.02)
+            request_id += 1
+
+
 def check_status(path):
     with connect(path) as stream, stream.makefile('rb') as reader:
         reply = rpc(stream, reader, 1, 'initialize', {'major': 99, 'minor': 0, 'capabilities': []})
@@ -83,12 +106,14 @@ def lifecycle(home):
         assert stat.S_IMODE(root.stat().st_mode) == 0o700
         assert stat.S_ISSOCK(path.lstat().st_mode) and stat.S_IMODE(path.lstat().st_mode) == 0o600
         assert path.lstat().st_uid == os.geteuid()
-        try:
-            unlocked(lock)
-        except BlockingIOError:
-            pass
-        else:
-            raise AssertionError('daemon released its lock early')
+        for lease in (lock, root / 'execution.lock'):
+            with lease.open('rb') as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError(f'daemon does not hold an exclusive lock on {lease}')
         with connect(path) as incomplete:
             incomplete.sendall(b'{"jsonrpc":')
             assert first in command(home, 'status')
@@ -99,6 +124,7 @@ def lifecycle(home):
         command(home, 'stop')
     assert not path.exists()
     unlocked(lock)
+    unlocked(root / 'execution.lock')
     command(home, 'status', 1)
     assert not path.exists()
 
@@ -132,10 +158,12 @@ def history(home):
         assert path.read_text() == before
         assert not (root / 'agents').exists()
         assert 'loaded 0' in command(home, 'status')
-        with connect(root / 'daemon.sock') as stream, stream.makefile('rb') as reader:
-            hello = {'major': 1, 'minor': 0, 'capabilities': ['history', 'run']}
-            assert rpc(stream, reader, 1, 'initialize', hello)['result']['capabilities'] == ['history']
-            assert rpc(stream, reader, 2, 'run/start', {})['error']['data'] == 'capability_required'
+        for capabilities, error in ((['history', 'run'], 'invalid_params'), (['history'], 'capability_required')):
+            with connect(root / 'daemon.sock') as stream, stream.makefile('rb') as reader:
+                initialize(stream, reader, capabilities)
+                reply = rpc(stream, reader, 2, 'run/start', {})
+                assert reply['error']['data'] == error, reply
+        assert path.read_text() == before and not (root / 'agents').exists()
     finally:
         command(home, 'stop')
 
@@ -172,6 +200,7 @@ def recovery(home, survivor):
     assert process.returncode == -signal.SIGKILL
     assert (root / 'daemon.sock').is_socket()
     unlocked(root / 'daemon.lock')
+    unlocked(root / 'execution.lock')
 
     def review(*options, expected=0):
         result = subprocess.run(
@@ -235,6 +264,7 @@ def termination(home):
         assert process.wait(timeout=5) == 0
         assert not path.exists()
         unlocked(home / '.bd' / 'daemon.lock')
+        unlocked(home / '.bd' / 'execution.lock')
     finally:
         if process.poll() is None:
             process.kill()
@@ -251,4 +281,4 @@ if __name__ == '__main__':
         with subprocess.Popen(['/bin/cat'], env={}, cwd=home, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as survivor:
             recovery(home, survivor)
         termination(home)
-    print('PASS: ten concurrent starts, one instance, negotiation, read-only history, SIGKILL, guarded recovery, restart, stop, SIGTERM and cleanup')
+    print('PASS: ten concurrent starts, one execution daemon, run capability negotiation, read-only history, SIGKILL, guarded recovery, restart, stop, SIGTERM and cleanup')

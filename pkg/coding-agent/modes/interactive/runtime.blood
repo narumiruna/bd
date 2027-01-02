@@ -434,6 +434,7 @@ priv fn initial_prompt(args: [str]) -> Option<str> {
 
 @derive(Eq)
 priv struct Options {
+    no_daemon: bool = false
     trust_override: Option<bool> = .None
     no_mcp: bool = false
     dialect: codemode.host.Dialect = .Script
@@ -454,9 +455,11 @@ priv fn options(args: Vec<str>) -> Option<Options> {
     let start: u64 = 0
     let trust_override: Option<bool> = .None
     let no_mcp = false
+    let no_daemon = false
     let dialect: Option<codemode.host.Dialect> = .None
     while start < args.len() {
-        if args[start] == "--no-mcp" && !no_mcp { no_mcp = true }
+        if args[start] == "--no-daemon" && !no_daemon { no_daemon = true }
+        else if args[start] == "--no-mcp" && !no_mcp { no_mcp = true }
         else if trust_override.is_none() && trust_flag(args[start]) is .Some(allow) { trust_override = .Some(allow) }
         else if args[start] == "--codemode" && dialect.is_none() {
             start += 1
@@ -478,11 +481,11 @@ priv fn options(args: Vec<str>) -> Option<Options> {
         start += 2
     }
     let prompt = initial_prompt(args[start..]) ?? return .None
-    .Some(Options { trust_override, no_mcp, dialect: dialect ?? .Script, resume, fork_session, prompt })
+    .Some(Options { no_daemon, trust_override, no_mcp, dialect: dialect ?? .Script, resume, fork_session, prompt })
 }
 
 pub fn run(args: Vec<str>) -> u8 needs {
-    codemode.host.ScriptEngine,
+    codemode.host.ScriptEngine, std.sys.Net, std.sys.Unix,
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
 } {
@@ -490,7 +493,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
 }
 
 pub fn run_with_callbacks(args: Vec<str>) -> u8 needs {
-    codemode.host.ScriptEngine, LoginCallbacks,
+    codemode.host.ScriptEngine, LoginCallbacks, std.sys.Net, std.sys.Unix,
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Fs, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Clock, std.sys.Env, std.tasks.Tasks
 } {
@@ -500,7 +503,7 @@ pub fn run_with_callbacks(args: Vec<str>) -> u8 needs {
         return 2
     }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        std.sys.Stdio.write_out(r#"Usage: bd [--approve | --no-approve] [--no-mcp] [--codemode LANGUAGE] [-r ID | --fork ID] [-p TEXT]
+        std.sys.Stdio.write_out(r#"Usage: bd [--no-daemon] [--approve | --no-approve] [--no-mcp] [--codemode LANGUAGE] [-r ID | --fork ID] [-p TEXT]
        bd mcp add|remove|list|login|logout ...
        bd daemon start|status|stop|restart
        bd ls
@@ -508,18 +511,14 @@ pub fn run_with_callbacks(args: Vec<str>) -> u8 needs {
        bd recover ROOT_AGENT_ID [--confirm REVIEW_ID]
        bd update
 
-Start an interactive coding agent in the current directory.
-At the prompt, type /login to sign in, / for commands or /help for shortcuts.
-Use /agent to list agents and commands. /agent new [NAME] opens a tab with root's tools.
-Omit NAME for a random lowercase name. Address @root, @NAME or @all in chat.
-Use /tree to switch branches or /fork to start a separate session from a prompt.
-Use /exit or press Ctrl+D at an empty, idle prompt to quit.
-Use /trust to save folder trust for future runs. The nearest folder decision applies.
-Trust includes new and changed project skills and .bd/mcp.json. See /settings for the default.
-Skills can also come from parents up to the nearest Git root, or the filesystem root outside Git.
+Start or connect to the shared local daemon for this home directory.
+Use /login to sign in, /help for commands and /detach to leave work running.
+Use bd -r ID to reconnect. A second client observes until it claims control.
+Use /exit or Ctrl+D at an empty, idle prompt to quit.
 Project trust controls what loads, not what tools can do. Bash runs without a sandbox.
 
 Options:
+  --no-daemon             Run the standalone terminal without starting or contacting the daemon
   --codemode LANGUAGE     Use blood-script (bundled, default) or blood (optional Linux compiler)
   --no-mcp                Skip MCP configuration and connections, including on /reload
   -a, --approve           Trust project skills and MCP for this run (can start programs)
@@ -532,14 +531,14 @@ Options:
 
 Use bd ls to list saved sessions and bd watch ID to read a saved conversation.
 Use bd recover ROOT_AGENT_ID to review an unclean shutdown before confirming.
-These commands can start the daemon. Interactive chats still run in this terminal.
+These commands can also start the daemon. Use bd daemon status to check it.
 Run bd update to replace this executable with the latest GitHub release.
 
 Examples:
   bd -p "print hello world"
   bd -r 017f22e2-79b0-7cc3-98c4-dc0c0c07398f
   bd --no-approve -p "Explain the tests"
-  bd --approve --no-mcp -p "/skill:blood-cookbook Explain the tests"
+  bd --no-daemon --approve --no-mcp -p "/skill:blood-cookbook Explain the tests"
 "#) ?? return 1
         return 0
     }
@@ -548,7 +547,7 @@ Examples:
             std.sys.Stdio.eprintln("--trust-project-skills was removed. Use --approve --no-mcp to allow skills and disable all MCP servers.")
             return 2
         }
-        std.sys.Stdio.eprintln("Usage: bd [--approve | --no-approve] [--no-mcp] [--codemode LANGUAGE] [-r ID | --fork ID] [-p TEXT] (use the full session ID and nonempty text). See bd --help.")
+        std.sys.Stdio.eprintln("Usage: bd [--no-daemon] [--approve | --no-approve] [--no-mcp] [--codemode LANGUAGE] [-r ID | --fork ID] [-p TEXT] (use the full session ID and nonempty text). See bd --help.")
         return 2
     }
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
@@ -559,25 +558,23 @@ Examples:
         std.sys.Stdio.eprintln("Set HOME to use ~/.bd.")
         return 1
     }
+    if !opts.no_daemon { return daemon_chat(home, opts) }
     try {
         let config = std.sys.Fs.open(open_dir(home)?, .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move config)
         let dir = "${directory_path(config)?}/."
-        let execution = lock_home_file("$dir/execution.lock", .SharedNonBlocking) catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => {
-                std.sys.Stdio.eprintln("This terminal cannot safely open daemon-managed data. Stop the execution daemon first.")
-                return 1
-            }
-            _ => fail StorageError.UnsafePermissions
-        }
-        defer std.sys.Fs.close_quiet(move execution)
-        if !terminal_storage_available(dir)? {
-            std.sys.Stdio.eprintln("This terminal cannot safely open daemon-managed data. Use bd ls to inspect it. Keep the original files.")
-            return 1
-        }
+        let execution = legacy_session_lock(dir)?
+        defer { if move execution is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+        let isolated = execution.is_none()
         let settings = load_settings(dir)?
         let binding = saved_identity(dir, settings.provider)?
         let app = bootstrap(dir, home, move settings, binding)
+        let standalone: Option<std.os.Fd> = if isolated { .Some(use_standalone_storage(mut app)?) } else { .None }
+        defer { if move standalone is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+        if isolated && opts.resume is .Some(id) && (try chat_by_id(app, id)).is_err() {
+            std.sys.Stdio.eprintln("This terminal cannot safely open daemon-managed data. Use bd -r ID for shared sessions.")
+            return 1
+        }
         app.trust_override = opts.trust_override
         app.mcp.disabled = opts.no_mcp
         app.dialect = opts.dialect
