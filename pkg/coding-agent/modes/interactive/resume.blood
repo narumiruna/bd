@@ -1,13 +1,13 @@
 namespace coding_agent
 
 priv fn terminal_storage_available(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    for name in ["agents", "recovery"] {
+    for name in ["standalone", "agents", "recovery"] {
         let path = "$dir/$name"
         let stat = std.sys.Fs.lstat(path) catch {
             std.sys.IoError { kind: .NotFound, .. } => continue
             e => fail e
         }
-        if (try check_dir(stat)).is_err() || !std.sys.Fs.list(path)?.is_empty() { return false }
+        if name == "standalone" || (try check_dir(stat)).is_err() || !std.sys.Fs.list(path)?.is_empty() { return false }
     }
     true
 }
@@ -20,7 +20,8 @@ priv fn embedded_entries(text: str) -> Vec<SessionEntry> fails { StorageError } 
 
 priv fn chat_by_id(app: App, id: str) -> SavedChat needs { std.sys.Fs } fails { StorageError } {
     if !valid_session_id(id) { fail .StorageUnavailable }
-    saved_chat(app.dir, app.config_path, "$id.jsonl")?
+    let (dir, path) = journal_home(app)?
+    saved_chat(dir, path, "$id.jsonl")?
 }
 
 priv fn resume_command(app: App) -> Option<str> needs { std.sys.Fs } {
@@ -28,7 +29,7 @@ priv fn resume_command(app: App) -> Option<str> needs { std.sys.Fs } {
     let id = app.chat.journal.name.strip_suffix(".jsonl") ?? return .None
     let chat = chat_by_id(app, id) ?? return .None
     if chat.stat.file_id() != app.chat.journal.file || chat.stat.len != app.chat.journal.bytes { return .None }
-    .Some("bd -r $id")
+    .Some("bd --no-daemon -r $id")
 }
 
 // Only read a prefix for the picker; tool results can include large images.
@@ -89,8 +90,9 @@ priv fn has_saved_chat(app: App) -> bool needs { std.sys.Fs } {
 }
 
 priv fn saved_chats(app: App, first_only: bool = false) -> Vec<SavedChat> needs { std.sys.Fs } fails { StorageError } {
-    check_config(app)?
-    let root = "${app.dir}/sessions"
+    let (home, path) = journal_home(app)?
+    check_config_path(home, path)?
+    let root = "$home/sessions"
     let dir = std.sys.Fs.open(root, .ReadNonBlockNoFollow) catch {
         std.sys.IoError { kind: .NotFound, .. } => return []
         _ => fail .StorageUnavailable
@@ -275,7 +277,8 @@ priv fn resume_chat(mut app: App, chat_index: u64) needs { std.sys.Fs } {
 }
 
 priv fn restore_chat(mut app: App, chat: SavedChat) needs { std.sys.Fs } fails { StorageError } {
-    let entries = embedded_entries(read_journal(app.dir, app.config_path, chat)?)?
+    let (dir, path) = journal_home(app)?
+    let entries = embedded_entries(read_journal(dir, path, chat)?)?
     let playback = replay_chat(app.skills.prompt(app.codemode), session_path(move entries))?
     install_chat(mut app, move playback, existing_journal(chat))?
 }

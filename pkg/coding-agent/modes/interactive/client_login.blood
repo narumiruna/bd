@@ -1,0 +1,124 @@
+namespace coding_agent
+
+priv fn client_login_app(dir: str, home: str, command: str) -> App
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { StorageError } {
+    let settings = load_settings(dir)?
+    let binding = saved_identity(dir, settings.provider)?
+    settings.debug = false
+    let app = bootstrap(dir, home, move settings, binding)
+    check_config(app)?
+    app.chat.writer = false
+    line(mut app, "  account  ", "Logins are saved locally in ~/.bd/auth.json.")
+    let text = command.trim()
+    let end = command_end(text)
+    let name = std.text.lower(text[..end])
+    let arg = text[end..].trim()
+    if name == "/logout" && arg.is_empty() {
+        let bindings = provider_bindings(dir)?
+        if bindings.is_empty() { fail .LoginRequired }
+        app.accounts = Accounts { method: .Logout, bindings }
+        login_rows(mut app)
+    } else if name == "/login" && !skill_credentials(arg) {
+        if arg.is_empty() { login_menu(mut app) }
+        else {
+            account_menu(mut app, .Both, arg)
+            if app.chat.screen is .Chat { app.chat.foreground = .Error }
+        }
+    }
+    move app
+}
+
+priv fn client_login_keys(mut app: App, keys: [tui.Key]) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { StorageError } {
+    let screen = app.chat.screen
+    if !account_screen(screen) || !(app.lifecycle is .Running) { return false }
+    let field = app.accounts.fields.step
+    for key in keys {
+        if screen is .Logout && key is .Enter {
+            let row = app.accounts.rows.get_cloned(app.menu.index) ?? continue
+            let observed = app.accounts.bindings.lookup(row.provider.id()) ?? fail .LoginRequired
+            if login_in_use(app, row.provider) { fail .StorageBusy }
+            remove_login(app.dir, row.provider, observed)?
+            app.chat.screen = .Chat
+            return true
+        }
+        let action = bound_key(app, key)
+        on_key(mut app, action)
+        if screen is .Login && key is .Enter && app.chat.screen is .Chat { app.chat.foreground = .Error }
+        if app.chat.screen != screen || app.accounts.fields.step != field || !(app.lifecycle is .Running) { return true }
+    }
+    false
+}
+
+priv fn client_login_work(job: Job) -> Reply needs { std.sys.Process, std.sys.Clock } {
+    match job {
+        .Login { target, login, callback } => .Login { target, result: try ai.finish_login(login, callback) }
+        .Router(task) if task is .Validate { .. } => .Router(try llama_work(task))
+        _ => .Storage(.StorageUnavailable)
+    }
+}
+
+priv fn client_login_exchange(mut terminal: tui.Terminal, mut app: App, job: Job)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, StorageError } {
+    check_config(app)?
+    app.chat.working = "Signing in"
+    render(mut app, mut terminal)?
+    let replies = std.sync.Channel.new<Reply>(1)
+    defer std.sync.Channel.release(move replies)
+    scope {
+        let worker = fork { let _ = replies.try_send(client_login_work(job)) }
+        defer worker.cancel()
+        loop {
+            if replies.try_recv() is .Ok(reply) {
+                check_config(app)?
+                if !(receive(mut app, move reply) is .Ok) { app.chat.foreground = .Error }
+                break
+            }
+            let keys = terminal.read(true)?
+            if keys.contains(.Eof) || keys.contains(.Escape) || keys.contains(.Interrupt) {
+                cancel_provider_job(mut app)
+                if keys.contains(.Eof) { app.lifecycle = .Quit }
+                break
+            }
+            if terminal.size() != (app.cols, app.rows) { render(mut app, mut terminal)? }
+        }
+    }
+}
+
+priv fn client_login(mut terminal: tui.Terminal, home: str, command: str) needs {
+    LoginCallbacks, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock,
+    std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks
+} fails { std.sys.IoError, StorageError } {
+    terminal.discard_partial_paste()
+    defer terminal.discard_partial_paste()
+    let config = std.sys.Fs.open(open_dir(home)?, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move config)
+    let app = client_login_app("${directory_path(config)?}/.", home, command)?
+    let actions = LoginActions {}
+    defer actions.close()
+    defer { if !(app.browser.phase is .Idle) { LoginCallbacks.stop() } }
+    let redraw = true
+    while app.lifecycle is .Running {
+        if drive_browser(mut app, mut actions) {
+            if !(app.chat.screen is .Callback) { terminal.discard_partial_paste() }
+            redraw = true
+        }
+        if app.chat.job.take() is .Some(job) {
+            client_login_exchange(mut terminal, mut app, job)?
+            redraw = true
+        }
+        if app.chat.foreground is .Error { login_menu(mut app) }
+        if !account_screen(app.chat.screen) { break }
+        if redraw || terminal.size() != (app.cols, app.rows) { render(mut app, mut terminal)? }
+        let keys = terminal.read(app.chat.screen is .Callback)?
+        redraw = !keys.is_empty()
+        if !redraw { continue }
+        check_config(app)?
+        if client_login_keys(mut app, keys)? { terminal.discard_partial_paste() }
+    }
+    while app.lifecycle is .Running {
+        let trailing = terminal.read(true)?
+        if trailing.is_empty() || trailing.contains(.Eof) { break }
+    }
+}

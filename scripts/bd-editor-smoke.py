@@ -68,7 +68,7 @@ fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 with open('/mock/pid', 'w') as f:
     f.write(str(os.getpid()))
 os.environ.update({env!r})
-os.execvp('real-bd', ['bd'])
+os.execvp('real-bd', ['bd', '--no-daemon'])
 """)
     program.chmod(0o700)
     editor = t.root / "editor"

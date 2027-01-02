@@ -21,7 +21,7 @@ export PATH="$HOME/.local/bin:$PATH"
 bd
 ```
 
-After signing in, run `bd --prompt "print hello world"` (or `bd -p "print hello world"`) to send the first message automatically. The interactive chat stays open for follow-up messages.
+By default, `bd` starts or reuses a [local daemon](#manage-the-local-daemon). Enter `/login` to sign in. After signing in, run `bd -p "print hello world"` (or `bd --prompt "print hello world"`) to send a plain message automatically. The terminal stays open for follow-up messages. Use `bd --no-daemon` for the [standalone interface](#standalone-mode).
 
 ## Update bd
 
@@ -42,16 +42,31 @@ Local builds report `bd dev`. Running `bd update` on a local build replaces it w
 
 ## Manage the local daemon
 
-The daemon can list and read saved conversations and review recovery guards. It does **not** keep interactive chats running when you close the terminal. This terminal cannot enforce daemon Agent permissions. It refuses to start a chat if the home contains Agent metadata or recovery guards, or if an execution-capable daemon is using that home. Keep those files intact and use `bd ls` and `bd watch ID` for inspection.
+A daemon is a background process. All terminals with the same user and verified `~/.bd` share it, even across projects. The daemon runs the model and tools. Each `bd` starts a new conversation in the calling directory; it does not attach to somebody else's running task. A Session is a conversation with its own ID.
+
+| Task | Command |
+| --- | --- |
+| See commands | Enter `/help` or `/`. |
+| Sign in locally | Enter `/login` or `/login PROVIDER`. Use only the hidden field for credentials. If you change the active account, use `/new` before sending. |
+| Select a model | Enter `/model PROVIDER MODEL [EFFORT]`. If there is no startup model, `/model PROVIDER MODEL` saves the first default. |
+| Manage project resources | Use `/trust accept` or `/trust deny`, `/mcp enable NAME`, `/mcp disable NAME` or `/reload`. |
+| Work with another Agent | Use `/agent new Bob`, `/agent use root` and `@Bob MESSAGE`. |
+| Interrupt or detach | Press **Esc** to interrupt. Use `/detach` to leave work running. **Closing the terminal does not cancel work.** Tools can still change files and requests can incur charges. Unsent drafts are local and are not saved. |
+| Resume or observe | Run `bd -r ID` in the original project with the same startup options, or enter `/resume ID`. A second client observes. Use `/control release` on the controller and `/control claim` on the observer to transfer control. |
+| Branch or copy | Use `/tree ITEM` or `/fork ITEM` with the number next to a message. Run `bd --fork ID` to copy all saved branches into a separate conversation. |
+
+A live Session keeps its original project and tool environment. A startup prompt is sent only after the client has control of a compatible, idle Session. If the connection fails, check the Session before retrying. The client does not silently switch to standalone mode.
+
+To inspect conversations without resuming work:
 
 ```sh
 bd ls
 bd watch 017f22e2-79b0-7cc3-98c4-dc0c0c07398f
 ```
 
-Copy the full Session ID from `bd ls` without changing its capitalization. This also applies to `bd -r` and `bd --fork`, even on a case-insensitive file system. For an inactive Session, `bd watch ID` prints the saved conversation on its selected branch and exits. If the daemon supports live Sessions and the Session is loaded, it follows committed history without requesting control. Press Ctrl+C to stop watching. The production chat loop still runs in the terminal, so those chats use the saved-history path. Neither command resumes work, changes the selected branch or loads project tools. Both commands can start the daemon if it is not running. If the saved file changes between pages, run `bd watch ID` again to read the new revision.
+Copy the full Session ID from `bd ls` without changing its capitalization. This also applies to `bd -r` and `bd --fork`, even on a case-insensitive file system. For an inactive Session, `bd watch ID` prints the saved conversation on its selected branch and exits. For a loaded Session, it follows committed history without requesting control. Press Ctrl+C to stop watching. Neither command resumes work, changes the selected branch or loads project tools. Both commands can start the daemon if it is not running. If the saved file changes between pages, run `bd watch ID` again to read the new revision.
 
-The list ignores files without a valid Session ID. If a reader holds the journal lock, the terminal keeps pending records in memory and retries the save. If you withdraw a queued message during the delay, the next request excludes it. Wait for the save before exiting. If a write fails after it starts, the terminal warns you and stops saving that conversation. It does not retry a possibly partial write.
+The list ignores files without a valid Session ID. If a save fails during a live chat, use `/recover` to check the available actions before leaving.
 
 ```sh
 bd daemon start
@@ -70,7 +85,17 @@ If `bd ls` reports `review_required`, run `bd recover ROOT_AGENT_ID` with the ro
 
 Older journals have no Session ID in the header. The daemon does not rewrite them and cannot detect every file swap. Keep the original files for review. Do not mix journals and Agent metadata from different backups. Do not open them in an older client that does not enforce guards.
 
-The service uses a private Unix socket at `~/.bd/daemon.sock` and holds `~/.bd/daemon.lock` while running. Both endpoints check the peer's user ID. While a chat is open, the terminal holds a shared lock on `~/.bd/execution.lock`. This prevents an execution-capable daemon from taking over the same files. It does not block the history service or other terminals. Use a short absolute home path and keep `~/.bd` private (mode `0700`). Do not remove a live socket or lock file.
+The service uses a private Unix socket at `~/.bd/daemon.sock`. Both endpoints check the peer's user ID. The daemon holds `daemon.lock` and an exclusive `execution.lock` while running. Use a short absolute home path and keep `~/.bd` private (mode `0700`). Do not remove a live socket or lock file. After upgrading from a history-only daemon, run `bd daemon restart` when safe.
+
+## Standalone mode
+
+Run `bd --no-daemon` to use the original terminal without starting, contacting or stopping a daemon. The terminal runs its own tasks. They do not continue in the daemon when you exit. Settings and logins still come from `~/.bd`.
+
+- On a new installation, standalone journals go in `~/.bd/standalone/sessions/`. Use `bd --no-daemon -r ID` or `bd --no-daemon --fork ID` for these conversations. They are not in `bd ls` or `bd watch`.
+- An existing `~/.bd/sessions/` can still be used directly if there is no running daemon, Agent metadata, recovery guard or standalone directory. Close these legacy terminals before starting the daemon.
+- Otherwise, standalone mode uses its separate directory, including after the daemon stops. It cannot resume daemon-managed Sessions. Use `bd -r ID` for those.
+
+The tab, picker, keyboard shortcut and local shell instructions below describe **standalone mode**. For shared chat commands, use the [daemon table](#manage-the-local-daemon) above.
 
 ## Work with multiple agents
 
@@ -146,7 +171,9 @@ Each agent has its own journal. `/new`, `/resume`, `/tree` and `/fork` affect on
 
 ## Project trust
 
-By default, `bd` asks **Trust project folder?** once for the directory where you start it. This one choice controls both [project skills](#agent-skills) and [project MCP settings](#configuration-and-trust). Skills can influence edits and commands. MCP can start programs, use environment variables and contact the network before you send a message.
+The daemon uses the saved folder decision or the configured default. With no decision and the default set to ask, it skips project resources until you use `/trust accept`. Use `--approve` or `--no-approve` to override trust for the run.
+
+By default, `bd --no-daemon` asks **Trust project folder?** once for the directory where you start it. This one choice controls both [project skills](#agent-skills) and [project MCP settings](#configuration-and-trust). Skills can influence edits and commands. MCP can start programs, use environment variables and contact the network before you send a message.
 
 **Review the folder and its skill sources before trusting it.** Ordinary folder trust also allows skills from parent folders up to the nearest Git root or, outside Git, the filesystem root. You do not need to select **Trust parent folder** to load those skills. Trust covers new and changed resources, including a different checkout at the same path. Like [Pi's project trust](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/security.md#understand-project-trust), this controls what loads, [not what tools can do](#what-bd-can-access).
 
@@ -699,13 +726,13 @@ Use `/tree` to try another approach without losing a reply. Use `/fork` if you w
 
 Selecting a point does not send a request, rerun tools or undo file changes. A skill returns as its command, not the expanded instructions. Shell output is not reattached. The selected path determines the restored model, thinking level, history, summaries and [usage](#session-usage). `/resume` and `bd -r` restore the selected point, not an unsent edit. Open `/tree` again to switch back. If the account changed, switching branches does not confirm the new account. Use `/model` to confirm it before continuing.
 
-To copy **all** branches instead, run `bd --fork <session-id>` from the project directory. Use the full ID printed on exit. This opens the copy at the saved point. You can add `-p "next task"` after the ID. Do not combine `--fork` with `-r` or `--resume`.
+To copy **all** branches of a standalone session instead, run `bd --no-daemon --fork <session-id>` from the project directory. Use the full ID printed on exit. This opens the copy at the saved point. You can add `-p "next task"` after the ID. Do not combine `--fork` with `-r` or `--resume`.
 
 ## Recover an oversized conversation
 
 The 8 MiB request limit includes history, base64 images, tool definitions, headers, JSON and curl escaping. Two 4.5 MiB encoded images can exceed it even when the context meter is low. If the complete input does not fit, bd waits for an active summary or stops. Auto compact never drops tool results to get under this limit.
 
-1. Run `/compact` while idle. This also works after `/resume` or `bd -r <session-id>`. If the next turn or the summary request exceeds the byte budget and a smaller context fits, bd shows **Recover locally?** instead of requesting a model summary. If another instance is updating the saved login, retry `/compact` when it finishes. bd needs the saved header sizes to check the budget.
+1. Run `/compact` while idle. This also works after `/resume` or `bd --no-daemon -r <session-id>`. If the next turn or the summary request exceeds the byte budget and a smaller context fits, bd shows **Recover locally?** instead of requesting a model summary. If another instance is updating the saved login, retry `/compact` when it finishes. bd needs the saved header sizes to check the budget.
 2. Review the number of tool results that future requests will omit. **Cancel** is selected by default. Press Esc to leave the context unchanged, or select **Recover** and press Enter. Local recovery sends no request and runs no tools.
 3. After **Context reduced locally**, send a new message. Restate important constraints and check the original results before asking the model to continue. Recovery does not resume the stopped task or undo changes.
 
@@ -737,7 +764,7 @@ The optional `markdown` object in `~/.bd/settings.json` controls [math and diagr
 
 `~/.bd/auth.json` stores **plaintext secrets** separately for each provider. Signing in again replaces only that provider's record. bd does not read Pi's credentials. Keep the directory at mode `0700` and its files at `0600`. If a Codex token refresh fails or you cancel it after it starts, `bd` can sign you out. It keeps your model preference. Use `/login` again, then reselect the model in each affected tab. A failed refresh may already have consumed its token, so `bd` does not retry it. Never paste a key or callback URL into chat.
 
-`bd` saves each conversation in `~/.bd/sessions/<session-id>.jsonl` starting with the first prompt. New session IDs are lowercase UUIDv7 values, such as `017f22e2-79b0-7cc3-98c4-dc0c0c07398f`. The first 12 hexadecimal digits reveal the approximate time of the first save in Unix milliseconds. Within one run of `bd`, new IDs sort in creation order, even if two saves occur in the same millisecond or the clock moves backward.
+The daemon assigns an ID when it creates a Session. It saves the journal in `~/.bd/sessions/<session-id>.jsonl` starting with the first prompt. For standalone journals, see [Standalone mode](#standalone-mode). New session IDs are lowercase UUIDv7 values, such as `017f22e2-79b0-7cc3-98c4-dc0c0c07398f`. The first 12 hexadecimal digits reveal the approximate creation time in Unix milliseconds.
 
 When you exit a saved conversation, `bd` restores the terminal and prints a command you can copy:
 
@@ -749,17 +776,17 @@ Run the command from the project directory. If you built `bd` here but did not i
 
 To send a new prompt immediately, add `-p "next task"` after the ID. If `bd` cannot restore the session, it exits without sending the prompt.
 
-If you don't have the ID, enter `/resume` while idle. It starts in **Current** each time. The directory must match exactly. Two subdirectories of the same Git repository count as different projects. If you rename the directory while bd is running, new conversations use the new path. Press Tab for **All** to find conversations saved under the old path or in other directories. Both lists can include conversations from other logins.
+For daemon Sessions, find the ID with `bd ls`. In **standalone mode**, enter `/resume` while idle to open the picker. It starts in **Current** each time. The directory must match exactly. Two subdirectories of the same Git repository count as different projects. If you rename the directory while bd is running, new conversations use the new path. Press Tab for **All** to find conversations saved under the old path or in other directories. Both lists can include conversations from other logins.
 
 The picker shows the title first. At 72 columns or more, the project (in **All**) and the last update time (UTC) appear on the right. In narrower terminals, they move below the title when there is room for two lines. bd quotes project labels with leading or trailing spaces. On very narrow screens, bd gives the project label priority over the time. Resizing keeps the same conversation selected.
 
-**Resuming restores history, not the working directory.** For example, if you start `bd` in `team-a/api` and select a conversation labeled `team-b/api`, tools still run in `team-a/api`. Both `/resume` and `bd -r` continue the selected journal with your current skill permissions. They restore the last recorded provider, model and thinking level on the selected branch, without changing startup defaults or other tabs. Older journals without a selection keep the current model and level. Neither replays tools. Outstanding calls are marked interrupted but may have had side effects. Unsent steers and follow-ups appear in submission order for review only. Truncated JSON records and journals over 64 MiB cannot be resumed.
+**Standalone mode restores history, not the working directory.** For example, if you start `bd` in `team-a/api` and select a conversation labeled `team-b/api`, tools still run in `team-a/api`. Both `/resume` and `bd --no-daemon -r` continue the selected journal with your current skill permissions. They restore the last recorded provider, model and thinking level on the selected branch, without changing startup defaults or other tabs. Older journals without a selection keep the current model and level. Neither replays tools. Outstanding calls are marked interrupted but may have had side effects. Unsent steers and follow-ups appear in submission order for review only. Truncated JSON records and journals over 64 MiB cannot be resumed.
 
-When bd can verify the working directory, it saves the absolute path in the first journal record as a plaintext `cwd` field. The picker uses this field for filtering and labels. bd does not add it to model requests or debug logs. Resuming does not change or backfill the field. A new `/fork` records the current directory. `bd --fork <session-id>` copies the entire journal, so it keeps the original directory label, if any.
+When bd can verify the working directory, it saves the absolute path in the first journal record as a plaintext `cwd` field. The picker uses this field for filtering and labels. bd does not add it to model requests or debug logs. Resuming does not change or backfill the field. A new `/fork` records the current directory. `bd --no-daemon --fork <session-id>` copies the entire journal, so it keeps the original directory label, if any.
 
 **Check the account before sending.** The journal stores the selection, not the identity of the original account. bd uses the current saved login for that provider. If the model or login is unavailable, bd keeps the history and waits for you to use `/login` or `/model`. It does not silently redirect the history to another provider.
 
-`/new` and starting `bd` without `-r` or `--fork` start fresh conversations without deleting old files. A fresh conversation has no session ID until its first save.
+`/new` and starting `bd` without `-r` or `--fork` start fresh conversations without deleting old files. A standalone conversation has no session ID until its first save.
 
 `/tree` records branch changes in the same journal. Earlier messages stay on disk, even when you return to the start. Use this version or later to open a journal with branch changes. Older linear journals still work. The 64 MiB resume limit applies to the whole file, including inactive branches.
 
@@ -767,7 +794,7 @@ The journal contains model history (messages including developer instructions, t
 
 ### Export for an older bd
 
-Older versions may reject new settings and journal records. **Do not run an older binary against your current `~/.bd`.** Close all clients and run `bd daemon stop`. If shutdown is refused, resolve the listed work before you proceed. Keep the journals, Agent metadata and recovery guards together in a backup. The exporter refuses a running daemon, a leftover socket, or nonempty `agents/` or `recovery/` directories. Legacy bd cannot enforce Agent permissions or recovery guards. In that case, use a consistent backup from before the migration. Do not delete these files to force an export.
+Older versions may reject new settings and journal records. **Do not run an older binary against your current `~/.bd`.** Close all clients and run `bd daemon stop`. If shutdown is refused, resolve the listed work before you proceed. Keep the journals, Agent metadata and recovery guards together in a backup. The exporter reads `sessions/` from the specified source, not `standalone/sessions/`. Back up standalone journals separately. The exporter refuses a running daemon, a leftover socket, or nonempty `agents/` or `recovery/` directories. Legacy bd cannot enforce Agent permissions or recovery guards. In that case, use a consistent backup from before the migration. Do not delete these files to force an export.
 
 On Linux or macOS with Python 3.11 or later, run the following from the repository root to [export](../scripts/bd-export-legacy.py) a private copy under a separate home. Use paths without symbolic links. The destination must be new and outside the source directory. If the command fails, do not use the incomplete copy. Retry with a new directory.
 

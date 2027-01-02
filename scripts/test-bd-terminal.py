@@ -3,35 +3,58 @@ import os
 import runpy
 import select
 import signal
+import socket
 import subprocess
 import tempfile
 import termios
 import time
 from contextlib import contextmanager
+from http.server import HTTPServer
 from pathlib import Path
 from uuid import UUID
 
 
 BIN = Path(__file__).resolve().parents[1] / 'bin'
+BD = BIN / 'bd'
 FIXTURE = BIN / 'bd-daemon-fixture'
-Terminal = runpy.run_path(str(Path(__file__).with_name('bd-smoke.py')))['Terminal']
-foreground = runpy.run_path(str(Path(__file__).with_name('test-bd-daemon.py')))['foreground']
+smoke = runpy.run_path(str(Path(__file__).with_name('bd-smoke.py')))
+Terminal = smoke['Terminal']
+daemon = runpy.run_path(str(Path(__file__).with_name('test-bd-daemon.py')))
 TIMEOUT = 12
+
+
+def options(home):
+    return dict(cwd=home, env={'HOME': str(home), 'TERM': 'xterm-256color'})
+
+
+def configure_model(root):
+    root.mkdir(mode=0o700)
+    settings = root / 'settings.json'
+    settings.touch(mode=0o600)
+    settings.write_text('{"provider":"openai","model":"gpt-5.4-mini"}')
+
+
+@contextmanager
+def terminal(home, *args, binary=BD):
+    tty = Terminal(home)
+    try:
+        tty.proc = subprocess.Popen([binary, *args], **options(home), stdin=tty.slave, stdout=tty.slave,
+                                    stderr=tty.slave, start_new_session=True)
+        yield tty
+    finally:
+        tty.cleanup()
 
 
 class Fixture:
     def __init__(self, home):
         self.home = home
-        self.options = dict(cwd=home, env={'HOME': str(home), 'TERM': 'xterm-256color'})
+        self.options = options(home)
         self.root = home / '.bd'
         self.socket = self.root / 'daemon.sock'
         self.note = home / 'note'
         self.note.write_bytes(b'old')
         (home / 'fixture').write_bytes(b'offline')
-        self.root.mkdir(mode=0o700)
-        settings = self.root / 'settings.json'
-        settings.touch(mode=0o600)
-        settings.write_text('{"provider":"openai","model":"gpt-5.4-mini"}')
+        configure_model(self.root)
 
     def check_alive(self):
         assert self.server.poll() is None, f'fixture server exited: {self.server.returncode}'
@@ -48,7 +71,7 @@ class Fixture:
                     assert self.server.poll() == -signal.SIGKILL and self.socket.is_socket()
                     return
                 self.check_alive()
-                result = subprocess.run([BIN / 'bd', 'daemon', 'stop'], **self.options,
+                result = subprocess.run([BD, 'daemon', 'stop'], **self.options,
                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
                 assert result.returncode == 0 and b'daemon stopped' in result.stdout, result
                 extra, _ = self.server.communicate(timeout=TIMEOUT)
@@ -89,23 +112,15 @@ class Fixture:
             data += part
             assert part and expected.startswith(data), (expected, data)
 
-    @contextmanager
     def client(self, session=None, prompt=None, binary=FIXTURE):
-        if binary == FIXTURE:
-            self.check_alive()
-            assert self.socket.is_socket()
-        args = [binary, '--no-mcp', '-na']
+        self.check_alive()
+        assert self.socket.is_socket()
+        args = ['--no-mcp', '-na']
         if session:
             args.extend(['-r', session])
         if prompt:
             args.extend(['-p', prompt])
-        tty = Terminal(self.home)
-        try:
-            tty.proc = subprocess.Popen(args, **self.options, stdin=tty.slave, stdout=tty.slave,
-                                        stderr=tty.slave, start_new_session=True)
-            yield tty
-        finally:
-            tty.cleanup()
+        return terminal(self.home, *args, binary=binary)
 
 
 def header(tty, role, session=None, activity='idle', size='110x24', name='root'):
@@ -131,6 +146,156 @@ def leave(tty, keys):
     assert termios.tcgetattr(tty.slave) == tty.before
 
 
+def embedded(tty):
+    frame = tty.chat_frame('What should we work on?', '/login to sign in', timeout=TIMEOUT)
+    assert 'Session: ' not in frame and 'Shared daemon' not in frame, frame
+    assert not termios.tcgetattr(tty.slave)[3] & termios.ICANON
+
+
+def check_no_daemon(home):
+    root = home / '.bd'
+    path = root / 'daemon.sock'
+    assert not root.exists()
+    for args, status in ((['--help'], 0), (['--version'], 0), (['--no-daemon', '--no-daemon'], 2), ([], 1)):
+        cmd = subprocess.run([BD, *args], **options(home), stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
+        assert cmd.returncode == status and not root.exists(), cmd
+        if args == ['--help']:
+            assert b'--no-daemon' in cmd.stdout
+    try:
+        with terminal(home, '--no-daemon') as tty:
+            embedded(tty)
+            assert not os.path.lexists(path) and not (root / 'daemon.lock').exists()
+            leave(tty, b'\x04')
+        assert not os.path.lexists(path) and not (root / 'daemon.lock').exists()
+    finally:
+        if path.is_socket():
+            daemon['command'](home, 'stop')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        path.chmod(0o600)
+        listener.listen()
+        with terminal(home, '--no-daemon') as tty:
+            embedded(tty)
+            leave(tty, b'\x04')
+        assert not select.select([listener], [], [], 0)[0], 'standalone terminal contacted the daemon socket'
+        assert not (root / 'daemon.lock').exists()
+
+
+def automatic_start(home):
+    root = home / '.bd'
+    path = root / 'daemon.sock'
+    configure_model(root)
+    loaded = daemon['check_loaded']
+    try:
+        with terminal(home, '--no-daemon') as independent:
+            embedded(independent)
+            assert not path.exists()
+            with terminal(home) as first, terminal(home) as second:
+                session = header(first, 'controller')
+                other = header(second, 'controller')
+                assert session != other
+                instance = loaded(path, {session: 1, other: 1})
+                assert instance in daemon['command'](home, 'status')
+                leave(independent, b'\x04')
+                with terminal(home, '--no-daemon') as standalone:
+                    embedded(standalone)
+                    assert loaded(path, {session: 1, other: 1}) == instance
+                    leave(standalone, b'\x04')
+                assert not list((root / 'sessions').glob('*.jsonl'))
+                leave(second, b'\x04')
+                with terminal(home, '-r', session) as observer:
+                    header(observer, 'observer', session)
+                    assert loaded(path, {session: 2, other: 0}) == instance
+                    leave(first, b'/detach\r')
+                    observer.chat_frame('No controller', timeout=TIMEOUT)
+                    observer.send('/control claim\r')
+                    header(observer, 'controller', session)
+                    leave(observer, b'/detach\r')
+        assert loaded(path, {session: 0, other: 0}) == instance
+        with terminal(home, '-r', session) as resumed:
+            header(resumed, 'controller', session)
+            assert loaded(path, {session: 1, other: 0}) == instance
+            leave(resumed, b'\x04')
+        assert loaded(path, {session: 0, other: 0}) == instance
+    finally:
+        stopped = daemon['command'](home, 'stop')
+    assert 'daemon stopped' in stopped and not os.path.lexists(path), stopped
+    assert not list((root / 'recovery').glob('*.json'))
+    daemon['unlocked'](root / 'daemon.lock')
+    daemon['unlocked'](root / 'execution.lock')
+    assert 'not running' in daemon['command'](home, 'status', 1)
+
+
+def production_run(home, router):
+    def respond(path, payload):
+        router.mime = 'application/json' if isinstance(payload, dict) else 'text/event-stream'
+        router.reply = (json.dumps(payload) if isinstance(payload, dict) else payload).encode()
+        assert select.select([router], [], [], TIMEOUT)[0], path
+        router.handle_request()
+        url, headers, body = router.received
+        assert url == path and 'Authorization' not in headers
+        return body
+
+    try:
+        with terminal(home) as setup:
+            setup.chat_frame('Shared daemon', '/login to sign in', timeout=TIMEOUT)
+            setup.send('/login llama.cpp\r')
+            setup.chat_frame(smoke['LOOPBACK_FIELD'], timeout=TIMEOUT)
+            setup.send(f'http://127.0.0.1:{router.server_port}\r')
+            setup.chat_frame(smoke['ROUTER_KEY_FIELD'], timeout=TIMEOUT)
+            setup.send('\r')
+            respond('/models', {'data': [{'id': 'smoke', 'status': {'value': 'loaded'}}]})
+            respond('/props', {})
+            setup.chat_frame('/model PROVIDER MODEL', timeout=TIMEOUT)
+            setup.send('/model llama.cpp smoke\r')
+            header(setup, 'controller')
+            setup.send('/help\r')
+            setup.chat_frame('/control [claim|release]', 'Esc back', timeout=TIMEOUT)
+            setup.send(b'\x1b')
+            setup.chat_frame('llama.cpp/smoke', timeout=TIMEOUT)
+            leave(setup, b'\x04')
+        with terminal(home, '-p', 'check background') as first:
+            session = header(first, 'controller', activity='running')
+            assert select.select([router], [], [], TIMEOUT)[0]
+            leave(first, b'/detach\r')
+        answer = 'first line\n' + ('0123456789' * 300) + '\nlast line'
+        event = {'choices': [{'delta': {'content': answer}, 'finish_reason': 'stop'}]}
+        body = respond('/v1/chat/completions', 'data: ' + json.dumps(event) + '\n\ndata: [DONE]\n\n')
+        assert json.loads(body)['messages'][-1]['content'] == 'check background'
+        with terminal(home, '-r', session) as resumed:
+            resumed.chat_frame('last line', 'root | controller | idle', timeout=TIMEOUT)
+            resumed.send(b'\x1b[5~')
+            resumed.chat_frame('assistant: first line', timeout=TIMEOUT)
+            leave(resumed, b'\x04')
+        with terminal(home, '--fork', session) as forked:
+            assert header(forked, 'controller') != session
+            forked.chat_frame('last line', timeout=TIMEOUT)
+            leave(forked, b'\x04')
+        assert not select.select([router], [], [], 0)[0]
+        with terminal(home, '--no-daemon', '-p', 'separate chat') as local:
+            event = {'choices': [{'delta': {'content': 'standalone reply'}, 'finish_reason': 'stop'}]}
+            body = respond('/v1/chat/completions', 'data: ' + json.dumps(event) + '\n\ndata: [DONE]\n\n')
+            assert json.loads(body)['messages'][-1]['content'] == 'separate chat'
+            local.chat_frame('standalone reply', 'Ask bd to work', timeout=TIMEOUT)
+            leave(local, b'\x04')
+        journal, = (home / '.bd/standalone/sessions').glob('*.jsonl')
+        assert 'standalone reply' in journal.read_text()
+        assert journal.stem not in subprocess.check_output([BD, 'ls'], **options(home), text=True, timeout=TIMEOUT)
+    finally:
+        daemon['command'](home, 'stop')
+    with terminal(home, '--no-daemon', '-r', journal.stem) as local:
+        local.chat_frame('standalone reply', timeout=TIMEOUT)
+        leave(local, b'\x04')
+    assert not (home / '.bd/daemon.sock').exists()
+
+
+def reject_legacy_resume(home, session):
+    with terminal(home, '--no-daemon', '--no-mcp', '-na', '-r', session) as blocked:
+        blocked.expect('cannot safely open daemon-managed data', raw=True, timeout=TIMEOUT)
+        assert blocked.proc.wait(timeout=TIMEOUT) == 1
+        assert termios.tcgetattr(blocked.slave) == blocked.before
+
+
 def check_ownership(fixture):
     session = '017f22e2-79b0-7cc3-98c4-dc0c0c07398f'
     sessions = fixture.root / 'sessions'
@@ -144,38 +309,36 @@ def check_ownership(fixture):
     ]
     journal.write_text(''.join(json.dumps(row) + '\n' for row in rows))
     before = journal.read_bytes()
-    with fixture.client(session, binary=BIN / 'bd') as legacy:
+    with terminal(fixture.home, '--no-daemon', '--no-mcp', '-na', '-r', session) as legacy:
         legacy.chat_frame('legacy answer', timeout=TIMEOUT)
-        conflict = subprocess.run([FIXTURE, 'serve'], **fixture.options, stdin=subprocess.DEVNULL,
-                                  capture_output=True, timeout=TIMEOUT)
-        assert conflict.returncode == 1 and not os.path.lexists(fixture.socket), conflict
-        assert not (fixture.root / 'agents').exists()
-        with foreground(fixture.home) as history:
-            try:
-                read = subprocess.run([BIN / 'bd', 'watch', session], **fixture.options,
-                                      stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT, check=True)
-                assert b'assistant: legacy answer' in read.stdout
-            finally:
-                history.terminate()
-                try:
-                    assert history.wait(timeout=TIMEOUT) == 0
-                except subprocess.TimeoutExpired:
-                    history.kill()
-                    raise
+        for args in ([FIXTURE, 'serve'], [BD, '--daemon-serve']):
+            conflict = subprocess.run(args, **fixture.options, stdin=subprocess.DEVNULL,
+                                      capture_output=True, timeout=TIMEOUT)
+            assert conflict.returncode == 1 and not os.path.lexists(fixture.socket), conflict
+            daemon['unlocked'](fixture.root / 'daemon.lock')
+            assert not (fixture.root / 'agents').exists() and not (fixture.root / 'recovery').exists()
+            assert journal.read_bytes() == before and legacy.proc.poll() is None
         leave(legacy, b'\x04')
     assert journal.read_bytes() == before
     with fixture.serve():
-        with fixture.client(session, binary=BIN / 'bd') as blocked:
-            blocked.expect('cannot safely open daemon-managed data', raw=True, timeout=TIMEOUT)
-            assert blocked.proc.wait(timeout=TIMEOUT) == 1
-            assert termios.tcgetattr(blocked.slave) == blocked.before
+        reject_legacy_resume(fixture.home, session)
+        read = subprocess.run([BD, 'watch', session], **fixture.options, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=TIMEOUT, check=True)
+        assert b'assistant: legacy answer' in read.stdout
         with fixture.client(session) as owner:
             header(owner, 'controller', session)
             owner.chat_frame('assistant: legacy answer', timeout=TIMEOUT)
+            with terminal(fixture.home, '--no-daemon') as standalone:
+                embedded(standalone)
+                standalone.send('/resume\r')
+                frame = standalone.chat_frame('No previous conversations.', timeout=TIMEOUT)
+                assert 'legacy answer' not in frame and 'question' not in frame, frame
+                fixture.loaded(f'{session} idle 1')
+                leave(standalone, b'\x04')
+            assert list(sessions.glob('*.jsonl')) == [journal] and journal.read_bytes() == before
+            fixture.loaded(f'{session} idle 1')
             leave(owner, b'\x04')
-    with fixture.client(session, binary=BIN / 'bd') as retired:
-        retired.expect('cannot safely open daemon-managed data', raw=True, timeout=TIMEOUT)
-        assert retired.proc.wait(timeout=TIMEOUT) == 1
+    reject_legacy_resume(fixture.home, session)
     assert journal.read_bytes() == before
 
 
@@ -183,7 +346,7 @@ def detached_run(fixture):
     with fixture.client() as first:
         session = header(first, 'controller')
         path = fixture.root / 'sessions' / f'{session}.jsonl'
-        with fixture.client(session) as second:
+        with fixture.client(session, binary=BD) as second:
             header(second, 'observer', session)
             first.chat_frame(f'Live: {fixture.home}', 'openai/gpt-5.4-mini', timeout=TIMEOUT)
             first.send('/control release\r')
@@ -224,7 +387,7 @@ def detached_run(fixture):
 
     fixture.loaded(f'{session} running 0')
     fixture.server.send_signal(signal.SIGTERM)
-    stop = subprocess.run([BIN / 'bd', 'daemon', 'stop'], **fixture.options,
+    stop = subprocess.run([BD, 'daemon', 'stop'], **fixture.options,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
     assert stop.returncode == 1 and 'refused shutdown' in stop.stderr and session in stop.stderr, stop
     fixture.loaded(f'{session} running 0')
@@ -393,15 +556,12 @@ def managed_crash(fixture):
         with fixture.serve():
             def recover(*args):
                 fixture.check_alive()
-                result = subprocess.run([BIN / 'bd', 'recover', guard.stem, *args], **fixture.options,
+                result = subprocess.run([BD, 'recover', guard.stem, *args], **fixture.options,
                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
                 assert result.returncode == 0, result
                 return result.stdout
 
-            with fixture.client(session, binary=BIN / 'bd') as legacy:
-                legacy.expect('cannot safely open daemon-managed data', raw=True, timeout=TIMEOUT)
-                assert legacy.proc.wait(timeout=TIMEOUT) == 1
-                assert termios.tcgetattr(legacy.slave) == legacy.before
+            reject_legacy_resume(fixture.home, session)
             review = recover()
             assert '1 interrupted tool call' in review, review
             token = review.split('Review ID: ')[1].splitlines()[0]
@@ -429,7 +589,7 @@ def managed_crash(fixture):
 
 
 def resume(fixture, session):
-    with fixture.client(session) as tty:
+    with fixture.client(session, binary=BD) as tty:
         header(tty, 'controller', session)
         tty.chat_frame('assistant: Updated.', timeout=TIMEOUT)
         leave(tty, b'\x04')
@@ -439,6 +599,13 @@ def resume(fixture, session):
 if __name__ == '__main__':
     if not __debug__:
         raise SystemExit('bd terminal test requires Python assertions')
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-standalone-') as tmp:
+        check_no_daemon(Path(tmp).resolve())
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-auto-') as tmp:
+        automatic_start(Path(tmp).resolve())
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-local-') as tmp:
+        with HTTPServer(('127.0.0.1', 0), smoke['LocalRouter']) as router:
+            production_run(Path(tmp).resolve(), router)
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:
         check_ownership(Fixture(Path(tmp).resolve()))
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:
@@ -459,4 +626,4 @@ if __name__ == '__main__':
         managed_crash(Fixture(Path(tmp).resolve()))
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:
         approval_handoff(Fixture(Path(tmp).resolve()))
-    print('PASS: exclusive execution in both startup orders, approval handoff, managed child across SIGKILL, recovery, isolated PTYs, drafts, resize, detach, three offline turns, warm and cold resume, watch, fork, control, root routing, Esc, TTY and daemon cleanup')
+    print('PASS: automatic shared daemon, loopback login and detached model response, independent standalone terminals, exclusive journal ownership, approval handoff, managed child across SIGKILL, recovery, isolated PTYs, drafts, resize, detach, three offline turns, warm and cold resume, watch, fork, control, root routing, Esc, TTY and daemon cleanup')

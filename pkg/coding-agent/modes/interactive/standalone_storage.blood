@@ -1,0 +1,55 @@
+namespace coding_agent
+
+priv fn legacy_session_lock(dir: str) -> Option<std.os.Fd>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$dir/sessions")? || !terminal_storage_available(dir)? { return .None }
+    let lock = lock_home_file("$dir/execution.lock", .SharedNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .None
+        e => fail e
+    }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    if terminal_storage_available(dir)? { return .Some(move lock) }
+    std.sys.Fs.close_quiet(move lock)
+    .None
+}
+
+priv struct StandaloneStorage {
+    dir: str
+    sessions: std.sys.FileId
+}
+
+priv fn open_standalone_dir(path: str, mount: u64) -> std.os.Fd needs { std.sys.Fs } fails { StorageError } {
+    if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(e) && e.kind != .Exists { fail .StorageUnavailable }
+    check_dir(std.sys.Fs.lstat(path) ?? fail .StorageUnavailable)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if skill_mount(fd) != .Some(mount) { fail .UnsafePermissions }
+    check_config_path("${directory_path(fd)?}/.", path)?
+    move fd
+}
+
+priv fn use_standalone_storage(mut app: App) -> std.os.Fd needs { std.sys.Fs } fails { StorageError } {
+    check_config(app)?
+    let config = std.sys.Fs.open(app.dir, .ReadNonBlockNoFollow) ?? fail .StorageUnavailable
+    defer std.sys.Fs.close_quiet(move config)
+    let mount = skill_mount(config) ?? fail .StorageUnavailable
+    let pin = open_standalone_dir("${directory_path(config)?}/standalone", mount)?
+    errdefer std.sys.Fs.close_quiet(move pin)
+    let dir = "${directory_path(pin)?}/."
+    let sessions = open_standalone_dir("$dir/sessions", mount)?
+    defer std.sys.Fs.close_quiet(move sessions)
+    let id = (std.sys.Fs.stat_fd(sessions) ?? fail .StorageUnavailable).file_id() ?? fail .UnsafePermissions
+    check_config(app)?
+    check_config_path(dir, "${app.config_path}/standalone")?
+    app.standalone = .Some(StandaloneStorage { dir, sessions: id })
+    move pin
+}
+
+priv fn journal_home(app: App) -> (str, str) needs { std.sys.Fs } fails { StorageError } {
+    let .Some(storage) = app.standalone else { return (app.dir.clone(), app.config_path.clone()) }
+    check_config(app)?
+    let sessions = std.sys.Fs.lstat("${storage.dir}/sessions") ?? fail .ConfigChanged
+    check_dir(sessions)?
+    if sessions.file_id() != .Some(storage.sessions) { fail .ConfigChanged }
+    (storage.dir.clone(), "${app.config_path}/standalone")
+}

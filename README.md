@@ -33,29 +33,34 @@ Start `bd` in the project you want to work on:
 bd
 ```
 
-1. If **Trust project folder?** appears, review the folder or press **Esc** to skip [project skills and MCP servers](docs/bd.md#project-trust) for this run. Trust also covers future changes, subfolders and skills from parent directories up to the nearest Git root or, outside Git, the filesystem root. Use `bd --no-approve` to skip both even in a trusted folder. This does not restrict Bash.
-2. Enter `/login` and choose a method, or type `/login ` and press **Tab** to complete a provider ID. [OpenAI Codex and OpenRouter](docs/provider-login.md) can sign in through a local browser. If the result does not return automatically, paste the full redirect URL into the hidden field. Enter [keys and tokens](docs/ai.md#provider-credentials) only in hidden fields. For a local router, use [`/login llama.cpp`](docs/bd.md#local-models-with-llamacpp). Requests can incur charges.
-3. Check the selected model. The first chat login normally picks a default. To [choose another model](docs/bd.md#switch-models), press **Ctrl+L** or enter `/model`. Choose one that supports tools. **Enter** changes this conversation; **Ctrl+S** also saves the startup default.
+By default, `bd` starts one [local daemon](docs/bd.md#manage-the-local-daemon) per home directory. Other terminals reuse it. Each `bd` opens a new conversation. Use `bd -r ID` to join an existing one. Use `bd --no-daemon` to run the standalone terminal instead.
+
+1. Enter `/login` and choose a method. [OpenAI Codex and OpenRouter](docs/provider-login.md) can sign in through a local browser. If the result does not return automatically, paste the full redirect URL into the hidden field. Enter [keys and tokens](docs/ai.md#provider-credentials) only in hidden fields. Requests can incur charges.
+2. Check the model. The first login usually selects a default. To switch, enter `/model PROVIDER MODEL`, for example `/model openai gpt-5.4-mini`. For a local router, use `/login llama.cpp`, then `/model llama.cpp MODEL`.
+3. Review [project skills and MCP servers](docs/bd.md#project-trust) before using `/trust accept`. By default the daemon skips untrusted project resources. This does not restrict Bash.
 4. Try a task in your project:
 
    > How do I run this project's tests? Show me the relevant files without changing them.
 
-**Optional MCP servers:** [Connect tools](docs/bd.md#mcp-servers) over stdio or Streamable HTTP. Use `bd mcp --help` for setup, `/mcp` to manage servers in `root`, or `bd --no-mcp` to skip connections. Direct and searchable tools do not need CodeMode.
+**Optional MCP servers:** [Connect tools](docs/bd.md#mcp-servers) over stdio or Streamable HTTP. Use `bd mcp --help` for setup, `/mcp enable NAME` to enable a configured server in `root`, or `bd --no-mcp` to skip connections. Direct and searchable tools do not need CodeMode.
 
-**[CodeMode](docs/bd.md#codemode) is built in.** `root` and agents you add with `/agent new` can chain tool calls in one short `blood-script` program and return just the answer. For example, a script can read a filename from one file and check the next file for `TODO`. No extra installation is needed. **Bash still runs on the host with your permissions.**
+**[CodeMode](docs/bd.md#codemode) is built in.** `root` and agents you add with `/agent new NAME` can chain tool calls in one short `blood-script` program and return just the answer. For example, a script can read a filename from one file and check the next file for `TODO`. No extra installation is needed. **Bash still runs on the host with your permissions.**
 
-**[Codex images and dictation](docs/bd.md#codex-images-and-dictation) are experimental.** Codex Imagegen is off by default. The dictation shortcut defaults to **F8** and requires FFmpeg. Both use `/login openai-codex` without switching chat models. [Authorization for live requests and public release is unconfirmed](docs/provider-login.md#codex-media-authorization).
+**[Codex images and dictation](docs/bd.md#codex-images-and-dictation) are experimental.** Codex Imagegen is off by default. In standalone mode, the dictation shortcut defaults to **F8** and requires FFmpeg. Both use `/login openai-codex` without switching chat models. [Authorization for live requests and public release is unconfirmed](docs/provider-login.md#codex-media-authorization).
 
 ## Working with bd
+
+Enter `/help` for shared chat commands. Use `/detach` to leave a task running. It can still change files and incur charges. Use **Esc** to interrupt it instead. Check `bd ls` for Session IDs, `bd watch ID` for read-only output and `bd daemon status` for the service status.
+
+### Standalone terminal
+
+Use `bd --no-daemon` for the pickers, tabs and shortcuts below. It neither starts nor connects to the daemon. [Standalone sessions](docs/bd.md#standalone-mode) can have a separate history.
 
 | Task | Action |
 | --- | --- |
 | Add a provider without switching | Enter `/login anthropic`, for example. `/logout` removes one local login. |
 | Switch providers in a conversation | Use `/model openai/gpt-5.4-mini` after `/login openai`. The next request can share earlier messages and tool results with OpenAI. |
 | Cycle models or reasoning levels | Use **Ctrl+P** for the next model, **Alt+P** for the previous one and **Shift+Tab** for thinking. See [`/scoped-models` and `/thinking`](docs/bd.md#thinking-and-model-shortcuts). |
-| Inspect saved conversations | Run `bd ls`, then `bd watch ID` to print the saved branch without resuming it. |
-| Review a leftover recovery guard | Run `bd recover ROOT_AGENT_ID` and inspect the evidence before confirming. |
-| Check the [local daemon](docs/bd.md#manage-the-local-daemon) | Run `bd daemon status`. The daemon does not yet run interactive chats. |
 | Check usage | Enter [`/session`](docs/bd.md#session-usage) for tokens and estimated costs by model on the active branch. |
 | Change direction while `bd` works | Press **Enter** to send a correction after all tool calls in the current response finish. This does not cancel pending writes. Use **Esc** to stop. |
 | Queue a follow-up while `bd` works | Type the task and press **Alt+Enter** or **Ctrl+Q**. |
@@ -66,7 +71,7 @@ bd
 | Stop the current task | Press **Esc** after closing suggestions or menus. Your pending messages become drafts. Completed actions are not undone. |
 | Find commands and shortcuts | Enter `/help` while idle. Press **Esc** to return to chat. |
 | Clear the input or exit | **Ctrl+C** clears the input. At an empty idle prompt, type `/exit` or press **Ctrl+D**. Resolve pending drafts and shell output first. |
-| Continue a previous conversation | Run `bd -r <session-id>` with the ID printed on exit (`./bin/bd -r <session-id>` for a local build), or enter `/resume` while idle. |
+| Continue a previous conversation | Run `bd --no-daemon -r <session-id>` with the ID printed on exit, or enter `/resume` while idle. |
 | [Try another approach](docs/bd.md#branch-a-conversation) | Use `/tree` to revisit a point in this session or `/fork` to edit a previous prompt in a separate session. |
 | Start a fresh conversation | Enter `/new` while idle. |
 
