@@ -350,7 +350,12 @@ class Terminal:
         mounts = []
         if cwd == "/mock/parent/project":
             config = self.root / "home/.bd"
+            nested = config / "writer-fixture"
+            nested.mkdir(exist_ok=True)
+            (nested / "note").write_text("private-alias-marker")
             mounts = ["--ro-bind", config, cwd + "/alias",
+                      "--ro-bind", nested, cwd + "/alias-folder",
+                      "--ro-bind", nested / "note", cwd + "/alias-note",
                       "--ro-bind", config / "auth.json", cwd + "/alias-file",
                       "--ro-bind", config / "trust.json", cwd + "/alias-trust"]
             for name in ("mcp", "mcp-auth", "mcp-trust", "project-trust"):
@@ -4133,7 +4138,7 @@ def run(t):
     t.expect("/            Browse commands")
     t.expect("bd can edit files and run commands without asking.")
     t.expect("Bash (YOLO) runs as you, without a sandbox.")
-    t.expect("Commands can change files outside this project.")
+    t.expect("bd can read and change files outside this project.")
     t.expect("/login to sign in")
     termios.tcsetwinsize(t.slave, (24, 24))
     t.expect("Bash YOLO: no prompt")
@@ -4316,10 +4321,11 @@ def run(t):
     history = json.loads(t.request()[1])["input"]
     assert history[:-1] == req["input"] + tool_items([item], ["Exit status: 0\n"]), history[len(req["input"]):]
     assert user_texts(history[-1:]) == ["change"]
-    for name in ("alias/auth.json", "alias-file", "alias-trust", "alias-mcp", "alias-mcp-auth", "alias-mcp-trust", "alias-project-trust"):
+    for name in ("alias/auth.json", "alias-file", "alias-trust", "alias-mcp", "alias-mcp-auth", "alias-mcp-trust", "alias-project-trust",
+                 "alias-folder/note", "alias-note"):
         t.respond(result(call("read", name, path=name)))
         _, data = t.request()
-        assert "sk-dummy-private" not in data
+        assert "sk-dummy-private" not in data and "private-alias-marker" not in data
         assert json.loads(data)["input"][-1]["output"].startswith("Error:")
     # A replacement ancestor must not redirect automatic file operations or Bash.
     (t.root / "parent").rename(t.root / "original")
@@ -6725,7 +6731,7 @@ class PackagedTerminal(Terminal):
         frame = self.chat_frame("Ask bd to work")
         assert ("CodeMode unavailable:" in frame) == self.legacy, frame
         assert "bd can edit files and run commands without asking." in frame, frame
-        assert "runs as you, without a sandbox." in frame and "Commands can change files outside this project." in frame, frame
+        assert "runs as you, without a sandbox." in frame and "bd can read and change files outside this project." in frame, frame
         self.send("/login llama.cpp\r")
         self.expect(LOOPBACK_FIELD)
         self.send(f"http://127.0.0.1:{self.router.server_port}\r")

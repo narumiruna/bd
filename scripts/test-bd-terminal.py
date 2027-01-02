@@ -25,8 +25,8 @@ daemon = runpy.run_path(str(Path(__file__).with_name('test-bd-daemon.py')))
 TIMEOUT = 12
 
 
-def options(home):
-    return dict(cwd=home, env={'HOME': str(home), 'TERM': 'xterm-256color'})
+def options(home, cwd=None):
+    return dict(cwd=cwd or home, env={'HOME': str(home), 'TERM': 'xterm-256color'})
 
 
 def configure_model(root):
@@ -37,10 +37,10 @@ def configure_model(root):
 
 
 @contextmanager
-def terminal(home, *args, binary=BD):
+def terminal(home, *args, binary=BD, cwd=None):
     tty = Terminal(home)
     try:
-        tty.proc = subprocess.Popen([binary, *args], **options(home), stdin=tty.slave, stdout=tty.slave,
+        tty.proc = subprocess.Popen([binary, *args], **options(home, cwd), stdin=tty.slave, stdout=tty.slave,
                                     stderr=tty.slave, start_new_session=True)
         yield tty
     finally:
@@ -379,8 +379,14 @@ def router_reply(router, path, payload, tty=None):
     return body
 
 
-def chat_reply(tty, router, content):
-    event = {'choices': [{'delta': {'content': content}, 'finish_reason': 'stop'}],
+def chat_reply(tty, router, content=None, *, calls=()):
+    if calls:
+        tools = [{'index': i, 'type': 'function', 'id': name, 'function': {'name': name, 'arguments': json.dumps(args)}}
+                 for i, (name, args) in enumerate(calls)]
+        choice = {'delta': {'tool_calls': tools}, 'finish_reason': 'tool_calls'}
+    else:
+        choice = {'delta': {'content': content}, 'finish_reason': 'stop'}
+    event = {'choices': [choice],
              'usage': {'prompt_tokens': 72, 'completion_tokens': 9, 'total_tokens': 81}}
     body = router_reply(router, '/v1/chat/completions', 'data: ' + json.dumps(event) + '\n\ndata: [DONE]\n\n', tty)
     return json.loads(body)
@@ -840,6 +846,50 @@ def command_matrix(shared):
             streaming_reports(tty, router, journal)
         with command_chat(shared, mcp=True, writes=True) as (tty, router, journal):
             fork_with_open_mcp(tty, journal)
+
+
+def writer_paths(shared, approval):
+    with command_home(shared) as (home, router, flags, sessions):
+        flags.extend(['--no-mcp', '-na'])
+        settings = home / '.bd/settings.json'
+        settings.write_text(json.dumps({**json.loads(settings.read_bytes()), 'approval': approval}))
+        plan = Path('/tmp') / home.name / 'plan.md'
+        marker = '# External plan marker\n'
+        plan.write_text(marker)
+        projects = {}
+        for name in ('first', 'second'):
+            project = home / name / 'project'
+            project.mkdir(parents=True)
+            draft = f'{name} draft\n'
+            calls = [('read', {'path': str(plan), 'offset': None, 'limit': None}),
+                     ('write', {'path': f'~/{name}/scratch/note.txt', 'content': draft})]
+            with terminal(home, *flags, '-p', 'Read the plan and write a draft.', cwd=project) as tty:
+                request = chat_reply(tty, router, calls=calls)
+                results = chat_reply(tty, router, 'Draft ready.')['messages'][-2:]
+                tty.chat_frame('Draft ready.', 'Ask bd to work', timeout=TIMEOUT)
+                leave(tty, b'\x04')
+            tools = {t['function']['name']: t['function'] for t in request['tools']}
+            assert ('approved' in tools['bash']['parameters']['required']) == (approval == 'auto')
+            for name in ('read', 'write', 'edit'):
+                assert 'relative to the session directory' in tools[name]['description']
+            assert results == [{'role': 'tool', 'tool_call_id': 'read', 'content': marker},
+                               {'role': 'tool', 'tool_call_id': 'write', 'content': f'Wrote {len(draft)} bytes.'}], results
+            assert (project.parent / 'scratch/note.txt').read_bytes() == draft.encode()
+            journal, = set(sessions.glob('*.jsonl')) - projects.keys()
+            projects[journal] = project
+        for journal, project in projects.items():
+            edits = [{'old_text': 'draft', 'new_text': 'final'}]
+            with terminal(home, *flags, '-r', journal.stem, '-p', 'Finish the note.', cwd=project) as tty:
+                chat_reply(tty, router, calls=[('edit', {'path': '../scratch/note.txt', 'edits': edits})])
+                result = chat_reply(tty, router, 'Note finished.')['messages'][-1]
+                tty.chat_frame('Note finished.', 'Ask bd to work', timeout=TIMEOUT)
+                leave(tty, b'\x04')
+            assert result == {'role': 'tool', 'tool_call_id': 'edit', 'content': 'Edited one match.'}, result
+            assert (project.parent / 'scratch/note.txt').read_bytes() == f'{project.parent.name} final\n'.encode()
+            records = map(json.loads, journal.read_bytes().splitlines())
+            assert [r['name'] for r in records if r['type'] == 'call'] == ['read', 'write', 'edit']
+            assert not list(project.iterdir())
+        assert plan.read_bytes() == marker.encode()
 
 
 def production_run(home, router):
@@ -1491,6 +1541,8 @@ if __name__ == '__main__':
         upgrade_sessions(Path(tmp).resolve())
     for shared in (False, True):
         command_matrix(shared)
+        for approval in ('auto', 'yolo'):
+            writer_paths(shared, approval)
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-local-') as tmp:
         with HTTPServer(('127.0.0.1', 0), smoke['LocalRouter']) as router:
             production_run(Path(tmp).resolve(), router)
@@ -1523,4 +1575,4 @@ if __name__ == '__main__':
         managed_crash(Fixture(Path(tmp).resolve()))
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:
         approval_handoff(Fixture(Path(tmp).resolve()))
-    print('PASS: standalone and shared slash command matrix, original shared TUI, model, thinking, settings, history pickers, agent tabs, automatic shared daemon, loopback login and detached model response, independent standalone terminals, exclusive journal ownership, approval handoff, managed child across SIGKILL, recovery, isolated PTYs, drafts, resize, detach, three offline turns, warm and cold resume, watch, fork, control, root routing, Esc, TTY and daemon cleanup')
+    print('PASS: standalone and shared slash command matrix, external writer paths, original shared TUI, model, thinking, settings, history pickers, agent tabs, automatic shared daemon, loopback login and detached model response, independent standalone terminals, exclusive journal ownership, approval handoff, managed child across SIGKILL, recovery, isolated PTYs, drafts, resize, detach, three offline turns, warm and cold resume, watch, fork, control, root routing, Esc, TTY and daemon cleanup')
