@@ -403,6 +403,15 @@ def production_run(home, router):
             fresh.send(b'\x1b')
             fresh.chat_frame('❯ draft', timeout=TIMEOUT)
             leave(fresh, b'\x03\x04')
+        with terminal(home) as cycling:
+            cycling.chat_frame('Ask bd to work', timeout=TIMEOUT)
+            cycling.send(b'first \x10middle ')
+            cycling.chat_frame('Loading llama.cpp models', timeout=TIMEOUT)
+            cycling.send('last')
+            respond('/models', {'data': [{'id': 'smoke', 'status': {'value': 'loaded'}}]})
+            respond('/props', {})
+            cycling.chat_frame('❯ first middle last', timeout=TIMEOUT)
+            leave(cycling, b'\x03\x04')
         with terminal(home, '-p', 'check background') as first:
             session = header(first, 'controller', activity='running')
             assert select.select([router], [], [], TIMEOUT)[0]
@@ -422,6 +431,7 @@ def production_run(home, router):
             resumed.send('/settings\r')
             resumed.chat_frame('Auto compact', 'Approval', timeout=TIMEOUT)
             resumed.send('\r')
+            resumed.chat_frame('Loading llama.cpp models', 'Esc cancel', timeout=TIMEOUT)
             respond('/models', {'data': [{'id': 'third', 'status': {'value': 'loaded'}}]})
             respond('/props', {})
             resumed.chat_frame('Type to filter', 'third', timeout=TIMEOUT)
@@ -442,6 +452,18 @@ def production_run(home, router):
         journal, = (home / '.bd/standalone/sessions').glob('*.jsonl')
         assert 'standalone reply' in journal.read_text()
         assert journal.stem not in subprocess.check_output([BD, 'ls'], **options(home), text=True, timeout=TIMEOUT)
+        (home / '.bd/settings.json').unlink()
+        with terminal(home) as setup:
+            setup.chat_frame('What should we work on?', timeout=TIMEOUT)
+            setup.send('/model\r')
+            respond('/models', {'data': [{'id': 'previous', 'status': {'value': 'loaded'}}]})
+            respond('/props', {})
+            setup.chat_frame('Type to filter', 'previous', timeout=TIMEOUT)
+            setup.send(b'\x1b')
+            setup.chat_frame('Ask bd to work', timeout=TIMEOUT)
+            setup.send('/model llama.cpp smoke\r')
+            setup.chat_frame('llama.cpp · smoke', 'Ask bd to work', timeout=TIMEOUT)
+            leave(setup, b'\x04')
     finally:
         daemon['command'](home, 'stop')
     with terminal(home, '--no-daemon', '-r', journal.stem) as local:

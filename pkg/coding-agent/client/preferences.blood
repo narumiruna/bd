@@ -1,6 +1,16 @@
 namespace coding_agent
 
-priv fn client_load_catalog(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView) -> bool
+priv fn client_read_keys(mut app: App, mut terminal: tui.Terminal, busy: bool, review: bool = false) -> Vec<tui.Key>
+    needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    if !app.catalog_keys.is_empty() {
+        let keys = std.mem.take(mut app.catalog_keys)
+        if !review && app.chat.screen == app.catalog_target { return move keys }
+    }
+    terminal.read(busy)?
+}
+
+priv fn client_load_catalog(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    target: Screen = .Models) -> bool
     needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
     fails { std.sys.IoError, StorageError, protocol.Error } {
     let binding = saved_identity(app.dir, "llama.cpp") ?? return true
@@ -9,6 +19,7 @@ priv fn client_load_catalog(mut app: App, mut terminal: tui.Terminal, mut client
     app.local_binding = .None
     let credential = bound_login(app.dir, .LlamaCpp, binding) ?? return true
     let job = Job.Router(.Local { credential, action: .List })
+    app.catalog_target = target
     app.chat.notice = "Loading llama.cpp models · Esc cancel"
     let reply = client_provider_exchange(mut terminal, mut client, mut state, mut app, job)?
     app.chat.notice = ""
@@ -25,7 +36,10 @@ priv fn client_chat_key(mut app: App, mut terminal: tui.Terminal, mut client: Da
         std.sys.Random, std.os.Libc } fails { std.sys.IoError, StorageError, protocol.Error } {
     let picker = (app.chat.screen == .Chat && key is .Shortcut("select_model") | .Shortcut("cycle_model") | .Shortcut("cycle_model_back")) ||
         (app.chat.screen == .Settings && key is .Enter && app.options.rows.get_cloned(app.menu.index) == .Some(0))
-    if picker && !chat_busy(app.chat) && !client_load_catalog(mut app, mut terminal, mut client, mut state)? { return }
+    if picker && !chat_busy(app.chat) {
+        let target = if key is .Shortcut("cycle_model") | .Shortcut("cycle_model_back") { Screen.Chat } else { Screen.Models }
+        if !client_load_catalog(mut app, mut terminal, mut client, mut state, target)? { return }
+    }
     client_key(mut app, key)
     if app.remote_submit.is_none() || literal_input(app) || chat_busy(app.chat) { return }
     let text = terminal_command(app.chat.editor)
