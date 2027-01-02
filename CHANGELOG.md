@@ -1,3 +1,15 @@
+## 0.0.18
+
+### Patch Changes
+
+- Preserve backslashes before ! when recalling messages in shared bd chats.
+
+- Show Esc stop only to a terminal that can interrupt the running task.
+
+- Use saved llama.cpp models in the bd picker after restart or reconnect without signing in again. Keep typing while the catalog loads.
+
+- Keep text typed immediately after a rejected model or thinking shortcut in shared chats, including Ctrl+L while a task is running.
+
 ## 0.0.17
 
 ### Patch Changes
