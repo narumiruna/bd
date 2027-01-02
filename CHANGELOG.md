@@ -1,3 +1,23 @@
+## 0.0.16
+
+### Patch Changes
+
+- Switching branches with `/tree` no longer accepts a changed account. Use `/model` to confirm the new account before continuing.
+
+- bd now starts or reuses one background daemon per home directory for interactive chats. Closing the terminal no longer cancels daemon work. Use /detach to leave, bd -r ID to reconnect, or bd --no-daemon for the original standalone terminal and its pickers. Use bd daemon start, status, stop and restart to manage the service. Restart an older history-only daemon before chatting. If the startup model is unavailable, choose a replacement with /model PROVIDER MODEL. For a session with no saved project, resume without -p and confirm the directory. Blood callers must provide std.sys.Net and std.sys.Unix and grant .Net to coding_agent for local IPC.
+
+- List saved conversations with bd ls and print the saved branch with bd watch ID. Use the exact Session ID from bd ls. Changing its capitalization no longer opens the same journal on case-insensitive file systems. These commands can start the local daemon without resuming work or loading project tools. The terminal retries pending saves if a reader holds the journal lock and respects queue changes during the delay. With a live Session on a compatible daemon, watch follows committed updates without taking control.
+
+- Use bd recover ROOT_AGENT_ID to inspect a leftover recovery guard and confirm the reviewed history without replaying work. Recovery and history reads check the initial model against the saved selection. New managed journals include the Session ID so the daemon can detect exchanged files, even for forks of the same Agent. Recovery no longer holds directory locks while syncing the reviewed files.
+
+- The first bd agent is now root. Replace /agent use main with /agent use root and @main with @root. The name main no longer targets the first agent. Saved sender names are unchanged.
+
+- Stop the daemon before exporting for legacy bd. The legacy exporter refuses homes with Agent metadata or recovery guards. Use a pre-migration backup instead. Standalone mode cannot open daemon-managed journals. It uses ~/.bd/standalone/sessions on new installations and when the daemon owns the original journals. Resume these conversations with bd --no-daemon -r ID.
+
+- MCP discovery now checks access immediately before starting a local server or launching curl. Blood callers must allow the access callback to run more than once.
+
+- Blood callers can set mcp_client.Config.cwd to start a stdio MCP server in an explicit working directory. Use absolute paths for both cwd and command.
+
 ## 0.0.15
 
 ### Patch Changes
