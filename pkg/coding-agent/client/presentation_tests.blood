@@ -63,6 +63,51 @@ test "daemon history, queued inputs and streaming use chat widgets without start
     }
 }
 
+test "daemon history replaces diverged branches and preserves parked drafts and literal recall on refresh" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (app, state, _) = client_picker_fixture()?
+        state.sessions[0].history = [
+            protocol.SerializedRow { item_id: 1, data: "user: first" }
+            protocol.SerializedRow { item_id: 2, data: "user: obsolete" }
+        ]
+        client_present(mut app, state.sessions[0], false)
+        client_key(mut app, .Text("unfinished"))
+        client_key(mut app, .Left)
+        client_key(mut app, .Up)
+        assert app.chat.editor.text == "obsolete"
+        state.sessions[0].snapshot.revision += 1
+        state.sessions[0].history[1] = protocol.SerializedRow { item_id: 4, data: "user: /exit" }
+        client_present(mut app, state.sessions[0], false)
+        assert app.chat.sent == ["first", "/exit"] && !app.chat.transcript.contains("obsolete")
+        assert app.chat.history_offset == 0 && app.chat.editor.text == "unfinished" && app.chat.editor.position() == 9
+        client_clear(mut app)
+        client_key(mut app, .Up)
+        state.sessions[0].generation += 1
+        client_present(mut app, state.sessions[0], false)
+        assert app.chat.editor.text == "/exit" && literal_input(app)
+    }
+}
+
+test "a rejected daemon exit restores the draft parked before prompt recall" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (app, state, target) = client_picker_fixture()?
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let project = protocol.Project { cwd: "/fixture", dev: 1, inode: 1, env: [] }
+        app.chat.sent.push("old")
+        client_key(mut app, .Text("draft"))
+        client_key(mut app, .Up)
+        assert app.chat.editor.text == "old"
+        app.chat.editor.text = "/exit"
+        app.remote_submit = .Some(false)
+        let _ = client_send(mut app, mut client, mut state, project, target, false, false)?
+        assert app.lifecycle is .Running && app.chat.notice.contains("drafts remain")
+        assert app.chat.editor.text == "draft" && app.chat.history_offset == 0
+    }
+}
+
 test "daemon command completion sends an intent, not a local operation or a partial detach" {
     provide { std.sys.Host, std.os.Libc } {
         let app = sample_app()

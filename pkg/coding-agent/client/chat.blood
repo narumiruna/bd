@@ -10,17 +10,13 @@ priv fn startup_model_available(settings: Settings) -> bool {
 }
 
 priv fn client_setup(mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
-    home: str, dir: str, settings: Settings) -> bool needs {
+    mut app: App) -> bool needs {
     LoginCallbacks, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock,
     std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Net
 } fails { std.sys.IoError, StorageError, protocol.Error } {
-    let app = bootstrap(dir, home, settings.clone(), saved_identity(dir, settings.provider)?)
-    app.shared = true
-    app.keys = load_keys(dir)?
     let (cwd, _) = client_project_pin(".") ?? fail StorageError.ConfigChanged
     app.cwd = move cwd
-    app.branch = branch_name()
-    if !settings.model.is_empty() { app.chat.notice = "Startup model unavailable. Use /model PROVIDER MODEL to save a new default." }
+    if !app.settings.model.is_empty() { app.chat.notice = "Startup model unavailable. Use /model PROVIDER MODEL to save a new default." }
     loop {
         report_status(mut app)
         render(mut app, mut terminal)?
@@ -43,16 +39,16 @@ priv fn client_setup(mut terminal: tui.Terminal, mut client: DaemonClient, mut s
             if app.remote_command.is_empty() { continue }
             let command = std.mem.take(mut app.remote_command)
             if account_input(command) && !skill_credentials(command) {
-                client_login(mut terminal, mut client, mut state, home, command) catch {
+                client_login(mut terminal, mut client, mut state, mut app, command) catch {
                     StorageError.LoginRequired => { app.chat.notice = "No saved logins."; break }
                     e => fail e
                 }
             } else if (try terminal_action(command)) is .Ok(.Model { provider, model, .. }) && safe_choice_id(model) {
-                let expected = saved_identity(dir, provider)?
+                let expected = saved_identity(app.dir, provider)?
                 apply_choice(mut app, ModelChoice { provider, model }, true, expected)
             }
             check_config(app)?
-            if startup_model_available(load_settings(dir)?) { return true }
+            if startup_model_available(load_settings(app.dir)?) { return true }
             app.chat.notice = "Use /login to sign in, then /model PROVIDER MODEL to save a default."
             break
         }
@@ -69,17 +65,18 @@ priv fn client_chat(mut client: DaemonClient, mut state: ConversationView, home:
     let settings = load_settings(dir)?
     let terminal = tui.Terminal.open(std.os.from_raw(0))?
     defer terminal.close()
-    if !startup_model_available(settings) {
-        if !opts.prompt.is_empty() { fail StorageError.LoginRequired }
-        if !client_setup(mut terminal, mut client, mut state, home, dir, settings)? { return }
-    }
-    check_config_path(dir, "$home/.bd")?
-    let current = if startup_model_available(settings) { move settings } else { load_settings(dir)? }
-    let binding = saved_identity(dir, current.provider)?
-    let app = bootstrap(dir, home, move current, binding)
+    let binding = saved_identity(dir, settings.provider)?
+    let app = bootstrap(dir, home, move settings, binding)
     app.shared = true
     app.keys = load_keys(dir)?
     app.branch = branch_name()
+    if !startup_model_available(app.settings) {
+        if !opts.prompt.is_empty() { fail StorageError.LoginRequired }
+        if !client_setup(mut terminal, mut client, mut state, mut app)? { return }
+        client_reload(mut app)?
+        app.chat = Chat { scope: app.settings.enabled_models.clone() }
+    }
+    check_config(app)?
     app.resume_hint = true
     let project = client_project(opts)?
     let target = open_conversation(mut client, mut state, opts, project) catch {

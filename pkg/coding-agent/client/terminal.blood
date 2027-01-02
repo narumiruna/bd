@@ -175,6 +175,7 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
     defer scan.close()
     defer client_save_drafts(app, mut state)
     defer { app.lifecycle = .Quit; report_status(mut app) }
+    let pending: Vec<tui.Key> = []
     while app.lifecycle is .Running {
         conversation_heartbeat(mut client, mut state)?
         terminal_events(mut client, mut state, target)?
@@ -187,7 +188,8 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
         let review = !state.sessions[i].snapshot.decisions.is_empty()
         let visible = if review { client_review(mut app, mut terminal, state.sessions[i].snapshot, control)? }
             else { render(mut app, mut terminal)?; false }
-        let keys = terminal.read(app.chat.remote_active || app.paths.pending)?
+        let keys = if pending.is_empty() { terminal.read(app.chat.remote_active || app.paths.pending)? }
+            else { std.mem.take(mut pending) }
         if keys.is_empty() { continue }
         let resized = terminal.size() != (app.cols, app.rows)
         if resized {
@@ -195,8 +197,8 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
             keys = after_resize(app, move keys) ?? continue
         }
         check_config(app)?
-        for physical in keys {
-            let key = bound_key(app, physical)
+        for index in 0..keys.len() {
+            let key = bound_key(app, keys[index])
             if key is .Eof { return }
             if key is .CtrlD && app.chat.screen == .Chat && app.chat.editor.text.is_empty() {
                 if client_may_exit(app, state) { return }
@@ -228,6 +230,7 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
                 local(mut app, mut terminal, mut client, mut state, target, .Account)?
                 break
             }
+            let switching = app.remote_submit.is_none() && app.remote_command.starts_with("/agent use ")
             target = client_send(mut app, mut client, mut state, project, target, review, visible && !resized) catch {
                 std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
                 error => {
@@ -237,6 +240,7 @@ priv fn run_terminal_client(mut app: App, mut terminal: tui.Terminal, mut client
                     break
                 }
             }
+            if switching { pending = keys.slice(index + 1, keys.len()) }
             break
         }
     }

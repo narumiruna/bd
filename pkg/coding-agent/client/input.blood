@@ -54,7 +54,7 @@ priv fn client_local(mut app: App, mut client: DaemonClient, mut state: Conversa
 }
 
 priv fn client_may_exit(app: App, state: ConversationView) -> bool {
-    if !app.chat.draft.text.is_empty() || (app.peers.any { peer => has_draft(peer) }) { return false }
+    if !app.chat.draft.text.is_empty() || peers_busy(app) || (app.peers.any { peer => has_draft(peer) }) { return false }
     for s in state.sessions {
         if !s.draft.is_empty() || (s.status == .Live && (s.snapshot.activity != .Idle ||
             !s.snapshot.decisions.is_empty() || s.snapshot.storage != .Healthy)) { return false }
@@ -86,7 +86,7 @@ priv fn client_account(mut app: App, mut terminal: tui.Terminal, mut client: Dae
     client_clear(mut app)
     if skill_credentials(text) { app.chat.notice = CREDENTIAL_WARNING.clone(); return }
     check_config(app)?
-    client_login(mut terminal, mut client, mut state, app.home, text) catch {
+    client_login(mut terminal, mut client, mut state, mut app, text) catch {
         StorageError.LoginRequired => { app.chat.notice = "No saved logins."; return }
         e => fail e
     }
@@ -113,9 +113,15 @@ priv fn client_send(mut app: App, mut client: DaemonClient, mut state: Conversat
     let literal = typed.is_some() && literal_input(app)
     let text = if literal || typed.is_none() { "" } else { terminal_command(app.chat.editor).trim() }
     if text == "/detach" || text == "/exit" {
-        if text == "/exit" && !client_may_exit(app, state) { app.chat.notice = "Work or drafts remain. Use /detach to leave work running." }
-        else { app.lifecycle = .Quit }
-        client_clear(mut app)
+        if text == "/exit" && !client_may_exit(app, state) {
+            app.chat.notice = "Work or drafts remain. Use /detach to leave work running."
+            app.chat.editor = std.mem.replace(mut app.chat.draft, tui.Editor.new())
+            reset_recall(mut app)
+            dismiss_completion(mut app)
+        } else {
+            app.lifecycle = .Quit
+            client_clear(mut app)
+        }
         return target.clone()
     }
     if !review && client_local(mut app, mut client, mut state, target, text)? {

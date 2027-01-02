@@ -117,9 +117,50 @@ test "daemon tabs track agent changes and save literal drafts across tree and se
         let replaced = protocol.AgentChange { event: client_event(8), agent: child.clone(), previous_session_id: "c" }
         assert view_notify(mut state, .AgentChanged(replaced)) == .Applied
         tab_list_reply(peer, 5, [root, child])?
-        client_tabs(mut app, mut client, mut state, first)?
+        client_roster(mut app, mut client, mut state, 0)?
         assert app.peers.len() == 1 && app.peers[0].remote_id == "fork" && app.peers[0].editor.text.is_empty()
         assert state.sessions[1].draft == "/exit" && state.sessions[1].draft_literal
+    }
+}
+
+test "daemon roster retries Busy without losing drafts and tracks agents before their first visit" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let app = sample_app()
+        let state = ConversationView { client_id: 1 }
+        let root = view_fixture()
+        view_snapshot(mut state, root.clone())?
+        view_select(mut state, "s")?
+        let target = view_reconnect(state, "s")?
+        std.sys.Net.send(peer, "${protocol.encode_error(.Some(1), .Busy)?}\n")?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert state.sessions[0].tabs_dirty && app.chat.remote_id == "s"
+        app.chat.editor.apply(.Text("unfinished"))
+        let child = view_fixture("c", "child", "rt2").agent
+        tab_list_reply(peer, 2, [root.agent, child])?
+        client_roster(mut app, mut client, mut state, 0)?
+        assert !state.sessions[0].tabs_dirty && app.peers.len() == 1
+        state.sessions[0].tabs_dirty = true
+        std.sys.Net.send(peer, "${protocol.encode_error(.Some(3), .Busy)?}\n")?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert state.sessions[0].tabs_dirty && app.peers.len() == 1 && app.chat.editor.text == "unfinished"
+        state.sessions[0].tabs_dirty = false
+        let running = protocol.Session {
+            session_id: "c", agent_id: "child", revision: 1, forked_from_session_id: .None, cwd: "/fixture"
+            activity: .Running, residency: .Loaded, subscribers: 0, storage: .Healthy
+        }
+        let list = protocol.Sessions { sessions: [running] }
+        std.sys.Net.send(peer, "${protocol.encode_response(4, .Sessions(move list))?}\n")?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert !client_may_exit(app, state) && tab_status(app.peers[0]).label == "Working"
+        state.sessions[0].next_tab_poll = 0
+        let empty = protocol.Sessions { sessions: [] }
+        std.sys.Net.send(peer, "${protocol.encode_response(5, .Sessions(move empty))?}\n")?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert client_may_exit(app, state) && tab_status(app.peers[0]).label == "Idle"
     }
 }
 
