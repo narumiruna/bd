@@ -107,10 +107,12 @@ priv fn mcp_guard(link: McpLink, dir: str, path: str, deadline: u64)
     if !mcp_pin_current(mcp_pin(path, link.cwd, link.server.revision), dir) { fail .InvalidConfig }
 }
 
-priv fn mcp_exchange_guard(link: McpLink, dir: str, path: str, auth: str, deadline: u64)
+priv fn mcp_exchange_guard(link: McpLink, dir: str, path: str, auth: str, deadline: u64,
+    review: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mcp_client.Error } {
     mcp_guard(link, dir, path, deadline)?
     mcp_check_access(dir, link.server, deadline, auth)?
+    if review.load(.Acquire) { fail .Cancelled }
 }
 
 priv fn mcp_publish(link: McpLink, move catalog: McpCatalog, problem: str = "", login_id: str = "") {
@@ -126,20 +128,24 @@ priv fn mcp_publish(link: McpLink, move catalog: McpCatalog, problem: str = "", 
     }
 }
 
-priv fn mcp_refresh_tools(link: McpLink, mut live: McpLive, dir: str, path: str, deadline: u64)
+priv fn mcp_refresh_tools(link: McpLink, mut live: McpLive, dir: str, path: str, deadline: u64,
+    review: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { mcp_client.Error } {
+    if review.load(.Acquire) { fail .Cancelled }
     mcp_guard(link, dir, path, deadline)?
-    let (config, login_id) = mcp_access(dir, link.server, deadline, .Some(mcp_pin(path, link.cwd, link.server.revision)))?
+    let pin = mcp_pin(path, link.cwd, link.server.revision)
+    let (config, login_id) = mcp_access(dir, link.server, deadline, .Some(move pin), review)?
+    if review.load(.Acquire) { fail .Cancelled }
     let auth = mcp_connection_key(config, login_id)
     if auth != live.auth { mcp_disconnect(mut live, deadline) }
     let client = match live.client.take() {
         .Some(existing) => move existing
-        .None => mcp_client.connect_checked(config, deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end) }?
+        .None => mcp_client.connect_checked(config, deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end, review) }?
     }
     errdefer client.abort(deadline)
-    let tools = client.list_tools_checked(deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end) }?
+    let tools = client.list_tools_checked(deadline) { end => try mcp_exchange_guard(link, dir, path, auth, end, review) }?
     let updated = mcp_catalog(link.server, tools, client.unsupported_names())
-    mcp_exchange_guard(link, dir, path, auth, deadline)?
+    mcp_exchange_guard(link, dir, path, auth, deadline, review)?
     live.auth = move auth
     mcp_store(mut live, move client)
     mcp_publish(link, move updated, "", login_id)
@@ -150,33 +156,44 @@ priv fn mcp_link_failed(link: McpLink, mut live: McpLive, error: mcp_client.Erro
     mcp_publish(link, McpCatalog {}, mcp_problem(error))
 }
 
-priv fn mcp_watch(link: McpLink, dir: str, path: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
-    let next: u64 = 0
-    while !std.tasks.scope_cancelled() {
-        let _ = link.live.try_with { mut live =>
-            let now = std.sys.Clock.now()
-            let deadline = now + 120_000_000_000
-            try {
-                let refresh = now >= next
-                if !refresh && live.client.take() is .Some(client) {
-                    let auth = live.auth.clone()
-                    let changed = try client.poll_checked(deadline) { end =>
-                        try mcp_exchange_guard(link, dir, path, auth, end)
-                    }
-                    mcp_store(mut live, move client)
-                    refresh = changed?
+priv fn mcp_watch_step(link: McpLink, dir: str, path: str, review: std.sync.Atomic<bool>, mut next: u64)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let _ = link.live.try_with { mut live =>
+        if review.load(.Acquire) {
+            if live.client.is_none() { next = 0 }
+            return
+        }
+        let now = std.sys.Clock.now()
+        let deadline = now + 120_000_000_000
+        try {
+            let refresh = now >= next
+            if !refresh && live.client.take() is .Some(client) {
+                let auth = live.auth.clone()
+                let changed = try client.poll_checked(deadline) { end =>
+                    try mcp_exchange_guard(link, dir, path, auth, end, review)
                 }
-                if refresh {
-                    mcp_refresh_tools(link, mut live, dir, path, deadline)?
-                    next = std.sys.Clock.now() + 30_000_000_000
-                }
-            } catch {
-                e => {
-                    mcp_link_failed(link, mut live, e, deadline)
-                    next = std.sys.Clock.now() + 30_000_000_000
-                }
+                if changed.is_err() { client.abort(deadline) } else { mcp_store(mut live, move client) }
+                refresh = changed?
+            }
+            if refresh {
+                mcp_refresh_tools(link, mut live, dir, path, deadline, review)?
+                next = std.sys.Clock.now() + 30_000_000_000
+            }
+        } catch {
+            mcp_client.Error.Cancelled => { next = 0 }
+            e => {
+                mcp_link_failed(link, mut live, e, deadline)
+                next = std.sys.Clock.now() + 30_000_000_000
             }
         }
+    }
+}
+
+priv fn mcp_watch(link: McpLink, dir: str, path: str, review: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let next: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        mcp_watch_step(link, dir, path, review, mut next)
         std.tasks.sleep(std.time.nanos(250_000_000)) ?? return
     }
 }

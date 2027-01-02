@@ -10,6 +10,41 @@ priv fn legacy_fixture(dir: str, cwd: str, id: str) needs { std.sys.Fs, std.os.L
     commit_journal(dir, dir, mut staged)?
 }
 
+test "terminal execution locks coexist with each other and the history service but not a daemon writer" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-writers") { home =>
+            let dir = open_dir(home)?
+            let path = "$dir/execution.lock"
+            let first = lock_home_file(path, .SharedNonBlocking)?
+            {
+                errdefer std.sys.Fs.close_quiet(move first)
+                let second = lock_home_file(path, .SharedNonBlocking)?
+                defer std.sys.Fs.close_quiet(move second)
+                assert std.sys.Fs.lstat(path)?.mode == DAEMON_LOCK_MODE
+                let service = bind_daemon_endpoint(dir)?
+                close_daemon_endpoint(move service)?
+                match try bind_daemon_endpoint(dir, true) {
+                    .Err(e) => assert e.kind == .WouldBlock
+                    .Ok(server) => { close_daemon_endpoint(move server)?; assert false }
+                }
+                assert !std.sys.Fs.exists("$dir/daemon.sock")?
+            }
+            std.sys.Fs.close_quiet(move first)
+            let server = bind_daemon_endpoint(dir, true)?
+            {
+                errdefer { let _ = try close_daemon_endpoint(move server) }
+                match try lock_home_file(path, .SharedNonBlocking) {
+                    .Err(e) => assert e.kind == .WouldBlock
+                    .Ok(fd) => { std.sys.Fs.close_quiet(move fd); assert false }
+                }
+            }
+            close_daemon_endpoint(move server)?
+            let final = lock_home_file(path, .SharedNonBlocking)?
+            std.sys.Fs.close(move final)?
+        }?
+    }
+}
+
 test "a second Unix client cannot acquire a legacy journal through a different spelling" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, codemode.host.ScriptEngine, BlockedModel, DurableInput } {
         std.r#test.with_temp_dir_in("/tmp", "bd-owner") { home =>

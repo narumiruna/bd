@@ -15,6 +15,7 @@ from uuid import UUID
 BIN = Path(__file__).resolve().parents[1] / 'bin'
 FIXTURE = BIN / 'bd-daemon-fixture'
 Terminal = runpy.run_path(str(Path(__file__).with_name('bd-smoke.py')))['Terminal']
+foreground = runpy.run_path(str(Path(__file__).with_name('test-bd-daemon.py')))['foreground']
 TIMEOUT = 12
 
 
@@ -90,8 +91,9 @@ class Fixture:
 
     @contextmanager
     def client(self, session=None, prompt=None, binary=FIXTURE):
-        self.check_alive()
-        assert self.socket.is_socket()
+        if binary == FIXTURE:
+            self.check_alive()
+            assert self.socket.is_socket()
         args = [binary, '--no-mcp', '-na']
         if session:
             args.extend(['-r', session])
@@ -127,6 +129,54 @@ def leave(tty, keys):
     code = tty.proc.wait(timeout=TIMEOUT)
     assert code == 0, (code, tty.transcript[-1000:])
     assert termios.tcgetattr(tty.slave) == tty.before
+
+
+def check_ownership(fixture):
+    session = '017f22e2-79b0-7cc3-98c4-dc0c0c07398f'
+    sessions = fixture.root / 'sessions'
+    sessions.mkdir(mode=0o700)
+    journal = sessions / f'{session}.jsonl'
+    journal.touch(mode=0o600)
+    rows = [
+        dict(type='message', role='developer', content='instructions', images=[], cwd=str(fixture.home)),
+        dict(type='message', role='user', content='question', images=[]),
+        dict(type='message', role='assistant', content='legacy answer', images=[]),
+    ]
+    journal.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    before = journal.read_bytes()
+    with fixture.client(session, binary=BIN / 'bd') as legacy:
+        legacy.chat_frame('legacy answer', timeout=TIMEOUT)
+        conflict = subprocess.run([FIXTURE, 'serve'], **fixture.options, stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=TIMEOUT)
+        assert conflict.returncode == 1 and not os.path.lexists(fixture.socket), conflict
+        assert not (fixture.root / 'agents').exists()
+        with foreground(fixture.home) as history:
+            try:
+                read = subprocess.run([BIN / 'bd', 'watch', session], **fixture.options,
+                                      stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT, check=True)
+                assert b'assistant: legacy answer' in read.stdout
+            finally:
+                history.terminate()
+                try:
+                    assert history.wait(timeout=TIMEOUT) == 0
+                except subprocess.TimeoutExpired:
+                    history.kill()
+                    raise
+        leave(legacy, b'\x04')
+    assert journal.read_bytes() == before
+    with fixture.serve():
+        with fixture.client(session, binary=BIN / 'bd') as blocked:
+            blocked.expect('cannot safely open daemon-managed data', raw=True, timeout=TIMEOUT)
+            assert blocked.proc.wait(timeout=TIMEOUT) == 1
+            assert termios.tcgetattr(blocked.slave) == blocked.before
+        with fixture.client(session) as owner:
+            header(owner, 'controller', session)
+            owner.chat_frame('assistant: legacy answer', timeout=TIMEOUT)
+            leave(owner, b'\x04')
+    with fixture.client(session, binary=BIN / 'bd') as retired:
+        retired.expect('cannot safely open daemon-managed data', raw=True, timeout=TIMEOUT)
+        assert retired.proc.wait(timeout=TIMEOUT) == 1
+    assert journal.read_bytes() == before
 
 
 def detached_run(fixture):
@@ -390,6 +440,8 @@ if __name__ == '__main__':
     if not __debug__:
         raise SystemExit('bd terminal test requires Python assertions')
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:
+        check_ownership(Fixture(Path(tmp).resolve()))
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:
         fixture = Fixture(Path(tmp).resolve())
         with fixture.serve():
             session, path, journal = detached_run(fixture)
@@ -407,4 +459,4 @@ if __name__ == '__main__':
         managed_crash(Fixture(Path(tmp).resolve()))
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:
         approval_handoff(Fixture(Path(tmp).resolve()))
-    print('PASS: approval handoff, managed child across SIGKILL, recovery, isolated PTYs, drafts, resize, detach, three offline turns, warm and cold resume, watch, fork, control, root routing, Esc, TTY and daemon cleanup')
+    print('PASS: exclusive execution in both startup orders, approval handoff, managed child across SIGKILL, recovery, isolated PTYs, drafts, resize, detach, three offline turns, warm and cold resume, watch, fork, control, root routing, Esc, TTY and daemon cleanup')

@@ -33,7 +33,7 @@ test "session action requires the current grant and replays a committed model ch
     }
 }
 
-test "a blank read-only child keeps its own model and records it only with the first real input" {
+test "a blank read-only child keeps its own model through eviction and journals it only with the first real input" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
         communication_fixture { mut root, mut ids, ctx =>
             save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
@@ -48,17 +48,24 @@ test "a blank read-only child keeps its own model and records it only with the f
             let path = "${ctx.dir}/sessions/${key.session_id}.jsonl"
             assert !std.sys.Fs.exists(path)? && !tree_binding(root.tree, key.session_id)?.has_history
             let r = root.owners[1].runtime
-            assert !r.writer && !r.paused && r.revision == revision + 1 && r.journal.choice.is_none() && r.journal.saved == 0
+            let choice = runtime_choice(r)
+            assert !r.writer && !r.paused && r.revision == revision + 1 && r.journal.choice == .Some(choice.clone()) && r.journal.saved == 0
             assert r.key == key && r.session.history.len() == 1 && r.binding == .Some(identity(fake_account()))
             assert runtime_choice(root.owners[0].runtime) == saved_model_choice(ctx.settings) && load_settings(ctx.dir)? == ctx.settings
+            let metadata = read_agent_tree(ctx.dir, ctx.config_path, top.agent_id)?
+            let saved = tree_binding(metadata, key.session_id)?
+            assert saved.inherited_choice.is_none() && saved.selected_choice == .Some(choice.clone())
+            assert !std.json.encode(metadata).contains("BEFORE") && !std.json.encode(metadata).contains("account_id")
+            evict_idle(mut root, 1)?
+            let next = load_current(mut root, mut ids, ctx, key.session_id, true)?
+            assert next.runtime_id != key.runtime_id && runtime_choice(root.owners[1].runtime) == choice && !std.sys.Fs.exists(path)?
             assert runtime_submit(mut root.owners[1].runtime, "check", false)
             let batch = peer_dispatch(mut root, ctx, 1)?
             assert batch.read_only && batch.jobs[0] is .Model { model, effort: .Some(.Max), binding, tools, .. } &&
                 model.provider == .OpenAICodex && model.id == "gpt-6.3-astra" && binding == .Some(identity(fake_account())) &&
                 !(tools.any { tool => tool.name == "codemode" || tool.name == "write" })
             let entries = decode_journal(std.sys.Fs.read_text(path)?)?
-            assert entries.len() == 2 && entries[0] is .Message { choice: .Some(choice), .. } &&
-                choice == runtime_choice(root.owners[1].runtime)
+            assert entries.len() == 2 && entries[0] is .Message { choice: .Some(initial), .. } && initial == choice
         }?
     }
 }
@@ -67,6 +74,8 @@ test "switching providers with history pauses peer wake and restores the committ
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc } {
         communication_fixture { mut root, mut ids, ctx =>
             save_login(ctx.dir, account_settings(), fake_account(), .None, false)?
+            let _ = model_action(mut root, 0, ctx, "openai", "gpt-5.4", .Some(.High))?
+            let initial = runtime_choice(root.owners[0].runtime)
             saved_exchange(mut root, ctx.project, ctx.cwd, "private")?
             let before = root.owners[0].runtime.key.clone()
             let _ = model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .Some(.Low))?
@@ -75,6 +84,7 @@ test "switching providers with history pauses peer wake and restores the committ
             evict_idle(mut root, 0)?
             let after = load_current(mut root, mut ids, ctx, before.session_id, true)?
             let r = root.owners[0].runtime
+            assert tree_binding(root.tree, before.session_id)?.selected_choice == .Some(initial.clone())
             assert after.runtime_id != before.runtime_id && r.model.provider == .OpenAICodex && r.model.id == "gpt-6.3-astra"
             assert r.effort == .Some(.Low) && r.binding == .Some(identity(fake_account())) && r.paused && r.session.history.len() == 3
             let _ = model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .None)?
@@ -97,7 +107,11 @@ test "model selection rejects unavailable models, unsupported efforts, missing o
             assert (try model_action(mut root, 0, ctx, "openai-codex", "gpt-6.3-astra", .None)) is .Err(.Forbidden)
             let local = Settings { provider: "llama.cpp", model: "text-only" }
             save_login(ctx.dir, local, ai.llama_credential("", "")?, .None, false)?
-            assert (try model_action(mut root, 0, ctx, "llama.cpp", "repo/sk-private", .None)) is .Err(.InvalidParams)
+            for unsafe in ["repo/sk-private", "repo/hf_private", "Bearer FAKE"] {
+                assert (try model_action(mut root, 0, ctx, "llama.cpp", unsafe.clone(), .None)) is .Err(.InvalidParams)
+            }
+            assert read_agent_tree(ctx.dir, ctx.config_path, root.tree.root_agent_id)? == root.tree
+            assert root.tree.sessions[0].selected_choice.is_none() && !root.store.blocked
             assert root.owners[0].runtime.revision == revision && root.owners[0].runtime.events.is_empty()
             assert runtime_submit(mut root.owners[0].runtime, "look", false)
             root.owners[0].runtime.session.history[1] = .Message(ai.Message {

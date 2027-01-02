@@ -101,8 +101,24 @@ priv fn check_tree_update(previous: AgentTree, tree: AgentTree) fails { StorageE
     }
     for i in 0..previous.sessions.len() {
         let binding = previous.sessions[i].clone()
+        if binding.selected_choice != tree.sessions[i].selected_choice {
+            let at = tree_open_index(previous, binding.agent_id) ?? fail .ConfigChanged
+            let choice = tree.sessions[i].selected_choice.clone() ?? fail .ConfigChanged
+            if binding.has_history || previous.agents[at].current_session_id != binding.session_id ||
+                saved_model_choice(Settings { provider: choice.provider.clone(), model: choice.model.clone(), thinking: choice.thinking }) != choice {
+                fail .ConfigChanged
+            }
+            let expected = previous.clone()
+            expected.sessions[i].selected_choice = .Some(move choice)
+            if tree.agents[at].paused { expected.agents[at].paused = true }
+            if tree != expected { fail .ConfigChanged }
+            return
+        }
         if tree.sessions[i].has_history { binding.has_history = true }
         if binding != tree.sessions[i] { fail .ConfigChanged }
+    }
+    for i in previous.sessions.len()..tree.sessions.len() {
+        if tree.sessions[i].selected_choice.is_some() { fail .ConfigChanged }
     }
 }
 
@@ -110,6 +126,7 @@ priv fn write_agent_tree(config_dir: str, config_path: str, expected: Option<Age
     needs { std.sys.Fs, std.os.Libc } fails { StorageError } {
     tree_validate(tree)?
     if expected is .Some(previous) { check_tree_update(previous, tree)? }
+    else if (tree.sessions.any { s => s.selected_choice.is_some() }) { fail .ConfigChanged }
     let folder = private_metadata_dir(config_dir, config_path, "agents", true)?
     defer std.sys.Fs.close_quiet(move folder)
     if read_tree_file(folder, tree.root_agent_id)? != expected { fail .ConfigChanged }

@@ -42,7 +42,7 @@ Local builds report `bd dev`. Running `bd update` on a local build replaces it w
 
 ## Manage the local daemon
 
-The daemon can list and read saved conversations and review recovery guards. It does **not** keep interactive chats running when you close the terminal. This terminal cannot enforce daemon Agent permissions. It refuses to start a chat if the home contains Agent metadata or recovery guards. Keep those files intact and use `bd ls` and `bd watch ID` for inspection.
+The daemon can list and read saved conversations and review recovery guards. It does **not** keep interactive chats running when you close the terminal. This terminal cannot enforce daemon Agent permissions. It refuses to start a chat if the home contains Agent metadata or recovery guards, or if an execution-capable daemon is using that home. Keep those files intact and use `bd ls` and `bd watch ID` for inspection.
 
 ```sh
 bd ls
@@ -68,7 +68,7 @@ If `bd ls` reports `review_required`, run `bd recover ROOT_AGENT_ID` with the ro
 2. If you can verify the history and account for all processes and effects, run `bd recover ROOT_AGENT_ID --confirm REVIEW_ID` with the review ID from that inspection. This checks the files again, syncs the retained data and removes only the matching guard. It does not stop processes, undo changes, replay work or grant approval.
 3. If the evidence changes, inspect it again. If the daemon cannot verify it, the guard stays in place. Keep the original files for review. Do not open them in an older client that does not enforce guards.
 
-The service uses a private Unix socket at `~/.bd/daemon.sock` and holds `~/.bd/daemon.lock` while running. Both endpoints check the peer's user ID. Use a short absolute home path and keep `~/.bd` private (mode `0700`). Do not remove a live socket or lock file.
+The service uses a private Unix socket at `~/.bd/daemon.sock` and holds `~/.bd/daemon.lock` while running. Both endpoints check the peer's user ID. While a chat is open, the terminal holds a shared lock on `~/.bd/execution.lock`. This prevents an execution-capable daemon from taking over the same files. It does not block the history service or other terminals. Use a short absolute home path and keep `~/.bd` private (mode `0700`). Do not remove a live socket or lock file.
 
 ## Work with multiple agents
 

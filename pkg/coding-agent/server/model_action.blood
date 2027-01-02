@@ -69,7 +69,8 @@ priv fn model_action(mut root: RootRegistry, owner: u64, ctx: ExecutionContext, 
     let target = ai.provider(provider) ?? fail .InvalidParams
     let selected = target.model(model) ?? fail .InvalidParams
     let thinking = effort.map { move level => action_effort(level) }
-    if !catalog_visible(model) || (thinking is .Some(level) && !selected.efforts.contains(level)) ||
+    if !catalog_visible(model) || (!source.has_history && !safe_choice_id(model)) ||
+        (thinking is .Some(level) && !selected.efforts.contains(level)) ||
         (!selected.images && (r.session.history.any { item => item.has_images() })) { fail .InvalidParams }
     let saved = saved_identity(ctx.dir, provider) catch { e => fail live_error(e) }
     let .Some(binding) = saved else { fail .Forbidden }
@@ -77,11 +78,26 @@ priv fn model_action(mut root: RootRegistry, owner: u64, ctx: ExecutionContext, 
         fail .ProjectMismatch
     }
     let choice = ModelChoice { provider, model, thinking }
-    if !r.model_required && selected == r.model && thinking == r.effort && (!source.has_history || r.journal.choice == .Some(choice.clone())) {
+    let durable = if source.has_history { r.journal.choice.clone() } else { source.selected_choice.clone() }
+    if !r.model_required && selected == r.model && thinking == r.effort && durable == .Some(choice.clone()) {
         return .Accepted { run_id: .None }
     }
     let paused = r.paused || (r.session.history.len() > 1 && target != r.model.provider)
     let end = r.session.history.len()
+    if !source.has_history {
+        if root.failed_agent_update.is_some() || (root.owners.any { o => o.runtime.storage_error || o.runtime.journal.failed ||
+            o.unsaved.is_some() || !o.runtime.journal.unsaved.is_empty() }) { fail .Busy }
+        let tree = root.tree.clone()
+        tree.agents[at].paused = paused
+        for session in mut tree.sessions {
+            if session.session_id == source.session_id { session.selected_choice = .Some(choice.clone()) }
+        }
+        let lock = lock_dir(ctx.dir, .SharedNonBlocking) catch { e => fail live_error(e) }
+        defer std.sys.Fs.close_quiet(move lock)
+        let _ = bound_login(ctx.dir, target, saved) catch { e => fail live_error(e) }
+        save_agent_update(mut root, owner, move tree) ?? fail .StorageError
+        root.owners[owner].runtime.journal.choice = .Some(choice.clone())
+    }
     root.owners[owner].idle_since = .None
     root.owners[owner].pending_model = .Some(PendingModel { model: selected, choice, binding, paused })
     if source.has_history {

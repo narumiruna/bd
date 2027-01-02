@@ -14,6 +14,7 @@ priv linear struct DaemonDirectory {
 priv linear struct DaemonLease {
     dir: DaemonDirectory
     lock: std.os.Fd
+    execution: Option<std.os.Fd>
 }
 
 priv linear struct DaemonEndpoint {
@@ -72,28 +73,44 @@ priv fn close_daemon_directory(move dir: DaemonDirectory) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move pin)
 }
 
-priv fn acquire_daemon_lock(path: str) -> DaemonLease needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    let dir = daemon_directory(path, true)?
-    errdefer close_daemon_directory(move dir)
-    let before: Option<std.sys.Stat> = try { .Some(daemon_entry(dir.lock, DAEMON_LOCK_MODE)?) } catch {
+priv fn lock_home_file(path: str, mode: std.os.FlockMode) -> std.os.Fd
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let before: Option<std.sys.Stat> = try { .Some(daemon_entry(path, DAEMON_LOCK_MODE)?) } catch {
         std.sys.IoError { kind: .NotFound, .. } => .None
         e => fail e
     }
-    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dir.lock), .ReadWriteCreateNoFollow, 0o600)?
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)?
     errdefer std.sys.Fs.close_quiet(move lock)
-    let id = check_daemon_pin(lock, dir.lock, DAEMON_LOCK_MODE)?
-    if before is .Some(st) && st.file_id() != .Some(id) { fail std.sys.io(.Denied, dir.lock) }
-    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { e => fail std.sys.io(e.kind, "$path/daemon.lock") }
-    DaemonLease { dir: move dir, lock: move lock }
+    let id = check_daemon_pin(lock, path, DAEMON_LOCK_MODE)?
+    if before is .Some(st) && st.file_id() != .Some(id) { fail std.sys.io(.Denied, path) }
+    std.sys.Fs.lock(lock, mode) catch { e => fail std.sys.io(e.kind, path) }
+    let _ = check_daemon_pin(lock, path, DAEMON_LOCK_MODE)?
+    move lock
+}
+
+priv fn acquire_daemon_lock(path: str, executes: bool = false) -> DaemonLease
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir = daemon_directory(path, true)?
+    errdefer close_daemon_directory(move dir)
+    let lock = lock_home_file(dir.lock, .ExclusiveNonBlocking)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let execution: Option<std.os.Fd> = if executes {
+        .Some(lock_home_file("${fd_path(dir.pin)?}/execution.lock", .ExclusiveNonBlocking)?)
+    } else { .None }
+    DaemonLease { dir: move dir, lock: move lock, execution: move execution }
 }
 
 priv fn check_daemon_lease(lease: DaemonLease) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let _ = check_daemon_pin(lease.dir.pin, lease.dir.name, DAEMON_DIR_MODE)?
     let _ = check_daemon_pin(lease.lock, lease.dir.lock, DAEMON_LOCK_MODE)?
+    if lease.execution is .Some(fd) {
+        let _ = check_daemon_pin(fd, "${fd_path(lease.dir.pin)?}/execution.lock", DAEMON_LOCK_MODE)?
+    }
 }
 
 priv fn release_daemon_lock(move lease: DaemonLease) needs { std.sys.Fs } {
-    let DaemonLease { dir, lock } = move lease
+    let DaemonLease { dir, lock, execution } = move lease
+    if move execution is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
     close_daemon_directory(move dir)
     std.sys.Fs.close_quiet(move lock)
 }
@@ -157,9 +174,9 @@ priv fn remove_stale_daemon_socket(lease: DaemonLease, expected: Option<std.sys.
     std.os.unlink(lease.dir.socket) catch { e => fail std.sys.io_of(e.code, lease.dir.socket) }
 }
 
-priv fn bind_daemon_endpoint(dir: str) -> DaemonEndpoint
+priv fn bind_daemon_endpoint(dir: str, executes: bool = false) -> DaemonEndpoint
     needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
-    let lease = acquire_daemon_lock(dir)?
+    let lease = acquire_daemon_lock(dir, executes)?
     let (listener, socket) = {
         errdefer release_daemon_lock(move lease)
         remove_stale_daemon_socket(lease, .None)?

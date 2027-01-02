@@ -4,10 +4,22 @@ test "a configured stdio working directory never falls back to the host path or 
     provide { std.sys.Process.Test } {
         for (command, cwd) in [("local", "/"), ("./local", "/"), ("/usr/bin/local", "relative")] {
             let config = Config { command: command.clone(), cwd: cwd.clone() }
-            let child = stdio_open(config) catch { Error.InvalidConfig => continue, _ => ? }
+            let child = stdio_open(config, std.u64.MAX, |_| .Ok(())) catch { Error.InvalidConfig => continue, _ => ? }
             child.child.abort()
             assert false
         }
+    }
+}
+
+test "MCP stdio checks permission after validating the command and before spawning" {
+    provide { std.sys.Process.Test, std.sys.Clock.Live } {
+        let deadline = stdio_deadline()
+        let client = connect_checked(stdio_config("normal"), deadline, |end| {
+            assert end == deadline
+            .Err(.Cancelled)
+        }) catch { Error.Cancelled => return, _ => ? }
+        client.abort()
+        assert false
     }
 }
 
@@ -316,9 +328,13 @@ test "MCP stdio drops an in-flight page when a tool change invalidates its conti
     }
 }
 
+priv fn stdio_sleeping_child() -> Stdio needs { std.sys.Process } fails { Error } {
+    stdio_open(Config { command: "/usr/bin/perl", args: ["-e", "sleep 5"] }, std.u64.MAX, |_| .Ok(()))?
+}
+
 test "MCP stdio rechecks permission for each partial write and reports an unknown outcome after sending bytes" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live } {
-        let pipe = stdio_open(Config { command: "/usr/bin/perl", args: ["-e", "sleep 5"] })?
+        let pipe = stdio_sleeping_child()?
         let body = "x"
         for _ in 0..21 { body.push(body.clone()) }
         let until = stdio_deadline()
@@ -337,7 +353,7 @@ test "MCP stdio rechecks permission for each partial write and reports an unknow
 test "MCP stdio cleanup waits only for the remaining grace period and still reaps the child" {
     provide { std.sys.SystemProcess, std.sys.Clock.Test } {
         for budget in [0u64, 3_500_000, 1_000_000_000] {
-            let pipe = stdio_open(Config { command: "/usr/bin/perl", args: ["-e", "sleep 5"] })?
+            let pipe = stdio_sleeping_child()?
             let start = std.sys.Clock.now()
             stdio_close(move pipe, 0, start + budget)
             assert std.sys.Clock.now() - start == std.num.min(budget, 50_000_000)
@@ -347,7 +363,7 @@ test "MCP stdio cleanup waits only for the remaining grace period and still reap
 
 test "MCP stdio stops writing when a child never reads stdin and reaps it on close" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live } {
-        let pipe = stdio_open(Config { command: "/usr/bin/perl", args: ["-e", "sleep 5"] })?
+        let pipe = stdio_sleeping_child()?
         let protocol = Protocol {}
         let body = "x"
         for _ in 0..21 { body.push(body.clone()) }

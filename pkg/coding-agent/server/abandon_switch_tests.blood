@@ -1,0 +1,184 @@
+namespace coding_agent
+
+test "new and fork retain a failed switch receipt and hand off the exact expanded guard only after confirmed resync" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test, std.os.Libc, DurableInput } {
+        for forked in [false, true] {
+            communication_fixture { mut root, mut ids, ctx =>
+                let parent = root.owners[0].runtime.key.clone()
+                let child = child_session(mut root, mut ids, parent, false, "peer")?
+                let _ = load_current(mut root, mut ids, ctx, child.current_session_id, true)?
+                if forked {
+                    saved_exchange(mut root, ctx.project, ctx.cwd, "first")?
+                    saved_exchange(mut root, ctx.project, ctx.cwd, "second")?
+                } else {
+                    evict_idle(mut root, 0)?
+                    let _ = load_current(mut root, mut ids, ctx, parent.session_id, true)?
+                }
+                let source = root.owners[0].runtime.key.clone()
+                let frames: Vec<DeliveryFrame> = []
+                let _ = subscribe(mut root, subscription_key(source), Subscriber { client: 10, eligible: true }, ctx.cwd, std.sys.Clock.now(), mut frames)?
+                let original = root.tree.clone()
+                let previous = root.store.guard.clone()
+                let directory = std.sys.Fs.stat("${ctx.dir}/recovery")?.file_id() ?? fail StorageError.StorageUnavailable
+                let command = test_command(root, 1)
+                let request: protocol.Method = if forked {
+                    .SessionFork(protocol.Position { command, item_id: 3 })
+                } else { .SessionNew(command) }
+                let .Execute { id, .. } = admit_command(mut root, 10, request)? else { assert false; return }
+                let target = at_owner(root)
+                let job = begin_switch(mut root, mut ids, target, if forked { .Fork(3) } else { .New })?
+                let view = prepare_switch(mut job, "instructions", ctx.cwd)?
+                configure_session(mut view.runtime, ctx)?
+                let result = provide { FailRetainedSync(directory) } { try publish_switch(mut job, move view) }
+                let .Err(error) = try finish_switch(mut root, move job, move result) else { assert false; return }
+                let receipt = settle_command(mut root, id, .Rejected { error: live_error(error) })?
+                assert receipt.outcome is .Rejected { error: .StorageError }
+                assert root.store.blocked && root.store.guard == previous && root.owners[0].runtime.storage_error
+                assert root.saving.is_none() && !root.owners[0].closing && same_activation(source, root.owners[0].runtime.key)
+                let guards = scan_guards(ctx.dir, ctx.config_path)?
+                assert guards.len() == 1 && guards[0].sessions.len() == original.sessions.len() + 1
+                assert root.store.guard_attempt is .Some(attempt) && attempt.guard == guards[0]
+                assert root.failed_agent_update is .Some(update) && update.guard == guards[0] && update.owner == root.owners[0].runtime.key
+                let path = "${ctx.dir}/recovery/${original.root_agent_id}.json"
+                let stat = std.sys.Fs.lstat(path)?
+                assert !std.sys.Fs.exists("${ctx.dir}/sessions/${guards[0].sessions[original.sessions.len()]}.jsonl")?
+                assert live_command(mut root, mut ids, ctx, 10, request, mut frames)? == receipt
+                assert (try prepare_recheck(mut root, 0)).is_err()
+                let abandon = protocol.Abandon { command: test_command(root, 2), confirmed: false }
+                assert (try live_command(mut root, mut ids, ctx, 10, .StorageAbandon(abandon.clone()), mut frames)) is .Err(.InvalidParams)
+                abandon.confirmed = true
+                let failed = provide { FailRetainedSync(directory) } {
+                    live_command(mut root, mut ids, ctx, 10, .StorageAbandon(abandon.clone()), mut frames)?
+                }
+                assert failed.outcome is .Rejected { error: .StorageError }
+                assert live_command(mut root, mut ids, ctx, 10, .StorageAbandon(abandon), mut frames)? == failed
+                root.owners[1].runtime.journal.unsaved.push(QueueEvent { at: 1, entry: .Discard {} })
+                assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.Busy)
+                root.owners[1].runtime.journal.unsaved.clear()
+                root.owners[0].runtime.key.runtime_id = lineage_id(99)
+                assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+                root.owners[0].runtime.key.runtime_id = source.runtime_id.clone()
+                assert !root.abandoned && root.store.guard == previous && root.store.guard_attempt.is_some()
+                let method = protocol.Method.StorageAbandon(protocol.Abandon { command: test_command(root, 3), confirmed: true })
+                let boxes = new_inboxes(1)
+                defer release_inboxes(move boxes)
+                let pool = session_workers()
+                defer release_workers(move pool)
+                let output = std.sync.Channel.new<ServerResult>(2)
+                defer std.sync.Channel.release(move output)
+                let inbox = boxes.view_linear()
+                inbox[0].clients.with { mut live => live.insert(10, std.sys.Clock.now()) }
+                assert send_tree(inbox[0], .Call(TreeCall { client: 10, request: protocol.Request { id: 3, method } }))
+                assert send_tree(inbox[0], .Drain)
+                assert run_tree(mut root, mut ids, ctx, pool, inbox[0], output, 0)?.is_none()
+                assert output.try_recv() is .Ok(.Tree(report)) && report.leftover == .Some(guards[0].clone())
+                assert root.abandoned && root.store.blocked && root.store.guard_attempt.is_none() && root.store.guard == .Some(guards[0].clone())
+                assert root.tree == original && read_agent_tree(ctx.dir, ctx.config_path, original.root_agent_id)? == original
+                assert std.sys.Fs.lstat(path)? == stat && scan_guards(ctx.dir, ctx.config_path)? == guards
+            }?
+        }
+    }
+}
+
+test "a failed new or fork guard commit rejects replacement even with identical bytes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        for forked in [false, true] {
+            std.r#test.with_temp_dir_in("/tmp", "bd-switch-replaced") { home =>
+                let root = registered_root(home)?
+                let ids = std.uuid.Sequence {}
+                let _ = load_owner(mut root, mut ids, lineage_id(6))?
+                let project = std.sys.Fs.open(home, .Read)?
+                defer std.sys.Fs.close_quiet(move project)
+                if forked { saved_exchange(mut root, project, home, "first")? }
+                let dir = "${root.store.dir}/recovery"
+                let directory = std.sys.Fs.stat(dir)?.file_id() ?? fail StorageError.StorageUnavailable
+                let path = "$dir/${root.tree.root_agent_id}.json"
+                let previous = std.sys.Fs.read_text(path)?
+                provide { FailGuardCommitSync(directory) } {
+                    assert (try transition(mut root, mut ids, if forked { .Fork(1) } else { .New }, home)).is_err()
+                }
+                let bytes = std.sys.Fs.read_text(path)?
+                assert previous != bytes && root.store.guard_attempt.is_some()
+                let frames: Vec<DeliveryFrame> = []
+                std.sys.Fs.rename(path, "$home/guard")?
+                write_private(path, previous)?
+                assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+                write_private(path, bytes)?
+                assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+                assert !root.abandoned && root.store.blocked && root.store.guard_attempt.is_some() && frames.is_empty()
+            }?
+        }
+    }
+}
+
+test "an ambiguous fork journal stays blocked under the expanded guard without retrying the write" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        std.r#test.with_temp_dir_in("/tmp", "bd-fork-journal") { home =>
+            let root = registered_root(home)?
+            let ids = std.uuid.Sequence {}
+            let _ = load_owner(mut root, mut ids, lineage_id(2))?
+            let project = std.sys.Fs.open(home, .Read)?
+            defer std.sys.Fs.close_quiet(move project)
+            saved_exchange(mut root, project, home, "first")?
+            saved_exchange(mut root, project, home, "second")?
+            let dir = "${root.store.dir}/sessions"
+            let directory = std.sys.Fs.stat(dir)?.file_id() ?? fail StorageError.StorageUnavailable
+            provide { FailGuardCommitSync(directory) } {
+                assert (try transition(mut root, mut ids, .Fork(3), home)).is_err()
+            }
+            let .Some(update) = root.failed_agent_update else { assert false; return }
+            let dest = update.guard.sessions[root.tree.sessions.len()]
+            let path = "$dir/$dest.jsonl"
+            let stat = std.sys.Fs.lstat(path)?
+            assert stat.len > 0 && root.owners[0].unsaved is .Some(staged) && staged.candidate.name == "$dest.jsonl"
+            assert root.store.blocked && root.store.guard_attempt.is_none() && (try prepare_recheck(mut root, 0)).is_err()
+            let frames: Vec<DeliveryFrame> = []
+            assert abandon_storage(mut root, 0, mut frames)? is .Accepted { .. }
+            assert root.store.guard == .Some(update.guard.clone()) && std.sys.Fs.lstat(path)? == stat
+            assert root.owners[0].unsaved.is_some() && (try tree_binding(root.tree, dest)).is_err()
+        }?
+    }
+}
+
+test "a blocked switch requires the prior guard before replacement and the expanded guard after a metadata conflict" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        for forked in [false, true] {
+            for published in [false, true] {
+                std.r#test.with_temp_dir_in("/tmp", "bd-switch-guard") { home =>
+                    let root = registered_root(home)?
+                    let ids = std.uuid.Sequence {}
+                    let _ = load_owner(mut root, mut ids, lineage_id(6))?
+                    let project = std.sys.Fs.open(home, .Read)?
+                    defer std.sys.Fs.close_quiet(move project)
+                    if forked { saved_exchange(mut root, project, home, "first")? }
+                    let target = at_owner(root)
+                    let job = begin_switch(mut root, mut ids, target, if forked { .Fork(1) } else { .New })?
+                    let previous = tree_guard(root.store, root.tree)
+                    let expanded = tree_guard(root.store, job.tree)
+                    let view = prepare_switch(mut job, "instructions", home)?
+                    let result = if published {
+                        write_private("${root.store.dir}/agents/${root.tree.root_agent_id}.json", "{}")?
+                        try publish_switch(mut job, move view)
+                    } else {
+                        provide { JournalSyncFailure } { try publish_switch(mut job, move view) }
+                    }
+                    assert result.is_err() && (try finish_switch(mut root, move job, move result)).is_err()
+                    let expected = if published { expanded.clone() } else { previous.clone() }
+                    assert root.store.guard_attempt.is_none() && root.store.guard == .Some(expected.clone())
+                    assert root.failed_agent_update is .Some(update) && update.guard == expected && same_activation(update.owner, target.key)
+                    let path = "${root.store.dir}/recovery/${root.tree.root_agent_id}.json"
+                    assert std.sys.Fs.read_text(path)? == std.json.encode(expected)
+                    let frames: Vec<DeliveryFrame> = []
+                    let wrong = if published { previous } else { expanded }
+                    write_private(path, std.json.encode(wrong))?
+                    root.store.guard = .Some(move wrong)
+                    assert (try abandon_storage(mut root, 0, mut frames)) is .Err(.StorageError)
+                    write_private(path, std.json.encode(expected))?
+                    root.store.guard = .Some(expected.clone())
+                    assert abandon_storage(mut root, 0, mut frames)? is .Accepted { .. }
+                    assert root.store.guard == .Some(expected) && root.abandoned && root.store.blocked
+                }?
+            }
+        }
+    }
+}

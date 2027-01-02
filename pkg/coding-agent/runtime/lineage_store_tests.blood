@@ -48,7 +48,7 @@ test "legacy bindings keep canonical bytes and a fork choice is immutable even o
     let s = lineage_id(2)
     let json = "{\"session_id\":\"$s\",\"agent_id\":\"$a\",\"forked_from_session_id\":null,\"legacy\":false,\"has_history\":false}"
     let binding = std.json.decode<SessionBinding>(json)?
-    assert binding.inherited_choice.is_none() && std.json.encode(binding) == json
+    assert binding.inherited_choice.is_none() && binding.selected_choice.is_none() && std.json.encode(binding) == json
     let tree = new_agent_tree(a, s, true)?
     tree.sessions[0].has_history = true
     tree_bind_new(mut tree, a, lineage_id(3), true)?
@@ -66,6 +66,41 @@ test "legacy bindings keep canonical bytes and a fork choice is immutable even o
     assert (try check_tree_update(tree, next)) is .Err(.ConfigChanged)
     next.sessions[0].inherited_choice = .Some(move choice)
     assert (try tree_validate(next)).is_err()
+}
+
+test "only the current blank session can change its explicit selection without changing provenance" {
+    let tree = nested_lineage()?
+    let child = tree.agents[2].agent_id.clone()
+    let selected = saved_model_choice(account_settings())
+    let next = tree.clone()
+    next.sessions[2].selected_choice = .Some(selected.clone())
+    tree_validate(next)?
+    check_tree_update(tree, next)?
+    assert (try check_tree_update(next, tree)) is .Err(.ConfigChanged)
+    let changed = next.clone()
+    changed.sessions[2].selected_choice = .Some(saved_model_choice(key_settings()))
+    check_tree_update(next, changed)?
+    changed.sessions[2].has_history = true
+    assert (try check_tree_update(next, changed)) is .Err(.ConfigChanged)
+    next.sessions[2].has_history = true
+    assert (try check_tree_update(next, changed)) is .Err(.ConfigChanged)
+    next = tree.clone()
+    tree_bind_new(mut next, child, lineage_id(7), false)?
+    let stale = next.clone()
+    stale.sessions[2].selected_choice = .Some(selected.clone())
+    assert (try check_tree_update(next, stale)) is .Err(.ConfigChanged)
+    next.sessions[3].selected_choice = .Some(selected.clone())
+    assert (try check_tree_update(tree, next)) is .Err(.ConfigChanged)
+    next = tree.clone()
+    tree_close(mut next, child)?
+    stale = next.clone()
+    stale.sessions[2].selected_choice = .Some(selected.clone())
+    assert (try check_tree_update(next, stale)) is .Err(.ConfigChanged)
+    for unsafe in [ModelChoice {}, ModelChoice { provider: "sk-FAKE", model: "ok" },
+        ModelChoice { provider: "llama.cpp", model: "repo/hf_FAKE" }] {
+        stale.sessions[2].selected_choice = .Some(unsafe.clone())
+        assert (try tree_validate(stale)).is_err()
+    }
 }
 
 test "lineage rejects conflicting writers and immutable ownership changes under the metadata directory lock" {
