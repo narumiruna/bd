@@ -3974,6 +3974,11 @@ def skills_round(t):
     skill_request(t, personal, outer)
     t.respond(result(call("read", "alias", path=location(hidden))))
     assert skill_request(t, personal, outer)["input"][-1]["output"].startswith("Error:")
+    original = (repo / "SKILL.md").read_bytes()
+    for name, args in (("write", {"content": "changed"}), ("edit", {"old_text": "outer body", "new_text": "changed"})):
+        t.respond(result(call(name, f"mounted-{name}", path="../SKILL.md", **args)))
+        assert skill_request(t, personal, outer)["input"][-1]["output"].startswith("Error:")
+        assert (repo / "SKILL.md").read_bytes() == original
     t.respond(result(message("Alias checked")))
     t.expect("Alias checked")
     t.close()
@@ -4014,7 +4019,7 @@ def skills_round(t):
     entries = check_debug_log(log)
     # Read rounds, explicit turn, resumed group, four -p runs and draft, saved allow/skip, alias and rename.
     assert [e["tool_calls"] for e in entries if e["event"] == "model.finish"] == [
-        1, 1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0,
+        1, 1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1, 0,
     ]
     debug = log.read_text()
     for marker in ("project-guide", "personal-guide", "manual-only", "smoke-", "project summary", "Hidden summary"):

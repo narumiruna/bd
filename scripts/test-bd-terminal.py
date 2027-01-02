@@ -338,7 +338,8 @@ def upgrade_sessions(home):
             rejected.expect('Resume without -p', raw=True, timeout=TIMEOUT)
             assert rejected.proc.wait(timeout=TIMEOUT) == 1
         with terminal(home, '-r', session) as cancelled:
-            cancelled.chat_frame('No saved project.', str(home), timeout=TIMEOUT)
+            termios.tcsetwinsize(cancelled.slave, (8, 58))
+            cancelled.chat_frame('No saved project. bd can edit files outside this folder.', str(home), timeout=TIMEOUT)
             cancelled.send(b'\x1b')
             assert cancelled.proc.wait(timeout=TIMEOUT) == 1
         for flag, target in (('-r', empty), ('--fork', session), ('-r', session)):
