@@ -1,0 +1,107 @@
+namespace coding_agent
+
+priv struct PickerTarget {
+    binding: protocol.Subscription
+    revision: u64
+    generation: u64
+    screen: Screen
+}
+
+priv fn picker_current(app: App, source: PickerTarget) -> bool {
+    app.chat.remote_id == source.binding.session_id && app.chat.remote_runtime == source.binding.runtime_id &&
+        app.chat.remote_revision == source.revision && app.chat.remote_generation == source.generation
+}
+
+priv fn client_resume_label(session: protocol.Session) -> str {
+    if session.agent_id.is_empty() { return session.session_id.clone() }
+    tui.label("${session.session_id}  ·  ${session.agent_id}", 100)
+}
+
+priv fn client_resumes(mut app: App, move source: PickerTarget, move list: protocol.Sessions) fails { protocol.Error } {
+    let seen = Set.new<str>()
+    let sessions: Vec<protocol.Session> = []
+    for session in move list.sessions {
+        if session.session_id == source.binding.session_id || (app.peers.any { peer => peer.remote_id == session.session_id }) { continue }
+        if !valid_session_id(session.session_id) || !seen.insert(session.session_id.clone()) { fail .InvalidResponse }
+        sessions.push(move session)
+    }
+    if sessions.is_empty() { app.chat.notice = "No previous conversations."; return }
+    show_resumes(mut app, ResumePicker { sessions, target: .Some(move source) })
+}
+
+priv fn client_branches(mut app: App, move source: PickerTarget, history: [protocol.SerializedRow]) {
+    let screen = source.screen
+    let current = if history.is_empty() { 0 } else { history[history.len() - 1].item_id }
+    let picker = BranchPicker { source: .Remote(move source), current }
+    for row in history {
+        if row.item_id == 0 || (screen is .Fork && !row.data.starts_with("user: ")) { continue }
+        let marker = if screen is .Fork { "" } else if row.item_id == current { "● " } else { "  " }
+        picker.items.push((row.item_id, "$marker#${row.item_id} ${row.data}"))
+    }
+    if picker.items.is_empty() {
+        app.chat.notice = if screen is .Fork { "No prompts to fork from." } else { "No messages in this session." }
+        return
+    }
+    show_branches(mut app, screen, move picker, if screen is .Fork { 0 } else { current })
+}
+
+priv fn client_picker(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription, text: str)
+    -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if !app.shared { return false }
+    let screen = match std.text.lower(text.trim()) {
+        "/resume" => Screen.Resumes
+        "/tree" => Screen.Tree
+        "/fork" => Screen.Fork
+        _ => return false
+    }
+    let slot = view_slot(state, target.session_id)?
+    if state.selected != .Some(target.session_id.clone()) || state.sessions[slot].snapshot.runtime_id != target.runtime_id {
+        fail .StaleBinding
+    }
+    let source = PickerTarget {
+        binding: target.clone(), revision: state.sessions[slot].snapshot.revision, generation: state.sessions[slot].generation, screen
+    }
+    if !picker_current(app, source) { fail .StaleRevision }
+    if screen is .Resumes {
+        let .Sessions(list) = conversation_rpc(mut client, mut state, .SessionList)? else { fail .InvalidResponse }
+        if state.sessions[slot].snapshot.revision != source.revision { fail .StaleRevision }
+        client_resumes(mut app, move source, move list)?
+    } else {
+        let _ = view_target(state, target.session_id)?
+        if !state.sessions[slot].history_done { fail .StaleCursor }
+        client_branches(mut app, move source, state.sessions[slot].history)
+    }
+    true
+}
+
+priv fn picker_command(app: App) -> Option<str> {
+    let index = app.menu.index
+    let .Some(label) = app.menu.labels.get_view(index) else { return .None }
+    if app.chat.screen is .Resumes {
+        let .Some(picker) = app.resumes else { return .None }
+        let .Some(source) = picker.target else { return .None }
+        if !picker_current(app, source) || source.screen != app.chat.screen { return .None }
+        let row = picker.rows.get_cloned(index) ?? return .None
+        let .Some(session) = picker.sessions.get_view(row) else { return .None }
+        if label != client_resume_label(session) || session.session_id == app.chat.remote_id { return .None }
+        return .Some("/resume ${session.session_id}")
+    }
+    let .Some(picker) = app.branches else { return .None }
+    let .Remote(source) = picker.source else { return .None }
+    if !picker_current(app, source) || source.screen != app.chat.screen { return .None }
+    let id = picker.rows.get_cloned(index) ?? return .None
+    let i = picker.items.find_index { item => item.0 == id } ?? return .None
+    if label != tui.label(picker.items[i].1, 200) { return .None }
+    .Some(if app.chat.screen is .Tree { "/tree $id" } else { "/fork $id" })
+}
+
+priv fn client_picker_key(mut app: App, key: tui.Key) -> bool {
+    if !app.shared || !(key is .Enter) || !(app.chat.screen is .Resumes | .Tree | .Fork) { return false }
+    if app.menu.labels.is_empty() { return true }
+    app.remote_command = picker_command(app) ?? ""
+    if app.remote_command.is_empty() { app.chat.notice = "Session changed. Reopen the picker." }
+    app.resumes = .None
+    app.branches = .None
+    app.chat.screen = .Chat
+    true
+}

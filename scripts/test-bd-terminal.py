@@ -123,17 +123,27 @@ class Fixture:
         return terminal(self.home, *args, binary=binary)
 
 
-def header(tty, role, session=None, activity='idle', size='110x24', name='root'):
-    status = f'{name} | {role} | {activity}'
-    dimensions = f'Size: {size}'
-    tty.chat_frame('Session: ', status, dimensions, timeout=TIMEOUT)
+def header(tty, role, session=None, activity='idle', size='110x24', name='root', details=()):
+    status = f'{name} · {role} · {activity}'
+    if activity == 'waiting':
+        tty.chat_frame('Review request', status, timeout=TIMEOUT)
+        return session
+    prompt = 'Ask bd to work' if activity == 'idle' else 'Steer the current task'
+    frame = tty.chat_frame('◆ bd', prompt, '╭─', '╰─', timeout=TIMEOUT)
+    assert 'Session: ' not in frame and 'Size: ' not in frame, frame
+    rows, cols = tty.screen.size
+    assert f'{cols}x{rows}' == size
+    tty.send('/session\r')
+    tty.chat_frame('bd session', 'Session: ', status, *details, timeout=TIMEOUT)
     rows = tty.screen.display
     if session is None:
-        session = rows[0].removeprefix('Session: ')
+        session = rows[1].removeprefix('Session: ')
         parsed = UUID(session)
         assert str(parsed) == session and parsed.version == 7, rows
-    assert rows[:3] == [f'Session: {session}', status, dimensions], rows
+    assert rows[1:3] == [f'Session: {session}', status], rows
     assert not termios.tcgetattr(tty.slave)[3] & termios.ICANON
+    tty.send(b'\x1b')
+    tty.chat_frame('◆ bd', prompt, timeout=TIMEOUT)
     return session
 
 
@@ -226,6 +236,71 @@ def automatic_start(home):
     assert 'not running' in daemon['command'](home, 'status', 1)
 
 
+def shared_ui(home):
+    root = home / '.bd'
+    configure_model(root)
+    auth = root / 'auth.json'
+    auth.touch(mode=0o600)
+    auth.write_text('{"openai":{"type":"api_key","key":"sk-FAKE"}}')
+    bindings = root / 'keybindings.json'
+    bindings.touch(mode=0o600)
+    bindings.write_text('{"select_model":"Ctrl+R"}')
+    try:
+        with terminal(home) as tty:
+            termios.tcsetwinsize(tty.slave, (48, 91))
+            frame = tty.chat_frame('◆ bd', 'What should we work on?', 'Bash (YOLO)', '╭─', '╰─',
+                                   'openai · gpt-5.4-mini', 'Ctrl+D exit', cursor=(5, 46), timeout=TIMEOUT)
+            assert 'controller' not in frame and 'Session: ' not in frame and 'Size: ' not in frame
+            assert tty.screen.styled('◆ bd', '38;2;255;66;88')
+            tty.send('/')
+            tty.chat_frame('→ /model', '/settings', '/thinking', 'Tab complete')
+            tty.send(b'\x03')
+            tty.chat_frame('Ask bd to work')
+            tty.send(b'\x12')
+            tty.chat_frame('Type to filter', 'gpt-5.4-mini', 'Esc')
+            tty.send('gpt-5.4-nano\r')
+            tty.chat_frame('openai · gpt-5.4-nano', 'Ask bd to work')
+            tty.send('/thinking\r')
+            tty.chat_frame('Thinking level', 'Type to filter')
+            tty.send('high\r')
+            tty.chat_frame('Thinking: high', 'Ask bd to work')
+            tty.send(b'\x1b[Znext draft')
+            frame = tty.chat_frame('next draft', 'Thinking:')
+            assert 'Thinking: high' not in frame
+            tty.send(b'\x03/settings\r')
+            tty.chat_frame('Auto compact', '60%', 'Approval')
+            tty.send('compact\r')
+            tty.chat_frame('Auto compact', '→ 60%')
+            tty.send(b'\x1b[B\r')
+            header(tty, 'controller', size='91x48', details=('threshold 61%',))
+            tty.send('/agent new Bob\r')
+            tty.chat_frame('○ root  ○ Bob', 'Ask bd to work')
+            tty.send(b'Bob draft\x1b1')
+            tty.chat_frame('Review drafts in Bob', 'Ask bd to work')
+            tty.send(b'\x1b2')
+            tty.chat_frame('Bob draft', cursor=(14, 46))
+            tty.send(b'\x1b1root draft')
+            tty.chat_frame('root draft', cursor=(15, 46))
+            tty.send(b'\x1b[<0;13;2M')
+            tty.chat_frame('Bob draft', cursor=(14, 46))
+            tty.send(b'\x15/agent close\r')
+            tty.chat_frame('root draft', cursor=(15, 46))
+            tty.send(b'\x15')
+            tty.chat_frame('Ask bd to work')
+            termios.tcsetwinsize(tty.slave, (12, 42))
+            tty.send('/help\r')
+            tty.chat_frame('bd help', '↑↓ scroll', 'Esc back', cursor=None)
+            tty.send(b'\x1b')
+            tty.chat_frame('Ask bd to work', cursor=(3, 11))
+            leave(tty, b'\x04')
+        bindings.write_text('{"unknown":"Ctrl+R"}')
+        with terminal(home) as tty:
+            tty.expect('Invalid ~/.bd/keybindings.json', raw=True, timeout=TIMEOUT)
+            assert tty.proc.wait(timeout=TIMEOUT) == 1
+    finally:
+        daemon['command'](home, 'stop')
+
+
 def upgrade_sessions(home):
     root = home / '.bd'
     configure_model(root)
@@ -285,7 +360,7 @@ def production_run(home, router):
 
     try:
         with terminal(home) as setup:
-            setup.chat_frame('Shared daemon', '/login to sign in', timeout=TIMEOUT)
+            setup.chat_frame('What should we work on?', '/login to sign in', timeout=TIMEOUT)
             setup.send('/login llama.cpp\r')
             setup.chat_frame(smoke['LOOPBACK_FIELD'], timeout=TIMEOUT)
             setup.send(f'http://127.0.0.1:{router.server_port}\r')
@@ -294,12 +369,24 @@ def production_run(home, router):
             respond('/models', {'data': [{'id': 'smoke', 'status': {'value': 'loaded'}}]})
             respond('/props', {})
             setup.chat_frame('/model PROVIDER MODEL', timeout=TIMEOUT)
-            setup.send('/model llama.cpp smoke\r')
+            setup.send('/model llama.cpp smoke high\r')
+            setup.chat_frame('Use /thinking in chat to set effort.', timeout=TIMEOUT)
+            setup.send(b'first draft\x1b[D\x0c')
+            setup.chat_frame('Type to filter', 'smoke', timeout=TIMEOUT)
+            setup.send('\r')
+            setup.chat_frame('llama.cpp · smoke', 'first draft', timeout=TIMEOUT)
+            setup.send(b'!\x05')
+            setup.chat_frame('first draf!t', timeout=TIMEOUT)
+            setup.send(b'\x03')
             header(setup, 'controller')
+            setup.send('/model\r')
+            setup.chat_frame('Type to filter', 'smoke', timeout=TIMEOUT)
+            setup.send(b'\x1b')
+            setup.chat_frame('Ask bd to work', timeout=TIMEOUT)
             setup.send('/help\r')
             setup.chat_frame('/control [claim|release]', 'Esc back', timeout=TIMEOUT)
             setup.send(b'\x1b')
-            setup.chat_frame('llama.cpp/smoke', timeout=TIMEOUT)
+            setup.chat_frame('llama.cpp · smoke', timeout=TIMEOUT)
             leave(setup, b'\x04')
         with terminal(home, '-p', 'check background') as first:
             session = header(first, 'controller', activity='running')
@@ -310,9 +397,9 @@ def production_run(home, router):
         body = respond('/v1/chat/completions', 'data: ' + json.dumps(event) + '\n\ndata: [DONE]\n\n')
         assert json.loads(body)['messages'][-1]['content'] == 'check background'
         with terminal(home, '-r', session) as resumed:
-            resumed.chat_frame('last line', 'root | controller | idle', timeout=TIMEOUT)
+            resumed.chat_frame('last line', 'Ask bd to work', timeout=TIMEOUT)
             resumed.send(b'\x1b[5~')
-            resumed.chat_frame('assistant: first line', timeout=TIMEOUT)
+            resumed.chat_frame('◆ Agent root', 'first line', timeout=TIMEOUT)
             leave(resumed, b'\x04')
         with terminal(home, '--fork', session) as forked:
             assert header(forked, 'controller') != session
@@ -374,7 +461,7 @@ def check_ownership(fixture):
         assert b'assistant: legacy answer' in read.stdout
         with fixture.client(session) as owner:
             header(owner, 'controller', session)
-            owner.chat_frame('assistant: legacy answer', timeout=TIMEOUT)
+            owner.chat_frame('◆ Agent root', 'legacy answer', timeout=TIMEOUT)
             with terminal(fixture.home, '--no-daemon') as standalone:
                 embedded(standalone)
                 standalone.send('/resume\r')
@@ -395,14 +482,15 @@ def detached_run(fixture):
         path = fixture.root / 'sessions' / f'{session}.jsonl'
         with fixture.client(session, binary=BD) as second:
             header(second, 'observer', session)
-            first.chat_frame(f'Live: {fixture.home}', 'openai/gpt-5.4-mini', timeout=TIMEOUT)
+            header(first, 'controller', session, details=(f'Live: {fixture.home}', 'openai · gpt-5.4-mini',
+                                                          f'Resume with bd --no-approve --no-mcp -r {session}'))
             first.send('/control release\r')
             header(first, 'observer', session)
             first.send('/control claim\r')
             header(first, 'controller', session)
             first.send('/settings threshold 43\r')
-            for tty in (first, second):
-                tty.chat_frame('threshold 43%', timeout=TIMEOUT)
+            for tty, role in ((first, 'controller'), (second, 'observer')):
+                header(tty, role, session, details=('threshold 43%',))
             first.send('/reload\r')
             clients = [(first, 'controller', 'private-alpha'), (second, 'observer', 'private-beta')]
             for tty, role, draft in clients:
@@ -411,7 +499,7 @@ def detached_run(fixture):
                 tty.send(draft)
             for tty, _, draft in clients:
                 tty.chat_frame(draft, timeout=TIMEOUT)
-                assert draft in tty.screen.display[-1]
+                assert draft in tty.screen.display[-3]
             assert 'private-beta' not in first.screen.text and 'private-alpha' not in second.screen.text
             for tty, _, draft in clients:
                 tty.send(b'\x15')
@@ -461,21 +549,153 @@ def fork_and_restore(fixture, session):
                               stdout=subprocess.PIPE, start_new_session=True) as watch:
             try:
                 fixture.loaded(f'{session} idle 2')
-                first.send('/fork 1\r')
-                first.chat_frame('update note', 'root | controller | idle', timeout=TIMEOUT)
+                first.send(b'parked draft\x1b[A\x03/tree\r')
+                first.chat_frame('Review the current draft first.', 'parked draft', timeout=TIMEOUT)
+                first.send(b'\x03/tree\r')
+                first.chat_frame('Session tree', '#1 user: update note', 'Updated.')
+                first.send(b'\x1b')
+                first.chat_frame('Ask bd to work')
+                first.send('/fork\r')
+                first.chat_frame('Fork session', '#1 user: update note')
+                first.send(b'\r')
+                first.chat_frame('❯ update note', '◆ bd', timeout=TIMEOUT)
                 output, _ = watch.communicate(timeout=TIMEOUT)
                 assert watch.returncode == 0 and output.count(b'assistant: Updated.') == 1, output
             finally:
                 if watch.poll() is None:
                     watch.kill()
-        new = header(first, 'controller')
-        assert new != session and 'update note' in first.screen.display[-1]
-        assert not (fixture.root / 'sessions' / f'{new}.jsonl').exists()
+        assert 'update note' in first.screen.display[-3]
         first.send(b'\x15')
-        first.send(f'/resume {session}\r')
-        first.chat_frame('assistant: Updated.', timeout=TIMEOUT)
+        new = header(first, 'controller')
+        assert new != session
+        assert not (fixture.root / 'sessions' / f'{new}.jsonl').exists()
+        first.send('/resume\r')
+        first.chat_frame('Type to filter', 'Current', session)
+        first.send(f'{session}\r')
+        first.chat_frame('◆ Agent root', 'Updated.', timeout=TIMEOUT)
         header(first, 'controller', session)
         leave(first, b'\x04')
+
+
+def agent_catalog_failure(fixture):
+    with fixture.client() as owner:
+        root = header(owner, 'controller')
+        backup = fixture.root / 'agents' / 'backup.txt'
+        backup.write_text('unrelated')
+        try:
+            with fixture.client(root, binary=BD) as observer:
+                observer.chat_frame('Cannot load agent tabs', 'Ask bd to work', timeout=TIMEOUT)
+                header(observer, 'observer', root)
+                leave(observer, b'\x04')
+        finally:
+            backup.unlink()
+        leave(owner, b'\x04')
+
+
+def undo_literal_recall(fixture):
+    with fixture.client(binary=BD) as tty:
+        root = header(tty, 'controller')
+        tty.send('/agent new Bob\r')
+        child = header(tty, 'controller', name='Bob')
+        tty.send(b'\x1b1')
+        header(tty, 'controller', root)
+        tty.send('@Bob /detach\r')
+        fixture.turns(b'turn 1\n')
+        tty.send(b'\x1b2')
+        header(tty, 'controller', child, 'running', name='Bob')
+        tty.send(b'\x1b')
+        header(tty, 'controller', child, name='Bob')
+        tty.send(b'\x1b[Ax')
+        tty.chat_frame('/detachx')
+        tty.send(b'\x1b1')
+        header(tty, 'controller', root)
+        tty.send('@Bob another task\r')
+        fixture.turns(b'turn 1\n')
+        tty.send(b'\x1b2')
+        tty.chat_frame('/detachx', 'Text only')
+        tty.send(b'\x1f')
+        tty.chat_frame('❯ /detach', 'Text only', 'Run failed.', cursor=(12, 22), timeout=TIMEOUT)
+        tty.send('\r')
+        fixture.turns(b'turn 1\n')
+        tty.chat_frame('Ask bd to work', timeout=TIMEOUT)
+        leave(tty, b'/detach\r')
+
+
+def edited_recall(fixture):
+    with fixture.client(binary=BD) as tty:
+        root = header(tty, 'controller')
+        tty.send('/agent new Bob\r')
+        child = header(tty, 'controller', name='Bob')
+        tty.send('prior question\r')
+        fixture.turns(b'turn 1\n')
+        tty.send(b'\x1b')
+        header(tty, 'controller', child, name='Bob')
+        tty.send(b'original draft\x1b[A\x03edited recall')
+        tty.chat_frame('edited recall')
+        tty.send(b'\x1b1')
+        header(tty, 'controller', root)
+        tty.send('@Bob another task\r')
+        fixture.turns(b'turn 1\n')
+        tty.send(b'\x1b2')
+        tty.chat_frame('edited recall', 'Earlier draft available', timeout=TIMEOUT)
+        tty.send(b'\x03/draft\r')
+        tty.chat_frame('original draft', 'Draft from Bob', timeout=TIMEOUT)
+        tty.send(b'\x03')
+        tty.chat_frame('Ask bd to work', timeout=TIMEOUT)
+        leave(tty, b'\x04')
+
+
+def closed_tab_draft(fixture):
+    with fixture.client() as owner:
+        root = header(owner, 'controller')
+        owner.send('/agent new Bob\r')
+        child = header(owner, 'controller', name='Bob')
+        with fixture.client(child) as observer:
+            header(observer, 'observer', child, name='Bob')
+            observer.send(b'private draft\x1b1')
+            header(observer, 'observer', root)
+            owner.send('/agent close\r')
+            header(owner, 'controller', root)
+            assert 'private draft' not in owner.screen.text
+            deadline = time.monotonic() + TIMEOUT
+            while 'Bob' in observer.screen.display[1] and time.monotonic() < deadline:
+                observer.read(0.05)
+            assert 'Bob' not in observer.screen.display[1]
+            observer.send(b'\x04')
+            observer.chat_frame('Use /draft', timeout=TIMEOUT)
+            observer.send('/draft\r')
+            observer.chat_frame('private draft', 'Draft from Bob', timeout=TIMEOUT)
+            assert 'private draft' in observer.screen.display[-3]
+            observer.send(b'\x03')
+            observer.chat_frame('Ask bd to work', timeout=TIMEOUT)
+            leave(observer, b'\x04')
+        leave(owner, b'\x04')
+
+
+def closed_selected_tab(fixture):
+    with fixture.client() as owner:
+        root = header(owner, 'controller')
+        owner.send('/agent new Bob\r')
+        child = header(owner, 'controller', name='Bob')
+        with fixture.client(root, binary=BD) as observer:
+            header(observer, 'observer', root)
+            observer.send(b'root draft\x1b2')
+            header(observer, 'observer', child, name='Bob')
+            owner.send('/agent close\r')
+            header(owner, 'controller', root)
+            observer.chat_frame('Session switched.', timeout=TIMEOUT)
+            for command in ('/login', '/logout'):
+                observer.send(command)
+                observer.chat_frame('❯ ' + command, timeout=TIMEOUT)
+                observer.send('\r')
+                observer.chat_frame('Session unavailable.', 'Ask bd to work', timeout=TIMEOUT)
+            observer.send(b'\x1b1')
+            observer.chat_frame('root draft', 'Read only', timeout=TIMEOUT)
+            assert 'root draft' in observer.screen.display[-3]
+            observer.send(b'\x03')
+            header(observer, 'observer', root)
+            leave(observer, b'\x04')
+        leave(owner, b'\x04')
 
 
 def busy_child(fixture):
@@ -495,11 +715,13 @@ def busy_child(fixture):
             header(other, 'observer', child, 'running', name='Bob')
             first.send('/agent use /root\r')
             header(first, 'controller', root)
+            with fixture.client(root) as observer:
+                observer.chat_frame('● Bob', 'Read only', timeout=TIMEOUT)
+                observer.send(b'\x04')
+                observer.chat_frame('Work or drafts remain', timeout=TIMEOUT)
+                leave(observer, b'/detach\r')
             first.send('/new\r')
-            first.chat_frame('Session: ', 'root | controller | idle', timeout=TIMEOUT)
-            deadline = time.monotonic() + TIMEOUT
-            while first.screen.display[0] == 'Session: ' + root and time.monotonic() < deadline:
-                first.read(0.05)
+            first.chat_frame('What should we work on?', 'Ready', timeout=TIMEOUT)
             fresh = header(first, 'controller')
             assert fresh not in (root, child)
             header(other, 'observer', child, 'running', name='Bob')
@@ -564,7 +786,7 @@ def approval_handoff(fixture):
                 second.send(b'\x15')
                 second.send(f'/deny {current}\r')
                 fixture.turns(b'turn 2\n')
-                second.chat_frame('root | controller | idle', 'assistant: No upload.', timeout=TIMEOUT)
+                second.chat_frame('Ask bd to work', '◆ Agent root', 'No upload.', timeout=TIMEOUT)
                 leave(second, b'\x04')
         assert not (fixture.home / 'out.png').exists()
         journal = (fixture.root / 'sessions' / f'{session}.jsonl').read_text()
@@ -626,7 +848,7 @@ def managed_crash(fixture):
             assert not guard.exists() and before == journal.read_bytes()
             with fixture.client(session) as resumed:
                 header(resumed, 'controller', session)
-                resumed.chat_frame('bash: Interrupted', timeout=TIMEOUT)
+                resumed.chat_frame('bash', 'Interrupted', timeout=TIMEOUT)
                 leave(resumed, b'\x04')
             assert before == journal.read_bytes()
     finally:
@@ -638,7 +860,7 @@ def managed_crash(fixture):
 def resume(fixture, session):
     with fixture.client(session, binary=BD) as tty:
         header(tty, 'controller', session)
-        tty.chat_frame('assistant: Updated.', timeout=TIMEOUT)
+        tty.chat_frame('◆ Agent root', 'Updated.', timeout=TIMEOUT)
         leave(tty, b'\x04')
     fixture.loaded(f'{session} idle 0')
 
@@ -650,6 +872,8 @@ if __name__ == '__main__':
         check_no_daemon(Path(tmp).resolve())
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-auto-') as tmp:
         automatic_start(Path(tmp).resolve())
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-ui-') as tmp:
+        shared_ui(Path(tmp).resolve())
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-upgrade-') as tmp:
         upgrade_sessions(Path(tmp).resolve())
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-local-') as tmp:
@@ -669,10 +893,18 @@ if __name__ == '__main__':
         assert path.read_bytes() == journal
         assert fixture.note.read_bytes() == b'new'
         with fixture.serve():
+            agent_catalog_failure(fixture)
+            edited_recall(fixture)
+        with fixture.serve():
+            undo_literal_recall(fixture)
+        with fixture.serve():
+            closed_tab_draft(fixture)
+            closed_selected_tab(fixture)
+        with fixture.serve():
             busy_child(fixture)
         assert path.read_bytes() == journal and fixture.note.read_bytes() == b'new'
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:
         managed_crash(Fixture(Path(tmp).resolve()))
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='bd-pty-') as tmp:
         approval_handoff(Fixture(Path(tmp).resolve()))
-    print('PASS: automatic shared daemon, loopback login and detached model response, independent standalone terminals, exclusive journal ownership, approval handoff, managed child across SIGKILL, recovery, isolated PTYs, drafts, resize, detach, three offline turns, warm and cold resume, watch, fork, control, root routing, Esc, TTY and daemon cleanup')
+    print('PASS: original shared TUI, model, thinking, settings, history pickers, agent tabs, automatic shared daemon, loopback login and detached model response, independent standalone terminals, exclusive journal ownership, approval handoff, managed child across SIGKILL, recovery, isolated PTYs, drafts, resize, detach, three offline turns, warm and cold resume, watch, fork, control, root routing, Esc, TTY and daemon cleanup')

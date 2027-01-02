@@ -10,57 +10,58 @@ priv fn startup_model_available(settings: Settings) -> bool {
 }
 
 priv fn client_setup(mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
-    home: str, dir: str, settings: Settings) -> bool needs {
+    mut app: App) -> bool needs {
     LoginCallbacks, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock,
     std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Net
 } fails { std.sys.IoError, StorageError, protocol.Error } {
-    let app = bootstrap(dir, home, settings.clone(), .None)
     let (cwd, _) = client_project_pin(".") ?? fail StorageError.ConfigChanged
     app.cwd = move cwd
-    app.chat.notice = if settings.model.is_empty() { "Shared daemon · /login to sign in · Ctrl+D exit" }
-        else { "Startup model unavailable. Use /model PROVIDER MODEL to save a new default." }
-    let help = false
+    if !app.settings.model.is_empty() { app.chat.notice = "Startup model unavailable. Use /model PROVIDER MODEL to save a new default." }
     loop {
-        if help {
-            let (cols, rows) = terminal.size()
-            terminal.paint(client_help(cols, rows))?
-        } else { render(mut app, mut terminal)? }
+        report_status(mut app)
+        render(mut app, mut terminal)?
         let keys = terminal.read(false)?
-        for key in move keys {
-            if key is .Eof || (key is .CtrlD && app.chat.editor.text.is_empty()) { return false }
-            if help {
-                if key is .Escape | .Interrupt | .Enter { help = false; break }
-                continue
-            }
-            if key is .Interrupt | .Escape { app.chat.editor = tui.Editor.new(); continue }
-            if key is .Enter {
+        if keys.is_empty() { continue }
+        check_config(app)?
+        for physical in keys {
+            let key = bound_key(app, physical)
+            if key is .Eof || (key is .CtrlD && app.chat.editor.text.is_empty() && app.chat.screen == .Chat) { return false }
+            client_key(mut app, key)
+            if app.remote_submit.take().is_some() {
                 let text = terminal_command(app.chat.editor).trim()
-                app.chat.editor = tui.Editor.new()
+                client_clear(mut app)
                 if text == "/exit" || text == "/detach" { return false }
-                if text == "/help" || text == "/" { help = true; break }
-                check_config(app)?
-                if account_input(text) && !skill_credentials(text) {
-                    client_login(mut terminal, mut client, mut state, home, text) catch {
-                        StorageError.LoginRequired => { app.chat.notice = "No saved logins."; break }
-                        e => fail e
-                    }
-                } else if (try terminal_action(text)) is .Ok(.Model { provider, model, effort: .None }) && safe_choice_id(model) {
-                    let expected = saved_identity(dir, provider)?
-                    apply_choice(mut app, ModelChoice { provider, model }, true, expected)
+                if text == "/help" || text == "/" { show_help(mut app); break }
+                if text.starts_with("/model ") && (try terminal_action(text)) is .Ok(.Model { effort: .Some(_), .. }) {
+                    app.chat.notice = "Choose /model PROVIDER MODEL first. Use /thinking in chat to set effort."
+                    break
                 }
-                check_config(app)?
-                if startup_model_available(load_settings(dir)?) { return true }
-                app.chat.notice = "Use /login to sign in, then /model PROVIDER MODEL to save a default."
-                break
+                if text.starts_with("/model") && client_preferences(mut app, text) {
+                    if app.remote_command.is_empty() { break }
+                } else { app.remote_command = move text }
             }
-            app.chat.editor.apply(key)
+            if app.remote_command.is_empty() { continue }
+            let command = std.mem.take(mut app.remote_command)
+            if account_input(command) && !skill_credentials(command) {
+                client_login(mut terminal, mut client, mut state, mut app, command) catch {
+                    StorageError.LoginRequired => { app.chat.notice = "No saved logins."; break }
+                    e => fail e
+                }
+            } else if (try terminal_action(command)) is .Ok(.Model { provider, model, .. }) && safe_choice_id(model) {
+                let expected = saved_identity(app.dir, provider)?
+                apply_choice(mut app, ModelChoice { provider, model }, true, expected)
+            }
+            check_config(app)?
+            if startup_model_available(load_settings(app.dir)?) { return true }
+            app.chat.notice = "Use /login to sign in, then /model PROVIDER MODEL to save a default."
+            break
         }
     }
 }
 
 priv fn client_chat(mut client: DaemonClient, mut state: ConversationView, home: str, opts: Options) needs {
     LoginCallbacks, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock,
-    std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Net
+    std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Net
 } fails { std.sys.IoError, StorageError, protocol.Error } {
     let config = std.sys.Fs.open("$home/.bd", .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move config)
@@ -68,30 +69,46 @@ priv fn client_chat(mut client: DaemonClient, mut state: ConversationView, home:
     let settings = load_settings(dir)?
     let terminal = tui.Terminal.open(std.os.from_raw(0))?
     defer terminal.close()
-    if !startup_model_available(settings) {
-        if !opts.prompt.is_empty() { fail StorageError.LoginRequired }
-        if !client_setup(mut terminal, mut client, mut state, home, dir, settings)? { return }
+    let binding = saved_identity(dir, settings.provider)?
+    let app = bootstrap(dir, home, move settings, binding)
+    app.shared = true
+    app.keys = load_keys(dir) catch {
+        StorageError.InvalidSettings => fail StorageError.InvalidKeybindings
+        e => fail e
     }
-    check_config_path(dir, "$home/.bd")?
+    app.branch = branch_name()
+    if !startup_model_available(app.settings) {
+        if !opts.prompt.is_empty() { fail StorageError.LoginRequired }
+        if !client_setup(mut terminal, mut client, mut state, mut app)? { return }
+        client_reload(mut app)?
+        let editor = std.mem.replace(mut app.chat.editor, tui.Editor.new())
+        app.chat = Chat { editor, scope: app.settings.enabled_models.clone() }
+    }
+    check_config(app)?
+    app.resume_hint = true
     let project = client_project(opts)?
     let target = open_conversation(mut client, mut state, opts, project) catch {
         protocol.Error.ProjectMismatch => open_unlabeled_session(mut terminal, mut client, mut state, opts, project)?
         e => fail e
     }
-    run_terminal_client(mut terminal, mut client, mut state, project, move target) { mut tty, mut connection, mut view_state, command =>
-        check_config_path(dir, "$home/.bd")?
-        client_login(mut tty, mut connection, mut view_state, home, command) catch {
-            StorageError.LoginRequired => return "No saved logins."
-            e => fail e
+    run_terminal_client(mut app, mut terminal, mut client, mut state, project, move target) { mut ui, mut tty, mut connection, mut view_state, current, action =>
+        match action {
+            .Account => client_account(mut ui, mut tty, mut connection, mut view_state, current)?
+            .Editor => {
+                let _ = external_editor(mut ui, mut tty) {
+                    if !connection.failed {
+                        let ping: Option<()> = try conversation_heartbeat(mut connection, mut view_state)
+                        if ping.is_none() { connection.failed = true }
+                    }
+                }?
+            }
         }
-        check_config_path(dir, "$home/.bd")?
-        "If the account changed, use /new before sending."
     }?
 }
 
 priv fn daemon_chat(home: str, opts: Options) -> u8 needs {
     LoginCallbacks, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock,
-    std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Net, std.sys.Unix
+    std.sys.Process, std.sys.ProcSys, EditorSignals, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Net, std.sys.Unix
 } {
     if !std.path.is_abs(home) { std.sys.Stdio.eprintln("Set HOME to an absolute path to use ~/.bd."); return 1 }
     if opts.prompt.starts_with("/") || opts.prompt.starts_with("!") || opts.prompt.starts_with("@") || skill_credentials(opts.prompt) {
@@ -135,6 +152,7 @@ priv fn daemon_chat(home: str, opts: Options) -> u8 needs {
         protocol.Error.NotController => { std.sys.Stdio.eprintln("Not sent. Another client controls this session."); 1 }
         StorageError.LoginRequired => { std.sys.Stdio.eprintln("Not sent. Start bd without -p and use /login or /model PROVIDER MODEL."); 1 }
         StorageError.InvalidSettings => { std.sys.Stdio.eprintln(storage_message(.InvalidSettings)); 1 }
+        StorageError.InvalidKeybindings => { std.sys.Stdio.eprintln(storage_message(.InvalidKeybindings)); 1 }
         StorageError.UnsafePermissions => { std.sys.Stdio.eprintln(storage_message(.UnsafePermissions)); 1 }
         StorageError.InvalidAuth => { std.sys.Stdio.eprintln(storage_message(.InvalidAuth)); 1 }
         protocol.Error.NotFound => { std.sys.Stdio.eprintln("Session not found. Use 'bd ls' to check the ID."); 1 }

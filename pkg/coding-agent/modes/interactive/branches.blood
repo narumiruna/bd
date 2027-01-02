@@ -1,7 +1,9 @@
 namespace coding_agent
 
+priv enum BranchSource { Local(SavedChat), Remote(PickerTarget) }
+
 priv struct BranchPicker {
-    source: SavedChat
+    source: BranchSource
     current: u64
     items: Vec<(u64, str)> = []
     rows: Vec<u64> = []
@@ -65,19 +67,20 @@ priv fn branch_filter(mut app: App, key: tui.Key) -> bool {
     true
 }
 
-priv fn branch_source(app: App) -> SavedChat needs { std.sys.Fs } fails { StorageError } {
+priv fn branch_source(app: App) -> BranchSource needs { std.sys.Fs } fails { StorageError } {
     let journal: view Journal = app.chat.journal
     if journal.failed || journal.file.is_none() || journal.saved != app.chat.session.history.len() { fail .StorageUnavailable }
     let (dir, path) = journal_home(app)?
     let source = saved_chat(dir, path, journal.name.clone())?
     if source.stat.file_id() != journal.file || source.stat.len != journal.bytes { fail .StorageUnavailable }
-    move source
+    .Local(move source)
 }
 
 priv fn open_branches(mut app: App, screen: Screen) needs { std.sys.Fs } fails { StorageError } {
     let source = branch_source(app)?
     let (dir, path) = journal_home(app)?
-    let entries = embedded_entries(read_journal(dir, path, source)?)?
+    let .Local(chat) = source else { fail .StorageUnavailable }
+    let entries = embedded_entries(read_journal(dir, path, chat)?)?
     let (nodes, tip) = tree_nodes(entries)?
     let picker = BranchPicker { source, current: nodes[tip].line }
     if screen is .Fork {
@@ -114,9 +117,10 @@ priv fn fork_by_id(mut app: App, id: str) needs { std.sys.Fs, std.sys.Random, st
 
 priv fn switch_branch(mut app: App, move picker: BranchPicker, index: u64, separate: bool)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { StorageError } {
+    let .Local(source) = picker.source else { fail .StorageUnavailable }
     if app.chat.journal.failed { fail .StorageUnavailable }
     let (dir, config_path) = journal_home(app)?
-    let entries = embedded_entries(read_journal(dir, config_path, picker.source)?)?
+    let entries = embedded_entries(read_journal(dir, config_path, source)?)?
     let row = picker.rows[index]
     if row == 0 || row >= entries.len() { fail .StorageUnavailable }
     let draft: Option<PromptDraft> = if entries[row] is .Message { role: .User, .. } {
@@ -134,7 +138,7 @@ priv fn switch_branch(mut app: App, move picker: BranchPicker, index: u64, separ
     } else { journal_record(marker) }
     let playback = replay_chat(app.skills.prompt(app.codemode), move path)?
     if playback.saved != playback.session.history.len() { fail .StorageUnavailable }
-    let target = if separate { Journal {} } else { existing_journal(picker.source) }
+    let target = if separate { Journal {} } else { existing_journal(source) }
     let journal = write_branch(dir, config_path, mut app.session_ids, move target, record)?
     install_chat(mut app, move playback, move journal)?
     if move draft is .Some(input) {

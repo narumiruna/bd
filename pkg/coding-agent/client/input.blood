@@ -1,0 +1,186 @@
+namespace coding_agent
+
+priv fn client_key(mut app: App, key: tui.Key) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    if key is .Shortcut("") { return }
+    if client_preference_key(mut app, key) || client_picker_key(mut app, key) { return }
+    if key is .Shortcut(_) | .TakeQueue {
+        if app.chat.screen == .Chat { app.chat.notice = "This shortcut requires bd --no-daemon." }
+        return
+    }
+    if tab_target(app, key) is .Some(id) {
+        if id != app.chat.id && agent_by_id(app, id) is .Some(chat) { app.remote_command = "/agent use ${chat.name}" }
+        return
+    }
+    on_key(mut app, key)
+}
+
+priv fn client_clear(mut app: App) {
+    app.chat.editor = std.mem.replace(mut app.chat.draft, tui.Editor.new())
+    reset_recall(mut app)
+    dismiss_completion(mut app)
+    if !app.chat.editor.text.is_empty() { complete(mut app) }
+}
+
+priv fn client_local(mut app: App, mut client: DaemonClient, mut state: ConversationView, target: protocol.Subscription, project: protocol.Project, text: str)
+    -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, protocol.Error } {
+    if !text.starts_with("/") { return false }
+    if text == "/help" || text == "/" { show_help(mut app); return true }
+    let i = view_slot(state, target.session_id)?
+    let snap = state.sessions[i].snapshot
+    if text == "/session" {
+        client_info(mut app, snap, snap.control.controller == .Some(state.client_id), project)
+        return true
+    }
+    if text == "/agent" || text == "/agent list" {
+        let rows = agent_list(app).split("\n")
+        rows.push("/agent new [name] · /agent use NAME · /agent rename NAME")
+        rows.push("/agent stop NAME · /agent close · Alt+1–9 or click to switch")
+        choose(mut app, .Help, "Agents", move rows, 0)
+        return true
+    }
+    if text == "/recover" {
+        app.chat.notice = if snap.storage == .Healthy { "Storage is healthy." } else { "Use /recover recheck, /recover export or /recover abandon." }
+        return true
+    }
+    if text == "/recover abandon" {
+        app.chat.notice = "Discard unsaved work in this tree: /recover abandon ${target.runtime_id}"
+        return true
+    }
+    if text == "/trust" || text == "/mcp" {
+        app.chat.notice = if text == "/trust" { "Use /trust accept or /trust deny." } else { "Use /mcp enable, disable or reconnect followed by the server name." }
+        return true
+    }
+    if client_preferences(mut app, text) { return true }
+    client_picker(mut app, mut client, mut state, target, text)?
+}
+
+priv fn recoverable_draft(state: ConversationView) -> Option<u64> {
+    state.sessions.find_index { s => !s.recovered.is_empty() || (s.status == .Retired && !s.draft.is_empty()) }
+}
+
+priv fn client_exit_hint(state: ConversationView) -> str {
+    if recoverable_draft(state).is_some() { return "Use /draft to retrieve an unsent draft." }
+    "Work or drafts remain. Use /detach to leave work running."
+}
+
+priv fn client_may_exit(app: App, state: ConversationView) -> bool {
+    if !app.chat.draft.text.is_empty() || peers_busy(app) || (app.peers.any { peer => has_draft(peer) }) { return false }
+    for s in state.sessions {
+        if !s.draft.is_empty() || !s.recovered.is_empty() || (s.status == .Live && (s.snapshot.activity != .Idle ||
+            !s.snapshot.decisions.is_empty() || s.snapshot.storage != .Healthy)) { return false }
+    }
+    true
+}
+
+priv fn client_save_drafts(app: App, mut state: ConversationView) {
+    for id in agent_ids(app) {
+        let chat = agent_by_id(app, id) ?? continue
+        let i = view_slot(state, chat.remote_id) ?? continue
+        if has_draft(chat) && state.sessions[i].draft.is_empty() {
+            state.sessions[i].draft = if !chat.editor.text.is_empty() { chat.editor.text.clone() } else { chat.draft.text.clone() }
+        }
+    }
+}
+
+priv fn client_account(mut app: App, mut terminal: tui.Terminal, mut client: DaemonClient, mut state: ConversationView,
+    target: protocol.Subscription) needs {
+    LoginCallbacks, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock,
+    std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Net
+} fails { std.sys.IoError, StorageError, protocol.Error } {
+    let text = terminal_command(app.chat.editor).trim()
+    let snap = view_target(state, target.session_id) catch {
+        protocol.Error.RuntimeGone | protocol.Error.StaleBinding | protocol.Error.StaleRevision => {
+            client_clear(mut app)
+            app.chat.notice = "Session unavailable. Switch tabs or use /resume."
+            return
+        }
+        e => fail e
+    }
+    if snap.runtime_id != target.runtime_id || snap.control.controller != .Some(state.client_id) ||
+        (state.sessions.any { s => s.status == .Live && s.snapshot.activity != .Idle }) {
+        app.chat.notice = "Sign in from the controller when idle."
+        return
+    }
+    client_clear(mut app)
+    if skill_credentials(text) { app.chat.notice = CREDENTIAL_WARNING.clone(); return }
+    check_config(app)?
+    client_login(mut terminal, mut client, mut state, mut app, text) catch {
+        StorageError.LoginRequired => { app.chat.notice = "No saved logins."; return }
+        e => fail e
+    }
+    check_config(app)?
+    app.binding = saved_identity(app.dir, app.settings.provider)?
+    app.chat.notice = "If the account changed, use /new before sending."
+    app.reported = .None
+}
+
+priv fn client_reload(mut app: App) needs { std.sys.Fs } fails { StorageError } {
+    let keys = reload_keys(app) catch {
+        StorageError.InvalidSettings => fail StorageError.InvalidKeybindings
+        e => fail e
+    }
+    let settings = load_settings(app.dir)?
+    app.binding = saved_identity(app.dir, settings.provider)?
+    app.keys = move keys
+    app.settings = move settings
+    app.chat.scope = app.settings.enabled_models.clone()
+}
+
+priv fn client_send(mut app: App, mut client: DaemonClient, mut state: ConversationView,
+    project: protocol.Project, target: protocol.Subscription, review: bool, visible: bool) -> protocol.Subscription
+    needs { std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Net } fails { std.sys.IoError, protocol.Error } {
+    let typed = app.remote_submit.take()
+    let follow = typed ?? false
+    let literal = typed.is_some() && literal_input(app)
+    let text = if literal || typed.is_none() { "" } else { terminal_command(app.chat.editor).trim() }
+    if text == "/detach" || text == "/exit" {
+        if text == "/exit" && !client_may_exit(app, state) { app.chat.notice = client_exit_hint(state) }
+        else { app.lifecycle = .Quit }
+        client_clear(mut app)
+        return target.clone()
+    }
+    if !app.chat.draft.text.is_empty() && (text == "/agent close" || text == "/draft" ||
+        std.text.lower(text[..command_end(text)]) == "/tree") {
+        client_clear(mut app)
+        app.chat.notice = "Review the current draft first."
+        return target.clone()
+    }
+    if !review && text == "/draft" {
+        client_clear(mut app)
+        if recoverable_draft(state) is .Some(i) {
+            app.chat.editor = state.sessions[i].recovered.pop() ?? terminal_draft(mut state.sessions[i])
+            app.chat.editor.protect_literal()
+            app.chat.notice = "Draft from ${state.sessions[i].snapshot.agent.name} · not sent · Ctrl+C clear"
+        } else { app.chat.notice = "No drafts to retrieve." }
+        return target.clone()
+    }
+    if !review && client_local(mut app, mut client, mut state, target, project, text)? && app.remote_command.is_empty() {
+        client_clear(mut app)
+        return target.clone()
+    }
+    let editor = tui.Editor.new()
+    editor.literal = literal
+    editor.text = if !app.remote_command.is_empty() { std.mem.take(mut app.remote_command) }
+        else if text.starts_with("/") { client_agent_command(app, text) } else { app.chat.editor.text.clone() }
+    if skill_credentials(editor.text) || mcp_redirect_response(editor.text) {
+        app.chat.notice = CREDENTIAL_WARNING.clone()
+        if typed.is_some() { client_clear(mut app) }
+        return target.clone()
+    }
+    let notice = ""
+    let updated = terminal_submit(mut client, mut state, project, target, editor, follow, visible, mut notice)?
+    if typed.is_some() { client_clear(mut app) }
+    if updated == target {
+        let slot = view_slot(state, target.session_id)?
+        if app.chat.editor.text.is_empty() && !state.sessions[slot].draft.is_empty() { app.chat.editor = terminal_draft(mut state.sessions[slot]) }
+        if !editor.literal && editor.text == "/reload" {
+            if (try client_reload(mut app)) is .Err(e) { notice = storage_message(e) }
+        }
+        if !editor.literal && editor.text == "/agent close" {
+            let root = agent_by_id(app, ROOT_ID) ?? fail .NotFound
+            return open_conversation(mut client, mut state, Options { resume: .Some(root.remote_id.clone()) }, project)?
+        }
+    }
+    app.chat.notice = move notice
+    move updated
+}

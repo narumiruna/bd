@@ -1,0 +1,246 @@
+namespace coding_agent
+
+priv fn tab_list_reply(peer: std.os.Fd, id: u64, move agents: Vec<protocol.Agent>)
+    needs { std.sys.Net } fails { std.sys.IoError, protocol.Error } {
+    let reply = protocol.Reply.Agents(protocol.Agents { agents })
+    std.sys.Net.send(peer, "${protocol.encode_response(id, reply)?}\n")?
+}
+
+test "daemon tabs reuse live chats, preserve edits and update background runs without polling the roster" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let app = sample_app()
+        let state = ConversationView { client_id: 1 }
+        let root = view_fixture()
+        let child = view_fixture("c", "child", "rt2")
+        let closed = view_fixture("closed", "old").agent
+        closed.closed = true
+        view_snapshot(mut state, root.clone())?
+        view_snapshot(mut state, child.clone())?
+        view_select(mut state, "s")?
+        let target = view_reconnect(state, "s")?
+        let project = protocol.Project { cwd: "/fixture", dev: 1, inode: 1, env: [] }
+        let agents: Vec<protocol.Agent> = [root.agent.clone(), closed, child.agent.clone()]
+        tab_list_reply(peer, 1, agents.clone())?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert app.chat.id == ROOT_ID && app.chat.remote_id == "s" && app.chat.writer
+        assert app.peers.len() == 1 && app.peers[0].remote_id == "c" && !app.peers[0].writer
+        let id = app.peers[0].id
+        assert tab_target(app, .AltDigit(2)) == .Some(id)
+        app.chat.editor.apply(.Text("draft"))
+        app.chat.editor.apply(.Left)
+        app.chat.transcript.push("  bd  ", "root message")
+        let other = terminal_route(mut client, mut state, project, target, "/agent use CHILD")?
+        tab_list_reply(peer, 2, move agents)?
+        client_tabs(mut app, mut client, mut state, other)?
+        assert app.chat.remote_id == "c" && app.chat.id == id && !app.chat.writer && app.chat.editor.text.is_empty()
+        app.chat.editor.apply(.Text("child draft"))
+        app.chat.transcript.push("  bd  ", "child message")
+        assert terminal_route(mut client, mut state, project, other, "/agent use /root")? == target
+        client_tabs(mut app, mut client, mut state, target)?
+        assert app.chat.editor.text == "draft" && app.chat.editor.position() == 4
+        assert app.chat.transcript.contains("root message") && !app.chat.transcript.contains("child message")
+        let start = protocol.RunEvent { event: client_event(8, "c", "child", "rt2"), run_id: 1 }
+        assert view_notify(mut state, .RunStarted(start)) == .Applied
+        client_tabs(mut app, mut client, mut state, target)?
+        assert app.peers[0].remote_active && !app.peers[0].working.is_empty() && tab_status(app.peers[0]).icon == "●"
+        let end = protocol.Completion { event: client_event(9, "c", "child", "rt2"), run_id: 1, outcome: .Failed }
+        assert view_notify(mut state, .RunCompleted(end)) == .Applied
+        client_tabs(mut app, mut client, mut state, target)?
+        assert !chat_busy(app.peers[0]) && tab_status(app.peers[0]).icon == "!"
+        view_control(mut state, protocol.Control { root_agent_id: "root", controller: .Some(2), control_epoch: 4 })?
+        let stale = protocol.Subscription { session_id: "s", runtime_id: "gone" }
+        let rejected: Option<protocol.Subscription> = try terminal_route(mut client, mut state, project, stale, "/agent use child")
+        assert rejected.is_none() && state.selected == .Some("s")
+        assert terminal_route(mut client, mut state, project, target, "/agent use child")? == other
+        assert state.selected == .Some("c") && (try next_command(state, other)) is .Err(.NotController)
+        client_tabs(mut app, mut client, mut state, other)?
+        assert app.chat.editor.text == "child draft" && app.chat.transcript.contains("child message")
+        assert state.sessions[1].generation == 1 && client.next_id == 3
+    }
+}
+
+test "retired tab navigation cannot send commands or route from a stale runtime" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let state = ConversationView { client_id: 1 }
+        view_snapshot(mut state, view_fixture())?
+        view_snapshot(mut state, view_fixture("c", "child", "rt2"))?
+        view_select(mut state, "c")?
+        let target = view_reconnect(state, "c")?
+        let project = protocol.Project { cwd: "/fixture", dev: 1, inode: 1, env: [] }
+        let closed = state.sessions[1].snapshot.agent.clone()
+        closed.closed = true
+        let change = protocol.AgentChange { event: client_event(8, "c", "child", "rt2"), agent: closed, previous_session_id: "c" }
+        assert view_notify(mut state, .AgentChanged(change)) == .Retired
+        let editor = tui.Editor.new()
+        let notice = ""
+        for input in ["@root work", "/agent stop root", "text", "/control claim"] {
+            editor.text = input.clone()
+            let rejected: Option<protocol.Subscription> = try terminal_submit(mut client, mut state, project, target, editor, false, false, mut notice)
+            assert rejected.is_none() && state.selected == .Some("c") && client.next_id == 1
+        }
+        editor.text = "/agent use root"
+        let stale = protocol.Subscription { session_id: "c", runtime_id: "old" }
+        let rejected: Option<protocol.Subscription> = try terminal_submit(mut client, mut state, project, stale, editor, false, false, mut notice)
+        assert rejected.is_none() && state.selected == .Some("c") && client.next_id == 1
+        let root = terminal_submit(mut client, mut state, project, target, editor, false, false, mut notice)?
+        assert root == view_reconnect(state, "s")? && state.selected == .Some("s") && client.next_id == 1
+    }
+}
+
+test "daemon tabs track agent changes and save literal drafts across tree and session changes" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let state = ConversationView { client_id: 1 }
+        let app = sample_app()
+        let root = view_fixture().agent
+        let child = view_fixture("c", "child", "rt2").agent
+        let second = view_fixture("other", "two", "rt3")
+        second.agent.root_agent_id = "two"
+        second.agent.parent_agent_id = .None
+        second.agent.name = "root"
+        second.control.root_agent_id = "two"
+        let other = second.agent.clone()
+        view_snapshot(mut state, view_fixture())?
+        view_snapshot(mut state, view_fixture("c", "child", "rt2"))?
+        view_snapshot(mut state, move second)?
+        view_select(mut state, "c")?
+        let target = view_reconnect(state, "c")?
+        view_draft(mut state, "c", "/exit", true)?
+        tab_list_reply(peer, 1, [other.clone(), root.clone(), child.clone()])?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert app.chat.id != ROOT_ID && app.chat.editor.literal && app.chat.editor.text == "/exit"
+        assert app.peers.len() == 1 && app.peers[0].id == ROOT_ID
+        app.peers[0].editor.apply(.Text("unfinished"))
+        child.name = "review"
+        child.paused = true
+        let change = protocol.AgentChange { event: client_event(8, "c", "child", "rt2"), agent: child.clone(), previous_session_id: "c" }
+        assert view_notify(mut state, .AgentChanged(change)) == .Applied
+        tab_list_reply(peer, 2, [root.clone(), child.clone()])?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert app.chat.name == "review" && app.chat.paused && app.peers[0].editor.text == "unfinished"
+        view_select(mut state, "other")?
+        tab_list_reply(peer, 3, [root.clone(), child.clone(), other.clone()])?
+        let other_target = view_reconnect(state, "other")?
+        client_tabs(mut app, mut client, mut state, other_target)?
+        assert app.chat.id == ROOT_ID && app.chat.remote_id == "other" && app.peers.is_empty()
+        assert state.sessions[0].draft == "unfinished" && state.sessions[1].draft == "/exit" && state.sessions[1].draft_literal
+        view_select(mut state, "s")?
+        let first = view_reconnect(state, "s")?
+        tab_list_reply(peer, 4, [root.clone(), child.clone(), other])?
+        client_tabs(mut app, mut client, mut state, first)?
+        assert app.chat.editor.text == "unfinished" && app.peers[0].editor.text == "/exit" && app.peers[0].editor.literal
+        assert state.sessions[0].draft.is_empty() && state.sessions[1].draft.is_empty()
+        app.peers[0].editor.literal = false
+        app.peers[0].sent.push("/exit")
+        app.peers[0].history_offset = 1
+        let _ = app.peers[0].literal_sent.insert(0)
+        child.current_session_id = "fork"
+        let replaced = protocol.AgentChange { event: client_event(8), agent: child.clone(), previous_session_id: "c" }
+        assert view_notify(mut state, .AgentChanged(replaced)) == .Applied
+        tab_list_reply(peer, 5, [root, child])?
+        client_roster(mut app, mut client, mut state, 0)?
+        assert app.peers.len() == 1 && app.peers[0].remote_id == "fork" && app.peers[0].editor.text.is_empty()
+        assert state.sessions[1].draft == "/exit" && state.sessions[1].draft_literal
+    }
+}
+
+test "daemon roster retries Busy without losing drafts and tracks agents before their first visit" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let app = sample_app()
+        let state = ConversationView { client_id: 1 }
+        let root = view_fixture()
+        view_snapshot(mut state, root.clone())?
+        view_select(mut state, "s")?
+        let target = view_reconnect(state, "s")?
+        std.sys.Net.send(peer, "${protocol.encode_error(.Some(1), .Busy)?}\n")?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert state.sessions[0].tabs_dirty && app.chat.remote_id == "s"
+        app.chat.editor.apply(.Text("unfinished"))
+        let child = view_fixture("c", "child", "rt2").agent
+        tab_list_reply(peer, 2, [root.agent, child])?
+        client_roster(mut app, mut client, mut state, 0)?
+        assert !state.sessions[0].tabs_dirty && app.peers.len() == 1
+        state.sessions[0].tabs_dirty = true
+        std.sys.Net.send(peer, "${protocol.encode_error(.Some(3), .Busy)?}\n")?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert state.sessions[0].tabs_dirty && app.peers.len() == 1 && app.chat.editor.text == "unfinished"
+        state.sessions[0].tabs_dirty = false
+        let running = protocol.Session {
+            session_id: "c", agent_id: "child", revision: 1, forked_from_session_id: .None, cwd: "/fixture"
+            activity: .Running, residency: .Loaded, subscribers: 0, storage: .Healthy
+        }
+        let list = protocol.Sessions { sessions: [running] }
+        std.sys.Net.send(peer, "${protocol.encode_response(4, .Sessions(move list))?}\n")?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert !client_may_exit(app, state) && tab_status(app.peers[0]).label == "Working"
+        state.sessions[0].next_tab_poll = 0
+        let empty = protocol.Sessions { sessions: [] }
+        std.sys.Net.send(peer, "${protocol.encode_response(5, .Sessions(move empty))?}\n")?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert client_may_exit(app, state) && tab_status(app.peers[0]).label == "Idle"
+    }
+}
+
+test "a failed catalog read preserves working tabs, retries and still propagates protocol errors" {
+    provide { std.sys.Host } {
+        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = DaemonClient { socket: move socket }
+        defer close_daemon_client(move client)
+        let app = sample_app()
+        let state = ConversationView { client_id: 1 }
+        let root = view_fixture()
+        let child = view_fixture("c", "child", "rt2")
+        view_snapshot(mut state, root.clone())?
+        view_snapshot(mut state, child.clone())?
+        view_select(mut state, "s")?
+        let target = view_reconnect(state, "s")?
+        let agents: Vec<protocol.Agent> = [root.agent, child.agent]
+        tab_list_reply(peer, 1, agents.clone())?
+        client_tabs(mut app, mut client, mut state, target)?
+        app.peers[0].editor.apply(.Text("unfinished"))
+        state.sessions[0].tabs_dirty = true
+        std.sys.Net.send(peer, "${protocol.encode_error(.Some(2), .StorageError)?}\n")?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert app.chat.notice == ROSTER_WARNING && state.sessions[0].tabs_dirty && !client.failed
+        client_tabs(mut app, mut client, mut state, target)?
+        assert client.next_id == 3 && app.peers[0].editor.text == "unfinished"
+        state.sessions[0].next_tab_poll = 0
+        tab_list_reply(peer, 3, move agents)?
+        client_tabs(mut app, mut client, mut state, target)?
+        assert app.chat.notice.is_empty() && !state.sessions[0].tabs_dirty && app.peers[0].editor.text == "unfinished"
+        state.sessions[0].tabs_dirty = true
+        std.sys.Net.send(peer, "${protocol.encode_response(4, .Pong)?}\n")?
+        let result: Option<()> = try client_tabs(mut app, mut client, mut state, target)
+        assert result.is_none() && client.failed
+    }
+}
+
+test "daemon agent command aliases choose an unused valid name and preserve other commands" {
+    provide { std.sys.Random.Fixed } {
+        let app = sample_app()
+        let create = client_agent_command(app, "/agent new")
+        assert create.starts_with("/agent new ") && valid_agent_name(create[11..])
+        app.peers.push(Chat { id: 2, name: create[11..].clone() })
+        assert client_agent_command(app, "/agent new") != create
+        assert client_agent_command(app, "/agent switch  Review ") == "/agent use Review"
+        for text in ["/agent", "/agent new Review", "/agent switch", "/agent stop Review", "/agent rename Review", "ordinary text"] {
+            assert client_agent_command(app, text) == text
+        }
+    }
+}
