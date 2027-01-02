@@ -395,7 +395,7 @@ class Terminal:
             mounts.extend(["--setenv", "TERM", "xterm-kitty"])
         if wsl:
             mounts.extend(["--setenv", "WSL_DISTRO_NAME", "Mock"])
-        if stdin is None:
+        if stdin != subprocess.DEVNULL:
             config = self.root / "home/.bd"
             config.mkdir(mode=0o700, exist_ok=True)
             (config / "sessions").mkdir(mode=0o700, exist_ok=True)
